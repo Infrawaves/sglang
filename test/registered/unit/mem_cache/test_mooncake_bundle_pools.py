@@ -34,11 +34,25 @@ class _ByteStore:
 
     def __init__(self, objects):
         self.objects = objects
+        self.registered_ptrs = {}
+        self.unregister_calls = []
+        self.fail_register_at = None
+        self._register_calls = 0
+        self.put_results_override = None
 
     def setup(self, *args, **kwargs):
         return 0
 
-    def register_buffer(self, *args, **kwargs):
+    def register_buffer(self, ptr, size, *args, **kwargs):
+        self._register_calls += 1
+        if self.fail_register_at == self._register_calls:
+            return -1
+        self.registered_ptrs[ptr] = size
+        return 0
+
+    def unregister_buffer(self, ptr):
+        self.unregister_calls.append(ptr)
+        self.registered_ptrs.pop(ptr, None)
         return 0
 
     def put(self, key, value, *args):
@@ -60,6 +74,15 @@ class _ByteStore:
         return [1 if key in self.objects else 0 for key in keys]
 
     def _put(self, keys, ptrs, sizes):
+        if self.put_results_override is not None:
+            results = list(self.put_results_override)
+            for key, p, s, res in zip(keys, ptrs, sizes, results):
+                if res == 0:
+                    self.objects[key] = b"".join(
+                        ctypes.string_at(ptr, size)
+                        for ptr, size in self._spans(p, s)
+                    )
+            return results
         for key, p, s in zip(keys, ptrs, sizes):
             self.objects[key] = b"".join(
                 ctypes.string_at(ptr, size) for ptr, size in self._spans(p, s)
@@ -120,12 +143,12 @@ class TestMooncakeBundlePools(CustomTestCase):
         )
         return host
 
-    def _indexer_host(self, dcp, rank):
+    def _indexer_host(self, dcp, rank, layout="page_first"):
         from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 
         host = DSAIndexerPoolHost.__new__(DSAIndexerPoolHost)
         host.dcp_size, host.dcp_rank = dcp, rank
-        host.layout = "page_first"
+        host.layout = layout
         host.page_size = self.PHYS_PAGE
         host.size = self.NUM_PAGES * self.PHYS_PAGE
         host.layer_num = self.LAYERS
@@ -163,16 +186,29 @@ class TestMooncakeBundlePools(CustomTestCase):
                 sizes += [8, 8]
             return ptrs, sizes
 
-    def _store(self, kv, sidecars, *, dcp, rank, objects, bundle, group=1):
+    def _store(
+        self,
+        kv,
+        sidecars,
+        *,
+        dcp,
+        rank,
+        objects,
+        bundle,
+        group=1,
+        metrics=False,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+    ):
         cfg = HiCacheStorageConfig(
             tp_rank=rank,
             tp_size=max(dcp, 1),
             pp_rank=0,
             pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
+            attn_cp_rank=attn_cp_rank,
+            attn_cp_size=attn_cp_size,
             is_mla_model=True,
-            enable_storage_metrics=False,
+            enable_storage_metrics=metrics,
             is_page_first_layout=True,
             model_name="kimi",
             extra_config={
@@ -692,6 +728,609 @@ class TestMooncakeBundlePools(CustomTestCase):
                     ),
                     logs.output,
                 )
+
+    def _dcp_node(self, dcp, layout="page_first"):
+        """Every node rank's MLA KV and DSA indexer host pools as shares of two
+        node buffers, as --enable-mla-hicache-dcp-node-aggregate lays them out."""
+        from sglang.srt.mem_cache.mla_host_node_leader import (
+            MLADCPNodeAggregateContext,
+            NodeShardedHostTensorAllocator,
+            _NodeShardedBuffer,
+        )
+
+        kvs = [self._mla_host(layout, dcp, rank) for rank in range(dcp)]
+        idxs = [self._indexer_host(dcp, rank, layout=layout) for rank in range(dcp)]
+        kv_full = torch.cat([kv.kv_buffer for kv in kvs])
+        idx_full = torch.cat([idx.index_k_with_scale_buffer for idx in idxs])
+        kv_bytes, idx_bytes = kv_full.numel() // dcp, idx_full.numel() // dcp
+        for rank, (kv, idx) in enumerate(zip(kvs, idxs)):
+            kv.kv_buffer = kv_full[rank * kv_bytes : (rank + 1) * kv_bytes]
+            idx.index_k_with_scale_buffer = idx_full[
+                rank * idx_bytes : (rank + 1) * idx_bytes
+            ]
+            allocator = NodeShardedHostTensorAllocator.__new__(
+                NodeShardedHostTensorAllocator
+            )
+            allocator._buffers = [
+                _NodeShardedBuffer(full=kv_full, own=kv.kv_buffer, stride_bytes=kv_bytes),
+                _NodeShardedBuffer(
+                    full=idx_full,
+                    own=idx.index_k_with_scale_buffer,
+                    stride_bytes=idx_bytes,
+                ),
+            ]
+            kv.allocator = idx.allocator = allocator
+            kv.dcp_node_aggregate = MLADCPNodeAggregateContext(
+                node_rank=rank,
+                node_size=dcp,
+                node_index=0,
+                num_nodes=1,
+                backup_group=None,
+                prefetch_group=None,
+                allocator=allocator,
+            )
+        return kvs, idxs
+
+    def test_dcp_node_aggregate_moves_every_node_rank_in_one_object(self):
+        dcp = 2
+        logical = self.PHYS_PAGE * dcp
+        kv_page = self.LAYERS * self.KV_DIM * self.PHYS_PAGE
+        idx_page = self.LAYERS * self.INDEX_STRIDE
+        kvs, idxs = self._dcp_node(dcp)
+        objects = {}
+        stores = [
+            self._store(
+                kvs[rank],
+                {PoolName.INDEXER: idxs[rank]},
+                dcp=dcp,
+                rank=rank,
+                objects=objects,
+                bundle=True,
+            )
+            for rank in range(dcp)
+        ]
+        for store in stores:
+            self.assertEqual(store.bundled_pools, (PoolName.INDEXER,))
+        leader = stores[0]
+
+        def node_indices(firsts, num):
+            return [self._indices(logical, first, num) for first in firsts]
+
+        # The same op sits at different host pages on each rank.
+        pages, write_at = [f"h{i}" for i in range(1, 5)], [1, 5]
+        info = HiCacheStorageExtraInfo(
+            start_page=1, node_host_indices=node_indices(write_at, 4)
+        )
+        self.assertEqual(
+            leader.batch_set_v1(pages, node_indices(write_at, 4)[0], info),
+            [True] * 4,
+        )
+        # One object per page for the node, holding every rank's KV + indexer.
+        self.assertEqual(len(objects), 4, sorted(objects))
+        self.assertTrue(
+            all(
+                k.endswith("_dcpnode0of1_cp0_page_first_v1_kb_indexer")
+                for k in objects
+            ),
+            sorted(objects),
+        )
+        self.assertTrue(
+            all(len(v) == dcp * (kv_page + idx_page) for v in objects.values())
+        )
+        written = [
+            (kv.kv_buffer.clone(), idx.index_k_with_scale_buffer.clone())
+            for kv, idx in zip(kvs, idxs)
+        ]
+        for kv, idx in zip(kvs, idxs):
+            kv.kv_buffer.zero_()
+            idx.index_k_with_scale_buffer.zero_()
+
+        keys, read_at = pages[1:], [10, 13]
+        for store in stores:
+            # Followers query the same node keys.
+            self.assertEqual(store.batch_exists(keys), len(keys))
+        extra = HiCacheStorageExtraInfo(
+            start_page=2, node_host_indices=node_indices(read_at, 3)
+        )
+        self.assertEqual(
+            leader.batch_get_v1(keys, node_indices(read_at, 3)[0], extra),
+            [True] * 3,
+        )
+        for rank in range(dcp):
+            self._assert_pages(
+                kvs[rank], written[rank][0], kv_page, write_at[rank] + 1, read_at[rank], 3
+            )
+            self._assert_pages(
+                idxs[rank],
+                written[rank][1],
+                idx_page,
+                write_at[rank] + 1,
+                read_at[rank],
+                3,
+            )
+        with self.assertRaisesRegex(ValueError, "every node rank"):
+            leader.batch_get_v1(
+                keys,
+                node_indices(read_at, 3)[0],
+                HiCacheStorageExtraInfo(start_page=2),
+            )
+
+    def test_dcp_node_aggregated_indexer_must_join_the_kv_object(self):
+        kvs, idxs = self._dcp_node(2)
+        with self.assertRaisesRegex(ValueError, "cannot join it"):
+            self._store(
+                kvs[0],
+                {PoolName.INDEXER: idxs[0]},
+                dcp=2,
+                rank=0,
+                objects={},
+                bundle=False,
+            )
+
+    def test_dcp_node_key_isolates_host_layouts_under_same_tag(self):
+        """page_first and page_first_direct have identical byte counts per page
+        with transposed KV axes; the node suffix must keep them disjoint."""
+        dcp = 2
+        logical = self.PHYS_PAGE * dcp
+        objects = {}
+
+        pf_kvs, pf_idxs = self._dcp_node(dcp, layout="page_first")
+        pf_leader = self._store(
+            pf_kvs[0],
+            {PoolName.INDEXER: pf_idxs[0]},
+            dcp=dcp,
+            rank=0,
+            objects=objects,
+            bundle=True,
+        )
+        indices = [self._indices(logical, 0, 2) for _ in range(dcp)]
+        self.assertEqual(
+            pf_leader.batch_set_v1(
+                ["p0", "p1"],
+                indices[0],
+                HiCacheStorageExtraInfo(node_host_indices=indices),
+            ),
+            [True, True],
+        )
+
+        pfd_kvs, pfd_idxs = self._dcp_node(dcp, layout="page_first_direct")
+        pfd_leader = self._store(
+            pfd_kvs[0],
+            {PoolName.INDEXER: pfd_idxs[0]},
+            dcp=dcp,
+            rank=0,
+            objects=objects,
+            bundle=True,
+        )
+        self.assertEqual(pfd_leader.batch_exists(["p0", "p1"]), 0)
+        self.assertEqual(
+            pfd_leader.batch_get_v1(
+                ["p0", "p1"],
+                indices[0],
+                HiCacheStorageExtraInfo(node_host_indices=indices),
+            ),
+            [False, False],
+        )
+
+    def test_dcp_node_key_matches_plain_dcp_under_prefill_cp_tp_sharing(self):
+        """Under TP == attn_cp == DCP (PCP+DCP), every node's leader and
+        followers collapse _cp{key_attn_cp_rank} to _cp0 (including node 1's
+        leader at attn_cp_rank=4), matching plain TP+DCP node keys."""
+        from sglang.srt.mem_cache.mla_host_node_leader import (
+            MLADCPNodeAggregateContext,
+        )
+
+        dcp, node_size, num_nodes = 8, 4, 2
+        logical = self.PHYS_PAGE * dcp
+        for cp_mode, cp_size in (("plain_dcp", 1), ("pcp_dcp", dcp)):
+            objects = {}
+            for node_idx in range(num_nodes):
+                kvs, idxs = self._dcp_node(node_size)
+                for local_rank in range(node_size):
+                    global_rank = node_idx * node_size + local_rank
+                    kvs[local_rank].dcp_size = idxs[local_rank].dcp_size = dcp
+                    kvs[local_rank].dcp_rank = idxs[local_rank].dcp_rank = global_rank
+                    old_ctx = kvs[local_rank].dcp_node_aggregate
+                    kvs[local_rank].dcp_node_aggregate = MLADCPNodeAggregateContext(
+                        node_rank=local_rank,
+                        node_size=node_size,
+                        node_index=node_idx,
+                        num_nodes=num_nodes,
+                        backup_group=None,
+                        prefetch_group=None,
+                        allocator=old_ctx.allocator,
+                    )
+                stores = [
+                    self._store(
+                        kvs[local_rank],
+                        {PoolName.INDEXER: idxs[local_rank]},
+                        dcp=dcp,
+                        rank=node_idx * node_size + local_rank,
+                        objects=objects,
+                        bundle=True,
+                        attn_cp_size=cp_size,
+                        attn_cp_rank=(
+                            node_idx * node_size + local_rank if cp_size > 1 else 0
+                        ),
+                    )
+                    for local_rank in range(node_size)
+                ]
+                indices = [self._indices(logical, 0, 2) for _ in range(node_size)]
+                self.assertEqual(
+                    stores[0].batch_set_v1(
+                        ["p0", "p1"],
+                        indices[0],
+                        HiCacheStorageExtraInfo(node_host_indices=indices),
+                    ),
+                    [True, True],
+                )
+                for store in stores:
+                    self.assertEqual(store.batch_exists(["p0", "p1"]), 2)
+            if cp_mode == "plain_dcp":
+                plain_keys = sorted(objects)
+            else:
+                pcp_keys = sorted(objects)
+        self.assertEqual(plain_keys, pcp_keys)
+        self.assertTrue(
+            any("_dcpnode1of2_cp0_page_first_v1_kb_indexer" in k for k in pcp_keys),
+            pcp_keys,
+        )
+
+    def test_dcp_node_leader_bandwidth_uses_full_transferred_bytes(self):
+        """Leader bandwidth histograms must reflect all node ranks' KV + bundled
+        sidecar bytes, not a single rank's unbundled KV page."""
+        dcp = 4
+        logical = self.PHYS_PAGE * dcp
+        kv_page = self.LAYERS * self.KV_DIM * self.PHYS_PAGE
+        idx_page = self.LAYERS * self.INDEX_STRIDE
+        expected_object_bytes = dcp * (kv_page + idx_page)
+        kvs, idxs = self._dcp_node(dcp)
+        objects = {}
+        leader = self._store(
+            kvs[0],
+            {PoolName.INDEXER: idxs[0]},
+            dcp=dcp,
+            rank=0,
+            objects=objects,
+            bundle=True,
+            metrics=True,
+        )
+        indices = [self._indices(logical, 0, 2) for _ in range(dcp)]
+        info = HiCacheStorageExtraInfo(node_host_indices=indices)
+        ticks = iter([10.0, 10.5, 20.0, 20.25])
+        with patch(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.time.perf_counter",
+            side_effect=lambda: next(ticks),
+        ):
+            leader.batch_set_v1(["p0", "p1"], indices[0], info)
+            leader.batch_get_v1(["p0", "p1"], indices[0], info)
+        stats = leader.get_stats()
+        self.assertEqual(
+            stats.host_pool_bytes,
+            {("kv", "node"): kvs[0].kv_buffer.nbytes, ("indexer", "node"): idxs[0].index_k_with_scale_buffer.nbytes},
+        )
+        total_gb = (2 * expected_object_bytes) / (1 << 30)
+        self.assertAlmostEqual(stats.backup_bandwidth[0], total_gb / 0.5)
+        self.assertAlmostEqual(stats.prefetch_bandwidth[0], total_gb / 0.25)
+
+    def test_partial_put_aligns_storage_io_and_bandwidth_bytes(self):
+        """When batch_set_v1 partially fails, both _record_io and
+        backup_bandwidth must count only succeeded objects' bytes."""
+        dcp = 2
+        logical = self.PHYS_PAGE * dcp
+        kv_page = self.LAYERS * self.KV_DIM * self.PHYS_PAGE
+        idx_page = self.LAYERS * self.INDEX_STRIDE
+        expected_object_bytes = dcp * (kv_page + idx_page)
+        kvs, idxs = self._dcp_node(dcp)
+        objects = {}
+        leader = self._store(
+            kvs[0],
+            {PoolName.INDEXER: idxs[0]},
+            dcp=dcp,
+            rank=0,
+            objects=objects,
+            bundle=True,
+            metrics=True,
+        )
+        leader.store.put_results_override = [0, -1]
+        indices = [self._indices(logical, 0, 2) for _ in range(dcp)]
+        info = HiCacheStorageExtraInfo(node_host_indices=indices)
+        ticks = iter([10.0, 10.5])
+        with patch(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.time.perf_counter",
+            side_effect=lambda: next(ticks),
+        ):
+            self.assertEqual(
+                leader.batch_set_v1(["p0", "p1"], indices[0], info),
+                [True, False],
+            )
+        stats = leader.get_stats()
+        self.assertEqual(
+            stats.storage_io[("kv", "put")],
+            [2, 2, expected_object_bytes],
+        )
+        self.assertAlmostEqual(
+            stats.backup_bandwidth[0],
+            (expected_object_bytes / (1 << 30)) / 0.5,
+        )
+
+    def test_dcp_node_leader_registration_failure_rolls_back_and_notifies_peers(self):
+        """A leader failing on the 2nd node buffer (bundled indexer) must
+        unregister the 1st buffer (KV) and propagate the error across
+        tp_cache_group so followers and peer-node leaders fail before entering
+        downstream sync-group creation."""
+        import socket
+        import torch.multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        for scenario in ("follower_notified", "peer_leader_rolls_back"):
+            with self.subTest(scenario=scenario):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                results = ctx.Queue()
+                mp.spawn(
+                    _dcp_register_gloo_worker,
+                    args=(port, scenario, results),
+                    nprocs=2,
+                    join=True,
+                )
+                by_rank = {
+                    row[0]: row for row in (results.get(timeout=5) for _ in range(2))
+                }
+                for rank in (0, 1):
+                    _, err_msg, remaining_registered, unregister_count, post_sync = (
+                        by_rank[rank]
+                    )
+                    self.assertIn(
+                        "HiCache shared host Mooncake buffer registration failed",
+                        err_msg,
+                    )
+                    self.assertEqual(remaining_registered, 0)
+                    expected_unregisters = (
+                        (1 if rank == 0 else 0)
+                        if scenario == "follower_notified"
+                        else (1 if rank == 0 else 2)
+                    )
+                    self.assertEqual(unregister_count, expected_unregisters)
+                    self.assertEqual(post_sync, 1)
+
+    def test_unbundled_indexer_registration_failure_notifies_kda_peers(self):
+        """With both DCP and KDA node aggregation enabled and bundle pools off,
+        a rank-0 failure while registering the unbundled indexer must be
+        synchronized before entering the KDA registration collective so rank 1
+        reports the same error instead of timing out."""
+        import socket
+        import torch.multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        results = ctx.Queue()
+        mp.spawn(
+            _unbundled_indexer_kda_register_gloo_worker,
+            args=(port, results),
+            nprocs=2,
+            join=True,
+        )
+        by_rank = {
+            row[0]: row for row in (results.get(timeout=5) for _ in range(2))
+        }
+        self.assertEqual(by_rank[0][1], by_rank[1][1])
+        for rank in (0, 1):
+            _, err_msg, kda_register_called, post_sync = by_rank[rank]
+            self.assertIn(
+                "HiCache shared host Mooncake buffer registration failed",
+                err_msg,
+            )
+            self.assertIn("rank 0:", err_msg)
+            self.assertFalse(kda_register_called)
+            self.assertEqual(post_sync, 1)
+
+
+def _unbundled_indexer_kda_register_gloo_worker(rank: int, port: int, results) -> None:
+    import datetime
+
+    import torch.distributed as dist
+
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+    )
+    from sglang.srt.mem_cache.mla_host_node_leader import (
+        MLADCPNodeAggregateContext,
+    )
+    from sglang.srt.mem_cache.pool_host.group import PoolEntry
+    from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+        MooncakeStore,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=10),
+    )
+    try:
+        tp_cache_group = dist.new_group([0, 1], backend="gloo")
+        helper = TestMooncakeBundlePools()
+        indexer = helper._indexer_host(2, rank, layout="page_first")
+        dcp_allocator = object()
+        dcp_node_aggregate = MLADCPNodeAggregateContext(
+            node_rank=rank,
+            node_size=2,
+            node_index=0,
+            num_nodes=1,
+            backup_group=None,
+            prefetch_group=None,
+            allocator=dcp_allocator,
+        )
+        kda_allocator = types.SimpleNamespace(tp_cache_group=tp_cache_group)
+        kda_node_aggregate = types.SimpleNamespace(
+            is_leader=(rank == 1),
+            allocator=kda_allocator,
+        )
+        mamba = types.SimpleNamespace(node_aggregate=kda_node_aggregate)
+        host_pools = [
+            PoolEntry(
+                name=PoolName.INDEXER,
+                host_pool=indexer,
+                device_pool=None,
+                layer_mapper=lambda layer: layer,
+            ),
+            PoolEntry(
+                name=PoolName.MAMBA,
+                host_pool=mamba,
+                device_pool=None,
+                layer_mapper=lambda layer: layer,
+            ),
+        ]
+
+        kda_register_called = False
+        backend = _ByteStore({})
+        if rank == 0:
+            backend.fail_register_at = 1
+        store = MooncakeStore.__new__(MooncakeStore)
+        store.store = backend
+        store._host_pool_bytes = {}
+        store.registered_pools = {}
+        store.storage_bundle_pools = False
+        store.mla_dcp_node_aggregate = dcp_node_aggregate
+
+        orig_register_node = store._register_node_aggregate_buffers
+
+        def _wrapped_register_node(node, **kwargs):
+            nonlocal kda_register_called
+            kda_register_called = True
+            return orig_register_node(node, **kwargs)
+
+        store._register_node_aggregate_buffers = _wrapped_register_node
+
+        controller = HybridCacheController.__new__(HybridCacheController)
+        controller.mem_pool_host = types.SimpleNamespace(entry_map={})
+        controller.host_memory_mode = "full"
+        controller.pp_group = None
+        controller.pp_prefetch_command_group = None
+        controller.mla_dcp_node_aggregate = dcp_node_aggregate
+        controller.mla_host_read_only = False
+        controller.storage_backend = store
+
+        err_msg = ""
+        with patch(
+            "sglang.srt.managers.cache_controller.HiCacheController.attach_storage_backend",
+            return_value=None,
+        ):
+            try:
+                controller.attach_storage_backend(
+                    storage_backend="mooncake",
+                    host_pools=host_pools,
+                )
+            except RuntimeError as exc:
+                err_msg = str(exc)
+
+        probe = torch.tensor([1], dtype=torch.int64)
+        dist.all_reduce(probe, op=dist.ReduceOp.MIN, group=tp_cache_group)
+        results.put(
+            (
+                rank,
+                err_msg,
+                kda_register_called,
+                int(probe.item()),
+            )
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def _dcp_register_gloo_worker(rank: int, port: int, scenario: str, results) -> None:
+    import torch.distributed as dist
+
+    from sglang.srt.mem_cache.mla_host_node_leader import (
+        MLADCPNodeAggregateContext,
+        NodeShardedHostTensorAllocator,
+        _NodeShardedBuffer,
+    )
+    from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+        MooncakeStore,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        tp_cache_group = dist.new_group([0, 1], backend="gloo")
+        helper = TestMooncakeBundlePools()
+        kv = helper._mla_host("page_first", 2, rank)
+        idx = helper._indexer_host(2, rank, layout="page_first")
+        kv_full = torch.empty(128, dtype=torch.uint8)
+        idx_full = torch.empty(96, dtype=torch.uint8)
+        allocator = NodeShardedHostTensorAllocator.__new__(
+            NodeShardedHostTensorAllocator
+        )
+        allocator.tp_cache_group = tp_cache_group
+        allocator._buffers = [
+            _NodeShardedBuffer(full=kv_full, own=kv.kv_buffer, stride_bytes=64),
+            _NodeShardedBuffer(
+                full=idx_full, own=idx.index_k_with_scale_buffer, stride_bytes=48
+            ),
+        ]
+        kv.allocator = idx.allocator = allocator
+        if scenario == "follower_notified":
+            kv.dcp_node_aggregate = MLADCPNodeAggregateContext(
+                node_rank=rank,
+                node_size=2,
+                node_index=0,
+                num_nodes=1,
+                backup_group=None,
+                prefetch_group=None,
+                allocator=allocator,
+            )
+        else:
+            # Two single-rank nodes in one tp_cache_group: rank 0 fails on buffer 2,
+            # rank 1 succeeds on both buffers and must roll both back on sync failure.
+            kv.dcp_node_aggregate = MLADCPNodeAggregateContext(
+                node_rank=0,
+                node_size=1,
+                node_index=rank,
+                num_nodes=2,
+                backup_group=None,
+                prefetch_group=None,
+                allocator=allocator,
+            )
+
+        backend = _ByteStore({})
+        if rank == 0:
+            backend.fail_register_at = 2
+        store = MooncakeStore.__new__(MooncakeStore)
+        store.store = backend
+        store._host_pool_bytes = {}
+
+        err_msg = ""
+        try:
+            store.register_mem_pool_host(kv)
+        except RuntimeError as exc:
+            err_msg = str(exc)
+
+        # Verify tp_cache_group is still aligned (no rank hung or diverged).
+        probe = torch.tensor([1], dtype=torch.int64)
+        dist.all_reduce(probe, op=dist.ReduceOp.MIN, group=tp_cache_group)
+        results.put(
+            (
+                rank,
+                err_msg,
+                len(backend.registered_ptrs),
+                len(backend.unregister_calls),
+                int(probe.item()),
+            )
+        )
+    finally:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
