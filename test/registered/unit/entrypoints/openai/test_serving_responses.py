@@ -65,6 +65,9 @@ from sglang.srt.sampling.sampling_params import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kimi_k3_tool_schema_utils import (
+    patch_passthrough_walle_if_uninstalled,
+)
 from sglang.test.test_utils import CustomTestCase, enter_override
 
 register_cpu_ci(est_time=13, suite="base-a-test-cpu")
@@ -580,6 +583,7 @@ class AllowedToolsResponsesTestCase(CustomTestCase):
         super().setUp()
         reset_context()
         self.addCleanup(reset_context)
+        self.enterContext(patch_passthrough_walle_if_uninstalled())
         self.serving = make_serving()
         self.serving.chat_encoding_spec = "kimi_k3"
         self.serving.tool_call_parser = "kimi_k3"
@@ -884,9 +888,12 @@ class AllowedToolsResponsesTestCase(CustomTestCase):
 
     def test_allowlist_preserves_schema_admission_and_rendering(self):
         """Selecting a subset must not rewrite or reject previously accepted schemas."""
+        # K3 validates every tool schema with Walle lite (which rejects invalid
+        # types like "int" and "not_a_json_schema_type"), so test schema
+        # preservation with Walle-valid schemas.
         for schema in (
-            {"type": "object", "properties": {"n": {"type": "int"}}},
-            {"type": "not_a_json_schema_type"},
+            {"type": "object", "properties": {"n": {"type": "integer"}}},
+            {"type": "object", "properties": {"label": {"type": "string"}}},
         ):
             for allowed in (False, True):
                 with self.subTest(schema=schema, allowed=allowed):
@@ -1291,6 +1298,7 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
         super().setUp()
         reset_context()
         self.addCleanup(reset_context)
+        self.enterContext(patch_passthrough_walle_if_uninstalled())
         publish(
             ServerArgs(model_path="dummy", enable_response_store=True),
             role="tokenizer",
@@ -3582,10 +3590,13 @@ def test_inline_instruction_keeps_history_prefix(
     tokenizer_manager.tokenizer.chat_template = jinja_template
     template_manager = MockTemplateManager()
     template_manager.chat_template_name = chat_template_name
-    with patch.object(
-        OpenAIServingResponses,
-        "_resolve_chat_encoding_spec",
-        return_value=encoding_spec,
+    with (
+        patch.object(
+            OpenAIServingResponses,
+            "_resolve_chat_encoding_spec",
+            return_value=encoding_spec,
+        ),
+        patch("sglang.srt.entrypoints.openai.serving_chat.check_walle_installed"),
     ):
         serving = OpenAIServingResponses(tokenizer_manager, template_manager)
     history = [
