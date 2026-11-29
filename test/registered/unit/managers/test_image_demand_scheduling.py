@@ -596,3 +596,116 @@ def test_startup_check_accepts_pd_or_switch_off(mode, enabled):
 
     with envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.override(enabled):
         manager._check_mm_demand_disaggregation_mode()
+
+
+def _preparation_scheduler(local_prefix=0, storage_hint=0):
+    scheduler = _scheduler()
+    scheduler.tree_cache = SimpleNamespace(
+        get_prefetch_prefix_hint=lambda handle: storage_hint,
+    )
+    req = _registered(scheduler)
+    req.to_finish = None
+    req.kv = SimpleNamespace(holds_kv=False)
+    req.cache_request_handle = object()
+    req.prefix_len, req.host_hit_length = local_prefix, 0
+    req.init_next_round_input = Mock()
+    return scheduler, req
+
+
+@pytest.mark.parametrize("prefix,needed", [(0, [0, 1, 2]), (12, [1, 2]), (30, [])])
+def test_local_prefix_prepares_images_before_admission(prefix, needed):
+    scheduler, req = _preparation_scheduler(prefix)
+    scheduler._prepare_demand_images(req)
+    messages = scheduler.ipc_channels.send_to_tokenizer.send_output.call_args_list
+    assert [call.args[0].image_indices for call in messages] == (
+        [needed] if needed else []
+    )
+    req.init_next_round_input.assert_called_once_with(
+        scheduler.tree_cache, cow_mamba=False
+    )
+
+
+def test_host_hit_is_included_in_early_image_preparation():
+    scheduler, req = _preparation_scheduler(6)
+    req.host_hit_length = 8
+    scheduler._prepare_demand_images(req)
+    assert req.mm_demand.pending == {0: (2,)}
+
+
+def test_pending_query_waits_for_the_scheduler_published_hint():
+    scheduler, req = _preparation_scheduler(0, None)
+    scheduler._prepare_demand_images(req)
+    assert req.mm_demand.pending == {}
+    req.init_next_round_input.assert_not_called()
+    scheduler.tree_cache.get_prefetch_prefix_hint = lambda handle: 14
+    scheduler._prepare_demand_images(req)
+    assert req.mm_demand.pending == {0: (2,)}
+
+
+def test_failed_storage_read_cannot_admit_unprepared_images():
+    scheduler, req = _preparation_scheduler(0, 14)
+    scheduler._prepare_demand_images(req)
+    scheduler.handle_images_ready(_reply(req, 0, [2]))
+    assert req.mm_demand.blocks(0)
+    scheduler.tree_cache.get_prefetch_prefix_hint = lambda handle: 0
+    scheduler._prepare_demand_images(req)
+    assert req.mm_demand.pending == {1: (0, 1)}
+    assert req.mm_demand.blocks(0)
+    scheduler.handle_images_ready(_reply(req, 1, [0, 1]))
+    assert not req.mm_demand.blocks(0)
+
+
+def test_prefix_shrink_prepares_only_newly_exposed_images():
+    scheduler, req = _preparation_scheduler(14)
+    scheduler._prepare_demand_images(req)
+    req.prefix_len = 0
+    scheduler._prepare_demand_images(req)
+    scheduler._prepare_demand_images(req)
+    assert req.mm_demand.pending == {0: (2,), 1: (0, 1)}
+
+
+@pytest.mark.parametrize("ended", ["finished", "abort", "inputs", "running"])
+def test_preparation_ignores_finished_aborted_and_running_requests(ended):
+    scheduler, req = _preparation_scheduler()
+    if ended == "finished":
+        req._finished = True
+    elif ended == "abort":
+        req.to_finish = object()
+    elif ended == "inputs":
+        req.multimodal_inputs = None
+    else:
+        req.kv.holds_kv = True
+    scheduler._prepare_demand_images(req)
+    assert req.mm_demand.pending == {}
+
+
+def test_preparation_covers_bootstrap_waiting_and_suspended_queues():
+    scheduler, req = _preparation_scheduler()
+    scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(queue=[req])
+    scheduler.waiting_queue = []
+    scheduler.suspended_prefill_queue = []
+    scheduler._prepare_queued_demand_images()
+    assert req.mm_demand.pending == {0: (0, 1, 2)}
+    scheduler.disagg_prefill_bootstrap_queue.queue = []
+    scheduler.waiting_queue = [req]
+    scheduler._prepare_queued_demand_images()
+    scheduler.waiting_queue = []
+    scheduler.suspended_prefill_queue = [req]
+    scheduler._prepare_queued_demand_images()
+    assert req.mm_demand.pending == {0: (0, 1, 2)}
+
+
+def test_batch_capacity_does_not_delay_image_preparation():
+    scheduler, req = _preparation_scheduler()
+    scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(queue=[])
+    scheduler.waiting_queue = [req]
+    scheduler.suspended_prefill_queue = []
+    scheduler.prefill_delayer = None
+    scheduler.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+    scheduler.enable_priority_preemption = False
+    scheduler.is_hybrid_swa = False
+    scheduler.chunked_reqs = []
+    running = SimpleNamespace(batch_is_full=True, is_empty=lambda: False)
+    plan = scheduler.get_new_batch_prefill(running)
+    assert plan.batch_to_run is None
+    assert req.mm_demand.pending == {0: (0, 1, 2)}

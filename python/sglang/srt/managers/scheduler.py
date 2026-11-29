@@ -2821,6 +2821,36 @@ class Scheduler(
             item.feature = None
         return None
 
+    def _prepare_demand_images(self, req: Req) -> None:
+        if (
+            req.mm_demand is None
+            or req.finished()
+            or req.to_finish is not None
+            or req.multimodal_inputs is None
+            or req.kv.holds_kv
+        ):
+            return
+        storage_prefix = self.tree_cache.get_prefetch_prefix_hint(
+            req.cache_request_handle
+        )
+        if storage_prefix is None:
+            return
+        # Early matching must not allocate a Mamba slot or queue load-back.
+        req.init_next_round_input(self.tree_cache, cow_mamba=False)
+        prefix_len = max(req.prefix_len + req.host_hit_length, storage_prefix)
+        self._request_demand_images(req, prefix_len)
+
+    def _prepare_queued_demand_images(self) -> None:
+        if not self._image_demand_reqs:
+            return
+        for queue in (
+            self.disagg_prefill_bootstrap_queue.queue,
+            self.waiting_queue,
+            self.suspended_prefill_queue,
+        ):
+            for req in queue:
+                self._prepare_demand_images(req)
+
     def _await_demand_images(self, req: Req, failed: List[Req]) -> None:
         """Ask for the images an admission attempt found missing."""
         demand = req.mm_demand
@@ -2828,6 +2858,10 @@ class Scheduler(
         if demand.failed(prefix_len):
             failed.append(req)
             return
+        self._request_demand_images(req, prefix_len)
+
+    def _request_demand_images(self, req: Req, prefix_len: int) -> None:
+        demand = req.mm_demand
         materialization = demand.begin_request(prefix_len)
         if materialization is None:
             return
@@ -4135,6 +4169,7 @@ class Scheduler(
                 req, self.model_config.num_key_value_heads
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
+            self._prepare_demand_images(req)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
             if not is_retracted:
@@ -4715,6 +4750,7 @@ class Scheduler(
         return res
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+        self._prepare_queued_demand_images()
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
             # Get max usage across all pools for prefill delay decision

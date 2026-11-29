@@ -682,6 +682,14 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Pop L3-loaded tokens and their absolute prefix start, if known."""
         return self.pop_prefetch_loaded_tokens(handle), None
 
+    def get_prefetch_prefix_hint(self, handle: CacheRequestHandle) -> Optional[int]:
+        """L3 prefix end for early preparation, never for admission.
+
+        None waits for a rank-agreed query; zero means no pending storage span.
+        Callers still match device/host and validate the actual prefix later.
+        """
+        return 0
+
     def get_pending_storage_hit_end(self, handle: CacheRequestHandle) -> Optional[int]:
         """Prefix end covered by a queried, not yet admitted L3 hit; None if unknown."""
         return None
