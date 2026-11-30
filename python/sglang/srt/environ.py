@@ -467,6 +467,8 @@ class Envs:
     # ===================================================================
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
+    SGLANG_GRAMMAR_CACHE_MAX_SIZE = EnvInt(256)
+    SGLANG_XGRAMMAR_CACHE_LIMIT_MB = EnvInt(512)
     SGLANG_DISABLE_OUTLINES_DISK_CACHE = EnvBool(False)
 
     # ===================================================================

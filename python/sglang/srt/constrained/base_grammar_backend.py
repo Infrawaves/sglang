@@ -16,11 +16,14 @@
 import json
 import logging
 import time
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
+
+from sglang.srt.environ import envs
 
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
@@ -203,7 +206,8 @@ class BaseGrammarBackend:
 
     def __init__(self):
         self.executor = ThreadPoolExecutor()
-        self.cache: Dict[Tuple[str, str], BaseGrammarObject] = {}
+        self.cache: OrderedDict[Tuple[str, str], BaseGrammarObject] = OrderedDict()
+        self.max_cache_size: int = envs.SGLANG_GRAMMAR_CACHE_MAX_SIZE.get()
 
     def initialize_vocab_mask_buffer(
         self,
@@ -306,6 +310,7 @@ class BaseGrammarBackend:
     ) -> Tuple[BaseGrammarObject | Future[BaseGrammarObject], bool]:
         value = self.cache.get(key)
         if value:
+            self.cache.move_to_end(key)
             copied_value = value.copy()
             copied_value.maybe_init_reasoning(require_reasoning)
             return copied_value, True
@@ -313,7 +318,13 @@ class BaseGrammarBackend:
         return value, False
 
     def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject):
+        if self.max_cache_size == 0:
+            return
         self.cache[key] = value
+        self.cache.move_to_end(key)
+        if self.max_cache_size > 0:
+            while len(self.cache) > self.max_cache_size:
+                self.cache.popitem(last=False)
 
     def reset(self):
         self.cache.clear()
