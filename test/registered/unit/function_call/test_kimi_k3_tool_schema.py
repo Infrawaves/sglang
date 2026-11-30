@@ -17,6 +17,7 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
     WalleBusyError,
     WalleCrashError,
     WalleReply,
+    WalleTimeoutError,
     WalleWorkerPool,
     _WalleSchemaResolver,
     _WalleVerdict,
@@ -142,14 +143,15 @@ class TestWalleWorkerPool(CustomTestCase):
                 (timed_out,) = pool._workers
                 with self.assertLogs(kimi_k3_tool_schema.logger, "INFO") as logs:
                     queued = await pool.canonical(_SMALL)
-                reply = await slow
+                with self.assertRaises(WalleTimeoutError) as err:
+                    await slow
                 await asyncio.wait_for(timed_out.process.wait(), 5)
             finally:
                 await _close(pool)
-            return reply, timed_out, queued, logs.output
+            return err.exception, timed_out, queued, logs.output
 
-        reply, timed_out, queued, output = asyncio.run(run())
-        self.assertEqual(reply.error, "too complex to validate within 0.3 s")
+        exc, timed_out, queued, output = asyncio.run(run())
+        self.assertEqual(str(exc), "schema validation timed out after 0.3 s")
         self.assertIsNotNone(timed_out.process.returncode)
         self.assertIsNotNone(queued.canonical)
         self.assertTrue(any("Waited" in line for line in output), output)
@@ -211,7 +213,8 @@ class TestWalleWorkerPool(CustomTestCase):
                 self.assertIn(
                     "No walle worker became free within 0.1 s", logs.output[0]
                 )
-                await slow
+                with self.assertRaises(WalleTimeoutError):
+                    await slow
                 after = await asyncio.wait_for(pool.canonical(_SMALL), 10)
             finally:
                 await _close(pool)
@@ -334,34 +337,29 @@ class TestWalleVerdictCache(CustomTestCase):
             self.assertIsNone(rejection)
 
     @unittest.skipUnless(walle_installed(), "walle is not installed")
-    def test_timeout_is_cached_as_a_rejection(self):
+    def test_timeout_is_not_cached_and_raises_timeout_error(self):
         async def run():
             pool = WalleWorkerPool(
                 num_workers=1, exec_timeout_s=0.2, queue_timeout_s=10
             )
-            resolver = _WalleSchemaResolver(
-                pool=pool, cache=_WalleVerdictCache(1 << 20)
-            )
+            cache = _WalleVerdictCache(1 << 20)
+            resolver = _WalleSchemaResolver(pool=pool, cache=cache)
             try:
                 schemas = {0: _slow_schema()}
-                first = await resolver.verdicts(schemas)
-                with patch.object(pool, "canonical", side_effect=AssertionError):
-                    second = await resolver.verdicts(schemas)
-                return first, second
+                with self.assertRaises(WalleTimeoutError) as err:
+                    await resolver.verdicts(schemas)
+                self.assertEqual(cache.size_bytes, 0)
+                pool.exec_timeout_s = 10.0
+                second = await resolver.verdicts(schemas)
+                return err.exception, second
             finally:
                 await _close(pool)
 
-        first, second = asyncio.run(run())
-        self.assertEqual(
-            first,
-            {
-                0: (
-                    None,
-                    "too complex to validate within 0.2 s",
-                )
-            },
-        )
-        self.assertEqual(second, first)
+        exc, second = asyncio.run(run())
+        self.assertEqual(str(exc), "schema validation timed out after 0.2 s")
+        canonical, rejection = second[0]
+        self.assertIsNone(rejection)
+        self.assertIsNotNone(canonical)
 
 
 def _worker_canonical(schema):

@@ -931,11 +931,15 @@ class Envs:
     SGLANG_EXA_SEARCH_TYPE = EnvStr("auto")
     SGLANG_EXA_INCLUDE_HIGHLIGHTS = EnvBool(True)
     SGLANG_TOOL_STRICT_LEVEL = EnvInt(ToolStrictLevel.OFF)
+    # Enable Walle schema validation for Kimi K3. When disabled (0/false),
+    # K3 skips the Walle startup check and schema validation and passes raw
+    # schemas directly to grammar construction.
+    SGLANG_KIMI_K3_WALLE_ENABLED = EnvBool(True)
     # Walle worker subprocesses per tokenizer worker process.
     SGLANG_KIMI_K3_WALLE_WORKERS = EnvInt(2)
-    # A schema walle has not finished within this many seconds gets a 400 and
-    # its worker is replaced; the default awaits measurement on the target host.
-    SGLANG_KIMI_K3_WALLE_TIMEOUT_S = EnvFloat(1.0)
+    # A schema walle has not finished within this many seconds returns 503
+    # without caching and replaces its worker.
+    SGLANG_KIMI_K3_WALLE_TIMEOUT_S = EnvFloat(3.0)
     # Waiting this long for an idle walle worker answers 503.
     SGLANG_KIMI_K3_WALLE_QUEUE_TIMEOUT_S = EnvFloat(2.0)
     # Per-process cache of walle verdicts, in MB of schema text.

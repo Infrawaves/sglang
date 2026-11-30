@@ -113,6 +113,7 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
     KimiK3ToolSchemaInternalError,
     WalleBusyError,
     WalleCrashError,
+    WalleTimeoutError,
     resolve_kimi_k3_response_schema,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -616,8 +617,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                             processed_messages.tool_call_constraint,
                             processed_messages.require_reasoning,
                             canonical_schema=request._kimi_k3_canonical_response_schema,
-                            require_canonical_schema=isinstance(
-                                text_format, ResponseFormatTextJSONSchemaConfig
+                            require_canonical_schema=(
+                                self._resolves_kimi_k3_tool_schemas()
+                                and isinstance(
+                                    text_format, ResponseFormatTextJSONSchemaConfig
+                                )
                             ),
                         )
                         # Same predicate as the parsers' tool_call_parser_active.
@@ -1009,7 +1013,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         status_code=503,
                         detail=f"Schema validation is busy: {exc}",
                     ) from None
-                except WalleCrashError as exc:
+                except (WalleCrashError, WalleTimeoutError) as exc:
                     raise HTTPException(status_code=503, detail=str(exc)) from None
                 if response_error is not None:
                     schema_error = response_error

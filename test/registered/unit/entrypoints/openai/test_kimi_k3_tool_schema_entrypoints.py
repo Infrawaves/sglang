@@ -36,6 +36,7 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
     WalleBusyError,
     WalleCrashError,
     WalleReply,
+    WalleTimeoutError,
     WalleWorkerPool,
     _WalleSchemaResolver,
     _WalleVerdictCache,
@@ -576,6 +577,37 @@ class TestKimiK3ToolSchemaErrors(_ToolSchemaServingTest):
         self._chat(_tool(_SERVED))
         self._assert_grammar()
 
+    def test_execution_timeout_returns_503_and_does_not_poison_cache(self):
+        """WalleTimeoutError returns 503 (not 400) for tools and response_format,
+        and a subsequent request with the same schema succeeds."""
+        pool = self._mock_worker_pool()
+        pool.canonical.side_effect = WalleTimeoutError(
+            "schema validation timed out after 3 s"
+        )
+        routes = {
+            "chat_tool": self._chat(_tool(_SERVED)),
+            "responses_tool": self._responses(_SERVED),
+            "chat_rf": self._chat_response_format(_SERVED),
+            "responses_rf": self._responses_text_format(_SERVED),
+        }
+        for route, resp in routes.items():
+            self.assertEqual(resp.status_code, 503, route)
+        self.assertIsNone(self.internal_request)
+
+        canonical = {**_SERVED, "required": ["a"]}
+        pool.canonical.side_effect = None
+        pool.canonical.return_value = WalleReply(canonical=json.dumps(canonical))
+
+        self._chat(_tool(_SERVED))
+        self._assert_grammar()
+
+        self.internal_request = None
+        self._chat_response_format(_SERVED)
+        self.assertIsNotNone(self.internal_request)
+        tag = json.loads(self.internal_request.sampling_params["structural_tag"])
+        embedded = tag["format"]["elements"][0]["elements"][0]["content"]["json_schema"]
+        self.assertEqual(embedded, canonical)
+
     def test_busy_walle_is_503_not_400(self):
         """No idle walle worker within the queue timeout is overload, not a bad
         schema: the client should retry the same request."""
@@ -776,9 +808,10 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
                 self.assertIsInstance(ok, TokenizeResponse)
 
     def test_response_format_busy_and_crash_return_503(self):
-        """Worker busy or crash on response_format returns 503 across routes."""
+        """Worker busy, timeout, or crash on response_format returns 503 across routes."""
         for exc in (
             WalleBusyError("no schema validator became free within 2 s"),
+            WalleTimeoutError("schema validation timed out after 3 s"),
             WalleCrashError("the schema validator crashed on this schema"),
         ):
             with (
@@ -901,6 +934,78 @@ class TestKimiK3WalleStartup(CustomTestCase):
                     make_serving()
                     with self.assertRaisesRegex(RuntimeError, error):
                         make_serving(tool_call_parser="kimi_k3")
+
+    def test_walle_disabled_skips_startup_check(self):
+        """SGLANG_KIMI_K3_WALLE_ENABLED=0 lets K3 start even when walle is broken."""
+        reset_context()
+        self.addCleanup(reset_context)
+        with (
+            envs.SGLANG_KIMI_K3_WALLE_ENABLED.override(False),
+            patch(
+                "sglang.srt.entrypoints.openai.serving_chat.check_walle_installed",
+                side_effect=RuntimeError("walle not installed"),
+            ) as check_mock,
+        ):
+            make_serving(tool_call_parser="kimi_k3")
+            check_mock.assert_not_called()
+
+
+class TestKimiK3WalleDisabledFallback(_ToolSchemaServingTest):
+    """When SGLANG_KIMI_K3_WALLE_ENABLED=0, K3 skips Walle and passes raw schemas
+    directly to grammar construction without raising KimiK3ToolSchemaInternalError."""
+
+    def setUp(self):
+        with patch("sglang.srt.entrypoints.openai.serving_chat.check_walle_installed"):
+            super().setUp()
+        self.serving.chat_encoding_spec = "kimi_k3"
+        self.serving.tool_call_parser = "kimi_k3"
+
+    def test_chat_and_responses_skip_walle_and_use_raw_schemas(self):
+        raw_tool_params = {
+            "type": "object",
+            "properties": {"n": {"type": "integer", "const": 7}},
+            "required": ["n"],
+        }
+        raw_rf_schema = {
+            "type": "object",
+            "properties": {"n": {"type": "integer", "const": 7}},
+            "required": ["n"],
+        }
+        unreachable = AssertionError("walle must not be called when disabled")
+        with (
+            envs.SGLANG_KIMI_K3_WALLE_ENABLED.override(False),
+            patch.object(
+                kimi_k3_tool_schema, "_process_walle_resolver", side_effect=unreachable
+            ),
+        ):
+            # Chat strict tool: skips Walle, uses raw schema (const: 7 enforced).
+            self.internal_request = None
+            self._chat(_tool(raw_tool_params, strict=True))
+            self.assertIsNotNone(self.internal_request)
+            self._assert_grammar(
+                accepts=(_call(_argument("n", "number", "7")),),
+                rejects=(_call(_argument("n", "number", "8")),),
+            )
+
+            # Chat response_format json_schema: skips Walle, uses raw schema without 500.
+            self.internal_request = None
+            self._chat_response_format(raw_rf_schema, strict=True)
+            self.assertIsNotNone(self.internal_request)
+            tag = json.loads(self.internal_request.sampling_params["structural_tag"])
+            embedded = tag["format"]["elements"][0]["elements"][0]["content"][
+                "json_schema"
+            ]
+            self.assertEqual(embedded, raw_rf_schema)
+
+            # Responses text.format json_schema: skips Walle, uses raw schema without 500.
+            self.internal_request = None
+            self._responses_text_format(raw_rf_schema, strict=True)
+            self.assertIsNotNone(self.internal_request)
+            tag = json.loads(self.internal_request.sampling_params["structural_tag"])
+            embedded = tag["format"]["elements"][0]["elements"][0]["content"][
+                "json_schema"
+            ]
+            self.assertEqual(embedded, raw_rf_schema)
 
 
 if __name__ == "__main__":

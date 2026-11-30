@@ -1407,8 +1407,8 @@ class AnthropicServing:
     async def _kimi_k3_tool_schema_error(
         self, chat_request: ChatCompletionRequest
     ) -> Optional[JSONResponse]:
-        """Return 400 for a rejected schema or 503 for a queue timeout or repeated
-        worker crashes. A successful request carries the canonical schemas."""
+        """Return 400 for a rejected schema or 503 for a queue/execution timeout or
+        repeated worker crashes. A successful request carries the canonical schemas."""
         try:
             error_msg = await self.openai_serving_chat._resolve_kimi_k3_tool_schemas(
                 chat_request

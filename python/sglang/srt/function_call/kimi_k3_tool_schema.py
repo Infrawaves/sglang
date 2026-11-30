@@ -118,6 +118,10 @@ class WalleCrashError(Exception):
     """Walle workers died on a schema twice in a row."""
 
 
+class WalleTimeoutError(Exception):
+    """A walle worker did not answer within the execution timeout."""
+
+
 class _ReplyTooLargeError(Exception):
     pass
 
@@ -199,8 +203,8 @@ class WalleWorkerPool:
     async def canonical(self, schema_text: str) -> WalleReply:
         """Walle's answer for one schema.
 
-        Raises WalleBusyError on queue timeout, and WalleCrashError when a
-        fresh worker dies on the schema too."""
+        Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
+        timeout, and WalleCrashError when a fresh worker dies on the schema too."""
         worker = await self._acquire()
         for attempt in (1, 2):
             if worker is None or worker.exited():
@@ -217,9 +221,9 @@ class WalleWorkerPool:
                     reply = await worker.call(schema_text)
             except TimeoutError:
                 self._replace(worker)
-                return WalleReply(
-                    error=f"too complex to validate within {self.exec_timeout_s:g} s"
-                )
+                raise WalleTimeoutError(
+                    f"schema validation timed out after {self.exec_timeout_s:g} s"
+                ) from None
             except _ReplyTooLargeError:
                 self._replace(worker)
                 limit_mb = _REPLY_LIMIT_BYTES / (1 << 20)
@@ -335,7 +339,8 @@ async def resolve_kimi_k3_tool_schemas(
     """Validate all tool parameter schemas; return canonical parameters for
     strict tools (None where non-strict), or a 400 message.
 
-    Raises WalleBusyError on queue timeout or WalleCrashError after a failed retry."""
+    Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
+    timeout, or WalleCrashError after a failed retry."""
     canonical: List[Optional[dict]] = [None] * len(tools)
     schemas = {
         index: tool.function.parameters
@@ -364,7 +369,8 @@ async def resolve_kimi_k3_response_schema(
     """Validate a json_schema response format; return its canonical form when
     strict is not False (None when strict is False), or a 400 message.
 
-    Raises WalleBusyError on queue timeout or WalleCrashError after a failed retry."""
+    Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
+    timeout, or WalleCrashError after a failed retry."""
     verdicts = await _process_walle_resolver().verdicts({0: schema})
     canonical, rejection = verdicts[0]
     if rejection is not None:
@@ -475,7 +481,7 @@ class _WalleSchemaResolver:
         started = monotonic_time()
         try:
             reply = await self.pool.canonical(text)
-        except WalleCrashError as exc:
+        except (WalleCrashError, WalleTimeoutError) as exc:
             logger.info(
                 "walle tool schema %s: %s in %.1f ms",
                 key.hex()[:16],

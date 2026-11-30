@@ -129,6 +129,7 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
     KimiK3ToolSchemaInternalError,
     WalleBusyError,
     WalleCrashError,
+    WalleTimeoutError,
     check_walle_installed,
     needs_canonical_parameters,
     resolve_kimi_k3_response_schema,
@@ -860,7 +861,7 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
     def _resolves_kimi_k3_tool_schemas(self) -> bool:
-        return (
+        return envs.SGLANG_KIMI_K3_WALLE_ENABLED.get() and (
             self.chat_encoding_spec == "kimi_k3" or self.tool_call_parser == "kimi_k3"
         )
 
@@ -1961,7 +1962,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
         Must run before the request reaches _process_messages, and after the
         metaschema check so a malformed schema keeps that error. Raises
-        HTTPException(503) on queue timeout or repeated worker crashes."""
+        HTTPException(503) on queue timeout, execution timeout, or repeated worker crashes."""
         if not self._resolves_kimi_k3_tool_schemas():
             return None
         try:
@@ -1994,7 +1995,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 status_code=503,
                 detail=f"Schema validation is busy: {exc}",
             ) from None
-        except WalleCrashError as exc:
+        except (WalleCrashError, WalleTimeoutError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
         return None
 
@@ -2003,8 +2004,11 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> list[Tool]:
         """``tools`` with strict parameters swapped for their canonical form, for
         the K3 tool grammar only; the prompt renders the originals."""
-        # Another tool parser's grammar keeps the raw schema, whatever the encoding.
-        if self.tool_call_parser != "kimi_k3":
+        # Another tool parser's grammar (or K3 with Walle disabled) keeps the raw schema.
+        if (
+            self.tool_call_parser != "kimi_k3"
+            or not self._resolves_kimi_k3_tool_schemas()
+        ):
             return tools
         canonical = request._kimi_k3_canonical_parameters
         if canonical is None or len(canonical) != len(tools):
@@ -2226,7 +2230,8 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             response_format = request.response_format
             require_canonical_schema = (
-                response_format is not None
+                self._resolves_kimi_k3_tool_schemas()
+                and response_format is not None
                 and response_format.type == "json_schema"
                 and response_format.json_schema is not None
                 and response_format.json_schema.strict is not False
@@ -2493,7 +2498,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 "remove the assistant answer prefix. To keep the prefix with "
                 "prompt-only schema guidance, set response_format.json_schema.strict to false."
             )
-        if canonical_schema is None and require_canonical_schema:
+        if (
+            canonical_schema is None
+            and require_canonical_schema
+            and self._resolves_kimi_k3_tool_schemas()
+        ):
             # Constraining the raw schema would serve what walle rejects.
             raise KimiK3ToolSchemaInternalError(
                 "Kimi K3 strict json_schema response format reached the response "
