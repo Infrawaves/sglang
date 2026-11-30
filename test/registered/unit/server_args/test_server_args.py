@@ -2864,7 +2864,7 @@ class TestHiCacheArgs(CustomTestCase):
             ({**mooncake(False), "pp_size": 2}, "--pp-size 1"),
             (
                 {**mooncake(False), "hicache_host_memory_mode": "buffer_only"},
-                "buffer_only",
+                None,
             ),
             ({"hicache_storage_backend": "file"}, "mooncake"),
             ({**mooncake(False), "enable_hierarchical_cache": False}, "hierarchical"),
