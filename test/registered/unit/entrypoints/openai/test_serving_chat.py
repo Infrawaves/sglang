@@ -3260,6 +3260,26 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(result.prompt_ids, [7, 8, 9])
         self.assertEqual(result.image_data[0].url, "image-1")
 
+    def test_kimi_k3_encoder_receives_user_message_name(self):
+        """A user message's `name` reaches the K3 encoder, which renders it as a
+        message-tag attribute; an unnamed user message gains no `name` key."""
+        self.template_manager.chat_template_name = None
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.tm.tokenizer.apply_chat_template.return_value = [7, 8, 9]
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "name": "tools_added", "content": "<tools_added>"},
+                {"role": "user", "content": "Hello"},
+            ],
+        )
+
+        self.chat._process_messages(request, is_multimodal=False)
+
+        rendered_messages = self.tm.tokenizer.apply_chat_template.call_args.args[0]
+        self.assertEqual(rendered_messages[0]["name"], "tools_added")
+        self.assertNotIn("name", rendered_messages[1])
+
     def test_kimi_k3_routes_video_through_one_structural_media_placeholder(self):
         self.template_manager.chat_template_name = None
         self.chat.chat_encoding_spec = "kimi_k3"
