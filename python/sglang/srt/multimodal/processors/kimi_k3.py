@@ -1780,13 +1780,15 @@ class KimiK3ImageProcessor(
         if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
             # That mode identifies items by feature hash, which needs pixels.
             return None
+        if input_text is None:
+            return None
         self.reject_caller_image_identity(image_data, request_obj)
         placeholder_count = self.count_image_placeholders(
             input_text, self.mm_tokens.image_token_id
         )
         if placeholder_count is None and isinstance(input_text, str):
             placeholder_count = input_text.count(self.mm_tokens.image_token)
-        if placeholder_count is not None and placeholder_count != len(image_data):
+        if placeholder_count is None or placeholder_count != len(image_data):
             return None
         content_hashes = getattr(request_obj, "mm_content_hashes", None) or [
             None

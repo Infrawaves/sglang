@@ -2862,6 +2862,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             dispatched = True
         finally:
             if not dispatched:
+                try:
+                    reply.unwrap_pickle_fields()
+                    discard_shm_features(reply)
+                except Exception:
+                    logger.warning(
+                        "Failed to discard SHM features for failed demand reply rid=%s",
+                        recv_req.rid,
+                        exc_info=True,
+                    )
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared)
 
     async def _send_one_request(

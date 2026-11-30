@@ -101,3 +101,28 @@ def test_staged_buffer_read_remains_a_preparation_hint():
         staged_prefetches={handle: SimpleNamespace(matched_len=8, num_tokens=12)}
     )
     assert cache.get_prefetch_prefix_hint(handle) == 20
+
+
+def test_buffer_queue_prefetch_shortens_the_preparation_hint():
+    from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+
+    cache, handle, op = _cache()
+    op.scheduler_prefix_hint = 24
+    op.pool_transfers = None
+    cache.cache_controller.prefetch_tokens_occupied = 0
+    pipeline = object.__new__(BufferModePipeline)
+    pipeline._cache = cache
+    pipeline.host_allocation_units = lambda host_indices, pool_transfers: len(
+        host_indices
+    )
+
+    pipeline._queue_prefetch(
+        op,
+        cache.ongoing_prefetch[handle],
+        hit_tokens=16,
+        host_indices=list(range(8)),
+        alloc_len=8,
+        span_tokens=8,
+    )
+
+    assert cache.get_prefetch_prefix_hint(handle) == 16

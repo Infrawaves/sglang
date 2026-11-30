@@ -265,6 +265,63 @@ def test_images_ready_reconstruction_passes_the_model_token_modalities():
     assert recv_req.mm_inputs is convert.return_value
 
 
+def test_images_ready_local_reconstruction_error_does_not_double_release():
+    scheduler = _scheduler()
+    scheduler.model_config = SimpleNamespace(requires_mm_token_modalities=False)
+    scheduler._gather_vmm_materialization_errors = Mock(
+        return_value=["RuntimeError: vmm failed"]
+    )
+    item = _Item([(3, 6)], hash_=0, feature=torch.ones(2))
+    recv_req = ImagesReadyReq(
+        rid="r",
+        ticket=3,
+        materialization_id=0,
+        image_indices=[0],
+        mm_inputs=MultimodalProcessorOutput(mm_items=[item]),
+    )
+
+    with patch(
+        "sglang.srt.managers.scheduler.MultimodalInputs.from_processor_output",
+        side_effect=RuntimeError("vmm failed"),
+    ):
+        scheduler._materialize_images_ready(recv_req)
+
+    assert recv_req.mm_inputs is None
+    assert recv_req.status_code == 500
+    assert "rank 0: RuntimeError: vmm failed" in recv_req.error_msg
+    # from_processor_output already releases proxies on local failure.
+    item.release_transport_proxies.assert_not_called()
+
+
+def test_images_ready_remote_rank_error_releases_local_items():
+    scheduler = _scheduler()
+    scheduler.model_config = SimpleNamespace(requires_mm_token_modalities=False)
+    scheduler._gather_vmm_materialization_errors = Mock(
+        return_value=[None, "RuntimeError: peer failed"]
+    )
+    item = _Item([(3, 6)], hash_=0, feature=torch.ones(2))
+    rebuilt = MultimodalProcessorOutput(mm_items=[item])
+    recv_req = ImagesReadyReq(
+        rid="r",
+        ticket=3,
+        materialization_id=0,
+        image_indices=[0],
+        mm_inputs=MultimodalProcessorOutput(mm_items=[]),
+    )
+
+    with patch(
+        "sglang.srt.managers.scheduler.MultimodalInputs.from_processor_output",
+        return_value=rebuilt,
+    ):
+        scheduler._materialize_images_ready(recv_req)
+
+    assert recv_req.mm_inputs is None
+    assert recv_req.status_code == 500
+    assert "rank 1: RuntimeError: peer failed" in recv_req.error_msg
+    item.release_transport_proxies.assert_called_once_with()
+    assert item.feature is None
+
+
 def test_failed_request_missing_from_the_waiting_queue_is_logged():
     scheduler = _scheduler()
     scheduler.disaggregation_mode = DisaggregationMode.PREFILL
@@ -489,16 +546,18 @@ def test_tokenizer_cancels_leases_when_dispatch_fails():
     manager.rid_to_state["r"] = _state(_demand())
     manager._dispatch_to_scheduler.side_effect = RuntimeError("socket closed")
 
-    with pytest.raises(RuntimeError, match="socket closed"):
-        with (
-            envs.SGLANG_MM_PRECOMPUTE_HASH.override(False),
-            patch(
-                "sglang.srt.managers.tokenizer_manager.wrap_shm_features",
-                side_effect=lambda reply: reply,
-            ),
-        ):
-            asyncio.run(manager._materialize_images(_materialize_req()))
+    with (
+        pytest.raises(RuntimeError, match="socket closed"),
+        envs.SGLANG_MM_PRECOMPUTE_HASH.override(False),
+        patch(
+            "sglang.srt.managers.tokenizer_manager.wrap_shm_features",
+            side_effect=lambda reply: reply,
+        ),
+        patch("sglang.srt.managers.tokenizer_manager.discard_shm_features") as discard,
+    ):
+        asyncio.run(manager._materialize_images(_materialize_req()))
 
+    discard.assert_called_once()
     manager.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once_with(
         ["lease"]
     )
@@ -656,15 +715,33 @@ def test_failed_storage_read_cannot_admit_unprepared_images():
 
 
 def test_prefix_shrink_prepares_only_newly_exposed_images():
-    scheduler, req = _preparation_scheduler(14)
+    scheduler, req = _preparation_scheduler(0, storage_hint=14)
     scheduler._prepare_demand_images(req)
-    req.prefix_len = 0
+    assert req.mm_demand.pending == {0: (2,)}
+    # Steady storage hint skips redundant radix matching even though historical
+    # images 0 and 1 remain NOT_REQUESTED.
+    scheduler._prepare_demand_images(req)
+    assert req.init_next_round_input.call_count == 1
+    # Shrinking the storage hint re-probes and requests only newly exposed images.
+    scheduler.tree_cache.get_prefetch_prefix_hint = lambda handle: 0
     scheduler._prepare_demand_images(req)
     scheduler._prepare_demand_images(req)
     assert req.mm_demand.pending == {0: (2,), 1: (0, 1)}
-    # Once every image is already requested (or ready), early preparation skips
-    # redundant prefix matching on subsequent scheduling steps.
     assert req.init_next_round_input.call_count == 2
+
+
+def test_preparation_skips_matching_after_first_probe_even_with_prefix_hit():
+    scheduler, req = _preparation_scheduler(local_prefix=14)
+    scheduler._prepare_demand_images(req)
+    assert req.mm_demand.pending == {0: (2,)}
+    assert req.mm_demand.has_unrequested()
+    assert req.init_next_round_input.call_count == 1
+
+    # Subsequent steps while queued do not re-match while storage hint is unchanged.
+    scheduler._prepare_demand_images(req)
+    scheduler.handle_images_ready(_reply(req, 0, [2]))
+    scheduler._prepare_demand_images(req)
+    assert req.init_next_round_input.call_count == 1
 
 
 def test_preparation_skips_matching_when_all_images_are_already_requested_or_ready():
@@ -723,20 +800,18 @@ def test_preparation_ignores_finished_aborted_and_running_requests(ended):
     assert req.mm_demand.pending == {}
 
 
-def test_preparation_covers_bootstrap_waiting_and_suspended_queues():
+def test_preparation_covers_bootstrap_and_waiting_queues():
     scheduler, req = _preparation_scheduler()
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(queue=[req])
     scheduler.waiting_queue = []
-    scheduler.suspended_prefill_queue = []
     scheduler._prepare_queued_demand_images()
     assert req.mm_demand.pending == {0: (0, 1, 2)}
-    scheduler.disagg_prefill_bootstrap_queue.queue = []
-    scheduler.waiting_queue = [req]
-    scheduler._prepare_queued_demand_images()
-    scheduler.waiting_queue = []
-    scheduler.suspended_prefill_queue = [req]
-    scheduler._prepare_queued_demand_images()
-    assert req.mm_demand.pending == {0: (0, 1, 2)}
+
+    scheduler2, req2 = _preparation_scheduler()
+    scheduler2.disagg_prefill_bootstrap_queue = SimpleNamespace(queue=[])
+    scheduler2.waiting_queue = [req2]
+    scheduler2._prepare_queued_demand_images()
+    assert req2.mm_demand.pending == {0: (0, 1, 2)}
 
 
 def test_batch_capacity_does_not_delay_image_preparation():

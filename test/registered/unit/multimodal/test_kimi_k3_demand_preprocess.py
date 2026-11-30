@@ -211,6 +211,8 @@ def test_corrupt_pixels_fail_at_materialization_with_the_full_path_error(process
         (b"not an image", [1, _IMAGE_TOKEN_ID, 2]),
         # Placeholder count mismatch: the full path raises its own error.
         (_png(28, 28, 6), [1, _IMAGE_TOKEN_ID, _IMAGE_TOKEN_ID]),
+        # Missing prompt falls back cleanly to the full path.
+        (_png(28, 28, 6), None),
     ],
 )
 def test_metadata_declines_what_the_full_path_rejects(processor, payload, prompt):
