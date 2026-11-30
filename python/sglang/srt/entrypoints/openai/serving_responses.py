@@ -28,6 +28,9 @@ from openai.types.responses.response_content_part_done_event import (
     PartReasoningText as ResponseReasoningTextDonePart,
 )
 from openai.types.responses.response_custom_tool_call import ResponseCustomToolCall
+from openai.types.responses.response_format_text_json_schema_config import (
+    ResponseFormatTextJSONSchemaConfig,
+)
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
 from openai.types.responses.response_reasoning_item import (
@@ -99,6 +102,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    _walle_http_errors,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
@@ -106,6 +110,10 @@ from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
+from sglang.srt.function_call.kimi_k3_tool_schema import (
+    KimiK3ToolSchemaInternalError,
+    resolve_kimi_k3_response_schema,
+)
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import (
@@ -127,6 +135,10 @@ logger = logging.getLogger(__name__)
 
 
 class _MediaInputValidationError(ValueError):
+    pass
+
+
+class _ToolSchemaValidationError(ValueError):
     pass
 
 
@@ -470,8 +482,24 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
                 require_reasoning = processed_messages.require_reasoning
 
-        except _MediaInputValidationError as e:
+        except (_MediaInputValidationError, _ToolSchemaValidationError) as e:
             return self.create_error_response(str(e))
+        except HTTPException as e:
+            # Preserve upstream HTTP status codes, including server failures.
+            return self.create_error_response(
+                str(e.detail),
+                err_type=(
+                    "server_error" if e.status_code >= 500 else "invalid_request_error"
+                ),
+                status_code=e.status_code,
+            )
+        except KimiK3ToolSchemaInternalError as e:
+            logger.exception("Error resolving tool schemas")
+            return self.create_error_response(
+                f"Internal server error: {e}",
+                err_type="InternalServerError",
+                status_code=500,
+            )
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
             logger.exception("Error in preprocessing prompt inputs")
             return self.create_error_response(f"{e} {e.__cause__}")
@@ -579,10 +607,20 @@ class OpenAIServingResponses(OpenAIServingChat):
                         self._ban_kimi_k3_think_channel_without_thinking(
                             sampling_params, request.chat_template_kwargs
                         )
+                        text_format = (
+                            request.text.format if request.text is not None else None
+                        )
                         self._frame_kimi_k3_json_response(
                             sampling_params,
                             processed_messages.tool_call_constraint,
                             processed_messages.require_reasoning,
+                            canonical_schema=request._kimi_k3_canonical_response_schema,
+                            require_canonical_schema=(
+                                self._resolves_kimi_k3_tool_schemas()
+                                and isinstance(
+                                    text_format, ResponseFormatTextJSONSchemaConfig
+                                )
+                            ),
                         )
                         # Same predicate as the parsers' tool_call_parser_active.
                         tool_call_parsing_active = bool(
@@ -951,6 +989,35 @@ class OpenAIServingResponses(OpenAIServingChat):
         media_error = self._validate_media_content(chat_request)
         if media_error:
             raise _MediaInputValidationError(media_error)
+        try:
+            schema_error = await self._resolve_kimi_k3_tool_schemas(chat_request)
+            if (
+                not schema_error
+                and self._resolves_kimi_k3_tool_schemas()
+                and request.text is not None
+                and isinstance(request.text.format, ResponseFormatTextJSONSchemaConfig)
+                and isinstance(request.text.format.schema_, dict)
+            ):
+                with _walle_http_errors():
+                    (
+                        canonical_response,
+                        response_error,
+                    ) = await resolve_kimi_k3_response_schema(
+                        schema=request.text.format.schema_,
+                        strict=True,
+                        field_name="text.format",
+                    )
+                if response_error is not None:
+                    schema_error = response_error
+                else:
+                    request._kimi_k3_canonical_response_schema = canonical_response
+        except HTTPException:
+            raise
+        except Exception as exc:
+            # Kept out of the broad client-error handler below: not a 400.
+            raise KimiK3ToolSchemaInternalError(str(exc)) from exc
+        if schema_error:
+            raise _ToolSchemaValidationError(schema_error)
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
         processed_messages = self._process_messages(

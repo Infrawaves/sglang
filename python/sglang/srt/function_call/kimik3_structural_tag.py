@@ -32,10 +32,6 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
-from sglang.srt.function_call.tool_schema_guard import (
-    canonicalize_tool_schema,
-    merge_anyof_branch,
-)
 
 _JSON_TYPES = (
     "string",
@@ -271,6 +267,45 @@ def _localize_root_refs(
     return result
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# min > max makes walle degrade the enclosing schema to {}
+# (SimplifyDegradeEnclosingSchema); XGrammar would refuse to compile it.
+_BOUND_PAIRS = (
+    ("minLength", "maxLength"),
+    ("minimum", "maximum"),
+    ("minItems", "maxItems"),
+)
+
+
+_BOUND_KEYS = frozenset(key for pair in _BOUND_PAIRS for key in pair)
+
+
+def _has_contradicting_bounds(schema: Dict[str, Any]) -> bool:
+    for low_key, high_key in _BOUND_PAIRS:
+        low, high = schema.get(low_key), schema.get(high_key)
+        if _is_number(low) and _is_number(high) and low > high:
+            return True
+    return False
+
+
+def _merge_anyof_branch(
+    parent: Dict[str, Any], branch: Dict[str, Any]
+) -> Dict[str, Any]:
+    merged = {**parent, **branch}
+    for low_key, high_key in _BOUND_PAIRS:
+        for key, stricter in ((low_key, max), (high_key, min)):
+            values = (parent.get(key), branch.get(key))
+            if all(_is_number(value) for value in values):
+                merged[key] = stricter(*values)
+    if _has_contradicting_bounds(merged):
+        # walle moved the parent's bounds into the branch it degraded.
+        return {key: value for key, value in parent.items() if key not in _BOUND_KEYS}
+    return merged
+
+
 def _restrict_schema_type(
     schema: Union[bool, Dict[str, Any]],
     json_type: str,
@@ -313,7 +348,7 @@ def _restrict_schema_type(
             return False
         if len(restricted) == 1 and isinstance(restricted[0], dict):
             result.pop(keyword)
-            result = merge_anyof_branch(parent=result, branch=restricted[0])
+            result = _merge_anyof_branch(parent=result, branch=restricted[0])
         else:
             result[keyword] = restricted
 
@@ -559,9 +594,8 @@ def _tool_arguments_format(tool: Tool) -> Format:
         raise ValueError(
             f"Kimi K3 strict tool {tool.function.name!r} must define parameters"
         )
-    # What walle repairs would otherwise raise here (and leave the call
-    # unconstrained) or fail to compile in XGrammar.
-    parameters = canonicalize_tool_schema(parameters)
+    # The caller passes the canonical form from kimi_k3_tool_schema.py: what it
+    # repairs would otherwise raise here or fail to compile in XGrammar.
     schema_types = _schema_types(parameters, parameters)
     if "object" not in schema_types:
         raise ValueError(
