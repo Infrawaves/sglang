@@ -26,6 +26,7 @@ from sglang.srt.constrained.base_grammar_backend import (
     create_grammar_backend,
     register_grammar_backend,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -415,6 +416,93 @@ class TestNulByteGrammarRejection(unittest.TestCase):
                 self.backend._init_value_dispatch((key_type, key_string), False)
 
                 dispatch.assert_called_once_with(key_string)
+
+
+class TestGrammarCacheLimit(unittest.TestCase):
+    """Bug regression: unbounded BaseGrammarBackend.cache and XGrammar
+    GrammarCompiler cache caused linear host RSS growth on workloads with many
+    distinct structural_tags."""
+
+    def test_base_grammar_backend_lru_eviction(self):
+        with envs.SGLANG_GRAMMAR_CACHE_MAX_SIZE.override(2):
+            backend = BaseGrammarBackend()
+            self.addCleanup(backend.executor.shutdown, wait=True)
+            g1 = MagicMock(spec=BaseGrammarObject)
+            g1.copy.return_value = BaseGrammarObject()
+            g2 = MagicMock(spec=BaseGrammarObject)
+            g3 = MagicMock(spec=BaseGrammarObject)
+
+            backend.set_cache(("structural_tag", "k1"), g1)
+            backend.set_cache(("structural_tag", "k2"), g2)
+            _, hit = backend.get_cached_or_future_value(("structural_tag", "k1"), False)
+            self.assertTrue(hit)
+
+            backend.set_cache(("structural_tag", "k3"), g3)
+            self.assertEqual(
+                list(backend.cache.keys()),
+                [("structural_tag", "k1"), ("structural_tag", "k3")],
+            )
+
+    def test_base_grammar_backend_zero_disables_cache(self):
+        with envs.SGLANG_GRAMMAR_CACHE_MAX_SIZE.override(0):
+            backend = BaseGrammarBackend()
+            self.addCleanup(backend.executor.shutdown, wait=True)
+            backend.set_cache(("structural_tag", "k1"), BaseGrammarObject())
+            self.assertEqual(len(backend.cache), 0)
+
+    def test_reasoner_backend_zero_cache_and_reset_propagates(self):
+        from sglang.srt.constrained.reasoner_grammar_backend import (
+            ReasonerGrammarBackend,
+        )
+
+        inner = MagicMock(spec=BaseGrammarBackend)
+        inner.is_support_token_filter = False
+        parser = MagicMock()
+        parser.detector = MagicMock()
+        parser.detector.think_start_token = "<think>"
+        parser.detector.think_end_token = "</think>"
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = [42]
+
+        with envs.SGLANG_GRAMMAR_CACHE_MAX_SIZE.override(0):
+            rb = ReasonerGrammarBackend(inner, parser, tokenizer)
+            self.addCleanup(rb.executor.shutdown, wait=True)
+            rb.set_cache(("structural_tag:think_budget=64", "k1"), BaseGrammarObject())
+            self.assertEqual(len(rb.cache), 0)
+            self.assertEqual(len(rb._budget_variant_keys), 0)
+            rb.reset()
+            inner.reset.assert_called_once()
+
+    def test_xgrammar_backend_passes_cache_limit_bytes(self):
+        from sglang.srt.constrained import xgrammar_backend
+
+        mock_tok = MagicMock()
+        mock_tok.init_xgrammar.return_value = (MagicMock(), None)
+
+        with (
+            envs.SGLANG_XGRAMMAR_CACHE_LIMIT_MB.override(128),
+            patch.object(xgrammar_backend, "GrammarCompiler") as mock_compiler,
+        ):
+            backend = xgrammar_backend.XGrammarGrammarBackend(
+                tokenizer=mock_tok, vocab_size=1024
+            )
+            self.addCleanup(backend.executor.shutdown, wait=True)
+            first_call = mock_compiler.call_args_list[0]
+            self.assertTrue(first_call.kwargs["cache_enabled"])
+            self.assertEqual(first_call.kwargs["cache_limit_bytes"], 128 * 1024 * 1024)
+
+        with (
+            envs.SGLANG_XGRAMMAR_CACHE_LIMIT_MB.override(0),
+            patch.object(xgrammar_backend, "GrammarCompiler") as mock_compiler,
+        ):
+            backend = xgrammar_backend.XGrammarGrammarBackend(
+                tokenizer=mock_tok, vocab_size=1024
+            )
+            self.addCleanup(backend.executor.shutdown, wait=True)
+            first_call = mock_compiler.call_args_list[0]
+            self.assertFalse(first_call.kwargs["cache_enabled"])
+            self.assertEqual(first_call.kwargs["cache_limit_bytes"], 0)
+
 
 
 if __name__ == "__main__":
