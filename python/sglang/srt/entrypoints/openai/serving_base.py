@@ -269,8 +269,6 @@ class OpenAIServingBase(ABC):
     async def _validate_request_async(
         self, request: OpenAIServingRequest
     ) -> Optional[str]:
-        """Validation that awaits, run once _validate_request passes; returns a
-        400 message, or raises HTTPException for another status."""
         return None
 
     def create_error_response(

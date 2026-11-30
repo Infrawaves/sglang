@@ -39,8 +39,7 @@ register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 def _slow_schema():
-    """Walle v0.1.19 takes ~2 s on this and accepts it: 16 models, each with 3
-    optional direct refs to others, and 10 `required` naming undeclared keys."""
+    # Walle v0.1.19 accepts this schema in about two seconds.
     rng = random.Random(1)
     defs = {}
     for i in range(16):
@@ -174,29 +173,33 @@ class TestWalleWorkerPool(CustomTestCase):
         self.assertIsNone(reply.error)
         self.assertIsNotNone(reply.canonical)
 
-    def test_reply_over_the_stream_limit_is_a_rejection_and_replaces_the_worker(self):
+    def test_reply_over_the_stream_limit_is_uncached_and_replaces_the_worker(self):
+        """A transport limit must allow the same schema to succeed on a later request."""
+
         async def run():
             pool = WalleWorkerPool(num_workers=1, exec_timeout_s=10, queue_timeout_s=10)
+            resolver = _WalleSchemaResolver(
+                pool=pool, cache=_WalleVerdictCache(1 << 20)
+            )
+            schemas = {0: _object(*(f"p{i}" for i in range(40)))}
             try:
-                await pool.canonical('{"type":"string"}')
+                # Only the first worker's pipe has the reduced limit.
+                with patch.object(kimi_k3_tool_schema, "_REPLY_LIMIT_BYTES", 256):
+                    await pool.canonical(_SMALL)
                 (overrun,) = pool._workers
-                big = await pool.canonical(
-                    json.dumps(_object(*(f"p{i}" for i in range(40))))
-                )
+                with self.assertRaisesRegex(WalleCrashError, "canonical form exceeds"):
+                    await resolver.verdicts(schemas)
                 await asyncio.wait_for(overrun.process.wait(), 5)
-                after = await pool.canonical('{"type":"string"}')
+                self.assertEqual(
+                    (await resolver.verdicts(schemas))[0], (schemas[0], None)
+                )
             finally:
                 await _close(pool)
-            return big, after
 
-        with patch.object(kimi_k3_tool_schema, "_REPLY_LIMIT_BYTES", 256):
-            big, after = asyncio.run(run())
-        self.assertTrue(big.error.startswith("walle's canonical form exceeds"))
-        self.assertEqual(after.canonical, '{"type":"string"}')
+        asyncio.run(run())
 
     def test_queue_timeout_is_busy_and_leaves_the_worker_to_the_pool(self):
-        """A request that gives up waiting must not keep the worker it was
-        about to be handed: the pool still serves once the busy one is done."""
+        """A queue timeout leaves the pool available after the active request finishes."""
 
         async def run():
             pool = WalleWorkerPool(
@@ -224,6 +227,28 @@ class TestWalleWorkerPool(CustomTestCase):
         # Gave up on the queue, well before the busy worker's 0.5 s timeout.
         self.assertLess(waited, 1.0)
         self.assertIsNotNone(after.canonical)
+
+    def test_cancelled_waiter_returns_the_worker_it_was_handed(self):
+        """Cancellation between handoff and resumption must leave the worker available."""
+
+        async def run():
+            pool = WalleWorkerPool(
+                num_workers=1, exec_timeout_s=10, queue_timeout_s=0.1
+            )
+            try:
+                await pool.canonical(_SMALL)
+                worker = await pool._acquire()
+                waiter = asyncio.create_task(pool.canonical(_SMALL))
+                await asyncio.sleep(0)
+                pool._release(worker)
+                waiter.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+                self.assertIsNotNone((await pool.canonical(_SMALL)).canonical)
+            finally:
+                await _close(pool)
+
+        asyncio.run(run())
 
     def test_worker_exits_when_its_stdin_closes(self):
         """A worker whose parent is gone sees EOF and must not linger."""
@@ -266,6 +291,35 @@ class TestWorkerCrash(CustomTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_failed_or_cancelled_start_releases_the_slot_for_retry(self):
+        """A failed start must leave the same schema serviceable by the next worker."""
+
+        async def run(failure, expected):
+            pool = WalleWorkerPool(
+                num_workers=1, exec_timeout_s=10, queue_timeout_s=0.1
+            )
+            resolver = _WalleSchemaResolver(
+                pool=pool, cache=_WalleVerdictCache(1 << 20)
+            )
+            schema = json.loads(_SMALL)
+            try:
+                with patch.object(_WalleWorker, "start", side_effect=failure):
+                    with self.assertRaises(expected):
+                        await resolver.verdicts({0: schema})
+                self.assertEqual(
+                    (await resolver.verdicts({0: schema}))[0], (schema, None)
+                )
+            finally:
+                await _close(pool)
+
+        for failure, expected in (
+            (RuntimeError(), WalleCrashError),
+            (TimeoutError(), WalleCrashError),
+            (asyncio.CancelledError(), asyncio.CancelledError),
+        ):
+            with self.subTest(failure=type(failure)):
+                asyncio.run(run(failure, expected))
+
     def test_a_crash_is_retried_once_on_a_fresh_worker(self):
         async def run():
             pool = WalleWorkerPool(num_workers=1, exec_timeout_s=10, queue_timeout_s=10)
@@ -292,8 +346,6 @@ class TestWorkerCrash(CustomTestCase):
 
 
 class _CountingPool:
-    """Stands in for the worker pool, answering each schema unchanged."""
-
     def __init__(self):
         self.calls = 0
 
@@ -363,8 +415,6 @@ class TestWalleVerdictCache(CustomTestCase):
 
 
 def _worker_canonical(schema):
-    """Walle's canonical form as a worker answers it, declared order restored."""
-
     async def run():
         pool = WalleWorkerPool(num_workers=1, exec_timeout_s=10, queue_timeout_s=10)
         try:
@@ -394,7 +444,6 @@ def _deep_object(depth):
 
 
 def _chain_uses(*, length, uses):
-    """``uses`` root properties, all one $ref into an alias chain ``length`` long."""
     defs = {f"d{i}": {"$ref": f"#/$defs/d{i + 1}"} for i in range(length)}
     defs[f"d{length}"] = _object("z", "a")
     return {
@@ -405,7 +454,6 @@ def _chain_uses(*, length, uses):
 
 
 def _reverse_orphans(length):
-    """Unreferenced defs n0001 -> n0000 and so on, listed against the chain."""
     defs = {"n0000": _object("z", "a")}
     defs.update(
         {f"n{i:04d}": {"$ref": f"#/$defs/n{i - 1:04d}"} for i in range(1, length)}
@@ -662,15 +710,13 @@ class TestRestorePropertyOrder(CustomTestCase):
         self.assertEqual(canonical, [{}])
 
         resp_canonical, resp_rejection = run_on_tool_schema_loop(
-            resolve_kimi_k3_response_schema(schema, strict=True)
+            resolve_kimi_k3_response_schema(schema=schema, strict=True)
         )
         self.assertIsNone(resp_rejection)
         self.assertEqual(resp_canonical, {})
 
 
 class _StubWallePool:
-    """Returns canned WalleReply objects keyed by schema JSON text."""
-
     def __init__(self, handler):
         self.handler = handler
         self.calls = 0
@@ -786,13 +832,13 @@ class TestResolveToolAndResponseSchemas(CustomTestCase):
         ):
             with self.subTest(strict=strict, case="accepted"):
                 canonical, error = run_on_tool_schema_loop(
-                    resolve_kimi_k3_response_schema(valid, strict=strict)
+                    resolve_kimi_k3_response_schema(schema=valid, strict=strict)
                 )
                 self.assertIsNone(error)
                 self.assertEqual(canonical, expected_canonical)
             with self.subTest(strict=strict, case="rejected"):
                 canonical, error = run_on_tool_schema_loop(
-                    resolve_kimi_k3_response_schema(bad, strict=strict)
+                    resolve_kimi_k3_response_schema(schema=bad, strict=strict)
                 )
                 self.assertIsNone(canonical)
                 self.assertIn(

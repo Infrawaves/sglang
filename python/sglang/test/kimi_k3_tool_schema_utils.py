@@ -12,8 +12,6 @@ def walle_installed() -> bool:
 
 
 class _PassthroughWallePool:
-    """Echoes each schema unchanged when Walle is not installed in a test env."""
-
     async def canonical(self, schema_text: str):
         from sglang.srt.function_call.kimi_k3_tool_schema import WalleReply
 

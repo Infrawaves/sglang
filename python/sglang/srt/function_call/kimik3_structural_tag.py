@@ -291,11 +291,9 @@ def _has_contradicting_bounds(schema: Dict[str, Any]) -> bool:
     return False
 
 
-def merge_anyof_branch(
+def _merge_anyof_branch(
     parent: Dict[str, Any], branch: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """``parent`` with its only ``anyOf`` branch merged in, as walle does: each
-    bound keeps the stricter value, and min > max degrades the branch to ``{}``."""
     merged = {**parent, **branch}
     for low_key, high_key in _BOUND_PAIRS:
         for key, stricter in ((low_key, max), (high_key, min)):
@@ -350,7 +348,7 @@ def _restrict_schema_type(
             return False
         if len(restricted) == 1 and isinstance(restricted[0], dict):
             result.pop(keyword)
-            result = merge_anyof_branch(parent=result, branch=restricted[0])
+            result = _merge_anyof_branch(parent=result, branch=restricted[0])
         else:
             result[keyword] = restricted
 

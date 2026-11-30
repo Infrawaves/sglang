@@ -102,6 +102,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    _walle_http_errors,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
@@ -111,9 +112,6 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimi_k3_tool_schema import (
     KimiK3ToolSchemaInternalError,
-    WalleBusyError,
-    WalleCrashError,
-    WalleTimeoutError,
     resolve_kimi_k3_response_schema,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -487,7 +485,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         except (_MediaInputValidationError, _ToolSchemaValidationError) as e:
             return self.create_error_response(str(e))
         except HTTPException as e:
-            # Walle busy (503) is not the client's request at fault.
+            # Preserve upstream HTTP status codes, including server failures.
             return self.create_error_response(
                 str(e.detail),
                 err_type=(
@@ -1000,21 +998,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 and isinstance(request.text.format, ResponseFormatTextJSONSchemaConfig)
                 and isinstance(request.text.format.schema_, dict)
             ):
-                try:
+                with _walle_http_errors():
                     (
                         canonical_response,
                         response_error,
                     ) = await resolve_kimi_k3_response_schema(
-                        request.text.format.schema_,
+                        schema=request.text.format.schema_,
                         strict=True,
+                        field_name="text.format",
                     )
-                except WalleBusyError as exc:
-                    raise HTTPException(
-                        status_code=503,
-                        detail=f"Schema validation is busy: {exc}",
-                    ) from None
-                except (WalleCrashError, WalleTimeoutError) as exc:
-                    raise HTTPException(status_code=503, detail=str(exc)) from None
                 if response_error is not None:
                     schema_error = response_error
                 else:

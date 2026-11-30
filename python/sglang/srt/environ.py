@@ -934,7 +934,7 @@ class Envs:
     # Enable Walle schema validation for Kimi K3. When disabled (0/false),
     # K3 skips the Walle startup check and schema validation and passes raw
     # schemas directly to grammar construction.
-    SGLANG_KIMI_K3_WALLE_ENABLED = EnvBool(True)
+    SGLANG_ENABLE_KIMI_K3_WALLE = EnvBool(True)
     # Walle worker subprocesses per tokenizer worker process.
     SGLANG_KIMI_K3_WALLE_WORKERS = EnvInt(2)
     # A schema walle has not finished within this many seconds returns 503

@@ -8,7 +8,8 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from enum import Enum
 from hashlib import sha256
 from http import HTTPStatus
@@ -204,6 +205,19 @@ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
 
 _KIMI_K3_MAX_VIDEO_INPUTS = 2
+
+
+@contextmanager
+def _walle_http_errors() -> Iterator[None]:
+    try:
+        yield
+    except WalleBusyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Schema validation is busy: {exc}",
+        ) from None
+    except (WalleCrashError, WalleTimeoutError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
 
 
 def _truncate_kimi_k3_videos(messages: List[Dict[str, Any]]) -> None:
@@ -861,7 +875,7 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
     def _resolves_kimi_k3_tool_schemas(self) -> bool:
-        return envs.SGLANG_KIMI_K3_WALLE_ENABLED.get() and (
+        return envs.SGLANG_ENABLE_KIMI_K3_WALLE.get() and (
             self.chat_encoding_spec == "kimi_k3" or self.tool_call_parser == "kimi_k3"
         )
 
@@ -1957,15 +1971,9 @@ class OpenAIServingChat(OpenAIServingBase):
     async def _resolve_kimi_k3_tool_schemas(
         self, request: ChatCompletionRequest
     ) -> Optional[str]:
-        """Return a 400 message naming the rejected tool or response schema, or
-        keep the canonical schemas on the request for the K3 grammars.
-
-        Must run before the request reaches _process_messages, and after the
-        metaschema check so a malformed schema keeps that error. Raises
-        HTTPException(503) on queue timeout, execution timeout, or repeated worker crashes."""
         if not self._resolves_kimi_k3_tool_schemas():
             return None
-        try:
+        with _walle_http_errors():
             canonical, error = await resolve_kimi_k3_tool_schemas(
                 tools=self._effective_tools(request),
             )
@@ -1984,26 +1992,17 @@ class OpenAIServingChat(OpenAIServingBase):
                     canonical_response,
                     response_error,
                 ) = await resolve_kimi_k3_response_schema(
-                    response_format.json_schema.schema_,
+                    schema=response_format.json_schema.schema_,
                     strict=response_format.json_schema.strict,
                 )
                 if response_error is not None:
                     return response_error
                 request._kimi_k3_canonical_response_schema = canonical_response
-        except WalleBusyError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=f"Schema validation is busy: {exc}",
-            ) from None
-        except (WalleCrashError, WalleTimeoutError) as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from None
         return None
 
     def _kimi_k3_constraint_tools(
         self, *, request: ChatCompletionRequest, tools: list[Tool]
     ) -> list[Tool]:
-        """``tools`` with strict parameters swapped for their canonical form, for
-        the K3 tool grammar only; the prompt renders the originals."""
         # Another tool parser's grammar (or K3 with Walle disabled) keeps the raw schema.
         if (
             self.tool_call_parser != "kimi_k3"
@@ -2025,6 +2024,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 "canonical parameters; the entry point must await "
                 "_resolve_kimi_k3_tool_schemas first."
             )
+        # The prompt still consumes the original tools in declaration order.
         return [
             (
                 tool
@@ -2942,7 +2942,6 @@ class OpenAIServingChat(OpenAIServingBase):
         output_constrained: bool = False,
         prompt_only: bool = False,
     ) -> MessageProcessingResult:
-        """Render the prompt and, for generation, prepare the output constraints."""
         if self.is_minimax_m3:
             # Settle the request's own thinking and effort first; server defaults
             # only fill what it left unset.
@@ -3191,8 +3190,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 stop=request.stop or [],
             )
         if self.template_manager.chat_template_name is None:
-            return self._apply_jinja_template(request, tools, is_multimodal)
-        return self._apply_conversation_template(request, is_multimodal)
+            return self._apply_jinja_template(
+                request=request, tools=tools, is_multimodal=is_multimodal
+            )
+        return self._apply_conversation_template(
+            request=request, is_multimodal=is_multimodal
+        )
 
     def _apply_jinja_template(
         self,

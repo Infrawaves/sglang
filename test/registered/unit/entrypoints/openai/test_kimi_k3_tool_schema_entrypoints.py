@@ -291,6 +291,17 @@ class _ToolSchemaServingTest(CustomTestCase):
 
 @unittest.skipUnless(walle_installed(), "walle is not installed")
 class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
+    def test_non_strict_boolean_tool_parameters_are_rejected_by_walle(self):
+        """Boolean schemas pass the metaschema check and still need Walle's verdict."""
+        for parameters in (False, True):
+            with self.subTest(parameters=parameters):
+                response = self._chat(_tool(parameters, strict=False))
+                self.assertIsNone(self.internal_request)
+                self.assertEqual(response.status_code, 400)
+                message = json.loads(response.body)["error"]["message"]
+                self.assertIn(_REJECTION, message)
+                self.assertIn("got bool", message)
+
     def test_chat(self):
         response = self._chat(_tool(_REJECTED))
         self.assertEqual(response.status_code, 400)
@@ -497,7 +508,6 @@ class TestKimiK3ToolSchemaErrors(_ToolSchemaServingTest):
             super().setUp()
 
     def _every_route(self):
-        """Status code and body of every entry point for the served schema."""
         anthropic = AnthropicServing(self.serving)
         count_body = self._anthropic_body(_SERVED)
         count_body.pop("max_tokens")
@@ -623,8 +633,27 @@ class TestKimiK3ToolSchemaErrors(_ToolSchemaServingTest):
         self.assertEqual(routes["responses"][1]["error"]["type"], "server_error")
         self.assertIsNone(self.internal_request)
 
-    def test_walle_failing_to_start_is_500_not_400(self):
-        broken = RuntimeError("walle worker 1 failed to start")
+    def test_walle_failing_to_start_returns_uncached_503(self):
+        """Each route can retry a schema after its validator fails to start."""
+        with (
+            patch.object(kimi_k3_tool_schema, "_PROCESS_WALLE_RESOLVER", None),
+            patch.object(kimi_k3_tool_schema, "_PROCESS_VERDICT_CACHE", None),
+            patch.object(
+                kimi_k3_tool_schema._WalleWorker,
+                "start",
+                side_effect=RuntimeError("worker unavailable"),
+            ),
+        ):
+            routes = self._every_route()
+        self.assertEqual(routes.pop("count_tokens"), (200, {"input_tokens": 2}))
+        for route, (status, body) in routes.items():
+            with self.subTest(route=route):
+                self.assertEqual(status, 503)
+                self.assertIn("worker unavailable", str(body))
+        self.assertIsNone(self.internal_request)
+
+    def test_unexpected_resolver_error_returns_500(self):
+        broken = RuntimeError("unexpected resolver error")
         with patch.object(_WalleSchemaResolver, "verdicts", side_effect=broken):
             routes = self._every_route()
         self.assertEqual(routes.pop("count_tokens"), (200, {"input_tokens": 2}))
@@ -733,16 +762,18 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
         the canonical K3 grammar."""
         self._mock_walle_canonical(self._CANONICAL_RF)
         routes = (
-            ("chat", self._chat_response_format),
-            ("responses", self._responses_text_format),
+            ("chat", self._chat_response_format, "response_format.json_schema"),
+            ("responses", self._responses_text_format, "text.format"),
         )
-        for route, call in routes:
+        for route, call, field_name in routes:
             for strict in (True, None, False):
                 with self.subTest(route=route, strict=strict, case="rejected"):
                     self.internal_request = None
                     resp = call(_REJECTED, strict=strict)
                     self.assertEqual(resp.status_code, 400)
-                    self.assertIn("response_format.json_schema:", resp.body.decode())
+                    self.assertIn(
+                        f"{field_name}: Invalid JSON schema:", resp.body.decode()
+                    )
                     self.assertIsNone(self.internal_request)
 
                 with self.subTest(route=route, strict=strict, case="accepted"):
@@ -936,11 +967,11 @@ class TestKimiK3WalleStartup(CustomTestCase):
                         make_serving(tool_call_parser="kimi_k3")
 
     def test_walle_disabled_skips_startup_check(self):
-        """SGLANG_KIMI_K3_WALLE_ENABLED=0 lets K3 start even when walle is broken."""
+        """SGLANG_ENABLE_KIMI_K3_WALLE=0 lets K3 start even when walle is broken."""
         reset_context()
         self.addCleanup(reset_context)
         with (
-            envs.SGLANG_KIMI_K3_WALLE_ENABLED.override(False),
+            envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False),
             patch(
                 "sglang.srt.entrypoints.openai.serving_chat.check_walle_installed",
                 side_effect=RuntimeError("walle not installed"),
@@ -951,7 +982,7 @@ class TestKimiK3WalleStartup(CustomTestCase):
 
 
 class TestKimiK3WalleDisabledFallback(_ToolSchemaServingTest):
-    """When SGLANG_KIMI_K3_WALLE_ENABLED=0, K3 skips Walle and passes raw schemas
+    """When SGLANG_ENABLE_KIMI_K3_WALLE=0, K3 skips Walle and passes raw schemas
     directly to grammar construction without raising KimiK3ToolSchemaInternalError."""
 
     def setUp(self):
@@ -973,7 +1004,7 @@ class TestKimiK3WalleDisabledFallback(_ToolSchemaServingTest):
         }
         unreachable = AssertionError("walle must not be called when disabled")
         with (
-            envs.SGLANG_KIMI_K3_WALLE_ENABLED.override(False),
+            envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False),
             patch.object(
                 kimi_k3_tool_schema, "_process_walle_resolver", side_effect=unreachable
             ),

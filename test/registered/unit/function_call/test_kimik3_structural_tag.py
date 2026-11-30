@@ -42,6 +42,7 @@ from sglang.test.kimi_k3_tool_schema_utils import (
     run_on_tool_schema_loop,
     walle_installed,
 )
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -1352,16 +1353,16 @@ def test_strict_schema_with_finite_instance_is_accepted(schema):
     assert rejection is None
 
 
-def test_ref_under_unsupported_not_keyword_is_rejected_by_walle_lite():
-    """Walle lite rejects $ref inside unsupported 'not' before canonicalization."""
-    schema = {
-        "type": "object",
-        "properties": {"a": {"not": {"$ref": "#/$defs/N"}}},
-        "$defs": {"N": _N_REQUIRED_SELF},
-    }
-    _, rejection = _resolve(schema)
-    assert rejection is not None
-    assert "$ref is not allowed" in rejection
+class TestWalleLiteValidation(CustomTestCase):
+    def test_ref_under_unsupported_not_keyword_is_rejected(self):
+        """Walle lite rejects $ref inside unsupported 'not' before canonicalization."""
+        schema = {
+            "type": "object",
+            "properties": {"a": {"not": {"$ref": "#/$defs/N"}}},
+            "$defs": {"N": _N_REQUIRED_SELF},
+        }
+        _, rejection = _resolve(schema)
+        self.assertIn("$ref is not allowed", rejection)
 
 
 def test_required_names_without_a_schema_keep_the_call_constrained():

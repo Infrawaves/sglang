@@ -115,7 +115,7 @@ class WalleBusyError(Exception):
 
 
 class WalleCrashError(Exception):
-    """Walle workers died on a schema twice in a row."""
+    """The worker could not start or deliver a usable reply."""
 
 
 class WalleTimeoutError(Exception):
@@ -204,7 +204,7 @@ class WalleWorkerPool:
         """Walle's answer for one schema.
 
         Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
-        timeout, and WalleCrashError when a fresh worker dies on the schema too."""
+        timeout, or WalleCrashError on worker startup or transport failure."""
         worker = await self._acquire()
         for attempt in (1, 2):
             if worker is None or worker.exited():
@@ -212,8 +212,12 @@ class WalleWorkerPool:
                     await self._forget(worker)
                 try:
                     worker = await _WalleWorker.start()
-                except BaseException:
+                except BaseException as exc:
                     self._release(None)
+                    if isinstance(exc, Exception):
+                        raise WalleCrashError(
+                            f"Could not start a walle worker: {str(exc) or type(exc).__name__}"
+                        ) from exc
                     raise
                 self._workers.add(worker)
             try:
@@ -227,9 +231,9 @@ class WalleWorkerPool:
             except _ReplyTooLargeError:
                 self._replace(worker)
                 limit_mb = _REPLY_LIMIT_BYTES / (1 << 20)
-                return WalleReply(
-                    error=f"walle's canonical form exceeds {limit_mb:g} MB"
-                )
+                raise WalleCrashError(
+                    f"walle's canonical form exceeds {limit_mb:g} MB"
+                ) from None
             except _WORKER_LOST_ERRORS as exc:
                 logger.error(
                     "walle worker %d lost on a schema (attempt %d): %r",
@@ -340,12 +344,12 @@ async def resolve_kimi_k3_tool_schemas(
     strict tools (None where non-strict), or a 400 message.
 
     Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
-    timeout, or WalleCrashError after a failed retry."""
+    timeout, or WalleCrashError on worker startup or transport failure."""
     canonical: List[Optional[dict]] = [None] * len(tools)
     schemas = {
         index: tool.function.parameters
         for index, tool in enumerate(tools)
-        if isinstance(tool.function.parameters, dict)
+        if tool.function.parameters is not None
     }
     if not schemas:
         return canonical, None
@@ -365,16 +369,17 @@ async def resolve_kimi_k3_response_schema(
     schema: Dict[str, Any],
     *,
     strict: Optional[bool],
+    field_name: str = "response_format.json_schema",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Validate a json_schema response format; return its canonical form when
     strict is not False (None when strict is False), or a 400 message.
 
     Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
-    timeout, or WalleCrashError after a failed retry."""
+    timeout, or WalleCrashError on worker startup or transport failure."""
     verdicts = await _process_walle_resolver().verdicts({0: schema})
     canonical, rejection = verdicts[0]
     if rejection is not None:
-        return None, f"response_format.json_schema: Invalid JSON schema: {rejection}"
+        return None, f"{field_name}: Invalid JSON schema: {rejection}"
     return (canonical if strict is not False else None), None
 
 
@@ -384,8 +389,6 @@ _CACHE_ENTRY_OVERHEAD_BYTES = 192
 
 
 class _WalleVerdict(msgspec.Struct, frozen=True):
-    """Walle's verdict: the order-restored canonical text, or why it rejected."""
-
     canonical_text: Optional[str] = None
     rejection: Optional[str] = None
 
@@ -408,8 +411,6 @@ def _walle_verdict(*, reply: WalleReply) -> _WalleVerdict:
 
 
 class _WalleVerdictCache:
-    """LRU of walle verdicts, bounded by the memory its entries hold."""
-
     def __init__(self, max_bytes: int):
         self.max_bytes = max_bytes
         self.size_bytes = 0
@@ -433,8 +434,6 @@ class _WalleVerdictCache:
 
 
 class _WalleSchemaResolver:
-    """Cached walle verdicts on one event loop; concurrent asks share one call."""
-
     def __init__(self, *, pool: WalleWorkerPool, cache: _WalleVerdictCache):
         self.loop = asyncio.get_running_loop()
         self.pool = pool
@@ -442,9 +441,8 @@ class _WalleSchemaResolver:
         self._inflight: Dict[bytes, asyncio.Task] = {}
 
     async def verdicts(
-        self, schemas: Dict[int, Dict[str, Any]]
+        self, schemas: Dict[int, object]
     ) -> Dict[int, Tuple[Optional[dict], Optional[str]]]:
-        """Verdicts by tool index. A cached rejection settles the whole request."""
         found = {}
         missing = {}
         for index, parameters in schemas.items():
@@ -506,7 +504,6 @@ _PROCESS_VERDICT_CACHE: Optional[_WalleVerdictCache] = None
 
 
 def _process_walle_resolver() -> _WalleSchemaResolver:
-    """This process's resolver, on the running loop; its workers start lazily."""
     global _PROCESS_WALLE_RESOLVER, _PROCESS_VERDICT_CACHE
     resolver = _PROCESS_WALLE_RESOLVER
     if resolver is not None and resolver.loop is asyncio.get_running_loop():

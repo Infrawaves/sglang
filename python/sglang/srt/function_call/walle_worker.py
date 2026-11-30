@@ -104,12 +104,6 @@ class _PropertyOrderRestorer:
         producer: Optional[int],
         own: Any,
     ) -> List[Tuple[dict, Callable[[], _Sources], Optional[int], Any]]:
-        """Reorder this node's properties; its children with their sources,
-        each computed only if that child needs them.
-
-        For an anyOf branch, ``own`` is the original branch it came from and
-        ``producer`` the id of the source whose anyOf held it: that anyOf is
-        spent, and must not align an anyOf nested in the branch."""
         ref = node.get("$ref")
         reaches_def = False
         if isinstance(ref, str) and ref.startswith(_DEFS_REF_PREFIX):
@@ -193,8 +187,6 @@ class _PropertyOrderRestorer:
     def _aligned_branches(
         self, *, branches: list, sources: _Sources, producer: Optional[int], own: Any
     ) -> Tuple[List[Any], Optional[int]]:
-        """The original anyOf branch each canonical branch came from (or None),
-        and the id of the source whose anyOf they are."""
         # The most specific source first: a branch's own original, then the
         # parent's sources whose anyOf did not already produce this branch.
         candidates = self._expand(nodes=[own]) if own is not None else []
@@ -298,9 +290,6 @@ class _PropertyOrderRestorer:
         return {name: properties[name] for name in sorted(properties, key=order)}
 
     def _expand(self, *, nodes: List[Any]) -> _Sources:
-        """The structural schemas among ``nodes`` and their $ref chains, each
-        chain's targets first: a ref's target declares before the siblings walle
-        merges into it. Must not be mutated: it may be shared."""
         if len(nodes) == 1:
             return self._expansion(nodes[0])
         expanded: _Sources = []
@@ -340,7 +329,6 @@ class _PropertyOrderRestorer:
         return self._expansions[id(node)]
 
     def _declared_types(self, node: Any) -> Optional[FrozenSet[str]]:
-        """The ``type`` the schema or its $ref chain declares first, if any."""
         chain = []
         on_chain = set()
         current: Any = node
@@ -363,7 +351,6 @@ class _PropertyOrderRestorer:
         return found
 
     def _reaches(self, *, candidate: dict, canonical_ref: str) -> bool:
-        """Whether the candidate's $ref chain leads where the canonical $ref points."""
         target: Any = None
         if canonical_ref.startswith(_DEFS_REF_PREFIX):
             target = self._def_target(canonical_ref[len(_DEFS_REF_PREFIX) :])
@@ -385,7 +372,6 @@ class _PropertyOrderRestorer:
         return has_ref and target is None
 
     def _def_target(self, name: str) -> Any:
-        """The original $defs schema of the same name, or None."""
         pool = self.root.get("$defs")
         target = pool.get(name) if isinstance(pool, dict) else None
         return target if isinstance(target, dict) else None
@@ -398,8 +384,6 @@ class _PropertyOrderRestorer:
 
 
 def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
-    """Position of each property name where the original first declares it,
-    over the keywords walle keeps."""
     order: Dict[str, int] = {}
     stack: List[Any] = [root]
     while stack:
@@ -473,7 +457,7 @@ def _declared_order(*, canonical: str, original: str) -> str:
             canonical=json.loads(canonical), original=json.loads(original)
         )
     except Exception:
-        # Walle's own order still constrains correctly; only the prompt differs.
+        # The prompt keeps the original schema. This text sets the grammar's property order.
         traceback.print_exc()
         return canonical
     return json.dumps(restored, ensure_ascii=False, separators=(",", ":"))
