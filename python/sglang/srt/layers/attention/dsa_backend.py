@@ -892,6 +892,11 @@ class DeepseekSparseAttnBackend(
             and self.qk_rope_head_dim == 64
         )
         self._trtllm_q_bufs: dict[int, torch.Tensor] = {}
+        # CP decode attention TP slices the replicated attention per CP rank on
+        # every forward that skips CP, including prefills too short to shard.
+        self._slices_non_cp_prefill_heads = (
+            get_parallel().enable_cp_decode_attn_tp and get_parallel().attn_cp_size > 1
+        )
         # prims_ts: the trtllm route with Prims-TS as the kernel
         self._prims_ts: Optional[PrimsTSSparseMLA] = None
         if "prims_ts" in (self.dsa_prefill_impl, self.dsa_decode_impl):
@@ -902,19 +907,22 @@ class DeepseekSparseAttnBackend(
             _validate_prims_ts_dcp(
                 dcp_size=get_parallel().attn_dcp_size, shards_index_k=sharded_dcp
             )
-            check_prims_ts_sparse_mla_support(
-                device=torch.device(self.device),
-                num_heads=self.num_q_heads,
-                kv_lora_rank=self.kv_lora_rank,
-                qk_rope_head_dim=self.qk_rope_head_dim,
-            )
+            # Prims-TS plans per head count; forwards that skip CP attend with
+            # the heads sliced per CP rank, so both counts must plan.
+            prims_ts_head_counts = {self.num_q_heads}
+            if self._slices_non_cp_prefill_heads:
+                prims_ts_head_counts.add(
+                    self.num_q_heads // get_parallel().attn_cp_size
+                )
+            for num_heads in sorted(prims_ts_head_counts):
+                check_prims_ts_sparse_mla_support(
+                    device=torch.device(self.device),
+                    num_heads=num_heads,
+                    kv_lora_rank=self.kv_lora_rank,
+                    qk_rope_head_dim=self.qk_rope_head_dim,
+                )
             self._prims_ts = PrimsTSSparseMLA(torch.device(self.device))
         self._trtllm_q_pad_graph: Optional[torch.Tensor] = None
-        # CP decode attention TP slices the replicated attention per CP rank on
-        # every forward that skips CP, including prefills too short to shard.
-        self._slices_non_cp_prefill_heads = (
-            get_parallel().enable_cp_decode_attn_tp and get_parallel().attn_cp_size > 1
-        )
         self.enable_auto_select_prefill_impl = self.dsa_prefill_impl == "flashmla_auto"
         # flashmla_kv q with heads padded to flashmla_kv_num_q_heads: pad heads are
         # zeroed at allocation and never written, so the absorbed-q concat writes
@@ -4635,7 +4643,13 @@ class DeepseekSparseAttnBackend(
                     self.kv_lora_rank,
                     self.qk_rope_head_dim,
                 )
-                if save_kv_cache and in_prefill_cp:
+                # Under PCP+DCP a rank computes exactly the tokens it owns, so the
+                # write below takes owned_kv_write and skips this all-gather.
+                if (
+                    save_kv_cache
+                    and in_prefill_cp
+                    and not writes_owned_kv_only(forward_batch)
+                ):
                     k, k_rope = get_cp_strategy().all_gather_dsa_trtllm_fp8_kv(
                         forward_batch, k, k_rope
                     )

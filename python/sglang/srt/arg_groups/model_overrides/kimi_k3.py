@@ -221,7 +221,8 @@ def _kimi_k31_dcp_overrides(cfg: Any) -> dict:
             f"Kimi-K3.1 DCP needs a power-of-two --dcp-size dividing --tp-size, "
             f"got dcp_size={dcp}, tp_size={cfg.tp_size}."
         )
-    # Prefill CP with DCP on one group (tp == attn_cp == dcp), on flashmla_kv.
+    # Prefill CP with DCP on one group (tp == attn_cp == dcp), on flashmla_kv
+    # or prims_ts.
     prefill_cp_dcp = cfg.enable_prefill_cp and dcp == cfg.attn_cp_size == cfg.tp_size
     # A PD prefill only writes the DFLASH draft KV from the CP-gathered target
     # hidden states, in a draft scope that drops CP and keeps DCP (the layout a
@@ -256,10 +257,13 @@ def _kimi_k31_dcp_overrides(cfg: Any) -> dict:
         # that decode serves TP + DCP, never prefill CP.
         "PD decode with prefill context parallel": prefill_cp_dcp
         and cfg.disaggregation_mode == "decode",
-        "a DSA backend other than flashmla_kv with prefill context parallel": (
+        # trtllm shares the raw-FP8 KV write with prims_ts but attends through
+        # dcp_trtllm_sparse_attention, which is not validated under prefill CP.
+        "a DSA backend other than flashmla_kv or prims_ts with prefill context "
+        "parallel": (
             prefill_cp_dcp
             and any(
-                backend not in (None, "flashmla_kv")
+                backend not in (None, "flashmla_kv", "prims_ts")
                 for backend in (cfg.dsa_prefill_backend, cfg.dsa_decode_backend)
             )
         ),

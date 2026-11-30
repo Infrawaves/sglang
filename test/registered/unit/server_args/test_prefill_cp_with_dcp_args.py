@@ -2,8 +2,8 @@
 
 Prefill CP with DCP runs one group that is the TP group, the attention-CP group
 and the DCP group at once (tp_size == attn_cp_size == dcp_size). Only
-Kimi-K3.1 implements it, and its first stage serves aggregated,
-non-speculative flashmla_kv without HiCache or a prefill CUDA graph.
+Kimi-K3.1 implements it, on the flashmla_kv or prims_ts DSA backend, without
+HiCache.
 """
 
 from types import SimpleNamespace
@@ -146,8 +146,8 @@ class TestCpTpGroupSharingWithDcp(CustomTestCase):
 
 
 class TestKimiK31PrefillCpWithDcpOverrides(CustomTestCase):
-    """Kimi-K3.1 DCP admits prefill CP only as one group, and its first stage
-    rejects speculation, PD and DSA backends other than flashmla_kv."""
+    """Kimi-K3.1 DCP admits prefill CP only as one group, with DFLASH only on a
+    PD prefill and only the flashmla_kv or prims_ts DSA backend."""
 
     @staticmethod
     def _overrides(**fields):
@@ -219,13 +219,12 @@ class TestKimiK31PrefillCpWithDcpOverrides(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "PD decode with prefill context"):
             self._overrides(disaggregation_mode="decode")
 
-    def test_dsa_backends_other_than_flashmla_kv_are_rejected(self):
-        for backend in ("trtllm", "prims_ts"):
-            with self.subTest(backend=backend):
-                with self.assertRaisesRegex(ValueError, "flashmla_kv"):
-                    self._overrides(
-                        dsa_prefill_backend=backend, dsa_decode_backend=backend
-                    )
+    def test_prims_ts_is_admitted_and_trtllm_rejected(self):
+        # prims_ts writes only the owned raw-FP8 KV under prefill CP with DCP;
+        # trtllm shares that write but its DCP attention is not validated here.
+        self._overrides(dsa_prefill_backend="prims_ts", dsa_decode_backend="prims_ts")
+        with self.assertRaisesRegex(ValueError, "flashmla_kv or prims_ts"):
+            self._overrides(dsa_prefill_backend="trtllm", dsa_decode_backend="trtllm")
 
     def test_replicated_q_proj_stays_off(self):
         # Every rank already holds all heads, so the a2a default must not apply.
