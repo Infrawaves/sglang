@@ -504,6 +504,5 @@ class TestGrammarCacheLimit(unittest.TestCase):
             self.assertEqual(first_call.kwargs["cache_limit_bytes"], 0)
 
 
-
 if __name__ == "__main__":
     unittest.main()

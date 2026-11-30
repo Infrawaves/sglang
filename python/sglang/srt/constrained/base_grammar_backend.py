@@ -202,6 +202,7 @@ class InvalidGrammarObject(BaseGrammarObject):
 
 class BaseGrammarBackend:
     _enable_strict_thinking: bool = False
+    max_cache_size: int = -1
 
     def __init__(self):
         self.executor = ThreadPoolExecutor()
