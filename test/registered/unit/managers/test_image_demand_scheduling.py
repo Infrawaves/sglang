@@ -662,6 +662,50 @@ def test_prefix_shrink_prepares_only_newly_exposed_images():
     scheduler._prepare_demand_images(req)
     scheduler._prepare_demand_images(req)
     assert req.mm_demand.pending == {0: (2,), 1: (0, 1)}
+    # Once every image is already requested (or ready), early preparation skips
+    # redundant prefix matching on subsequent scheduling steps.
+    assert req.init_next_round_input.call_count == 2
+
+
+def test_preparation_skips_matching_when_all_images_are_already_requested_or_ready():
+    scheduler, req = _preparation_scheduler(0)
+    scheduler._prepare_demand_images(req)
+    assert req.init_next_round_input.call_count == 1
+    assert not req.mm_demand.has_unrequested()
+
+    # Subsequent polls while in flight or after ready do not re-match.
+    scheduler._prepare_demand_images(req)
+    scheduler.handle_images_ready(_reply(req, 0, [0, 1, 2]))
+    scheduler._prepare_demand_images(req)
+    assert req.init_next_round_input.call_count == 1
+
+
+def test_preparation_handles_missing_bootstrap_queue():
+    scheduler, req = _preparation_scheduler()
+    scheduler.disagg_prefill_bootstrap_queue = None
+    scheduler.waiting_queue = [req]
+    scheduler.suspended_prefill_queue = []
+    scheduler._prepare_queued_demand_images()
+    assert req.mm_demand.pending == {0: (0, 1, 2)}
+
+
+def test_pd_role_switch_refreshes_mm_demand_and_drop_decode_flags():
+    manager = object.__new__(TokenizerManager)
+    manager._mm_demand_supported = True
+    manager._drop_decode_mm_features = False
+    manager.disaggregation_mode = DisaggregationMode.PREFILL
+
+    with envs.SGLANG_DISAGG_DECODE_DROP_MM_FEATURES.override(True):
+        manager._sync_disaggregation_mode(DisaggregationMode.DECODE)
+        assert manager.disaggregation_mode == DisaggregationMode.DECODE
+        assert manager._mm_demand_supported is None
+        assert manager._drop_decode_mm_features is True
+
+        manager._mm_demand_supported = False
+        manager._sync_disaggregation_mode(DisaggregationMode.PREFILL)
+        assert manager.disaggregation_mode == DisaggregationMode.PREFILL
+        assert manager._mm_demand_supported is None
+        assert manager._drop_decode_mm_features is False
 
 
 @pytest.mark.parametrize("ended", ["finished", "abort", "inputs", "running"])

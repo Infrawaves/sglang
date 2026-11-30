@@ -2824,6 +2824,7 @@ class Scheduler(
     def _prepare_demand_images(self, req: Req) -> None:
         if (
             req.mm_demand is None
+            or not req.mm_demand.has_unrequested()
             or req.finished()
             or req.to_finish is not None
             or req.multimodal_inputs is None
@@ -2843,11 +2844,14 @@ class Scheduler(
     def _prepare_queued_demand_images(self) -> None:
         if not self._image_demand_reqs:
             return
-        for queue in (
-            self.disagg_prefill_bootstrap_queue.queue,
+        queues = (
+            self.disagg_prefill_bootstrap_queue.queue
+            if self.disagg_prefill_bootstrap_queue is not None
+            else (),
             self.waiting_queue,
             self.suspended_prefill_queue,
-        ):
+        )
+        for queue in queues:
             for req in queue:
                 self._prepare_demand_images(req)
 
@@ -3881,8 +3885,6 @@ class Scheduler(
             req.extend_image_inputs(image_inputs)
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
-            if recv_req.mm_demand_ticket is not None:
-                self._register_image_demand(req, recv_req.mm_demand_ticket)
             self._maybe_compute_mrope_positions(req)
 
             if len(req.origin_input_ids) >= self.max_req_input_len:
@@ -3909,6 +3911,11 @@ class Scheduler(
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)
             return
+
+        if recv_req.mm_inputs is not None and recv_req.mm_demand_ticket is not None:
+            # Register after length validation / auto-truncate so cut trailing
+            # images are excluded against the final origin_input_ids.
+            self._register_image_demand(req, recv_req.mm_demand_ticket)
 
         if recv_req.return_cache_input:
             # Freeze only after media expansion and any input truncation. This
