@@ -1476,5 +1476,185 @@ class TestKDANodeAggregatedFailureInjector(CustomTestCase):
                 )
 
 
+class TestBufferOnlyKDANodeAggregation(CustomTestCase):
+    def _make_backup_ctrl(self, *, is_leader: bool):
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.host_memory_mode = "buffer_only"
+        ctrl.kda_node_aggregate = SimpleNamespace(
+            is_leader=is_leader, backup_group="bg"
+        )
+        ctrl.storage_config = SimpleNamespace(is_storage_writer=not is_leader)
+        ctrl.page_size = 64
+        ctrl.storage_page_group = 1
+        ctrl.storage_backend = Mock()
+        ctrl.storage_backend.batch_set_v2.return_value = {}
+        ctrl.storage_backend.batch_io_node_aggregated_mamba.return_value = [True]
+        ctrl.should_backup = lambda transfer: True
+        ctrl._page_backup_kv_with_trace = Mock()
+        return ctrl
+
+    def test_buffer_only_alternating_kv_and_mamba_backups_stay_in_step(self):
+        """Buffer mode submits KV-only and MAMBA-only backup ops separately.
+        Both ranks must enter the node slot exchange and MIN reduction on every
+        op in the same order: KV-only ops exchange skip tickets; MAMBA-only ops
+        exchange host slots and let only the leader write."""
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        kv_op = SimpleNamespace(
+            id="kv-1",
+            pool_transfers=[],
+            prefix_keys=None,
+            hash_value=["h0", "h1"],
+            start_page=0,
+            pool_storage_result=Mock(),
+        )
+        mamba_op = SimpleNamespace(
+            id="mamba-1",
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    keys=["h1"],
+                    host_indices=torch.tensor([4]),
+                )
+            ],
+            prefix_keys=None,
+            hash_value=[],
+            start_page=0,
+            pool_storage_result=Mock(),
+        )
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace"),
+        ):
+            for is_leader in (False, True):
+                with self.subTest(is_leader=is_leader):
+                    ctrl = self._make_backup_ctrl(is_leader=is_leader)
+                    calls = []
+
+                    def fake_gather(out, tensor, group):
+                        calls.append(("gather", group, tensor.tolist()))
+                        out[0].copy_(tensor)
+                        peer = [-1, 0] if int(tensor[0]) < 0 else [7, int(tensor[1])]
+                        out[1].copy_(torch.tensor(peer, dtype=tensor.dtype))
+
+                    def fake_reduce(tensor, op, group):
+                        calls.append(("min", group, int(tensor.item())))
+
+                    with (
+                        patch("torch.distributed.all_gather", fake_gather),
+                        patch("torch.distributed.all_reduce", fake_reduce),
+                        patch("torch.distributed.get_world_size", return_value=2),
+                    ):
+                        ctrl._page_backup_with_stable_layout(kv_op)
+                        ctrl._page_backup_with_stable_layout(mamba_op)
+                        ctrl._page_backup_with_stable_layout(kv_op)
+
+                    self.assertEqual(
+                        [c[0] for c in calls],
+                        ["gather", "min", "gather", "min", "gather", "min"],
+                    )
+                    # KV-only ops send skip ticket (-1); MAMBA-only sends slot 4.
+                    self.assertEqual(calls[0][2][0], -1)
+                    self.assertEqual(calls[2][2][0], 4)
+                    self.assertEqual(calls[4][2][0], -1)
+                    if is_leader:
+                        ctrl.storage_backend.batch_io_node_aggregated_mamba.assert_called_once()
+                    else:
+                        ctrl.storage_backend.batch_io_node_aggregated_mamba.assert_not_called()
+
+    def test_buffer_only_follower_mamba_slot_held_until_ack_reduced(self):
+        """In buffer_only mode, abandoning an in-flight prefetch on a KDA
+        node-aggregate follower must not release the MAMBA staging slot before
+        pool_transfers_done is set by the MIN-reduced ACK; only the ACK drain
+        releases it once the leader's read into the shared memfd has finished."""
+        from array import array
+        from queue import Queue
+
+        from sglang.srt.managers.cache_controller import PrefetchAck
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            PrefetchOperation,
+        )
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import (
+            UnifiedRadixCache,
+            _OngoingPrefetch,
+        )
+
+        mamba_xfer = PoolTransfer(
+            name=PoolName.MAMBA,
+            keys=["h1"],
+            host_indices=torch.tensor([6]),
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        op = PrefetchOperation(
+            CacheRequestHandle("r1", 1),
+            [1, 2, 3, 4],
+            pool_transfers=[mamba_xfer],
+        )
+        op.host_indices = torch.tensor([10, 11, 12, 13])
+        op.completed_tokens = 0
+        op.pool_transfers_done = False
+
+        released = []
+        cc = SimpleNamespace(
+            pp_prefetch_command_group=None,
+            terminate_prefetch=lambda o: (o.completed_tokens, None),
+            append_host_mem_release=lambda host_indices=None, extra_pools=None: released.append(
+                (host_indices, extra_pools)
+            ),
+            prefetch_tokens_occupied=4,
+            prefetch_hit_queue=Queue(),
+            ack_prefetch_queue=Queue(),
+            ack_backup_queue=Queue(),
+            host_mem_release_queue=Queue(),
+            extra_host_mem_release_queues={},
+        )
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.host_memory_mode = "buffer_only"
+        cache.cache_controller = cc
+        cache.linker = None
+        cache.buffer_pipeline = SimpleNamespace(
+            release_staged_hold=lambda req: False,
+            pop_prefix_ctx=lambda req: None,
+            release_anchor_lock=lambda req: None,
+            pending_hit_allocs=[],
+        )
+        cache._storage_prefetch_wait = {}
+        cache.prefetch_loaded_tokens_by_reqid = {}
+        cache.prefetch_loaded_storage_start_by_reqid = {}
+        cache.storage_prefetch_retries = Mock()
+        cache._storage_prefetch_hit_remaining_by_reqid = {}
+        cache.ongoing_prefetch = {
+            op.handle: _OngoingPrefetch(
+                0,
+                RadixKey(array("q", [1, 2, 3, 4])),
+                op.host_indices,
+                op,
+                None,
+                {ComponentType.MAMBA: [mamba_xfer]},
+            )
+        }
+
+        # Follower abandons while leader read is still in flight (pool_transfers_done=False).
+        cache._abandon_attempt(op.handle)
+        self.assertEqual(len(released), 1)
+        self.assertIsNone(released[0][1])  # MAMBA slot NOT released yet
+
+        # Leader finishes and MIN-reduced ACK arrives: ACK drain releases the MAMBA slot.
+        cc.ack_prefetch_queue.put(
+            PrefetchAck(rid=op.request_id, operation=op, completed_req=True)
+        )
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=0,
+            n_ack_prefetch=1,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=False,
+        )
+        self.assertEqual(len(released), 2)
+        self.assertEqual(released[1][1], [mamba_xfer])
+
+
 if __name__ == "__main__":
     unittest.main()

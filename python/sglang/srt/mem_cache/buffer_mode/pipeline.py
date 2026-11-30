@@ -293,23 +293,15 @@ class BufferModePipeline:
         # Metadata-only pending-write backlog cap, measured in unique FULL
         # snapshot spans; beyond it new spans are dropped at admission.
         self.write_backlog_cap = write_backlog_cap
-        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-
-        kvcache = cache.token_to_kv_pool_allocator.get_kvcache()
-        router = kvcache.layer_router
-        full_pool = (
-            router.view(IdSpaceKind.FULL)
-            if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
-            else kvcache
-        )
+        full_pool_size = cache.token_to_kv_pool_allocator.size_full
         # Clamp by admission headroom: pins must leave room for the largest
         # allowed request, else a queued hold can wedge admission permanently
         # (pool full, nothing retractable). No-headroom pools take no pins.
         self.anchor_lock_cap_tokens = max(
             0,
             min(
-                int(envs.SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP.get() * full_pool.size),
-                full_pool.size - max_context_len,
+                int(envs.SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP.get() * full_pool_size),
+                full_pool_size - max_context_len,
             ),
         )
         if self.anchor_lock_cap_tokens == 0:
@@ -317,7 +309,7 @@ class BufferModePipeline:
                 "BufferModePipeline anchor_lock_cap_tokens=0 (pool=%d, "
                 "max_context_len=%d): every prefetch launches with its splice "
                 "base unpinned. Shrink --context-length or grow the KV pool.",
-                full_pool.size,
+                full_pool_size,
                 max_context_len,
             )
         else:
