@@ -582,6 +582,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
     _engine_state_changed_callback: Optional[Callable[[], None]] = None
+    _mm_demand_supported: Optional[bool] = None
+    _drop_decode_mm_features: bool = False
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -2023,7 +2025,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             "Encoder embedding not available, "
                             "falling back to local mm processing"
                         )
-                    if self._mm_demand_eligible(obj):
+                    if self._decode_mm_metadata_only_eligible(obj):
+                        mm_inputs = (
+                            await self.mm_processor.process_mm_metadata_only_async(
+                                image_data=obj.image_data,
+                                input_text=mm_processor_input,
+                                request_obj=obj,
+                                max_req_input_len=self.max_req_input_len,
+                            )
+                        )
+                    elif self._mm_demand_eligible(obj):
                         demand_result = (
                             await self.mm_processor.process_mm_metadata_async(
                                 image_data=obj.image_data,
@@ -2701,6 +2712,33 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             return False
         return obj.rid in self.rid_to_state
+
+    def _decode_mm_metadata_only_eligible(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput]
+    ) -> bool:
+        """Whether a PD decode request can skip image decode/preprocessing.
+
+        When ``SGLANG_DISAGG_DECODE_DROP_MM_FEATURES`` is on, decode discards
+        feature tensors before dispatch anyway; processors with a header-only
+        metadata path can produce the identical tokens, grids, and cache
+        identities directly without decoding pixels or touching the GPU.
+        """
+        if not self._drop_decode_mm_features:
+            return False
+        if not hasattr(self.mm_processor, "process_mm_metadata_only_async"):
+            return False
+        if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+            return False
+        if not isinstance(obj, GenerateReqInput):
+            return False
+        if (
+            not has_valid_data(obj.image_data)
+            or has_valid_data(obj.video_data)
+            or has_valid_data(obj.audio_data)
+            or obj.input_embeds is not None
+        ):
+            return False
+        return True
 
     def _register_mm_demand(
         self, tokenized_obj: TokenizedGenerateReqInput, demand: DemandImageSources

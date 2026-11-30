@@ -222,6 +222,54 @@ def test_metadata_declines_what_the_full_path_rejects(processor, payload, prompt
     assert result is None
 
 
+def test_metadata_only_matches_full_path_even_without_preprocess_cache(processor):
+    payloads = [_png(28, 28, 8), _png(84, 56, 9)]
+    prompt = [1, _IMAGE_TOKEN_ID, 2, 3, _IMAGE_TOKEN_ID, 4]
+
+    full = asyncio.run(
+        processor.process_mm_data_async(
+            [_image_data(p) for p in payloads], prompt, _request()
+        )
+    )
+    # Disable the preprocess cache and clear cached fingerprint to mirror a
+    # PD decode worker launched with --mm-preprocess-cache-size-mb 0; the
+    # metadata-only output must still match the cached full path (including
+    # cache_accounting_artifact_key) used on prefill.
+    processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
+    processor.processor_fingerprint = None
+
+    # Demand path still requires the preprocess cache for later materialization.
+    assert (
+        asyncio.run(
+            processor.process_mm_metadata_async(
+                [_image_data(p) for p in payloads], prompt, _request(), ticket=2
+            )
+        )
+        is None
+    )
+
+    meta_only = asyncio.run(
+        processor.process_mm_metadata_only_async(
+            [_image_data(p) for p in payloads], prompt, _request()
+        )
+    )
+    assert meta_only is not None
+    assert meta_only.input_ids == full.input_ids
+    assert len(meta_only.mm_items) == len(full.mm_items)
+    for meta_item, full_item in zip(meta_only.mm_items, full.mm_items):
+        assert meta_item.feature is None
+        assert meta_item.offsets == full_item.offsets
+        assert _grid(meta_item) == _grid(full_item)
+        assert meta_item.identity == full_item.identity
+        assert meta_item.hash == full_item.hash
+        assert meta_item.pad_value == full_item.pad_value
+        assert meta_item.pad_values == full_item.pad_values
+        assert (
+            meta_item.model_specific_data["cache_accounting_artifact_key"]
+            == full_item.model_specific_data["cache_accounting_artifact_key"]
+        )
+
+
 def test_metadata_declines_video_requests(processor):
     request = _request()
     request.video_data = ["clip.mp4"]

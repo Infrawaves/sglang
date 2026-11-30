@@ -62,6 +62,7 @@ from sglang.srt.multimodal.media_artifacts.kimi_k3 import (
     KimiK3PreprocessConfig,
     KimiK3ResizeConfig,
 )
+from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -1745,35 +1746,36 @@ class KimiK3ImageProcessor(
             items.append(item)
         return items
 
-    async def process_mm_metadata_async(
+    async def _process_mm_metadata_impl(
         self,
         image_data,
         input_text,
         request_obj,
         *,
-        ticket: int,
-        max_req_input_len: Optional[int] = None,
-    ) -> Optional[tuple[MultimodalProcessorOutput, DemandImageSources]]:
-        """Compose the prompt from image headers only, for demand preprocessing.
+        retain_sources: bool,
+    ) -> Optional[
+        tuple[
+            MultimodalProcessorOutput,
+            list[Any],
+            list[str],
+            list[KimiK3ImagePreprocessArtifact],
+        ]
+    ]:
+        """Compose a K3 image prompt from file headers only, without pixel decode.
 
-        ``max_req_input_len`` is the argument ``process_mm_data_async`` gets.
-        Neither path truncates or rejects by it: the tokenizer and scheduler
-        length checks run on the composed prompt, which is identical.
-
-        Returns the request's items without features plus the retained sources
-        to materialize them later, or None when this request must take
-        ``process_mm_data_async``. Every rejection the full path would raise
-        (bad placeholder count, unreadable URL, content-hash mismatch) also
-        returns None, so the full path raises it with its usual message. An
-        image whose header parses but whose pixels are corrupt passes here and
-        fails at materialization with the full path's 400 error.
+        When ``retain_sources`` is True (P-side demand preprocessing), also
+        validates and returns the retained source envelopes needed to
+        materialize images later. When False (D-side metadata-only), skips
+        retaining raw bytes and does not require the preprocess cache.
         """
-        if request_obj.audio_data or request_obj.video_data:
+        if has_valid_data(request_obj.audio_data) or has_valid_data(
+            request_obj.video_data
+        ):
             return None
         image_data = list(image_data or [])
         if not image_data or any(self._is_preprocessed_input(i) for i in image_data):
             return None
-        if not self.mm_preprocess_cache.enabled:
+        if retain_sources and not self.mm_preprocess_cache.enabled:
             return None
         if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
             # That mode identifies items by feature hash, which needs pixels.
@@ -1782,9 +1784,13 @@ class KimiK3ImageProcessor(
         placeholder_count = self.count_image_placeholders(
             input_text, self.mm_tokens.image_token_id
         )
+        if placeholder_count is None and isinstance(input_text, str):
+            placeholder_count = input_text.count(self.mm_tokens.image_token)
         if placeholder_count is not None and placeholder_count != len(image_data):
             return None
-        content_hashes = request_obj.mm_content_hashes or [None] * len(image_data)
+        content_hashes = getattr(request_obj, "mm_content_hashes", None) or [
+            None
+        ] * len(image_data)
         if len(content_hashes) != len(image_data):
             return None
         try:
@@ -1808,6 +1814,9 @@ class KimiK3ImageProcessor(
         except Exception:
             return None
 
+        # Ensure processor_fingerprint is populated even when the preprocess
+        # cache is disabled (D-side metadata-only does not use that cache).
+        self._kimi_config_fingerprint()
         config = self._processor.preprocess_config
         sources, digests, artifacts = [], [], []
         for source, snapshot, caller_hash in zip(image_data, snapshots, content_hashes):
@@ -1818,13 +1827,18 @@ class KimiK3ImageProcessor(
                 return None
             payload = bytes(payload)
             encoded = _probe_encoded_image(payload)
-            retained = _retain_image_source(source, payload)
-            if encoded is None or retained is None:
+            if encoded is None:
                 return None
             artifact_key = self._artifact_key(snapshot.content_digest, source)
-            # The retained envelope must name the same artifact as the request.
-            if self._artifact_key(snapshot.content_digest, retained) != artifact_key:
-                return None
+            if retain_sources:
+                retained = _retain_image_source(source, payload)
+                if retained is None:
+                    return None
+                # The retained envelope must name the same artifact as the request.
+                if self._artifact_key(snapshot.content_digest, retained) != artifact_key:
+                    return None
+                sources.append(retained)
+                digests.append(snapshot.content_digest)
             resize_config = navit_resize_config(
                 encoded.width,
                 encoded.height,
@@ -1847,10 +1861,39 @@ class KimiK3ImageProcessor(
                     feature=None,
                 )
             )
-            sources.append(retained)
-            digests.append(snapshot.content_digest)
 
         output = self.compose_request(input_text, artifacts)
+        return output, sources, digests, artifacts
+
+    async def process_mm_metadata_async(
+        self,
+        image_data,
+        input_text,
+        request_obj,
+        *,
+        ticket: int,
+        max_req_input_len: Optional[int] = None,
+    ) -> Optional[tuple[MultimodalProcessorOutput, DemandImageSources]]:
+        """Compose the prompt from image headers only, for demand preprocessing.
+
+        ``max_req_input_len`` is the argument ``process_mm_data_async`` gets.
+        Neither path truncates or rejects by it: the tokenizer and scheduler
+        length checks run on the composed prompt, which is identical.
+
+        Returns the request's items without features plus the retained sources
+        to materialize them later, or None when this request must take
+        ``process_mm_data_async``. Every rejection the full path would raise
+        (bad placeholder count, unreadable URL, content-hash mismatch) also
+        returns None, so the full path raises it with its usual message. An
+        image whose header parses but whose pixels are corrupt passes here and
+        fails at materialization with the full path's 400 error.
+        """
+        result = await self._process_mm_metadata_impl(
+            image_data, input_text, request_obj, retain_sources=True
+        )
+        if result is None:
+            return None
+        output, sources, digests, artifacts = result
         # The exact spans compose_request placed, so materialized items match.
         offsets = [item.offsets[0] for item in output.mm_items]
         return output, DemandImageSources(
@@ -1860,6 +1903,32 @@ class KimiK3ImageProcessor(
             artifacts=artifacts,
             offsets=offsets,
         )
+
+    async def process_mm_metadata_only_async(
+        self,
+        image_data,
+        input_text,
+        request_obj,
+        *,
+        max_req_input_len: Optional[int] = None,
+    ) -> Optional[MultimodalProcessorOutput]:
+        """Compose the prompt from image headers only, without keeping sources.
+
+        Used on PD decode when feature tensors will be dropped before dispatch
+        (``SGLANG_DISAGG_DECODE_DROP_MM_FEATURES``): avoids pixel decoding,
+        GPU preprocessing, and preprocess-cache churn while preserving the
+        exact ``input_ids``, offsets, grids, and cache identities. Returns None
+        when the request must fall back to ``process_mm_data_async``. An image
+        whose header parses but whose pixels are corrupt passes here (PD prefill
+        decodes and rejects it).
+        """
+        result = await self._process_mm_metadata_impl(
+            image_data, input_text, request_obj, retain_sources=False
+        )
+        if result is None:
+            return None
+        output, _, _, _ = result
+        return output
 
     async def materialize_images_async(
         self, demand: DemandImageSources, indices: list[int]
