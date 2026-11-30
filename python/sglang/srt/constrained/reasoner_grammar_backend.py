@@ -504,6 +504,8 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         return super().get_cached_or_future_value(key, require_reasoning)
 
     def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject):
+        if self.max_cache_size == 0:
+            return
         super().set_cache(key, value)
         if _THINK_BUDGET_VARIANT not in key[0]:
             return
@@ -516,6 +518,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
     def reset(self):
         super().reset()
         self._budget_variant_keys.clear()
+        self.grammar_backend.reset()
 
     def _init_value_dispatch(
         self, key: Tuple[str, str], reasoning: bool
