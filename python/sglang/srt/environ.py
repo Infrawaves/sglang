@@ -2708,6 +2708,10 @@ class Envs:
     # TP-only scheduling (no DP attention, no PP) and the preprocess cache;
     # any other request keeps the full tokenizer path.
     SGLANG_K3_IMAGE_DEMAND_PREPROCESS = EnvBool(False)
+    # Use the two-stage demand metadata path on EPD language-only prefill
+    # (zmq_to_tokenizer) so K3 images/videos get origin-based identities and
+    # skip encoder calls when wholly covered by device/host/L3 prefix cache.
+    SGLANG_K3_EPD_DEMAND_ENCODE = EnvBool(True)
     # MiB of idle preprocessing cache the Kimi-K3 tokenizer may keep on its GPU,
     # which it shares with TP rank 0; above this, all of it goes back to the driver.
     SGLANG_K3_PREPROCESS_RELEASE_THRESHOLD_MB = EnvInt(512)

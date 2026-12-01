@@ -307,21 +307,35 @@ class EncoderPreprocessor:
         data,
         modality: Modality,
         frame_count_limit=None,
-        discard_alpha_channel=True,
+        discard_alpha_channel=None,
     ):
         from sglang.srt.disaggregation.encoder.server import BadRequestError, MMError
+
+        if discard_alpha_channel is None:
+            discard_alpha_channel = (
+                self.encoder_media_processor_config.discard_alpha_channel
+            )
 
         media_metadata = {}
         content_hash = None
         if isinstance(data, dict):
-            if "url" not in data:
+            if "bytes" in data:
+                media_metadata = {
+                    key: value for key, value in data.items() if key != "bytes"
+                }
+                content_hash = parse_content_hash(data.get("content_hash"))
+                data = data["bytes"]
+            elif "url" in data:
+                media_metadata = {
+                    key: value for key, value in data.items() if key != "url"
+                }
+                content_hash = parse_content_hash(data.get("content_hash"))
+                data = data["url"]
+            else:
                 return data
-            media_metadata = {key: value for key, value in data.items() if key != "url"}
-            content_hash = parse_content_hash(data.get("content_hash"))
-            data = data["url"]
         try:
             if modality == Modality.IMAGE:
-                if content_hash is not None:
+                if content_hash is not None and not isinstance(data, (bytes, bytearray)):
                     snapshot = snapshot_media(data)
                     if snapshot.content_digest != content_hash:
                         raise BadRequestError(
@@ -329,6 +343,8 @@ class EncoderPreprocessor:
                             f"expected {content_hash}, got {snapshot.content_digest}"
                         )
                     data = snapshot.data
+                elif isinstance(data, bytearray):
+                    data = bytes(data)
                 gpu_image_decode = (
                     self.encoder_media_processor_config.image_decode_mode
                     if self.use_image_processor_gpu
@@ -352,6 +368,8 @@ class EncoderPreprocessor:
                     }
                 return img
             elif modality == Modality.VIDEO:
+                if isinstance(data, bytearray):
+                    data = bytes(data)
                 vid = load_video(data, frame_count_limit)
                 if (
                     media_metadata
@@ -371,9 +389,19 @@ class EncoderPreprocessor:
         except CLIENT_MEDIA_EXCEPTIONS as e:
             # Not ValueError: the DP envelope classifies by `.code`, which only
             # MMError carries.
-            raise BadRequestError(f"Error while loading data {data}: {e}") from e
+            label = (
+                f"<bytes len={len(data)}>"
+                if isinstance(data, (bytes, bytearray))
+                else data
+            )
+            raise BadRequestError(f"Error while loading data {label}: {e}") from e
         except Exception as e:
-            raise RuntimeError(f"Error while loading data {data}: {e}")
+            label = (
+                f"<bytes len={len(data)}>"
+                if isinstance(data, (bytes, bytearray))
+                else data
+            )
+            raise RuntimeError(f"Error while loading data {label}: {e}")
 
     def _submit_data_loading_tasks(self, items, modalities):
         futures = []

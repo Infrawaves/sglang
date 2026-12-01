@@ -20,7 +20,7 @@ from typing import Annotated, List, Optional
 import requests as http_requests
 import uvicorn
 import zmq
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from fastapi.responses import ORJSONResponse, Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
@@ -40,6 +40,7 @@ from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     MMError,
 )
+from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin
 from sglang.srt.managers.io_struct import (
     ProfileReq,
     ProfileReqType,
@@ -282,6 +283,24 @@ async def _drain_health_encode(
         finally:
             health_encoder.encode_dispatch_lock.release()
     return None if cleanup_failed else result
+
+
+@app.post("/encode_bin")
+async def handle_encode_bin_request(raw_request: Request):
+    """Binary /encode endpoint carrying raw media bytes without base64 inflation."""
+    try:
+        body = await raw_request.body()
+        request = unpack_encode_bin(body)
+    except ValueError as e:
+        return ORJSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content={
+                "status": "error",
+                "message": str(e),
+                "req_id": None,
+            },
+        )
+    return await handle_encode_request(request)
 
 
 @app.post("/encode")
