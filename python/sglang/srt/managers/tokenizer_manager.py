@@ -2064,6 +2064,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         ticket=next(self._mm_demand_tickets),
                         max_req_input_len=self.max_req_input_len,
                         require_preprocess_cache=False,
+                        allow_video=True,
                     )
                     if demand_result is not None:
                         mm_inputs, mm_demand = demand_result
@@ -2768,13 +2769,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return False
         if not isinstance(obj, GenerateReqInput) or not isinstance(obj.rid, str):
             return False
-        if (
-            not obj.image_data
-            or has_valid_data(obj.video_data)
-            or has_valid_data(obj.audio_data)
-            or obj.input_embeds is not None
-        ):
-            return False
+        epd_demand = self._epd_demand_enabled()
+        has_images = has_valid_data(obj.image_data)
+        has_videos = has_valid_data(obj.video_data)
+        if epd_demand:
+            if (
+                (not has_images and not has_videos)
+                or has_valid_data(obj.audio_data)
+                or obj.input_embeds is not None
+            ):
+                return False
+        else:
+            if (
+                not obj.image_data
+                or has_videos
+                or has_valid_data(obj.audio_data)
+                or obj.input_embeds is not None
+            ):
+                return False
         # Sessions reuse mm_inputs across turns, and cache accounting hashes the
         # processor payloads before dispatch; both need features up front.
         if (
@@ -2816,8 +2828,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not isinstance(obj, GenerateReqInput):
             return False
         if (
-            not has_valid_data(obj.image_data)
-            or has_valid_data(obj.video_data)
+            (not has_valid_data(obj.image_data) and not has_valid_data(obj.video_data))
             or has_valid_data(obj.audio_data)
             or obj.input_embeds is not None
         ):
@@ -2913,17 +2924,38 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "Failed to send the demand image error reply rid=%s", recv_req.rid
             )
 
-    async def _materialize_images_epd(
+    @staticmethod
+    def _resolve_epd_video_group_max_patches() -> int:
+        configured = int(envs.SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES.get())
+        if configured > 0:
+            return configured
+        return 90000
+
+    def _build_epd_encode_specs(
         self,
-        recv_req: MaterializeImagesReq,
         demand: DemandImageSources,
-    ) -> MultimodalProcessorOutput:
-        """Encode only missing demand items on remote EPD encoder workers."""
+        indices: List[int],
+    ) -> tuple[List[EncodeItemSpec], Dict[int, List[int]]]:
+        """Group demand indices into per-image and per-video-slice EncodeItemSpecs.
+
+        Returns ``(specs, spec_item_index_to_demand_indices)``. Each image gets
+        one spec (1:1). Missing chunks of the same video are grouped into one
+        spec (1x MP4 transfer + 1x demux on E) and auto-sliced into contiguous
+        sub-groups whenever cumulative patches exceed the per-card cap.
+        """
         from sglang.srt.multimodal.modality import Modality
 
-        indices = list(recv_req.image_indices)
         specs: List[EncodeItemSpec] = []
+        spec_to_indices: Dict[int, List[int]] = {}
+        video_groups: Dict[int, List[int]] = {}
+
         for idx in indices:
+            if demand.item_modality_at(idx) == "video":
+                chunk_meta = demand.video_chunk_at(idx)
+                vid_id = chunk_meta.video_id if chunk_meta is not None else idx
+                video_groups.setdefault(vid_id, []).append(idx)
+                continue
+
             artifact = demand.artifacts[idx]
             payload = demand.raw_bytes_at(idx)
             preprocess_kwargs = (
@@ -2933,9 +2965,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else {}
             )
             grid_thw = tuple(int(v) for v in artifact.grid_thw)
+            spec_id = len(specs)
             specs.append(
                 EncodeItemSpec(
-                    item_index=idx,
+                    item_index=spec_id,
                     modality=Modality.IMAGE,
                     payload=payload,
                     content_hash=demand.content_digests[idx],
@@ -2945,6 +2978,90 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     preprocess_kwargs=preprocess_kwargs,
                 )
             )
+            spec_to_indices[spec_id] = [idx]
+
+        max_video_patches = self._resolve_epd_video_group_max_patches()
+        for _vid_id, chunk_indices in video_groups.items():
+            # Slice into contiguous sub-groups bounded by max_video_patches
+            # while never splitting a single chunk.
+            slices: List[List[int]] = []
+            cur_slice: List[int] = []
+            cur_patches = 0
+            for idx in chunk_indices:
+                grid = demand.artifacts[idx].grid_thw
+                c_patches = int(grid[0]) * int(grid[1]) * int(grid[2])
+                if cur_slice and cur_patches + c_patches > max_video_patches:
+                    slices.append(cur_slice)
+                    cur_slice = [idx]
+                    cur_patches = c_patches
+                else:
+                    cur_slice.append(idx)
+                    cur_patches += c_patches
+            if cur_slice:
+                slices.append(cur_slice)
+
+            for sub_indices in slices:
+                first_idx = sub_indices[0]
+                payload = demand.raw_bytes_at(first_idx)
+                video_chunks_payload = []
+                total_patches = 0
+                for idx in sub_indices:
+                    chunk_meta = demand.video_chunk_at(idx)
+                    if chunk_meta is None:
+                        raise RuntimeError(
+                            f"Missing DemandVideoChunkMeta for video item index={idx}"
+                        )
+                    g = chunk_meta.expected_grid_thw
+                    total_patches += int(g[0]) * int(g[1]) * int(g[2])
+                    video_chunks_payload.append(
+                        {
+                            "chunk_idx": int(chunk_meta.chunk_idx),
+                            "frame_indices": list(chunk_meta.frame_indices),
+                            "in_patch_limit": int(chunk_meta.in_patch_limit),
+                            "expected_grid_thw": [int(v) for v in g],
+                        }
+                    )
+                spec_id = len(specs)
+                specs.append(
+                    EncodeItemSpec(
+                        item_index=spec_id,
+                        modality=Modality.VIDEO,
+                        payload=payload,
+                        content_hash=demand.content_digests[first_idx],
+                        patch_count=total_patches,
+                        video_chunks=video_chunks_payload,
+                    )
+                )
+                spec_to_indices[spec_id] = list(sub_indices)
+
+        return specs, spec_to_indices
+
+    @staticmethod
+    def _normalize_grid_rows(raw_grid: Any, expected_count: int) -> List[tuple[int, int, int]]:
+        if isinstance(raw_grid, torch.Tensor):
+            raw_grid = raw_grid.detach().cpu().tolist()
+        elif hasattr(raw_grid, "tolist"):
+            raw_grid = raw_grid.tolist()
+        if isinstance(raw_grid, list) and raw_grid and not isinstance(raw_grid[0], list):
+            rows = [raw_grid]
+        elif isinstance(raw_grid, list):
+            rows = raw_grid
+        else:
+            raise RuntimeError(f"Invalid grid_thw returned by encoder: {raw_grid!r}")
+        if len(rows) != expected_count:
+            raise RuntimeError(
+                f"EPD encoder returned {len(rows)} grid row(s), expected {expected_count}"
+            )
+        return [tuple(int(v) for v in row) for row in rows]
+
+    async def _materialize_images_epd(
+        self,
+        recv_req: MaterializeImagesReq,
+        demand: DemandImageSources,
+    ) -> MultimodalProcessorOutput:
+        """Encode only missing demand items (images & video chunks) on remote EPD encoders."""
+        indices = list(recv_req.image_indices)
+        specs, spec_to_indices = self._build_epd_encode_specs(demand, indices)
 
         time_stats_json = None
         if getattr(self, "enable_trace", False):
@@ -2952,30 +3069,56 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if state is not None and state.time_stats is not None:
                 time_stats_json = state.time_stats.encode_json()
 
+        cfg_hash = None
+        cfg_hash_fn = getattr(self.mm_processor, "media_proc_cfg_hash", None)
+        if callable(cfg_hash_fn):
+            cfg_hash = cfg_hash_fn()
+
         req_key = f"{recv_req.rid}:{recv_req.ticket}:{recv_req.materialization_id}"
         encoded_results = await self.mm_receiver.encode_and_recv_items(
             req_key,
             specs,
+            media_proc_cfg_hash=cfg_hash,
             time_stats_json=time_stats_json,
         )
-        result_by_index = {res.item_index: res for res in encoded_results}
-        embeddings: List[torch.Tensor] = []
-        grid_thws: List[tuple[int, int, int]] = []
-        for idx in indices:
-            res = result_by_index.get(idx)
+        result_by_spec = {res.item_index: res for res in encoded_results}
+
+        emb_by_index: Dict[int, torch.Tensor] = {}
+        grid_by_index: Dict[int, tuple[int, int, int]] = {}
+        for spec in specs:
+            res = result_by_spec.get(spec.item_index)
             if res is None:
                 raise RuntimeError(
-                    f"EPD encoder reply missing item_index={idx} for rid={recv_req.rid}"
+                    f"EPD encoder reply missing spec index={spec.item_index} for rid={recv_req.rid}"
                 )
-            embeddings.append(res.embedding)
-            raw_grid = res.grid_thw
-            if isinstance(raw_grid, torch.Tensor):
-                raw_grid = raw_grid.detach().cpu().tolist()
-            elif hasattr(raw_grid, "tolist"):
-                raw_grid = raw_grid.tolist()
-            if isinstance(raw_grid, list) and raw_grid and isinstance(raw_grid[0], list):
-                raw_grid = raw_grid[0]
-            grid_thws.append(tuple(int(v) for v in raw_grid))
+            sub_indices = spec_to_indices[spec.item_index]
+            grid_rows = self._normalize_grid_rows(res.grid_thw, len(sub_indices))
+            if len(sub_indices) == 1:
+                idx = sub_indices[0]
+                emb_by_index[idx] = res.embedding
+                grid_by_index[idx] = grid_rows[0]
+                continue
+
+            # Split concatenated video-group embedding back into per-chunk tensors.
+            emb = res.embedding
+            if emb.ndim != 2:
+                emb = emb.reshape(-1, emb.shape[-1])
+            expected_counts = [
+                int(demand.artifacts[idx].resize_config.num_tokens)
+                for idx in sub_indices
+            ]
+            if emb.shape[0] != sum(expected_counts):
+                raise RuntimeError(
+                    f"EPD video group embedding rows {emb.shape[0]} != "
+                    f"expected sum {sum(expected_counts)} for rid={recv_req.rid}"
+                )
+            splits = emb.split(expected_counts, dim=0)
+            for idx, chunk_emb, chunk_grid in zip(sub_indices, splits, grid_rows):
+                emb_by_index[idx] = chunk_emb.contiguous()
+                grid_by_index[idx] = chunk_grid
+
+        embeddings = [emb_by_index[idx] for idx in indices]
+        grid_thws = [grid_by_index[idx] for idx in indices]
         return self.mm_processor.build_precomputed_demand_output(
             demand, indices, embeddings, grid_thws
         )

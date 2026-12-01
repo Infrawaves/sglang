@@ -2118,6 +2118,9 @@ class Envs:
     SGLANG_ENCODER_MAX_RETRIES = EnvInt(2)
     SGLANG_ENCODER_FAIL_EVICT_THRESHOLD = EnvInt(5)
     SGLANG_ENCODER_FAIL_EVICT_WINDOW_S = EnvFloat(30.0)
+    # Maximum patches per grouped video /encode_bin task before slicing into
+    # sub-groups across multiple E ranks/instances (<= 0 falls back to 90000).
+    SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES = EnvInt(90000)
 
     # ===================================================================
     # Native gRPC server

@@ -147,6 +147,19 @@ class ImageDemandState:
             self.status_code = status_code
 
 
+@dataclass(frozen=True)
+class DemandVideoChunkMeta:
+    """Per-chunk video metadata retained in DemandImageSources for EPD video dispatch."""
+
+    video_id: int
+    chunk_idx: int
+    frame_indices: Tuple[int, ...]
+    in_patch_limit: int
+    timestamp_text: str
+    expected_grid_thw: Tuple[int, int, int]
+    num_tokens: int
+
+
 @dataclass
 class DemandImageSources:
     """Tokenizer-side inputs for later materialization of one request.
@@ -164,6 +177,20 @@ class DemandImageSources:
     offsets: List[Tuple[int, int]]
     raw_payloads: Optional[List[bytes]] = None
     preprocess_kwargs_list: Optional[List[Dict[str, Any]]] = None
+    # Optional per-item modality ("image" or "video") and video chunk descriptors
+    # for video and mixed image+video requests. None means all items are images.
+    item_modalities: Optional[List[str]] = None
+    video_chunk_metas: Optional[List[Optional[DemandVideoChunkMeta]]] = None
+
+    def item_modality_at(self, index: int) -> str:
+        if self.item_modalities is not None and index < len(self.item_modalities):
+            return self.item_modalities[index]
+        return "image"
+
+    def video_chunk_at(self, index: int) -> Optional[DemandVideoChunkMeta]:
+        if self.video_chunk_metas is not None and index < len(self.video_chunk_metas):
+            return self.video_chunk_metas[index]
+        return None
 
     def raw_bytes_at(self, index: int) -> bytes:
         """Return the raw encoded media bytes retained for ``index``."""
