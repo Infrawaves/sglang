@@ -21,7 +21,7 @@ use sgl_router::{
         app_context::{AppContext, ChatRouting},
     },
     tokenizer::TokenizerRegistry,
-    workers::{Worker, WorkerRegistry},
+    workers::{EngineProfile, Worker, WorkerRegistry},
 };
 use std::{
     collections::HashMap,
@@ -586,6 +586,43 @@ async fn pull_dispatches_only_decode_after_commit_and_preserves_pairing() {
         f.prefill.captured.lock().unwrap().last_body.is_none(),
         "router must never POST work to P"
     );
+}
+
+#[tokio::test]
+async fn pull_pairs_a_multi_rank_decode_and_leaves_its_rank_to_decode() {
+    // Pull refused every request on an attention-DP decode fleet: such a
+    // decode was never a peer, and pinning its rank 0 would bypass decode's
+    // own DP balancing.
+    let f = Fixture::new(1000, 10).await;
+    f.registry.remove(&WorkerId("d".into()));
+    f.registry
+        .add_with_cb(
+            prefill_spec("d", &f.decode.url, WorkerMode::Decode),
+            None,
+            EngineProfile {
+                dp_ranks: 4,
+                ..sgl_router::workers::WireProtocol::default().into()
+            },
+        )
+        .unwrap();
+    let client = f.generate();
+    let offer = f.acquire("poll-1").await;
+    assert_eq!(offer["status"], "offer");
+    assert_eq!(offer["body"]["routed_dp_rank"], 0);
+    f.post("accept", Fixture::action(&offer)).await;
+    let decode = f.decode.captured_json().await;
+    assert!(decode["routed_dp_rank"].is_null(), "{decode}");
+    assert_eq!(decode["disagg_prefill_dp_rank"], 0);
+    assert_eq!(decode["bootstrap_room"], offer["body"]["bootstrap_room"]);
+    assert!(!f
+        .decode
+        .captured
+        .lock()
+        .unwrap()
+        .seen
+        .contains("x-data-parallel-rank"));
+    f.outcome(&offer, 200, "{}").await;
+    assert_eq!(client.await.unwrap().status(), 200);
 }
 
 #[tokio::test]

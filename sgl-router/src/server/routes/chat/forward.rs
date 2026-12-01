@@ -283,7 +283,13 @@ async fn dispatch<T: Transport>(
     );
     // Counted from arrival, so decode selection sees requests waiting here;
     // held across the pull offer so D admission counts offers awaiting accept.
-    let decode_load = pd.as_ref().map(|(decode, _)| decode.load_guard());
+    let decode_load = pd.as_ref().map(|(decode, _)| {
+        if track_dispatch_timestamps {
+            decode.timestamped_load_guard(request.prefill_token_estimate())
+        } else {
+            decode.load_guard()
+        }
+    });
     transport
         .prepare_prefill(&prefill_leg, engine_rid.as_deref(), path)
         .await?;
@@ -346,7 +352,9 @@ async fn dispatch<T: Transport>(
                 abort.disarm();
             }
             let decode_rank = if pull {
-                Some(0)
+                // A multi-rank decode places the request with its own DP
+                // controller (`--load-balance-method`); pull only pins P.
+                (decode.dp_ranks() <= 1).then_some(0)
             } else {
                 dp_aware
                     .then(|| select_dp_rank(&decode, None, &[], ctx.config.model.dp_rank_policy))

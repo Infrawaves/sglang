@@ -125,12 +125,37 @@ def _tp_admission_worker(rank, rendezvous, output):
         peek = adapter.handle_control(
             PrefillPullBudgetReq(action="peek", reservation_id="p"), paused=False
         )
+        adapter.handle_control(
+            PrefillPullBudgetReq(action="release", reservation_id="two"), paused=False
+        )
+        rejected = adapter.handle_control(
+            PrefillPullBudgetReq(
+                action="reserve_and_bind",
+                reservation_id="atomic",
+                assignment_id="atomic-a",
+                request_id="atomic-rid",
+                tokens=20,
+            ),
+            paused=False,
+        )
+        admitted = adapter.handle_control(
+            PrefillPullBudgetReq(
+                action="reserve_and_bind",
+                reservation_id="atomic",
+                assignment_id="atomic-a",
+                request_id="atomic-rid",
+                tokens=16,
+            ),
+            paused=False,
+        )
         output.put(
             (
                 rank,
                 first.data["max_tokens"],
                 second.data["max_tokens"],
                 peek.data["max_tokens"],
+                rejected.success,
+                admitted.success,
             )
         )
     finally:
@@ -261,6 +286,73 @@ class TestPrefillPullAdmission(CustomTestCase):
         )
         args.update(changes)
         return self.ledger.consume(**args)
+
+    def test_atomic_bind_failure_keeps_capacity_and_retry_is_idempotent(self):
+        params = dict(
+            action="reserve_and_bind",
+            reservation_id="r",
+            assignment_id="a",
+            request_id="rid",
+            tokens=16,
+            now=1,
+            capacity=self.capacity,
+        )
+        for changes in (
+            {"tokens": 0},
+            {"tokens": 128},
+            {"assignment_id": None},
+            {"request_id": None},
+            {"capacity": PrefillCapacity(tokens=128, requests=0, metadata=2)},
+            {"capacity": PrefillCapacity(tokens=128, requests=2, metadata=0)},
+        ):
+            with self.subTest(changes=changes):
+                self.assertFalse(self.ledger.control(**(params | changes))["success"])
+                self.assertEqual(self.ledger.reservations, {})
+        self.assertTrue(self.ledger.control(**params)["success"])
+        before = self.ledger.headroom(self.capacity, now=1)
+        self.assertTrue(self.ledger.control(**params)["success"])
+        self.assertEqual(self.ledger.headroom(self.capacity, now=1), before)
+        for changes in (
+            {"assignment_id": "other"},
+            {"request_id": "other"},
+            {"tokens": 8},
+        ):
+            self.assertFalse(self.ledger.control(**(params | changes))["success"])
+        self.assertEqual(self.ledger.headroom(self.capacity, now=1), before)
+        self.assertIsNone(self.consume(now=100))
+        self.assertFalse(self.ledger.control(**params)["success"])
+        self.assertFalse(
+            self.ledger.control(action="release", reservation_id="r", now=100)[
+                "success"
+            ]
+        )
+
+    def test_atomic_bind_revocation_and_work_watermark(self):
+        params = dict(
+            action="reserve_and_bind",
+            reservation_id="r",
+            assignment_id="a",
+            request_id="rid",
+            tokens=65,
+            now=1,
+            capacity=self.capacity,
+        )
+        # A fitting prompt may cross the soft work watermark, but blocks the next claim.
+        self.assertTrue(self.ledger.control(**params)["success"])
+        self.assertFalse(
+            self.ledger.control(**(params | {"reservation_id": "next", "tokens": 1}))[
+                "success"
+            ]
+        )
+        self.assertNotIn("next", self.ledger.reservations)
+        self.ledger.control(action="release", reservation_id="r", now=2)
+        self.assertFalse(self.ledger.control(**params)["success"])
+        self.assertIsNotNone(self.consume(tokens=65))
+        self.assertTrue(
+            self.ledger.control(**(params | {"reservation_id": "next", "tokens": 1}))[
+                "success"
+            ]
+        )
 
     def test_peek_sizes_a_poll_without_holding_a_slot(self):
         """Long polls size their claim with peek; a peek that held a slot would
@@ -1012,7 +1104,10 @@ class TestPrefillPullAdmission(CustomTestCase):
                 for process in processes:
                     process.join(timeout=10)
                     self.assertEqual(process.exitcode, 0)
-                self.assertEqual(sorted(results), [(0, 32, 16, 16), (1, 32, 16, 16)])
+                self.assertEqual(
+                    sorted(results),
+                    [(0, 32, 16, 16, False, True), (1, 32, 16, 16, False, True)],
+                )
             finally:
                 for process in processes:
                     if process.is_alive():

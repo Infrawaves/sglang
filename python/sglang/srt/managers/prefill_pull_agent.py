@@ -702,24 +702,18 @@ class PrefillPullAgent:
                 return
             # The peek before polling held nothing; another claim may have
             # taken the slot since, in which case the offer goes back.
-            granted = await self._budget_call(
-                action="reserve", reservation_id=reservation_id
-            )
-            if not granted.get("success"):
-                released = True
-                await self._control(router, "reject", identity)
-                return
-            if not self._can_claim():
-                await self._control(router, "reject", identity)
-                return
             bound = await self._budget_call(
-                action="bind",
+                action="reserve_and_bind",
                 reservation_id=reservation_id,
                 assignment_id=assignment_id,
                 tokens=offer["input_tokens"],
                 request_id=request_id,
             )
-            if not bound.get("success") or not self._can_claim():
+            if not bound.get("success"):
+                released = True
+                await self._control(router, "reject", identity)
+                return
+            if not self._can_claim():
                 await self._control(router, "reject", identity)
                 return
             # Once accept is sent, it may commit even if readiness changes

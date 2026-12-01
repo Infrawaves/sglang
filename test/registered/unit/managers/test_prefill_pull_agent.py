@@ -128,12 +128,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             if self.peek_gate is not None:
                 await self.peek_gate.wait()
             return {"success": True, "data": {"max_tokens": self.peek_max_tokens}}
-        if action == "reserve":
-            self.reservations[reservation_id] = "reserved"
-            return {"success": True, "data": {"max_tokens": 64}}
-        if action == "bind":
-            if self.reservations.get(reservation_id) != "reserved":
-                return {"success": False}
+        if action == "reserve_and_bind":
             self.reservations[reservation_id] = "bound"
         elif action == "release":
             self.release_calls += 1
@@ -352,6 +347,23 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.assertFalse(self.accept_started.is_set())
         self.assertEqual(self.execution_bodies, [])
 
+    async def test_atomic_admission_lost_reply_revokes_before_execution(self):
+        original_budget = self._budget
+
+        async def lost_reply(**kwargs):
+            result = await original_budget(**kwargs)
+            if kwargs["action"] == "reserve_and_bind":
+                raise TimeoutError("admission reply lost after binding")
+            return result
+
+        self._budget = lost_reply
+        await self._start()
+        await asyncio.wait_for(self.reservation_released.wait(), 3)
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        self.assertEqual(list(self.reservations.values()), ["revoked"])
+        self.assertFalse(self.accept_started.is_set())
+        self.assertEqual(self.execution_bodies, [])
+
     async def test_readiness_lost_during_bind_revokes_before_accept(self):
         """Readiness can change after an offer while its reservation is binding."""
         ready = True
@@ -361,7 +373,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
 
         async def delayed_bind(**kwargs):
             result = await original_budget(**kwargs)
-            if kwargs["action"] == "bind":
+            if kwargs["action"] == "reserve_and_bind":
                 bound.set()
                 await resume_bind.wait()
             return result

@@ -142,7 +142,7 @@ async fn select_workers_inner(
                 return Ok(SelectedWorkers {
                     prefill: picks.prefill.engine,
                     decode: picks.decode.map(|pick| pick.engine),
-                    track_dispatch_timestamps: false,
+                    track_dispatch_timestamps: bucket.needs_dispatch_timestamps(),
                 });
             }
             Err((stage, error)) => {

@@ -216,6 +216,22 @@ impl Bucket {
                 .any(|group| group.policy.needs_request_tokens())
     }
 
+    fn groups(&self) -> Vec<&EngineGroup> {
+        match &self.groups {
+            BucketGroups::Plain(group) => vec![group],
+            BucketGroups::Pd { prefill, decode } => vec![prefill, decode],
+        }
+    }
+
+    /// Whether a dispatch routed through this bucket must be timestamped.
+    pub fn needs_dispatch_timestamps(&self) -> bool {
+        (self.groups().iter()).any(|group| group.policy.needs_dispatch_timestamps())
+    }
+
+    pub fn needs_token_count(&self) -> bool {
+        (self.groups().iter()).any(|group| group.policy.needs_token_count())
+    }
+
     /// Readiness uses this bucket's actual membership and pairing constraints.
     pub fn has_ready_workers(&self, workers: &WorkerRegistry, model: &ModelId) -> bool {
         match &self.groups {
@@ -308,7 +324,7 @@ impl Bucket {
         let peers: Vec<_> = decode
             .candidates(workers, request, Stage::Decode)
             .into_iter()
-            .filter(|d| d.version_group() == claimed.version_group() && d.dp_ranks() == 1)
+            .filter(|d| d.version_group() == claimed.version_group())
             .collect();
         let decode = if select_decode {
             self.pick_from_group(decode, Stage::Decode, peers, request)
@@ -417,6 +433,10 @@ impl BucketResolver {
     /// Whether any bucket reads request tokens; startup rejects this under `--no-tokenizer`.
     pub fn needs_request_tokens(&self) -> bool {
         self.buckets.iter().any(Bucket::needs_request_tokens)
+    }
+
+    pub fn needs_token_count(&self) -> bool {
+        self.buckets.iter().any(Bucket::needs_token_count)
     }
 
     /// Return all length-compatible buckets, ordered by unmet SLO preferences,

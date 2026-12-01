@@ -356,7 +356,7 @@ impl<'a> ModelRouting<'a> {
     fn needs_token_count(&self) -> bool {
         match self {
             Self::Legacy(policy) => policy.needs_token_count(),
-            Self::Reorg(_) => false,
+            Self::Reorg(resolver) => resolver.needs_token_count(),
         }
     }
 

@@ -364,9 +364,31 @@ class PrefillWorkAdmission:
             return self._result(
                 True, {"state": self._terminal.get(reservation_id, "unknown")}
             )
-        if action != "bind":
+        if action not in ("bind", "reserve_and_bind"):
             return self._result(False, error="unknown action")
-        if reservation is None:
+        return self._bind(
+            reservation_id=reservation_id,
+            assignment_id=assignment_id,
+            request_id=request_id,
+            tokens=tokens,
+            now=now,
+            headroom=limit(reservation_id),
+            create=action == "reserve_and_bind",
+        )
+
+    def _bind(
+        self,
+        *,
+        reservation_id: str,
+        assignment_id: Optional[str],
+        request_id: Optional[str],
+        tokens: Optional[int],
+        now: float,
+        headroom: Optional[PrefillHeadroom],
+        create: bool,
+    ) -> dict:
+        reservation = self.reservations.get(reservation_id)
+        if reservation is None and (not create or reservation_id in self._terminal):
             return self._result(
                 False, error=self._terminal.get(reservation_id, "unknown reservation")
             )
@@ -375,21 +397,20 @@ class PrefillWorkAdmission:
                 False,
                 error="bind requires assignment_id, request_id and positive tokens",
             )
-        if reservation.consumed:
-            return self._result(False, error="already_consumed")
-        if reservation.assignment_id is not None:
-            same = (
-                reservation.assignment_id == assignment_id
-                and reservation.request_id == request_id
-                and reservation.tokens == tokens
-            )
-            return self._result(
-                same, {"state": "bound"}, None if same else "already bound"
-            )
-        if tokens > reservation.tokens:
-            return self._result(False, error="request exceeds reserved tokens")
-        # Other claims may have bound since this grant; admit against now.
-        headroom = limit(reservation_id)
+        if reservation is not None:
+            if reservation.consumed:
+                return self._result(False, error="already_consumed")
+            if reservation.assignment_id is not None:
+                same = (
+                    reservation.assignment_id == assignment_id
+                    and reservation.request_id == request_id
+                    and reservation.tokens == tokens
+                )
+                return self._result(
+                    same, {"state": "bound"}, None if same else "already bound"
+                )
+            if tokens > reservation.tokens:
+                return self._result(False, error="request exceeds reserved tokens")
         if headroom is None:
             return self._result(False, error="capacity unavailable")
         if (
@@ -398,6 +419,11 @@ class PrefillWorkAdmission:
             or tokens > headroom.kv_tokens
         ):
             return self._result(False, error="no_capacity")
+        if reservation is None:
+            reservation = _Reservation(
+                tokens=tokens, expires_at=now + self.reservation_ttl
+            )
+            self.reservations[reservation_id] = reservation
         reservation.tokens = tokens
         reservation.assignment_id = assignment_id
         reservation.request_id = request_id
@@ -628,13 +654,13 @@ class SchedulerPrefillWorkAdmission:
         now = self._now()
         capacity = None
         capacity_limit = None
-        if req.action in ("reserve", "bind"):
+        if req.action in ("reserve", "bind", "reserve_and_bind"):
             capacity = self._capacity(paused)
             capacity_limit = self._reduce(
                 self.ledger.headroom(
                     capacity,
                     now=now,
-                    exclude=req.reservation_id if req.action == "bind" else None,
+                    exclude=req.reservation_id if req.action != "reserve" else None,
                 )
             )
         result = self.ledger.control(
