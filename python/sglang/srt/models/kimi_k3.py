@@ -4310,8 +4310,19 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self.vision_tower = KimiK3VisionTower(config.vision_config)
-        self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
+        # Port upstream #52502: omit vision_tower and mm_projector when
+        # skip_vision_modules / language_model_only is set (default under EPD
+        # --language-only without --epd-enable-local-fallback, saving ~0.9 GiB/rank).
+        skip_vision = bool(
+            getattr(config, "skip_vision_modules", False)
+            or getattr(config, "language_model_only", False)
+        )
+        if skip_vision:
+            self.vision_tower = None
+            self.mm_projector = None
+        else:
+            self.vision_tower = KimiK3VisionTower(config.vision_config)
+            self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
 
         self.language_model = None
         if not config.encoder_only:
@@ -4346,7 +4357,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def precompile_kernels_after_loading(self) -> None:
-        if self.config.language_only:
+        if self.vision_tower is None:
             return
         if self.vision_tower.precompile_fused_rope():
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
@@ -4446,6 +4457,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
         return self.get_image_feature(items)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        if self.vision_tower is None or self.mm_projector is None:
+            raise RuntimeError(
+                "Kimi-K3 vision_tower/mm_projector were omitted (--language-only "
+                "without --epd-enable-local-fallback); cannot compute local vision "
+                "features. Ensure multimodal embeddings come from the encoder or "
+                "launch with --epd-enable-local-fallback."
+            )
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
@@ -4747,7 +4765,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         vision_params = (
             None
-            if self.config.language_only
+            if self.vision_tower is None
             else dict(self.named_parameters(remove_duplicate=False))
         )
 

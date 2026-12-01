@@ -660,6 +660,7 @@ class ModelConfig:
         encoder_only: bool = False,
         language_only: bool = False,
         language_model_only: bool = False,
+        epd_enable_local_fallback: bool = False,
         disable_hybrid_swa_memory: bool = False,
         model_config_parser: str = "auto",
         speculative_algorithm: Optional[str] = None,
@@ -1000,6 +1001,16 @@ class ModelConfig:
         # so the flag may only turn it on: writing the default back would build a
         # vision tower with no weights to fill.
         self.hf_config.language_model_only = self.is_lm_only
+        effective_local_fallback = bool(
+            language_only
+            and (
+                epd_enable_local_fallback
+                or envs.SGLANG_EPD_ENABLE_LOCAL_FALLBACK.get()
+            )
+        )
+        self.hf_config.skip_vision_modules = bool(
+            (language_only and not effective_local_fallback) or self.is_lm_only
+        )
 
         # matryoshka embeddings
         self.matryoshka_dimensions = getattr(
@@ -1060,6 +1071,7 @@ class ModelConfig:
             is_multi_layer_eagle=cfg.enable_multi_layer_eagle,
             language_only=cfg.language_only,
             language_model_only=cfg.language_model_only,
+            epd_enable_local_fallback=cfg.epd_enable_local_fallback,
             encoder_only=cfg.encoder_only,
             is_draft_model=is_draft_model,
             is_draft_quantization_explicit=(

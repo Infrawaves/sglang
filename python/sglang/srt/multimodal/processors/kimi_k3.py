@@ -2660,6 +2660,115 @@ class KimiK3ImageProcessor(
                 threshold_bytes=self._preprocess_release_threshold_bytes
             )
 
+    async def materialize_video_chunks_async(
+        self, demand: DemandImageSources, indices: list[int]
+    ) -> MultimodalProcessorOutput:
+        """Locally decode and build deferred/GPU-ready features for video chunks.
+
+        Used exclusively when ``--epd-enable-local-fallback`` falls back on P
+        after all remote encoders fail for a video chunk group.
+        """
+        from sglang.srt.utils.common import load_video
+
+        if not indices:
+            return MultimodalProcessorOutput(
+                mm_items=[], im_token_id=self.mm_tokens.image_token_id
+            )
+
+        by_video: dict[int, list[int]] = {}
+        for idx in indices:
+            chunk_meta = demand.video_chunk_at(idx)
+            if chunk_meta is None:
+                raise RuntimeError(
+                    f"Missing DemandVideoChunkMeta for local video fallback index={idx}"
+                )
+            by_video.setdefault(chunk_meta.video_id, []).append(idx)
+
+        loop = asyncio.get_running_loop()
+        decode_threads = envs.SGLANG_K3_VIDEO_DECODE_THREADS.get()
+        config = self._processor.preprocess_config
+        item_by_index: dict[int, MultimodalDataItem] = {}
+
+        def _decode_video_group(payload: bytes, group_indices: list[int]):
+            video = load_video(payload, use_gpu=False)
+            try:
+                unique_frames = sorted(
+                    {
+                        int(f)
+                        for idx in group_indices
+                        for f in demand.video_chunk_at(idx).frame_indices
+                    }
+                )
+                try:
+                    if hasattr(video, "get_frames_as_tensor"):
+                        decoded = video.get_frames_as_tensor(
+                            unique_frames, num_threads=decode_threads
+                        )
+                    elif hasattr(video, "get_frames_at"):
+                        decoded = video.get_frames_at(unique_frames)
+                    else:
+                        decoded = [video[i] for i in unique_frames]
+                except RuntimeError as e:
+                    if is_corrupt_video_error(e):
+                        raise ValueError(CORRUPT_VIDEO_MESSAGE) from e
+                    raise
+                frame_map = {
+                    idx: _video_frame_to_chw(frame)
+                    for idx, frame in zip(unique_frames, decoded)
+                }
+                return frame_map
+            finally:
+                close = getattr(video, "close", None)
+                if close is not None:
+                    close()
+
+        for _vid_id, group_indices in by_video.items():
+            payload = demand.raw_bytes_at(group_indices[0])
+            frame_map = await loop.run_in_executor(
+                self.io_executor, _decode_video_group, payload, group_indices
+            )
+            for idx in group_indices:
+                expected = demand.artifacts[idx]
+                chunk_meta = demand.video_chunk_at(idx)
+                stacked = torch.stack(
+                    [frame_map[int(f)] for f in chunk_meta.frame_indices], dim=0
+                )
+                model_specific_data = {
+                    "image_grid_thw": torch.tensor(
+                        [expected.grid_thw], dtype=torch.int64
+                    ),
+                    "cache_accounting_artifact_key": CacheArtifactIdentity(
+                        expected.artifact_key
+                    ),
+                    DEFERRED_PREPROCESSING_KEY: KimiK3DeferredPreprocessing(
+                        backend="gpu",
+                        image_mean=list(config.image_mean),
+                        image_std=list(config.image_std),
+                        transparent_bg_config=config.transparent_bg_config,
+                        resize_config=expected.resize_config.as_dict(),
+                        is_video_chunk=True,
+                    ),
+                }
+                item = MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=stacked,
+                    offsets=[demand.offsets[idx]],
+                    model_specific_data=model_specific_data,
+                )
+                if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+                    item.set_hash(expected.feature_hash)
+                else:
+                    item.set_identity(
+                        kimi_image_identity(expected.artifact_key, expected.grid_thw)
+                    )
+                item_by_index[idx] = item
+
+        items = [item_by_index[idx] for idx in indices]
+        return MultimodalProcessorOutput(
+            mm_items=self._prepare_mm_items_for_transport(items),
+            im_token_id=self.mm_tokens.image_token_id,
+        )
+
     async def _stage_raw_images(self, image_data) -> Optional[list]:
         """Fetch each raw image once and read its header, without decoding.
 
