@@ -340,6 +340,30 @@ def _validate_prefill_cp_with_dcp(server_args: Any, cfg: Any) -> None:
             "--dcp-size > 1 with --enable-prefill-cp requires "
             f"--dcp-kv-layout token, got {cfg.dcp_kv_layout!r}."
         )
+    # Every cached prefix must be dcp-aligned (layers/dcp/planner.py); a chunk
+    # cut becomes the next chunk's prefix.
+    if cfg.page_size is not None and cfg.page_size % cfg.dcp_size:
+        raise ValueError(
+            "--dcp-size > 1 with --enable-prefill-cp requires --page-size "
+            f"divisible by --dcp-size, got page_size={cfg.page_size}, "
+            f"dcp_size={cfg.dcp_size}."
+        )
+    for option, size in (
+        ("--chunked-prefill-size", cfg.chunked_prefill_size),
+        ("--pp-min-chunked-prefill-size", cfg.pp_min_chunked_prefill_size),
+    ):
+        if size is not None and size > 0 and size % cfg.dcp_size:
+            raise ValueError(
+                f"--dcp-size > 1 with --enable-prefill-cp requires {option} "
+                f"divisible by --dcp-size, got {size} and dcp_size={cfg.dcp_size}."
+            )
+    # A streaming session resumes from its committed length, which need not be
+    # dcp-aligned.
+    if cfg.enable_streaming_session:
+        raise ValueError(
+            "--dcp-size > 1 with --enable-prefill-cp does not support "
+            "--enable-streaming-session."
+        )
     # Not enabled implicitly: it also rejects online weight updates.
     if not cfg.enable_cp_decode_attn_tp:
         raise ValueError(

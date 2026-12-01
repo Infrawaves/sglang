@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 """Request scheduler policy"""
 
+import math
 import os
 import random
 from collections import Counter
@@ -661,6 +662,20 @@ def mamba_prefill_chunk_grid() -> int:
     return mamba_cache_chunk_size()
 
 
+def prefill_cp_dcp_cut_grain(page_size: int, mamba_chunk_grid: int) -> Optional[int]:
+    """Grid a truncated prefill cut must land on under prefill CP with DCP, or None.
+
+    A cut becomes the next chunk's cached prefix, and prefill CP with DCP
+    asserts every cached prefix is dcp-aligned (layers/dcp/planner.py).
+    """
+    if not get_context().is_config_namespace_published("parallel"):
+        return None
+    parallel = get_parallel()
+    if not (parallel.dcp_enabled and parallel.attn_cp_size > 1):
+        return None
+    return math.lcm(page_size, parallel.dcp_size, mamba_chunk_grid)
+
+
 class PrefillAdder:
     def __init__(
         self,
@@ -689,6 +704,9 @@ class PrefillAdder:
         # Without DCP the prefix-relative depth rule already donates, and
         # rounding would only shorten the chunk.
         self.mamba_chunk_grid = mamba_prefill_chunk_grid()
+        self.prefill_cp_dcp_cut_grain = prefill_cp_dcp_cut_grain(
+            page_size, self.mamba_chunk_grid
+        )
         self.prefill_tile_block_m = prefill_tile_block_m
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -711,6 +729,8 @@ class PrefillAdder:
                 tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
             )
             and not get_exec().deterministic.enable_deterministic_inference
+            # Exact fill cuts off the page grid, which prefill CP with DCP rejects.
+            and self.prefill_cp_dcp_cut_grain is None
         )
 
         if self.dllm_config is not None:
@@ -905,6 +925,16 @@ class PrefillAdder:
         if self.mamba_chunk_grid <= 1 or trunc_len >= remaining:
             return trunc_len
         return trunc_len // self.mamba_chunk_grid * self.mamba_chunk_grid or trunc_len
+
+    def _align_prefill_cp_dcp_cut(
+        self, *, prefix_len: int, extend_len: int, remaining: int
+    ) -> int:
+        # The chunk that finishes the request may stop anywhere; a truncated one
+        # ends on the grain, and 0 means it must wait for a larger budget.
+        grain = self.prefill_cp_dcp_cut_grain
+        if grain is None or extend_len >= remaining:
+            return extend_len
+        return max((prefix_len + extend_len) // grain * grain - prefix_len, 0)
 
     def reservable_new_reqs(self, row_cap: int) -> int:
         """New requests this pass can admit next to the chunked continuation.
@@ -1245,6 +1275,14 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        aligned_len = self._align_prefill_cp_dcp_cut(
+            prefix_len=req.prefix_len,
+            extend_len=new_len,
+            remaining=cand_extend_input_len,
+        )
+        if aligned_len <= 0 < new_len:
+            return req
+        new_len = aligned_len
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1460,9 +1498,15 @@ class PrefillAdder:
                 return AddReqResult.OTHER
 
             # Chunked prefill
-            trunc_len = self.floor_chunked_tokens(
-                self.rem_chunk_tokens, cand_extend_input_len
+            trunc_len = self._align_prefill_cp_dcp_cut(
+                prefix_len=req.prefix_len,
+                extend_len=self.floor_chunked_tokens(
+                    self.rem_chunk_tokens, cand_extend_input_len
+                ),
+                remaining=cand_extend_input_len,
             )
+            if trunc_len <= 0:
+                return AddReqResult.OTHER
 
             if (tile_stop := self._check_prefill_tile_budget(trunc_len)) is not None:
                 return tile_stop

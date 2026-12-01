@@ -73,6 +73,29 @@ class TestDecodeContextParallelismGate(CustomTestCase):
 
     def test_kimi_k31_one_group_is_admitted(self):
         self._handle(_args())
+        self._handle(
+            _args(
+                page_size=64,
+                chunked_prefill_size=16384,
+                pp_min_chunked_prefill_size=1024,
+            )
+        )
+
+    def test_sizes_that_cut_chunks_off_the_dcp_grid_are_rejected(self):
+        # A chunk cut becomes the next chunk's prefix, which must be dcp-aligned.
+        for fields, option in (
+            (dict(page_size=60), "--page-size"),
+            (dict(chunked_prefill_size=8191), "--chunked-prefill-size"),
+            (dict(pp_min_chunked_prefill_size=1001), "--pp-min-chunked-prefill-size"),
+        ):
+            with self.subTest(**fields):
+                with self.assertRaisesRegex(ValueError, option):
+                    self._handle(_args(**fields))
+
+    def test_streaming_session_is_rejected(self):
+        # It resumes from a committed length that need not be dcp-aligned.
+        with self.assertRaisesRegex(ValueError, "--enable-streaming-session"):
+            self._handle(_args(enable_streaming_session=True))
 
     def test_unset_cp_strategy_is_admitted_before_it_resolves(self):
         self._handle(_args(cp_strategy=None))

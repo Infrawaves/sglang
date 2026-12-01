@@ -1836,7 +1836,10 @@ class DeepseekSparseAttnBackend(
                             local_num_q_heads=self.local_num_q_heads,
                             attn_cp_size=get_parallel().attn_cp_size,
                             slices_non_cp_heads=self._slices_non_cp_prefill_heads,
-                            cp_active=is_cp_active(forward_batch),
+                            # Same test as CpDecodeAttnTpContext.set_decode_attn_tp,
+                            # which decides whether the forward slices the heads.
+                            cp_active=is_cp_active(forward_batch)
+                            or dsa_use_prefill_cp(forward_batch),
                         )
                         if forward_batch.forward_mode.is_extend_without_speculative()
                         else None
