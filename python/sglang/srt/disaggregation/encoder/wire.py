@@ -139,6 +139,8 @@ def unpack_encode_bin(body: bytes) -> Dict[str, Any]:
         item_dict: Dict[str, Any] = {
             key: value for key, value in item_meta.items() if key != "blob_len"
         }
+        if "media_proc_cfg_hash" in header and "media_proc_cfg_hash" not in item_dict:
+            item_dict["media_proc_cfg_hash"] = header["media_proc_cfg_hash"]
         item_dict["bytes"] = blob
         mm_items.append(item_dict)
 

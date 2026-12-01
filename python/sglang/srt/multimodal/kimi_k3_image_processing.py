@@ -1,7 +1,9 @@
 import functools
+import hashlib
+import json
 import math
 from dataclasses import dataclass
-from typing import Literal, Optional, Union
+from typing import Any, Literal, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -10,9 +12,32 @@ from PIL import Image
 DEFERRED_PREPROCESSING_KEY = "kimi_k3_deferred_preprocessing"
 
 
+def kimi_k3_media_proc_cfg_hash(media_proc_cfg: dict) -> str:
+    """Stable SHA-256 digest of K3 preprocessing fields shared between P and E."""
+    payload = {
+        "patch_size": int(media_proc_cfg["patch_size"]),
+        "merge_kernel_size": int(media_proc_cfg["merge_kernel_size"]),
+        "in_patch_limit": int(media_proc_cfg["in_patch_limit"]),
+        "patch_limit_on_one_side": int(media_proc_cfg["patch_limit_on_one_side"]),
+        "fixed_output_tokens": (
+            None
+            if media_proc_cfg.get("fixed_output_tokens") is None
+            else int(media_proc_cfg["fixed_output_tokens"])
+        ),
+        "temporal_merge_kernel_size": int(
+            media_proc_cfg.get("temporal_merge_kernel_size", 4)
+        ),
+        "image_mean": [float(v) for v in media_proc_cfg["image_mean"]],
+        "image_std": [float(v) for v in media_proc_cfg["image_std"]],
+        "transparent_bg_config": media_proc_cfg.get("transparent_bg_config"),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
 @dataclass(frozen=True)
 class KimiK3DeferredPreprocessing:
-    """Parameters the vision-DP owner needs to finish one deferred image.
+    """Parameters the vision-DP owner needs to finish one deferred image/video chunk.
 
     ``backend`` is the producer's decision and cannot be recovered from the
     item; the feature's own layout stays observable on ``item.feature``, so it
@@ -24,6 +49,7 @@ class KimiK3DeferredPreprocessing:
     image_std: list[float]
     transparent_bg_config: Optional[dict]
     resize_config: dict
+    is_video_chunk: bool = False
 
 
 def prepare_kimi_k3_encoder_inputs(
@@ -155,6 +181,182 @@ def prepare_kimi_k3_encoder_inputs(
                 image_processor=image_processor,
             )
         ),
+    )
+
+
+def prepare_kimi_k3_encoder_video_inputs(
+    videos: Sequence[Any],
+    image_processor,
+    *,
+    use_gpu_preprocessing: bool = True,
+):
+    """Decode only the requested video chunk frames and build per-chunk items for E.
+
+    Each element in ``videos`` is either a ``{"type": "video", "video": decoder,
+    "video_chunks": [...], ...}`` dict produced by ``EncoderPreprocessor`` from
+    P's ``/encode_bin`` payload, or a bare ``VideoDecoderWrapper`` (fallback for
+    direct JSON calls without explicit chunk planning).
+    """
+    from sglang.srt.disaggregation.encoder.server import BadRequestError
+    from sglang.srt.environ import envs
+    from sglang.srt.managers.req_types import MultimodalDataItem
+    from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
+    from sglang.srt.multimodal.modality import Modality
+    from sglang.srt.multimodal.processors.kimi_k25 import (
+        _grid_thw_from_resize_config,
+        navit_resize_config,
+    )
+    from sglang.srt.utils.common import CORRUPT_VIDEO_MESSAGE, is_corrupt_video_error
+
+    media_proc_cfg = getattr(image_processor, "media_proc_cfg", None)
+    if not isinstance(media_proc_cfg, dict):
+        raise ValueError(
+            "Kimi-K3 EPD video preprocessing requires image_processor.media_proc_cfg"
+        )
+    expected_cfg_hash = kimi_k3_media_proc_cfg_hash(media_proc_cfg)
+    patch_size = int(media_proc_cfg["patch_size"])
+    merge_kernel_size = int(media_proc_cfg["merge_kernel_size"])
+    patch_limit_on_one_side = int(media_proc_cfg["patch_limit_on_one_side"])
+    fixed_output_tokens = media_proc_cfg.get("fixed_output_tokens")
+    image_mean = list(media_proc_cfg["image_mean"])
+    image_std = list(media_proc_cfg["image_std"])
+    transparent_bg_config = media_proc_cfg.get("transparent_bg_config")
+
+    items: list[MultimodalDataItem] = []
+    grids: list[tuple[int, int, int]] = []
+    decode_threads = envs.SGLANG_K3_VIDEO_DECODE_THREADS.get()
+
+    for entry in videos:
+        video_chunks = None
+        content_digest = None
+        req_cfg_hash = None
+        if isinstance(entry, dict):
+            if "video" not in entry:
+                raise ValueError(f"Unsupported Kimi-K3 encoder video item: {entry.keys()}")
+            video_chunks = entry.get("video_chunks")
+            content_digest = entry.get("content_hash")
+            req_cfg_hash = entry.get("media_proc_cfg_hash")
+            video = entry["video"]
+        else:
+            video = entry
+
+        if req_cfg_hash is not None and req_cfg_hash != expected_cfg_hash:
+            raise ValueError(
+                "Kimi-K3 P/E media_proc_cfg mismatch: "
+                f"prefill sent {req_cfg_hash}, encoder has {expected_cfg_hash}"
+            )
+
+        if not video_chunks:
+            # Direct call without pre-planned chunks: plan locally using K3's single source of truth.
+            from sglang.srt.multimodal.processors.kimi_k3 import _plan_k3_video_from_decoder
+
+            plan = _plan_k3_video_from_decoder(video, media_proc_cfg)
+            video_chunks = [
+                {
+                    "chunk_idx": c.chunk_idx,
+                    "frame_indices": list(c.frame_indices),
+                    "in_patch_limit": int(c.in_patch_limit),
+                    "expected_grid_thw": list(c.grid_thw),
+                }
+                for c in plan.chunks
+            ]
+
+        unique_indices = sorted(
+            {int(idx) for chunk in video_chunks for idx in chunk["frame_indices"]}
+        )
+        if not unique_indices:
+            raise BadRequestError("Kimi-K3 video_chunks specified no frame_indices")
+
+        try:
+            if hasattr(video, "get_frames_as_tensor"):
+                decoded = video.get_frames_as_tensor(
+                    unique_indices, num_threads=decode_threads
+                )
+            elif hasattr(video, "get_frames_at"):
+                decoded = video.get_frames_at(unique_indices)
+            else:
+                decoded = [video[i] for i in unique_indices]
+        except RuntimeError as exc:
+            if is_corrupt_video_error(exc):
+                raise BadRequestError(CORRUPT_VIDEO_MESSAGE) from exc
+            raise
+
+        frame_map: dict[int, torch.Tensor] = {}
+        for idx, raw_frame in zip(unique_indices, decoded):
+            frame = (
+                torch.from_numpy(raw_frame)
+                if isinstance(raw_frame, np.ndarray)
+                else raw_frame
+            )
+            if isinstance(frame, torch.Tensor):
+                if frame.ndim != 3:
+                    raise BadRequestError(
+                        f"Expected 3D video frame, got shape {tuple(frame.shape)}"
+                    )
+                if frame.shape[-1] in (1, 3, 4) and frame.shape[0] not in (1, 3, 4):
+                    frame = frame.permute(2, 0, 1)
+                frame = frame.contiguous()
+            else:
+                frame = to_chw_uint8(frame)
+            frame_map[idx] = frame
+
+        for chunk in video_chunks:
+            chunk_indices = [int(i) for i in chunk["frame_indices"]]
+            chunk_frames = [frame_map[i] for i in chunk_indices]
+            stacked = torch.stack(chunk_frames, dim=0)  # [T_c, C, H, W] uint8
+            height, width = int(stacked.shape[-2]), int(stacked.shape[-1])
+            in_patch_limit = int(
+                chunk.get("in_patch_limit") or media_proc_cfg["in_patch_limit"]
+            )
+            resize_config = navit_resize_config(
+                width,
+                height,
+                patch_size,
+                merge_kernel_size,
+                in_patch_limit,
+                patch_limit_on_one_side,
+                fixed_output_tokens,
+            )
+            _, gh, gw = _grid_thw_from_resize_config(resize_config, patch_size)
+            grid_thw = (len(chunk_indices), int(gh), int(gw))
+            expected_grid = chunk.get("expected_grid_thw")
+            if expected_grid is not None and tuple(int(v) for v in expected_grid) != grid_thw:
+                raise ValueError(
+                    f"Kimi-K3 video chunk grid mismatch on encoder: "
+                    f"computed {grid_thw}, expected {tuple(int(v) for v in expected_grid)}"
+                )
+            grid_tensor = torch.tensor([grid_thw], dtype=torch.int64)
+            model_specific_data: dict[str, Any] = {
+                "video_grid_thw": grid_tensor,
+                "grid_thws": grid_tensor,
+                DEFERRED_PREPROCESSING_KEY: KimiK3DeferredPreprocessing(
+                    backend="gpu",
+                    image_mean=image_mean,
+                    image_std=image_std,
+                    transparent_bg_config=transparent_bg_config,
+                    resize_config=resize_config,
+                    is_video_chunk=True,
+                ),
+            }
+            if content_digest is not None:
+                model_specific_data["content_digest"] = content_digest
+            item = MultimodalDataItem(
+                modality=Modality.VIDEO,
+                feature=stacked,
+                model_specific_data=model_specific_data,
+            )
+            items.append(item)
+            grids.append(grid_thw)
+
+    video_grid_thw = torch.tensor(grids, dtype=torch.int64)
+    return EncoderPreprocessOutput(
+        {
+            "pixel_values_videos": [item.feature for item in items],
+            "video_grid_thw": video_grid_thw,
+            "grid_thws": video_grid_thw,
+        },
+        mm_items=items,
+        item_sizes=[math.prod(grid) for grid in grids],
     )
 
 
