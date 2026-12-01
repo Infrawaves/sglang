@@ -3224,19 +3224,26 @@ class MMReceiverHTTP(MMReceiverBase):
         *,
         media_proc_cfg_hash: Optional[str] = None,
         time_stats_json: Optional[str] = None,
-    ) -> List[EncodedItemResult]:
+        return_exceptions: bool = False,
+    ) -> List[Any]:
         """Encode a demand subset of items via ``POST /encode_bin`` + persistent ZMQ PULL.
 
         Each item runs its own attempt-numbered retry loop concurrently so a
         retry for item j retains embeddings already received for sibling items.
+        When ``return_exceptions=True``, returns a mixed list of
+        ``EncodedItemResult`` and ``Exception`` (used by local fallback so
+        succeeded sibling items are retained and only failed items fall back).
         """
         if not specs:
             return []
         if not self.encode_urls:
-            raise EncoderItemError(
+            err = EncoderItemError(
                 "No healthy encoder URLs available.",
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
             )
+            if return_exceptions:
+                return [err for _ in specs]
+            raise err
         embedding_port = self._ensure_tokenizer_recv_loop()
         return list(
             await asyncio.gather(
@@ -3249,7 +3256,8 @@ class MMReceiverHTTP(MMReceiverBase):
                         time_stats_json=time_stats_json,
                     )
                     for spec in specs
-                )
+                ),
+                return_exceptions=return_exceptions,
             )
         )
 

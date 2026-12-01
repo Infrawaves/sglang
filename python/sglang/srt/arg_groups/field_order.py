@@ -574,5 +574,7 @@ POSITIONAL_FIELD_ORDER = (
     "cache_redis_cluster",
     # Request log additions preserve all existing positional slots.
     "log_requests_logprobs",
+    # EPD canary local fallback addition preserves all existing positional slots.
+    "epd_enable_local_fallback",
 )
 # fmt: on

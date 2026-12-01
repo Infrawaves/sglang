@@ -2121,6 +2121,9 @@ class Envs:
     # Maximum patches per grouped video /encode_bin task before slicing into
     # sub-groups across multiple E ranks/instances (<= 0 falls back to 90000).
     SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES = EnvInt(90000)
+    # Linked opt-in local fallback for EPD --language-only canary rollout.
+    # Default False omits vision_tower/mm_projector (~0.9 GiB/rank saved).
+    SGLANG_EPD_ENABLE_LOCAL_FALLBACK = EnvBool(False)
 
     # ===================================================================
     # Native gRPC server
