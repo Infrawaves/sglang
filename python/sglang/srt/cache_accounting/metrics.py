@@ -117,3 +117,96 @@ class CacheAccountingMetrics:
             logger.warning(
                 "Cache metrics observation failed error_type=%s", type(exc).__name__
             )
+
+
+@lru_cache(maxsize=None)
+def _gt_families(registry):
+    from prometheus_client import Counter, Histogram
+
+    return {
+        "requests": Counter(
+            "sglang:cache_gt_requests_total",
+            "Theoretical 2-hour cache decisions by final status.",
+            ("role", "status"),
+            registry=registry,
+        ),
+        "tokens": Counter(
+            "sglang:cache_gt_tokens_total",
+            "Prompt tokens of ok theoretical 2-hour cache decisions, by kind.",
+            ("role", "kind"),
+            registry=registry,
+        ),
+        "uncached": Histogram(
+            "sglang:cache_gt_uncached_tokens",
+            "Prompt tokens outside the theoretical 2-hour hit prefix (ok decisions).",
+            ("role",),
+            buckets=(8192, 32768, 131072, 262144, 1048576),
+            registry=registry,
+        ),
+        "late": Counter(
+            "sglang:cache_gt_late_total",
+            "Responses whose first metadata was sent before the decision finished.",
+            ("role",),
+            registry=registry,
+        ),
+        "redis_duration": Histogram(
+            "sglang:cache_gt_redis_duration_seconds",
+            "Theoretical-cache Redis script duration by outcome.",
+            ("role", "result"),
+            buckets=(0.001, 0.0025, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1),
+            registry=registry,
+        ),
+    }
+
+
+class CacheGtMetrics:
+    """Bounded labels for the shared theoretical 2-hour cache ledger."""
+
+    def __init__(self, *, role, registry=None):
+        if role not in ("standalone", "decode"):
+            raise ValueError("Cache GT metrics require the standalone or decode role")
+        if registry is None:
+            from prometheus_client import REGISTRY
+
+            registry = REGISTRY
+        self.role = role
+        self._metrics = _gt_families(registry)
+
+    def observe_result(self, result):
+        try:
+            self._metrics["requests"].labels(role=self.role, status=result.status).inc()
+            if result.status != "ok":
+                return
+            for kind, value in (
+                ("prompt", result.prompt_tokens),
+                ("hit", result.hit_tokens),
+                ("concurrent", result.concurrent_tokens),
+                ("hit_1h", result.hit_1h_tokens),
+                ("hit_5m", result.hit_5m_tokens),
+            ):
+                self._metrics["tokens"].labels(role=self.role, kind=kind).inc(value)
+            self._metrics["uncached"].labels(role=self.role).observe(
+                result.prompt_tokens - result.hit_tokens
+            )
+        except Exception as exc:
+            logger.warning(
+                "Cache GT metrics observation failed error_type=%s", type(exc).__name__
+            )
+
+    def observe_redis(self, result, elapsed_seconds):
+        try:
+            self._metrics["redis_duration"].labels(
+                role=self.role, result=result
+            ).observe(elapsed_seconds)
+        except Exception as exc:
+            logger.warning(
+                "Cache GT metrics observation failed error_type=%s", type(exc).__name__
+            )
+
+    def observe_late(self):
+        try:
+            self._metrics["late"].labels(role=self.role).inc()
+        except Exception as exc:
+            logger.warning(
+                "Cache GT metrics observation failed error_type=%s", type(exc).__name__
+            )

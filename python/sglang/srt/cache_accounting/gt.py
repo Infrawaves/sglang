@@ -1,0 +1,611 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Theoretical 2-hour prompt-cache hits, shared by every user ("shadow ledger").
+
+At a request's first output, one Redis script records which complete 256-token
+prompt blocks appeared in any request during the previous two hours and makes
+this request's blocks visible for the next two hours. Results are observations
+only: they never change billing, usage, or response bodies, and are exposed
+through the internal ``X-Sgl-Cache-Gt`` header and Prometheus metrics.
+
+Blocks are chained exactly like ``page_cache.build_page_cache_plan`` (same text
+and media encodings), with a separate domain and without a user identity. The
+chain is computed page by page instead of token by token.
+"""
+
+import asyncio
+import hashlib
+import logging
+import math
+import struct
+import time
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence
+
+import numpy as np
+
+from sglang.srt.cache_accounting.page_cache import (
+    CACHE_BLOCK_SIZE,
+    CacheMediaSpan,
+    _text,
+    _validate_media_spans,
+)
+
+logger = logging.getLogger(__name__)
+
+GT_HEADER = "X-Sgl-Cache-Gt"
+GT_WINDOW_MS = 7_200_000
+GT_KEY_PREFIX = b"g1:"
+# Present in Redis -> every worker stops accounting (status "off") for a while.
+GT_OFF_KEY = b"g1:off"
+GT_STATUSES = ("ok", "err", "off", "media", "skip")
+_GT_DOMAIN = b"sglang:cache-gt:v1\x00"
+_ERROR_PAUSE_SECONDS = 5.0
+_OFF_PAUSE_SECONDS = 60.0
+# Text after the first media item: b"t" + big-endian uint32, as in page_cache.
+_TYPED_TEXT = np.dtype([("t", "S1"), ("v", ">u4")])
+# Same clock as sglang.srt.observability.req_time_stats.monotonic_time, which
+# stamps GenerateReqInput.received_time.
+_clock = time.perf_counter
+
+
+def chain_page_digests(
+    input_ids: Sequence[int],
+    domain: bytes,
+    identity: bytes,
+    media_spans: Sequence[CacheMediaSpan] = (),
+    page_size: int = CACHE_BLOCK_SIZE,
+) -> list[bytes]:
+    """Page-wise equivalent of ``build_page_cache_plan``'s cumulative encoding.
+
+    With page_cache's ``_DOMAIN`` and its identity bytes, the hex digests equal
+    the ledger's page keys. Partial final pages are excluded; every non-media
+    token, including the tail, must be an unsigned 32-bit integer.
+    """
+    if type(page_size) is not int or page_size < 1:
+        raise ValueError("page_size must be a positive integer")
+    try:
+        ids = np.asarray(input_ids)
+    except (OverflowError, TypeError) as exc:
+        raise ValueError("input_ids must contain integer tokens") from exc
+    if ids.ndim != 1 or (ids.size and ids.dtype.kind not in "iu"):
+        raise ValueError("input_ids must contain integer tokens")
+    spans = _validate_media_spans(media_spans, len(ids))
+    covered = np.zeros(len(ids), dtype=bool)
+    for span in spans:
+        covered[span.start : span.end] = True
+    text = ids[~covered]
+    if text.size and (int(text.min()) < 0 or int(text.max()) > 0xFFFFFFFF):
+        raise ValueError("input_ids must contain unsigned 32-bit integer tokens")
+
+    previous = hashlib.sha256(domain + identity + struct.pack(">Q", page_size)).digest()
+    first_media = spans[0].start if spans else None
+    digests = []
+    span_index = 0
+    for start in range(0, len(ids) // page_size * page_size, page_size):
+        end = start + page_size
+        # The page holding the first media token and every later page are typed.
+        typed = first_media is not None and first_media < end
+        page_hash = hashlib.sha256(
+            domain + (b"media-page\x00" if typed else b"page\x00") + previous
+        )
+        if not typed:
+            page_hash.update(ids[start:end].astype(">u4").tobytes())
+        else:
+            while span_index < len(spans) and spans[span_index].end <= start:
+                span_index += 1
+            position, index = start, span_index
+            while position < end:
+                span = spans[index] if index < len(spans) else None
+                if span is not None and span.start <= position:
+                    stop = min(span.end, end)
+                    if position == span.start:
+                        page_hash.update(
+                            b"m"
+                            + struct.pack(">Q", span.end - span.start)
+                            + bytes.fromhex(span.digest)
+                        )
+                        position += 1
+                    page_hash.update(b"c" * (stop - position))
+                    position = stop
+                    if stop == span.end:
+                        index += 1
+                else:
+                    stop = min(span.start, end) if span is not None else end
+                    rows = np.empty(stop - position, dtype=_TYPED_TEXT)
+                    rows["t"] = b"t"
+                    rows["v"] = ids[position:stop]
+                    page_hash.update(rows.tobytes())
+                    position = stop
+        previous = page_hash.digest()
+        digests.append(previous)
+    return digests
+
+
+def build_gt_keys(
+    input_ids: Sequence[int],
+    namespace: str,
+    media_spans: Sequence[CacheMediaSpan] = (),
+) -> tuple[bytes, ...]:
+    """Redis keys of the complete 256-token blocks, in prefix order."""
+    identity = _text("namespace", namespace)
+    return tuple(
+        GT_KEY_PREFIX + digest[:16]
+        for digest in chain_page_digests(input_ids, _GT_DOMAIN, identity, media_spans)
+    )
+
+
+def _text_keys(
+    input_ids: Sequence[int], namespace: str
+) -> Optional[tuple[bytes, ...]]:
+    """Keys of a text prompt, or None (logged) when it is not a token sequence."""
+    try:
+        return build_gt_keys(input_ids, namespace)
+    except (ValueError, TypeError, OverflowError) as exc:
+        logger.warning(
+            "Cache GT plan unavailable reason=invalid_input error_type=%s",
+            type(exc).__name__,
+        )
+        return None
+
+
+def _media_keys(
+    metadata: Any, namespace: str, prompt_tokens: int
+) -> tuple[bytes, ...]:
+    """Keys from the Scheduler's final expanded input; ValueError if unusable."""
+    if not isinstance(metadata, dict) or "input_ids" not in metadata:
+        raise ValueError("Final multimodal input is unavailable")
+    spans = [CacheMediaSpan(*span) for span in metadata["media_spans"]]
+    if not spans:
+        raise ValueError("Missing multimodal content identities")
+    if len(metadata["input_ids"]) != prompt_tokens:
+        raise ValueError("Final multimodal input length differs")
+    return build_gt_keys(metadata["input_ids"], namespace, spans)
+
+
+@dataclass(frozen=True)
+class GtResult:
+    """One request's outcome; token counts are whole 256-token blocks."""
+
+    status: str
+    prompt_tokens: int = 0
+    hit_tokens: int = 0
+    concurrent_tokens: int = 0
+    hit_1h_tokens: int = 0
+    hit_5m_tokens: int = 0
+
+    def to_meta(self) -> dict:
+        if self.status != "ok":
+            return {"st": self.status}
+        return {
+            "st": "ok",
+            "p": self.prompt_tokens,
+            "h": self.hit_tokens,
+            "c": self.concurrent_tokens,
+            "h1": self.hit_1h_tokens,
+            "m5": self.hit_5m_tokens,
+        }
+
+
+_LATE = GtResult("late")
+
+
+def format_gt_header(meta: Any) -> Optional[str]:
+    """Serialize ``meta_info["cache_gt"]`` for X-Sgl-Cache-Gt; None if absent."""
+    if not isinstance(meta, dict) or meta.get("st") not in (*GT_STATUSES, "late"):
+        return None
+    if meta["st"] != "ok":
+        return f"v=1;st={meta['st']}"
+    fields = ("p", "h", "c", "h1", "m5")
+    if any(type(meta.get(name)) is not int or meta[name] < 0 for name in fields):
+        return None
+    return "v=1;st=ok;" + ";".join(f"{name}={meta[name]}" for name in fields)
+
+
+# KEYS[1] is GT_OFF_KEY; KEYS[2..] are the request's complete blocks in prefix
+# order. ARGV: window (ms), milliseconds since the request reached this worker.
+# A block value is its first-write time (ms); its TTL is last appearance + 2h,
+# so the last appearance is now - (window - PTTL). One request touches its whole
+# prefix at once: earlier blocks are never older, which keeps hits a prefix
+# without a root lock, and concurrently written blocks a suffix of the hits.
+_GT_LUA = r"""
+local w = tonumber(ARGV[1])
+local elapsed = tonumber(ARGV[2])
+if #ARGV ~= 2 or #KEYS < 2 or w ~= 7200000 or not elapsed or elapsed < 0
+    or elapsed ~= math.floor(elapsed) then
+    return redis.error_reply('invalid cache gt arguments')
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    return {-1}
+end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local arrival = now - elapsed
+local hit, concurrent, hit_1h, hit_5m = 0, 0, 0, 0
+local i = 2
+while i <= #KEYS do
+    local pttl = redis.call('PTTL', KEYS[i])
+    if pttl < 0 then
+        break
+    end
+    local first = tonumber(redis.call('GETEX', KEYS[i], 'PX', w))
+    if not first then
+        -- Not written by this script: treat as missing and rewrite below.
+        break
+    end
+    hit = hit + 1
+    if first > arrival then
+        concurrent = concurrent + 1
+    end
+    local age = w - pttl
+    if hit_1h == hit - 1 and age <= 3600000 then
+        hit_1h = hit
+    end
+    if hit_5m == hit - 1 and age <= 300000 then
+        hit_5m = hit
+    end
+    i = i + 1
+end
+for j = i, #KEYS do
+    redis.call('SET', KEYS[j], now, 'PX', w)
+end
+return {#KEYS - 1, hit, concurrent, hit_1h, hit_5m}
+"""
+
+
+class CacheGtError(RuntimeError):
+    """The theoretical-cache Redis operation did not return a usable result."""
+
+
+class RedisGtStore:
+    """Lazy async client for one standalone Redis; no retries, no cluster mode."""
+
+    def __init__(
+        self,
+        redis_url: str,
+        timeout_seconds: float = 0.5,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+    ):
+        if not isinstance(redis_url, str) or not redis_url:
+            raise ValueError("redis_url must be nonempty")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be positive and finite")
+        self._redis_url = redis_url
+        self._timeout_seconds = timeout_seconds
+        self._username = username
+        self._password = password
+        self._redis: Any = None
+        self._script: Any = None
+
+    def _client(self):
+        if self._redis is None:
+            from redis import asyncio as redis_async
+            from redis.asyncio.retry import Retry
+            from redis.backoff import NoBackoff
+
+            self._redis = redis_async.from_url(
+                self._redis_url,
+                socket_timeout=self._timeout_seconds,
+                socket_connect_timeout=self._timeout_seconds,
+                decode_responses=False,
+                retry=Retry(NoBackoff(), 0),
+                retry_on_timeout=False,
+                username=self._username,
+                password=self._password,
+            )
+            self._script = self._redis.register_script(_GT_LUA)
+        return self._redis
+
+    async def account(
+        self, keys: Sequence[bytes], *, elapsed_ms: int
+    ) -> Optional[tuple[int, int, int, int, int]]:
+        """Return block counts (total, hit, concurrent, hit_1h, hit_5m).
+
+        Returns None when GT_OFF_KEY disables accounting. Raises CacheGtError
+        when the outcome is unknown; a timed-out script may still have run.
+        """
+        if not keys:
+            return (0, 0, 0, 0, 0)
+        try:
+            self._client()
+            result = await asyncio.wait_for(
+                self._script(keys=[GT_OFF_KEY, *keys], args=[GT_WINDOW_MS, elapsed_ms]),
+                timeout=self._timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise CacheGtError(type(exc).__name__) from exc
+        if isinstance(result, (list, tuple)) and list(result) == [-1]:
+            return None
+        if (
+            not isinstance(result, (list, tuple))
+            or len(result) != 5
+            or any(type(value) is not int for value in result)
+        ):
+            raise CacheGtError("invalid result")
+        total, hit, concurrent, hit_1h, hit_5m = result
+        if (
+            total != len(keys)
+            or not 0 <= concurrent <= hit <= total
+            or not 0 <= hit_5m <= hit_1h <= hit
+        ):
+            raise CacheGtError("invalid result")
+        return total, hit, concurrent, hit_1h, hit_5m
+
+    async def aclose(self) -> None:
+        client, self._redis, self._script = self._redis, None, None
+        if client is not None:
+            await client.aclose()
+
+
+@dataclass
+class GtRequest:
+    """Per-request shadow-ledger state, kept on the tokenizer's ReqState."""
+
+    arrival: float  # _clock() seconds when the request reached this worker
+    namespace: str
+    multimodal: bool = False  # keys come from the Scheduler's final input
+    status: Optional[str] = None  # decided without Redis ("skip")
+    keys_task: Optional[asyncio.Task] = None  # text keys, hashed after dispatch
+    task: Optional[asyncio.Task] = None
+    started: float = 0.0
+    result: Optional[GtResult] = None
+    waited: bool = False
+
+    @property
+    def needs_input_metadata(self) -> bool:
+        return self.status is None and self.multimodal
+
+
+class CacheGtAccountant:
+    """Runs one shadow-ledger decision per request beside the tokenizer.
+
+    ``start`` is called from the batch-output receiver and never blocks it;
+    ``attach`` lets a response wait at most ``wait_seconds`` after the first
+    output before reporting "late". A late decision still completes and is
+    counted in metrics, so later (non-streaming) outputs carry the real result.
+    """
+
+    def __init__(self, store: Any, *, wait_seconds: float, metrics: Any = None):
+        if (
+            isinstance(wait_seconds, bool)
+            or not isinstance(wait_seconds, (int, float))
+            or not math.isfinite(wait_seconds)
+            or wait_seconds < 0
+        ):
+            raise ValueError("wait_seconds must be finite and nonnegative")
+        self._store = store
+        self._wait_seconds = wait_seconds
+        self._metrics = metrics
+        self._tasks: set[asyncio.Task] = set()
+        self._paused_until = 0.0
+        self._paused_status = "err"
+        self._closing = False
+
+    def track(
+        self,
+        *,
+        arrival: Optional[float],
+        supported: bool,
+        multimodal: bool,
+        namespace: str,
+    ) -> GtRequest:
+        """Decide before dispatch; multimodal requests need the final input."""
+        return GtRequest(
+            arrival=arrival if arrival is not None else _clock(),
+            namespace=namespace,
+            multimodal=multimodal,
+            status=None if supported else "skip",
+        )
+
+    def prepare_text(
+        self, request: GtRequest, input_ids: Optional[Sequence[int]]
+    ) -> None:
+        """Hash a text prompt in a worker thread without delaying dispatch.
+
+        The first output needs the keys only after prefill, so the request is
+        never held back for hashing. Pass the dispatched ``array("q")`` input
+        so the thread reads its buffer instead of converting a Python list.
+        """
+        if self._closing or request.status is not None or request.multimodal:
+            return
+        if input_ids is None:
+            request.status = "skip"
+            return
+        task = asyncio.create_task(
+            asyncio.to_thread(_text_keys, input_ids, request.namespace)
+        )
+        request.keys_task = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        # A request aborted before its first output never awaits the keys.
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+
+    def start(
+        self,
+        request: GtRequest,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        finish_reason: Any,
+        input_metadata: Optional[dict] = None,
+        rid: Optional[str] = None,
+    ) -> None:
+        """Begin the decision at the first output; same trigger as the ledger."""
+        if self._closing or request.task is not None or request.result is not None:
+            return
+        reason = finish_reason.get("type") if isinstance(finish_reason, dict) else None
+        if reason in ("abort", "error"):
+            return
+        stopped_before_output = isinstance(finish_reason, dict) and bool(
+            finish_reason.get("stop_excluded")
+        )
+        if completion_tokens <= 0 and not stopped_before_output:
+            return
+        request.started = _clock()
+        if request.status is not None:
+            request.result = GtResult(request.status)
+            self._observe(request.result)
+            return
+        task = asyncio.create_task(
+            self._decide(request, prompt_tokens, input_metadata, rid)
+        )
+        request.task = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _decide(
+        self,
+        request: GtRequest,
+        prompt_tokens: int,
+        input_metadata: Optional[dict],
+        rid: Optional[str],
+    ) -> GtResult:
+        # Never fail a response because of this observation.
+        try:
+            result = await self._account(request, prompt_tokens, input_metadata, rid)
+        except Exception as exc:
+            logger.warning(
+                "Cache GT failed rid=%s error_type=%s", rid, type(exc).__name__
+            )
+            result = GtResult("err")
+        request.result = result
+        self._observe(result)
+        return result
+
+    async def _account(
+        self,
+        request: GtRequest,
+        prompt_tokens: int,
+        input_metadata: Optional[dict],
+        rid: Optional[str],
+    ) -> GtResult:
+        if request.multimodal:
+            try:
+                keys = await asyncio.to_thread(
+                    _media_keys, input_metadata, request.namespace, prompt_tokens
+                )
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                logger.warning(
+                    "Cache GT multimodal input unavailable rid=%s error_type=%s",
+                    rid,
+                    type(exc).__name__,
+                )
+                return GtResult("media")
+        else:
+            keys = await request.keys_task if request.keys_task is not None else None
+            request.keys_task = None  # release the keys with the decision
+        if keys is None or len(keys) != prompt_tokens // CACHE_BLOCK_SIZE:
+            # Without a plan for the final prompt, writing would distort others.
+            logger.warning(
+                "Cache GT plan does not match the final prompt rid=%s prompt=%d",
+                rid,
+                prompt_tokens,
+            )
+            return GtResult("err")
+        if keys and _clock() < self._paused_until:
+            return GtResult(self._paused_status)
+        # A client-supplied received_time must not reach beyond the window.
+        elapsed_ms = min(
+            GT_WINDOW_MS, max(0, int((_clock() - request.arrival) * 1000))
+        )
+        counts = (0, 0, 0, 0, 0)
+        if keys:  # a prompt shorter than one block needs no Redis access
+            counts = await self._redis_account(keys, elapsed_ms, rid)
+            if isinstance(counts, GtResult):
+                return counts
+        _, hit, concurrent, hit_1h, hit_5m = counts
+        return GtResult(
+            "ok",
+            prompt_tokens=prompt_tokens,
+            hit_tokens=hit * CACHE_BLOCK_SIZE,
+            concurrent_tokens=concurrent * CACHE_BLOCK_SIZE,
+            hit_1h_tokens=hit_1h * CACHE_BLOCK_SIZE,
+            hit_5m_tokens=hit_5m * CACHE_BLOCK_SIZE,
+        )
+
+    async def _redis_account(
+        self, keys: Sequence[bytes], elapsed_ms: int, rid: Optional[str]
+    ):
+        """Block counts from Redis, or an err/off result after pausing access."""
+        started = _clock()
+        try:
+            counts = await self._store.account(keys, elapsed_ms=elapsed_ms)
+        except CacheGtError as exc:
+            self._pause("err", _ERROR_PAUSE_SECONDS)
+            self._observe_redis("error", _clock() - started)
+            logger.warning(
+                "Cache GT Redis failed rid=%s blocks=%d error=%s; pausing %.0fs",
+                rid,
+                len(keys),
+                exc,
+                _ERROR_PAUSE_SECONDS,
+            )
+            return GtResult("err")
+        if counts is None:
+            self._pause("off", _OFF_PAUSE_SECONDS)
+            self._observe_redis("off", _clock() - started)
+            return GtResult("off")
+        self._observe_redis("success", _clock() - started)
+        return counts
+
+    def _pause(self, status: str, seconds: float) -> None:
+        # An operator's "off" window is never shortened by a later error.
+        now = _clock()
+        operator_off = self._paused_status == "off" and self._paused_until > now
+        if status == "err" and operator_off:
+            return
+        self._paused_status = status
+        self._paused_until = max(self._paused_until, now + seconds)
+
+    async def attach(self, request: GtRequest, meta_info: Optional[dict]) -> None:
+        """Put the decision into an output's meta_info, waiting once if needed."""
+        if not isinstance(meta_info, dict):
+            return
+        result = request.result
+        if result is None:
+            task = request.task
+            if task is None:
+                return
+            if not task.done() and not request.waited:
+                request.waited = True
+                remaining = self._wait_seconds - (_clock() - request.started)
+                if remaining > 0:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(task), remaining)
+                    except asyncio.TimeoutError:
+                        pass
+                if not task.done() and self._metrics is not None:
+                    self._metrics.observe_late()
+            if not task.done():
+                result = _LATE
+            elif task.cancelled():
+                result = GtResult("err")
+            else:
+                result = task.result()
+        meta_info["cache_gt"] = result.to_meta()
+
+    async def aclose(self) -> None:
+        self._closing = True
+        if self._tasks:
+            await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
+        try:
+            await self._store.aclose()
+        except Exception as exc:  # the rest of the shutdown must still run
+            logger.warning(
+                "Cache GT Redis close failed error_type=%s", type(exc).__name__
+            )
+
+    def _observe(self, result: GtResult) -> None:
+        if self._metrics is not None:
+            self._metrics.observe_result(result)
+
+    def _observe_redis(self, outcome: str, seconds: float) -> None:
+        if self._metrics is not None:
+            self._metrics.observe_redis(outcome, seconds)

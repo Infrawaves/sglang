@@ -140,6 +140,43 @@ def validate_cache_accounting(cfg: Any) -> None:
         raise ValueError("--cache-timeout must be finite and positive")
 
 
+def validate_cache_gt(cfg: Any) -> None:
+    if not cfg.cache_gt_redis_url or cfg.disaggregation_mode == "prefill":
+        return
+    if envs.SGLANG_RUST_SERVER.get():
+        raise ValueError(
+            "--cache-gt-redis-url is not supported with SGLANG_RUST_SERVER"
+        )
+    parsed = urlparse(cfg.cache_gt_redis_url)
+    if parsed.scheme not in ("redis", "rediss") or not parsed.hostname:
+        raise ValueError("--cache-gt-redis-url requires a redis:// or rediss:// URL")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "--cache-gt-redis-url must not contain credentials, query parameters, "
+            "or fragments; use SGLANG_CACHE_GT_REDIS_USERNAME and "
+            "SGLANG_CACHE_GT_REDIS_PASSWORD for authentication"
+        )
+    if cfg.enable_cache_accounting and cfg.cache_redis_url:
+        ledger = urlparse(cfg.cache_redis_url)
+        # Sharing the billing Redis would spend its memory on observations.
+        if (parsed.hostname, parsed.port or 6379) == (
+            ledger.hostname,
+            ledger.port or 6379,
+        ):
+            raise ValueError(
+                "--cache-gt-redis-url must not point to the cache accounting Redis"
+            )
+    if not math.isfinite(cfg.cache_gt_timeout) or cfg.cache_gt_timeout <= 0:
+        raise ValueError("--cache-gt-timeout must be finite and positive")
+    if not 0 <= cfg.cache_gt_header_wait_ms <= 10000:
+        raise ValueError("--cache-gt-header-wait-ms must be between 0 and 10000")
+
+
 def validate_response_store(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.enable_response_store and cfg.disaggregation_mode != "null":
@@ -216,6 +253,7 @@ def check_server_args(server_args: Any):
     cfg = resolving_view(server_args)
 
     validate_cache_accounting(cfg)
+    validate_cache_gt(cfg)
     validate_request_limits(cfg.max_parallel_samples, cfg.max_batch_outputs)
 
     # Check parallel size constraints
