@@ -162,3 +162,23 @@ class DemandImageSources:
     content_digests: List[str]
     artifacts: List[Any]
     offsets: List[Tuple[int, int]]
+    raw_payloads: Optional[List[bytes]] = None
+    preprocess_kwargs_list: Optional[List[Dict[str, Any]]] = None
+
+    def raw_bytes_at(self, index: int) -> bytes:
+        """Return the raw encoded media bytes retained for ``index``."""
+        if self.raw_payloads is not None:
+            return self.raw_payloads[index]
+        source = self.sources[index]
+        if isinstance(source, (bytes, bytearray)):
+            return bytes(source)
+        if hasattr(source, "url") and isinstance(source.url, (bytes, bytearray)):
+            return bytes(source.url)
+        if isinstance(source, dict):
+            for key in ("url", "image", "video", "bytes"):
+                val = source.get(key)
+                if isinstance(val, (bytes, bytearray)):
+                    return bytes(val)
+        raise TypeError(
+            f"Demand source at index {index} does not hold raw bytes: {type(source)}"
+        )

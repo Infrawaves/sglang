@@ -1189,15 +1189,16 @@ class KimiK3ImageProcessor(
         self._video_gpu_queue_depth = 0
 
     def preprocess_fingerprint_payload(self) -> dict[str, Any]:
-        """Exclude transport/decode-only knobs so P and D share cache identities.
+        """Exclude transport/decode-only knobs so EPD P, non-EPD P, and D share identities.
 
         K3's visual preprocessing semantics are captured by
         ``_processor.preprocess_fingerprint_payload()`` (``preprocess_config``
         and ``output_dtype``). Dropping ``feature_transport``,
-        ``gpu_image_decode``, and ``image_processor_backend`` ensures prefill
-        and decode workers compute bit-for-bit identical ``processor_fingerprint``,
-        ``artifact_key``, ``item.identity``, and ``pad_values`` for cross-role
-        prefix / HiCache / L3 cache reuse.
+        ``gpu_image_decode``, and ``image_processor_backend`` ensures an EPD
+        prefill worker (``cuda_vmm``), a standard prefill worker, and a PD
+        decode worker (``cpu``, metadata-only) compute bit-for-bit identical
+        ``processor_fingerprint``, ``artifact_key``, ``item.identity``, and
+        ``pad_values`` for cross-role prefix / HiCache / L3 cache reuse.
         """
         payload = super().preprocess_fingerprint_payload()
         payload.pop("feature_transport", None)
@@ -1781,20 +1782,23 @@ class KimiK3ImageProcessor(
         request_obj,
         *,
         retain_sources: bool,
+        require_preprocess_cache: bool = True,
     ) -> Optional[
         tuple[
             MultimodalProcessorOutput,
             list[Any],
             list[str],
             list[KimiK3ImagePreprocessArtifact],
+            list[bytes],
+            list[dict[str, Any]],
         ]
     ]:
         """Compose a K3 image prompt from file headers only, without pixel decode.
 
-        When ``retain_sources`` is True (P-side demand preprocessing), also
-        validates and returns the retained source envelopes needed to
-        materialize images later. When False (D-side metadata-only), skips
-        retaining raw bytes and does not require the preprocess cache.
+        When ``retain_sources`` is True (P-side demand preprocessing or EPD
+        demand encode), also validates and returns the retained source envelopes
+        needed to materialize images later. When False (D-side metadata-only),
+        skips retaining raw bytes and does not require the preprocess cache.
         """
         if has_valid_data(request_obj.audio_data) or has_valid_data(
             request_obj.video_data
@@ -1803,7 +1807,11 @@ class KimiK3ImageProcessor(
         image_data = list(image_data or [])
         if not image_data or any(self._is_preprocessed_input(i) for i in image_data):
             return None
-        if retain_sources and not self.mm_preprocess_cache.enabled:
+        if (
+            retain_sources
+            and require_preprocess_cache
+            and not self.mm_preprocess_cache.enabled
+        ):
             return None
         if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
             # That mode identifies items by feature hash, which needs pixels.
@@ -1849,6 +1857,8 @@ class KimiK3ImageProcessor(
         self._kimi_config_fingerprint()
         config = self._processor.preprocess_config
         sources, digests, artifacts = [], [], []
+        raw_payloads: list[bytes] = []
+        preprocess_kwargs_list: list[dict[str, Any]] = []
         for source, snapshot, caller_hash in zip(image_data, snapshots, content_hashes):
             payload = snapshot.data
             if not isinstance(payload, (bytes, bytearray)):
@@ -1869,6 +1879,10 @@ class KimiK3ImageProcessor(
                     return None
                 sources.append(retained)
                 digests.append(snapshot.content_digest)
+                raw_payloads.append(payload)
+                preprocess_kwargs_list.append(
+                    dict(self.artifact_preprocess_kwargs(source, Modality.IMAGE))
+                )
             resize_config = navit_resize_config(
                 encoded.width,
                 encoded.height,
@@ -1893,7 +1907,7 @@ class KimiK3ImageProcessor(
             )
 
         output = self.compose_request(input_text, artifacts)
-        return output, sources, digests, artifacts
+        return output, sources, digests, artifacts, raw_payloads, preprocess_kwargs_list
 
     async def process_mm_metadata_async(
         self,
@@ -1903,6 +1917,7 @@ class KimiK3ImageProcessor(
         *,
         ticket: int,
         max_req_input_len: Optional[int] = None,
+        require_preprocess_cache: bool = True,
     ) -> Optional[tuple[MultimodalProcessorOutput, DemandImageSources]]:
         """Compose the prompt from image headers only, for demand preprocessing.
 
@@ -1919,11 +1934,15 @@ class KimiK3ImageProcessor(
         fails at materialization with the full path's 400 error.
         """
         result = await self._process_mm_metadata_impl(
-            image_data, input_text, request_obj, retain_sources=True
+            image_data,
+            input_text,
+            request_obj,
+            retain_sources=True,
+            require_preprocess_cache=require_preprocess_cache,
         )
         if result is None:
             return None
-        output, sources, digests, artifacts = result
+        output, sources, digests, artifacts, raw_payloads, preprocess_kwargs = result
         # The exact spans compose_request placed, so materialized items match.
         offsets = [item.offsets[0] for item in output.mm_items]
         return output, DemandImageSources(
@@ -1932,6 +1951,8 @@ class KimiK3ImageProcessor(
             content_digests=digests,
             artifacts=artifacts,
             offsets=offsets,
+            raw_payloads=raw_payloads,
+            preprocess_kwargs_list=preprocess_kwargs,
         )
 
     async def process_mm_metadata_only_async(
@@ -1953,12 +1974,84 @@ class KimiK3ImageProcessor(
         decodes and rejects it).
         """
         result = await self._process_mm_metadata_impl(
-            image_data, input_text, request_obj, retain_sources=False
+            image_data,
+            input_text,
+            request_obj,
+            retain_sources=False,
+            require_preprocess_cache=False,
         )
         if result is None:
             return None
-        output, _, _, _ = result
+        output, _, _, _, _, _ = result
         return output
+
+    def build_precomputed_demand_output(
+        self,
+        demand: DemandImageSources,
+        indices: list[int],
+        embeddings: list[torch.Tensor],
+        grid_thws: list[tuple[int, int, int]],
+    ) -> MultimodalProcessorOutput:
+        """Assemble demand reply items from EPD precomputed embeddings.
+
+        Validates that each remote encoder result matches the header-derived
+        grid and token count from Stage 1, and preserves the exact Stage-1
+        origin-based cache identity so prefix reuse stays aligned with non-EPD
+        prefill and PD decode.
+        """
+        if not (len(indices) == len(embeddings) == len(grid_thws)):
+            raise RuntimeError(
+                "EPD demand reply count mismatch: "
+                f"indices={len(indices)}, embeddings={len(embeddings)}, "
+                f"grids={len(grid_thws)}"
+            )
+        items: list[MultimodalDataItem] = []
+        for index, embedding, grid_thw in zip(indices, embeddings, grid_thws):
+            expected = demand.artifacts[index]
+            norm_grid = tuple(int(v) for v in grid_thw)
+            if len(norm_grid) == 2:
+                norm_grid = (1, norm_grid[0], norm_grid[1])
+            if norm_grid != tuple(expected.grid_thw):
+                raise RuntimeError(
+                    f"Kimi-K3 EPD demand item {index} grid mismatch: "
+                    f"encoder returned {norm_grid}, expected {tuple(expected.grid_thw)}"
+                )
+            if not isinstance(embedding, torch.Tensor):
+                raise RuntimeError(
+                    f"Kimi-K3 EPD demand item {index} missing embedding tensor"
+                )
+            if embedding.ndim != 2:
+                embedding = embedding.reshape(-1, embedding.shape[-1])
+            expected_tokens = int(expected.resize_config.num_tokens)
+            if embedding.shape[0] != expected_tokens:
+                raise RuntimeError(
+                    f"Kimi-K3 EPD demand item {index} token count mismatch: "
+                    f"encoder returned {embedding.shape[0]}, expected {expected_tokens}"
+                )
+            model_specific_data = {
+                "image_grid_thw": torch.tensor([expected.grid_thw], dtype=torch.int64),
+                "cache_accounting_artifact_key": CacheArtifactIdentity(
+                    expected.artifact_key
+                ),
+            }
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=None,
+                precomputed_embeddings=embedding,
+                offsets=[demand.offsets[index]],
+                model_specific_data=model_specific_data,
+            )
+            if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+                item.set_hash(expected.feature_hash)
+            else:
+                item.set_identity(
+                    kimi_image_identity(expected.artifact_key, expected.grid_thw)
+                )
+            items.append(item)
+        return MultimodalProcessorOutput(
+            mm_items=self._prepare_mm_items_for_transport(items),
+            im_token_id=self.mm_tokens.image_token_id,
+        )
 
     async def materialize_images_async(
         self, demand: DemandImageSources, indices: list[int]

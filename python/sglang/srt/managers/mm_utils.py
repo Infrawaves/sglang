@@ -608,8 +608,27 @@ def _embed_mm_inputs_with_split(
     non_precomputed_req_indices = []
     for idx, mm_input in enumerate(mm_inputs_list):
         items = [item for item in mm_input.mm_items if item is not None]
-        if items and all(
-            getattr(item, "precomputed_embeddings", None) is not None for item in items
+        prefix_len = extend_prefix_lens[idx] if idx < len(extend_prefix_lens) else 0
+        seq_len = extend_seq_lens[idx] if idx < len(extend_seq_lens) else 0
+        chunk_end = prefix_len + seq_len
+        active_items = (
+            [
+                item
+                for item in items
+                if item.offsets
+                and any(
+                    end >= prefix_len and start < chunk_end
+                    for start, end in item.offsets
+                )
+            ]
+            if seq_len > 0
+            else []
+        )
+        if not active_items:
+            continue
+        if all(
+            getattr(item, "precomputed_embeddings", None) is not None
+            for item in active_items
         ):
             precomputed_req_indices.append(idx)
         else:

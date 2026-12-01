@@ -81,9 +81,11 @@ def _get_precomputed_embedding(
     items_offset_list: List[List[Tuple[int, int]]],
 ) -> Optional[torch.Tensor]:
     """
-    If all items have precomputed_embeddings, return their concatenation.
-    If some but not all have precomputed_embeddings, raise NotImplementedError.
-    If none have precomputed_embeddings, return None.
+    If all extend-overlapping items have precomputed_embeddings, return their concatenation.
+    Items lying wholly outside [extend_prefix_len, extend_prefix_len + extend_seq_len)
+    are ignored (e.g. prefix-covered demand items that skipped encoder work).
+    If some overlapping items have precomputed_embeddings and others do not, raise
+    NotImplementedError. If no overlapping items have precomputed_embeddings, return None.
     """
     if host_offload_event is not None and any(
         isinstance(item.precomputed_embeddings, torch.Tensor)
@@ -100,22 +102,38 @@ def _get_precomputed_embedding(
 
         items_per_req = items[items_size[i] : items_size[i + 1]]
         extend_len = extend_length[i] if i < len(extend_length) else 0
+        if extend_len <= 0:
+            continue
+        chunk_start = prefix_length[i]
+        chunk_end = chunk_start + extend_len
 
-        if any(item.precomputed_embeddings is None for item in items_per_req):
+        active_items = [
+            item
+            for item in items_per_req
+            if _item_overlap(item, chunk_start, chunk_end) is not None
+        ]
+        if not active_items:
+            continue
+
+        if any(item.precomputed_embeddings is None for item in active_items):
             chunk = None
         else:
             chunk = [
                 get_embedding_chunk(
                     item.precomputed_embeddings,
-                    prefix_length[i],
+                    chunk_start,
                     extend_len,
                     item.offsets,
                 )[0]
-                for item in items_per_req
+                for item in active_items
             ]
 
-        if chunk is None and len(items_per_req) > 1:
-            return None
+        if chunk is None and any(
+            item.precomputed_embeddings is not None for item in active_items
+        ):
+            raise NotImplementedError(
+                "MM inputs where only some items are precomputed."
+            )
         precomputed_embeddings.append(chunk)
 
     if any(feature is not None for feature in precomputed_embeddings):
