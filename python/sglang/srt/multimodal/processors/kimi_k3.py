@@ -37,14 +37,20 @@ from sglang.srt.models.kimi_k3 import (
 )
 from sglang.srt.multimodal.cache import (
     CONTENT_HASH_PREFIX,
+    build_artifact_key,
     parse_content_hash,
     resolve_multimodal_item_hash,
     snapshot_media,
 )
-from sglang.srt.multimodal.demand_preprocess import DemandImageSources
+from sglang.srt.multimodal.cache.digest import structured_digest
+from sglang.srt.multimodal.demand_preprocess import (
+    DemandImageSources,
+    DemandVideoChunkMeta,
+)
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     KimiK3DeferredPreprocessing,
+    kimi_k3_media_proc_cfg_hash,
 )
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     fill_transparent_bg as _fill_transparent_bg,
@@ -257,13 +263,287 @@ class _KimiK3VisualItem:
     source_index: int
     in_patch_limit: int
     timestamp_text: str = ""
-    # Digest of the input bytes an image item was loaded from; video chunks
-    # are identified by their sampled frames instead.
+    # Digest of the input bytes an image or video was loaded from; video chunks
+    # combine this with chunk_frame_indices + frame_size for origin-based identity.
     content_digest: Optional[str] = None
+    chunk_frame_indices: Optional[tuple[int, ...]] = None
+    frame_size: Optional[tuple[int, int]] = None
 
     @property
     def size(self) -> tuple[int, int]:
+        if self.frame_size is not None:
+            return self.frame_size
         return _get_image_dimensions(self.frames[0])
+
+
+@dataclass(frozen=True)
+class KimiK3VideoHeader:
+    """Container-header metadata probed from encoded video bytes without pixel decode."""
+
+    total_frames: int
+    avg_fps: float
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class KimiK3VideoChunkPlan:
+    chunk_idx: int
+    frame_indices: tuple[int, ...]
+    timestamp_text: str
+    in_patch_limit: int
+    resize_config: dict
+    grid_thw: tuple[int, int, int]
+    num_tokens: int
+
+
+@dataclass(frozen=True)
+class KimiK3VideoPlan:
+    header: KimiK3VideoHeader
+    sampled_nframes: int
+    frame_indices: tuple[int, ...]
+    per_frame_limit: int
+    chunks: tuple[KimiK3VideoChunkPlan, ...]
+
+
+def _extract_stream_rotation_degrees(stream) -> int:
+    """Return display rotation degrees (0/90/180/270) from PyAV stream metadata/side_data."""
+    rotate = None
+    metadata = getattr(stream, "metadata", None) or {}
+    if "rotate" in metadata:
+        try:
+            rotate = int(round(float(metadata["rotate"])))
+        except (TypeError, ValueError):
+            rotate = None
+    if rotate is None:
+        side_data = getattr(stream, "side_data", None)
+        if isinstance(side_data, dict):
+            dm = side_data.get("DISPLAYMATRIX") or side_data.get("displaymatrix")
+            if isinstance(dm, (int, float)):
+                rotate = int(round(float(dm)))
+            elif isinstance(dm, (bytes, bytearray, memoryview)) and len(dm) >= 16:
+                import struct
+
+                # FFmpeg AVDisplayMatrix: 3x3 int32 16.16 fixed-point matrix
+                a, b, _, c, d = struct.unpack_from("<iiiii", dm, 0)
+                a_f, b_f = a / 65536.0, b / 65536.0
+                if abs(a_f) > 1e-6 or abs(b_f) > 1e-6:
+                    rotate = int(round(math.degrees(math.atan2(b_f, a_f))))
+    if rotate is None:
+        return 0
+    return abs(rotate) % 360
+
+
+def _probe_video_metadata(payload: bytes) -> Optional[KimiK3VideoHeader]:
+    """Read (total_frames, avg_fps, width, height) from container headers only.
+
+    Uses PyAV demux without calling ``container.decode()`` so zero pixels are
+    decoded and no temporary files are written. Reports raw coded dimensions
+    matching TorchCodec/decord/PyAV decoded frames (none of which auto-rotate
+    frames by display matrix). Returns None when the stream cannot be probed
+    cleanly so the caller can fall back or raise 400.
+    """
+    from sglang.srt.utils.video_metadata_fallback import _positive_rate
+
+    try:
+        import av
+    except ImportError:
+        return None
+
+    try:
+        with av.open(io.BytesIO(payload), mode="r") as container:
+            if not container.streams.video:
+                return None
+            stream = container.streams.video[0]
+            width = int(stream.codec_context.width or 0)
+            height = int(stream.codec_context.height or 0)
+            if width <= 0 or height <= 0:
+                return None
+
+            total_frames = int(stream.frames or 0)
+            if total_frames <= 0:
+                # Container header omitted frame count (e.g. MKV/WebM/fragmented MP4):
+                # count demuxed video packets without decoding any pixels.
+                total_frames = sum(
+                    1
+                    for pkt in container.demux(stream)
+                    if pkt.dts is not None or pkt.size > 0
+                )
+            if total_frames <= 0:
+                return None
+
+            average_rate = _positive_rate(stream.average_rate)
+            duration = (
+                _positive_rate(stream.duration * stream.time_base)
+                if stream.duration is not None and stream.time_base is not None
+                else None
+            )
+            if duration is None and container.duration is not None:
+                duration = _positive_rate(container.duration / 1_000_000.0)
+            guessed_rate = _positive_rate(stream.guessed_rate)
+            avg_fps = (
+                average_rate
+                or (_positive_rate(total_frames / duration) if duration else None)
+                or guessed_rate
+            )
+            if avg_fps is None or avg_fps <= 0:
+                return None
+            return KimiK3VideoHeader(
+                total_frames=total_frames,
+                avg_fps=float(avg_fps),
+                width=width,
+                height=height,
+            )
+    except Exception:
+        return None
+
+
+def _plan_k3_video(
+    total_frames: int,
+    avg_fps: float,
+    width: int,
+    height: int,
+    media_proc_cfg: dict,
+    preprocess_config: Optional[KimiK3PreprocessConfig] = None,
+) -> KimiK3VideoPlan:
+    """Single source of truth for K3 video frame sampling, chunking, and grids."""
+    if total_frames <= 0:
+        raise ValueError("Kimi-K3 video input must contain at least one frame.")
+    avg_fps = float(avg_fps or 0)
+    if avg_fps <= 0:
+        raise ValueError("Kimi-K3 video input must report a positive frame rate.")
+
+    sample_fps = min(float(media_proc_cfg.get("sample_fps", 8.0)), avg_fps)
+    sampled_nframes = max(round(total_frames * sample_fps / avg_fps), 1)
+    max_frames = media_proc_cfg.get("max_num_frames_each_video")
+    if max_frames is not None:
+        sampled_nframes = min(sampled_nframes, max(1, int(max_frames)))
+    sampled_nframes = min(sampled_nframes, total_frames)
+
+    frame_indices = tuple(
+        int(i)
+        for i in np.linspace(0, total_frames - 1, sampled_nframes)
+        .round()
+        .astype(int)
+        .tolist()
+    )
+
+    temporal_merge = int(media_proc_cfg.get("temporal_merge_kernel_size", 4))
+    if temporal_merge < 1 or temporal_merge > 4:
+        raise ValueError("Kimi-K3 temporal_merge_kernel_size must be between 1 and 4.")
+
+    per_frame_limit = int(
+        media_proc_cfg.get("in_patch_limit_each_frame")
+        or media_proc_cfg["in_patch_limit"]
+    )
+    total_patch_limit = media_proc_cfg.get("in_patch_limit_video")
+    if total_patch_limit is not None:
+        per_frame_limit = min(
+            per_frame_limit,
+            max(1, round(int(total_patch_limit) / sampled_nframes)),
+        )
+
+    patch_size = (
+        preprocess_config.patch_size
+        if preprocess_config is not None
+        else int(media_proc_cfg.get("patch_size", 14))
+    )
+    merge_kernel_size = (
+        preprocess_config.merge_kernel_size
+        if preprocess_config is not None
+        else int(media_proc_cfg.get("merge_kernel_size", 2))
+    )
+    patch_limit_on_one_side = (
+        preprocess_config.patch_limit_on_one_side
+        if preprocess_config is not None
+        else int(media_proc_cfg.get("patch_limit_on_one_side", 512))
+    )
+    fixed_output_tokens = (
+        preprocess_config.fixed_output_tokens
+        if preprocess_config is not None
+        else media_proc_cfg.get("fixed_output_tokens")
+    )
+
+    resize_config = navit_resize_config(
+        int(width),
+        int(height),
+        patch_size,
+        merge_kernel_size,
+        per_frame_limit,
+        patch_limit_on_one_side,
+        fixed_output_tokens,
+    )
+    _, gh, gw = _grid_thw_from_resize_config(resize_config, patch_size)
+    num_tokens = int(resize_config["num_tokens"])
+    timestamp_mode = media_proc_cfg.get("timestamp_mode", "hh:mm:ss.fff")
+
+    chunks: list[KimiK3VideoChunkPlan] = []
+    for chunk_idx, start in enumerate(range(0, sampled_nframes, temporal_merge)):
+        c_indices = frame_indices[start : start + temporal_merge]
+        chunks.append(
+            KimiK3VideoChunkPlan(
+                chunk_idx=chunk_idx,
+                frame_indices=c_indices,
+                timestamp_text=_format_k3_timestamp(
+                    c_indices[0] / avg_fps, timestamp_mode
+                ),
+                in_patch_limit=per_frame_limit,
+                resize_config=dict(resize_config),
+                grid_thw=(len(c_indices), int(gh), int(gw)),
+                num_tokens=num_tokens,
+            )
+        )
+
+    return KimiK3VideoPlan(
+        header=KimiK3VideoHeader(
+            total_frames=total_frames,
+            avg_fps=avg_fps,
+            width=int(width),
+            height=int(height),
+        ),
+        sampled_nframes=sampled_nframes,
+        frame_indices=frame_indices,
+        per_frame_limit=per_frame_limit,
+        chunks=tuple(chunks),
+    )
+
+
+def _plan_k3_video_from_decoder(video, media_proc_cfg: dict) -> KimiK3VideoPlan:
+    height, width = video.frame_shape
+    return _plan_k3_video(
+        len(video),
+        float(getattr(video, "avg_fps", 0) or 0),
+        int(width),
+        int(height),
+        media_proc_cfg,
+    )
+
+
+def _k3_video_chunk_artifact_key(
+    *,
+    video_content_digest: str,
+    chunk_frame_indices: tuple[int, ...],
+    in_patch_limit: int,
+    timestamp_text: str,
+    frame_size: tuple[int, int],
+    processor_fingerprint: str,
+) -> str:
+    """Deterministic origin-based artifact key shared across EPD P, non-EPD P, and D."""
+    chunk_digest = structured_digest(
+        (
+            "kimi-k3-video-chunk-v1",
+            video_content_digest,
+            tuple(int(i) for i in chunk_frame_indices),
+            int(in_patch_limit),
+            str(timestamp_text),
+            (int(frame_size[0]), int(frame_size[1])),
+        )
+    ).hex()
+    return build_artifact_key(
+        CONTENT_HASH_PREFIX + chunk_digest,
+        modality="video",
+        processor_fingerprint=processor_fingerprint,
+    )
 
 
 def _format_k3_timestamp(timestamp: float, mode: str) -> str:
@@ -299,6 +579,8 @@ def _split_k3_video(
     video,
     media_proc_cfg: dict,
     source_index: int,
+    *,
+    content_digest: Optional[str] = None,
 ) -> list[_KimiK3VisualItem]:
     total_frames = len(video)
     if total_frames <= 0:
@@ -337,36 +619,32 @@ def _split_k3_video(
             raise ValueError(CORRUPT_VIDEO_MESSAGE) from e
         raise
     frames = [_video_frame_to_chw(frame) for frame in decoded_frames]
+    width, height = _get_image_dimensions(frames[0])
 
-    temporal_merge = int(media_proc_cfg.get("temporal_merge_kernel_size", 4))
-    if temporal_merge < 1 or temporal_merge > 4:
-        raise ValueError("Kimi-K3 temporal_merge_kernel_size must be between 1 and 4.")
-
-    per_frame_limit = int(
-        media_proc_cfg.get("in_patch_limit_each_frame")
-        or media_proc_cfg["in_patch_limit"]
+    plan = _plan_k3_video(
+        total_frames,
+        avg_fps,
+        width,
+        height,
+        media_proc_cfg,
     )
-    total_patch_limit = media_proc_cfg.get("in_patch_limit_video")
-    if total_patch_limit is not None:
-        per_frame_limit = min(
-            per_frame_limit,
-            max(1, round(int(total_patch_limit) / sampled_nframes)),
-        )
-
-    timestamp_mode = media_proc_cfg.get("timestamp_mode", "hh:mm:ss.fff")
     chunks = []
-    for start in range(0, sampled_nframes, temporal_merge):
+    offset = 0
+    for chunk_plan in plan.chunks:
+        t_len = len(chunk_plan.frame_indices)
         chunks.append(
             _KimiK3VisualItem(
                 media_type="video",
-                frames=tuple(frames[start : start + temporal_merge]),
+                frames=tuple(frames[offset : offset + t_len]),
                 source_index=source_index,
-                in_patch_limit=per_frame_limit,
-                timestamp_text=_format_k3_timestamp(
-                    frame_indices[start] / avg_fps, timestamp_mode
-                ),
+                in_patch_limit=chunk_plan.in_patch_limit,
+                timestamp_text=chunk_plan.timestamp_text,
+                content_digest=content_digest,
+                chunk_frame_indices=chunk_plan.frame_indices,
+                frame_size=(width, height),
             )
         )
+        offset += t_len
     return chunks
 
 
@@ -460,20 +738,21 @@ def _expand_k3_visual_prompt_token_ids(
             raise ValueError("Kimi-K3 visual items are not ordered by source media.")
         groups[item.source_index].append((item, config))
 
-    placeholder_count = int(np.count_nonzero(input_ids == image_token_id))
+    placeholder_positions = np.flatnonzero(input_ids == image_token_id)
+    placeholder_count = len(placeholder_positions)
     if placeholder_count != len(groups):
         raise ValueError(
             f"Expected {len(groups)} visual placeholder token(s), "
             f"found {placeholder_count}."
         )
 
-    output = []
-    source_index = 0
-    for token_id in input_ids:
-        if token_id != image_token_id:
-            output.append(int(token_id))
-            continue
-
+    # Vectorized segment concatenation avoids blocking the tokenizer event loop
+    # on long multimodal prompts.
+    segments: list[np.ndarray] = []
+    media_end_arr = _as_int64_array(_encode_k3_special_tokens(tokenizer, "<|media_end|>"))
+    segment_start = 0
+    for source_index, position in enumerate(placeholder_positions):
+        segments.append(input_ids[segment_start:position])
         group = groups[source_index]
         if group[0][0].media_type == "image" and len(group) != 1:
             raise ValueError("A Kimi-K3 image source must produce exactly one grid.")
@@ -485,12 +764,17 @@ def _expand_k3_visual_prompt_token_ids(
                 media_prefix = (
                     f"{item.timestamp_text}<|media_begin|>video<|media_content|>"
                 )
-            output.extend(_encode_k3_special_tokens(tokenizer, media_prefix))
-            output.extend([image_token_id] * int(config["num_tokens"]))
-            output.extend(_encode_k3_special_tokens(tokenizer, "<|media_end|>"))
-        source_index += 1
+            segments.append(
+                _as_int64_array(_encode_k3_special_tokens(tokenizer, media_prefix))
+            )
+            segments.append(
+                np.full(max(int(config["num_tokens"]), 0), image_token_id, dtype=np.int64)
+            )
+            segments.append(media_end_arr)
+        segment_start = position + 1
+    segments.append(input_ids[segment_start:])
 
-    return torch.tensor(output, dtype=torch.long).unsqueeze(0)
+    return torch.from_numpy(np.concatenate(segments)).unsqueeze(0)
 
 
 def _expand_k3_image_prompt_text(
@@ -1763,6 +2047,23 @@ class KimiK3ImageProcessor(
             items.append(item)
         return items
 
+    def media_proc_cfg_hash(self) -> str:
+        """Stable SHA-256 of K3's media_proc_cfg sent to E for P/E config verification."""
+        return kimi_k3_media_proc_cfg_hash(self.media_proc_cfg)
+
+    def _snapshot_video_bytes(self, source: Any) -> Optional[tuple[bytes, str]]:
+        """Read raw encoded video bytes and return ``(payload_bytes, sha256_digest)``."""
+        from sglang.srt.utils.common import get_video_bytes
+
+        try:
+            payload = get_video_bytes(source)
+        except Exception:
+            return None
+        if not isinstance(payload, (bytes, bytearray)) or not payload:
+            return None
+        raw = bytes(payload)
+        return raw, CONTENT_HASH_PREFIX + hashlib.sha256(raw).hexdigest()
+
     async def _process_mm_metadata_impl(
         self,
         image_data,
@@ -1771,6 +2072,7 @@ class KimiK3ImageProcessor(
         *,
         retain_sources: bool,
         require_preprocess_cache: bool = True,
+        allow_video: bool = False,
     ) -> Optional[
         tuple[
             MultimodalProcessorOutput,
@@ -1779,21 +2081,26 @@ class KimiK3ImageProcessor(
             list[KimiK3ImagePreprocessArtifact],
             list[bytes],
             list[dict[str, Any]],
+            list[str],
+            list[Optional[DemandVideoChunkMeta]],
         ]
     ]:
-        """Compose a K3 image prompt from file headers only, without pixel decode.
+        """Compose a K3 image/video prompt from file headers only, without pixel decode.
 
         When ``retain_sources`` is True (P-side demand preprocessing or EPD
         demand encode), also validates and returns the retained source envelopes
-        needed to materialize images later. When False (D-side metadata-only),
+        needed to materialize items later. When False (D-side metadata-only),
         skips retaining raw bytes and does not require the preprocess cache.
         """
-        if has_valid_data(request_obj.audio_data) or has_valid_data(
-            request_obj.video_data
-        ):
+        if has_valid_data(request_obj.audio_data):
+            return None
+        video_data = list(getattr(request_obj, "video_data", None) or [])
+        if video_data and not allow_video:
             return None
         image_data = list(image_data or [])
-        if not image_data or any(self._is_preprocessed_input(i) for i in image_data):
+        if not image_data and not video_data:
+            return None
+        if any(self._is_preprocessed_input(i) for i in image_data):
             return None
         if (
             retain_sources
@@ -1807,13 +2114,26 @@ class KimiK3ImageProcessor(
         if input_text is None:
             return None
         self.reject_caller_image_identity(image_data, request_obj)
+
+        expected_media_count = len(image_data) + len(video_data)
         placeholder_count = self.count_image_placeholders(
             input_text, self.mm_tokens.image_token_id
         )
         if placeholder_count is None and isinstance(input_text, str):
             placeholder_count = input_text.count(self.mm_tokens.image_token)
-        if placeholder_count is None or placeholder_count != len(image_data):
+        if placeholder_count is None or placeholder_count != expected_media_count:
             return None
+
+        if video_data:
+            try:
+                modalities = self._resolve_visual_modalities(
+                    request_obj, len(image_data), len(video_data)
+                )
+            except ValueError:
+                return None
+        else:
+            modalities = ["image"] * len(image_data)
+
         content_hashes = getattr(request_obj, "mm_content_hashes", None) or [
             None
         ] * len(image_data)
@@ -1826,76 +2146,330 @@ class KimiK3ImageProcessor(
 
         loop = asyncio.get_running_loop()
         try:
-            snapshots = await asyncio.gather(
-                *(
-                    loop.run_in_executor(
-                        self.io_executor,
-                        self.snapshot_media_source,
-                        source,
-                        Modality.IMAGE,
+            image_snapshots = (
+                await asyncio.gather(
+                    *(
+                        loop.run_in_executor(
+                            self.io_executor,
+                            self.snapshot_media_source,
+                            source,
+                            Modality.IMAGE,
+                        )
+                        for source in image_data
                     )
-                    for source in image_data
                 )
+                if image_data
+                else []
+            )
+            video_snapshots = (
+                await asyncio.gather(
+                    *(
+                        loop.run_in_executor(
+                            self.io_executor,
+                            self._snapshot_video_bytes,
+                            source,
+                        )
+                        for source in video_data
+                    )
+                )
+                if video_data
+                else []
             )
         except Exception:
             return None
 
         # Ensure processor_fingerprint is populated even when the preprocess
         # cache is disabled (D-side metadata-only does not use that cache).
-        self._kimi_config_fingerprint()
+        fingerprint = self._kimi_config_fingerprint()
         config = self._processor.preprocess_config
-        sources, digests, artifacts = [], [], []
-        raw_payloads: list[bytes] = []
-        preprocess_kwargs_list: list[dict[str, Any]] = []
-        for source, snapshot, caller_hash in zip(image_data, snapshots, content_hashes):
-            payload = snapshot.data
-            if not isinstance(payload, (bytes, bytearray)):
-                return None
-            if caller_hash is not None and caller_hash != snapshot.content_digest:
-                return None
-            payload = bytes(payload)
-            encoded = _probe_encoded_image(payload)
-            if encoded is None:
-                return None
-            artifact_key = self._artifact_key(snapshot.content_digest, source)
-            if retain_sources:
-                retained = _retain_image_source(source, payload)
-                if retained is None:
+
+        # Fast image-only path preserves exact compose_request() behavior.
+        if not video_data:
+            sources, digests, artifacts = [], [], []
+            raw_payloads: list[bytes] = []
+            preprocess_kwargs_list: list[dict[str, Any]] = []
+            for source, snapshot, caller_hash in zip(
+                image_data, image_snapshots, content_hashes
+            ):
+                payload = snapshot.data
+                if not isinstance(payload, (bytes, bytearray)):
                     return None
-                # The retained envelope must name the same artifact as the request.
-                if self._artifact_key(snapshot.content_digest, retained) != artifact_key:
+                if caller_hash is not None and caller_hash != snapshot.content_digest:
                     return None
-                sources.append(retained)
-                digests.append(snapshot.content_digest)
-                raw_payloads.append(payload)
-                preprocess_kwargs_list.append(
-                    dict(self.artifact_preprocess_kwargs(source, Modality.IMAGE))
+                payload = bytes(payload)
+                encoded = _probe_encoded_image(payload)
+                if encoded is None:
+                    return None
+                artifact_key = self._artifact_key(snapshot.content_digest, source)
+                if retain_sources:
+                    retained = _retain_image_source(source, payload)
+                    if retained is None:
+                        return None
+                    if (
+                        self._artifact_key(snapshot.content_digest, retained)
+                        != artifact_key
+                    ):
+                        return None
+                    sources.append(retained)
+                    digests.append(snapshot.content_digest)
+                    raw_payloads.append(payload)
+                    preprocess_kwargs_list.append(
+                        dict(self.artifact_preprocess_kwargs(source, Modality.IMAGE))
+                    )
+                resize_config = navit_resize_config(
+                    encoded.width,
+                    encoded.height,
+                    config.patch_size,
+                    config.merge_kernel_size,
+                    config.in_patch_limit,
+                    config.patch_limit_on_one_side,
+                    config.fixed_output_tokens,
                 )
-            resize_config = navit_resize_config(
-                encoded.width,
-                encoded.height,
-                config.patch_size,
-                config.merge_kernel_size,
-                config.in_patch_limit,
-                config.patch_limit_on_one_side,
-                config.fixed_output_tokens,
+                artifacts.append(
+                    KimiK3ImagePreprocessArtifact(
+                        content_digest=snapshot.content_digest,
+                        artifact_key=artifact_key,
+                        feature_hash=0,
+                        original_size=(encoded.width, encoded.height),
+                        resize_config=KimiK3ResizeConfig.from_dict(resize_config),
+                        grid_thw=_grid_thw_from_resize_config(
+                            resize_config, config.patch_size
+                        ),
+                        feature=None,
+                    )
+                )
+            output = self.compose_request(input_text, artifacts)
+            item_modalities = ["image"] * len(artifacts)
+            video_chunk_metas: list[Optional[DemandVideoChunkMeta]] = [None] * len(
+                artifacts
             )
-            artifacts.append(
-                KimiK3ImagePreprocessArtifact(
-                    content_digest=snapshot.content_digest,
-                    artifact_key=artifact_key,
-                    feature_hash=0,
-                    original_size=(encoded.width, encoded.height),
-                    resize_config=KimiK3ResizeConfig.from_dict(resize_config),
-                    grid_thw=_grid_thw_from_resize_config(
-                        resize_config, config.patch_size
-                    ),
-                    feature=None,
-                )
+            return (
+                output,
+                sources,
+                digests,
+                artifacts,
+                raw_payloads,
+                preprocess_kwargs_list,
+                item_modalities,
+                video_chunk_metas,
             )
 
-        output = self.compose_request(input_text, artifacts)
-        return output, sources, digests, artifacts, raw_payloads, preprocess_kwargs_list
+        # Video or mixed image+video path: probe container headers off the event loop.
+        video_headers = await asyncio.gather(
+            *(
+                loop.run_in_executor(
+                    self.io_executor,
+                    _probe_video_metadata,
+                    snap[0],
+                )
+                if snap is not None
+                else asyncio.sleep(0, result=None)
+                for snap in video_snapshots
+            )
+        )
+        if any(snap is None for snap in video_snapshots) or any(
+            hdr is None for hdr in video_headers
+        ):
+            return None
+
+        img_idx = 0
+        vid_idx = 0
+        total_sampled_frames = 0
+        max_sampled_frames = envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.get()
+
+        visual_items: list[_KimiK3VisualItem] = []
+        resize_configs: list[dict] = []
+        sources, digests, artifacts = [], [], []
+        raw_payloads = []
+        preprocess_kwargs_list = []
+        item_modalities: list[str] = []
+        video_chunk_metas = []
+
+        for source_index, mod in enumerate(modalities):
+            if mod == "image":
+                source = image_data[img_idx]
+                snapshot = image_snapshots[img_idx]
+                caller_hash = content_hashes[img_idx]
+                img_idx += 1
+                payload = snapshot.data
+                if not isinstance(payload, (bytes, bytearray)):
+                    return None
+                if caller_hash is not None and caller_hash != snapshot.content_digest:
+                    return None
+                payload = bytes(payload)
+                encoded = _probe_encoded_image(payload)
+                if encoded is None:
+                    return None
+                artifact_key = self._artifact_key(snapshot.content_digest, source)
+                if retain_sources:
+                    retained = _retain_image_source(source, payload)
+                    if retained is None:
+                        return None
+                    if (
+                        self._artifact_key(snapshot.content_digest, retained)
+                        != artifact_key
+                    ):
+                        return None
+                    sources.append(retained)
+                    digests.append(snapshot.content_digest)
+                    raw_payloads.append(payload)
+                    preprocess_kwargs_list.append(
+                        dict(self.artifact_preprocess_kwargs(source, Modality.IMAGE))
+                    )
+                resize_config = navit_resize_config(
+                    encoded.width,
+                    encoded.height,
+                    config.patch_size,
+                    config.merge_kernel_size,
+                    config.in_patch_limit,
+                    config.patch_limit_on_one_side,
+                    config.fixed_output_tokens,
+                )
+                grid_thw = _grid_thw_from_resize_config(resize_config, config.patch_size)
+                visual_items.append(
+                    _KimiK3VisualItem(
+                        media_type="image",
+                        frames=(),
+                        source_index=source_index,
+                        in_patch_limit=config.in_patch_limit,
+                        content_digest=snapshot.content_digest,
+                        frame_size=(encoded.width, encoded.height),
+                    )
+                )
+                resize_configs.append(resize_config)
+                artifacts.append(
+                    KimiK3ImagePreprocessArtifact(
+                        content_digest=snapshot.content_digest,
+                        artifact_key=artifact_key,
+                        feature_hash=0,
+                        original_size=(encoded.width, encoded.height),
+                        resize_config=KimiK3ResizeConfig.from_dict(resize_config),
+                        grid_thw=grid_thw,
+                        feature=None,
+                    )
+                )
+                item_modalities.append("image")
+                video_chunk_metas.append(None)
+                continue
+
+            # Video source
+            video_id = vid_idx
+            payload, video_digest = video_snapshots[vid_idx]
+            header = video_headers[vid_idx]
+            vid_idx += 1
+            try:
+                plan = _plan_k3_video(
+                    header.total_frames,
+                    header.avg_fps,
+                    header.width,
+                    header.height,
+                    self.media_proc_cfg,
+                    config,
+                )
+            except ValueError:
+                return None
+
+            total_sampled_frames += plan.sampled_nframes
+            if 0 < max_sampled_frames < total_sampled_frames:
+                raise HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    detail=(
+                        "Kimi-K3 video request rejected: "
+                        f"{source_index + 1} video(s) in this request "
+                        f"sampled {total_sampled_frames} frames total, "
+                        "exceeding this server's "
+                        "SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES="
+                        f"{max_sampled_frames} safety limit -- this is "
+                        "checked cumulatively across every video in the "
+                        "request, not per video. This backend cannot "
+                        "process this request right now -- retry "
+                        "against a different backend, or send fewer/"
+                        "shorter videos per request."
+                    ),
+                )
+
+            for chunk in plan.chunks:
+                artifact_key = _k3_video_chunk_artifact_key(
+                    video_content_digest=video_digest,
+                    chunk_frame_indices=chunk.frame_indices,
+                    in_patch_limit=chunk.in_patch_limit,
+                    timestamp_text=chunk.timestamp_text,
+                    frame_size=(header.width, header.height),
+                    processor_fingerprint=fingerprint,
+                )
+                visual_items.append(
+                    _KimiK3VisualItem(
+                        media_type="video",
+                        frames=(),
+                        source_index=source_index,
+                        in_patch_limit=chunk.in_patch_limit,
+                        timestamp_text=chunk.timestamp_text,
+                        content_digest=video_digest,
+                        chunk_frame_indices=chunk.frame_indices,
+                        frame_size=(header.width, header.height),
+                    )
+                )
+                resize_configs.append(chunk.resize_config)
+                artifacts.append(
+                    KimiK3ImagePreprocessArtifact(
+                        content_digest=video_digest,
+                        artifact_key=artifact_key,
+                        feature_hash=0,
+                        original_size=(header.width, header.height),
+                        resize_config=KimiK3ResizeConfig.from_dict(chunk.resize_config),
+                        grid_thw=chunk.grid_thw,
+                        feature=None,
+                    )
+                )
+                if retain_sources:
+                    sources.append(payload)
+                    digests.append(video_digest)
+                    raw_payloads.append(payload)
+                    preprocess_kwargs_list.append({})
+                item_modalities.append("video")
+                video_chunk_metas.append(
+                    DemandVideoChunkMeta(
+                        video_id=video_id,
+                        chunk_idx=chunk.chunk_idx,
+                        frame_indices=chunk.frame_indices,
+                        in_patch_limit=chunk.in_patch_limit,
+                        timestamp_text=chunk.timestamp_text,
+                        expected_grid_thw=chunk.grid_thw,
+                        num_tokens=chunk.num_tokens,
+                    )
+                )
+
+        original_ids = (
+            input_text
+            if isinstance(input_text, (list, torch.Tensor))
+            else _encode_k3_special_tokens(self._tokenizer, input_text)
+        )
+        expanded_ids = _expand_k3_visual_prompt_token_ids(
+            original_ids,
+            self.mm_tokens.image_token_id,
+            visual_items,
+            resize_configs,
+            self._tokenizer,
+        ).flatten()
+        offsets = self.get_mm_items_offset(expanded_ids, self.mm_tokens.image_token_id)
+        if len(offsets) != len(artifacts):
+            raise RuntimeError("Expected one Kimi-K3 visual span for each item/chunk")
+        items = self._build_image_items(artifacts, offsets)
+        output = MultimodalProcessorOutput(
+            input_ids=expanded_ids.tolist(),
+            mm_items=self._prepare_mm_items_for_transport(items),
+            im_token_id=self.mm_tokens.image_token_id,
+        )
+        return (
+            output,
+            sources,
+            digests,
+            artifacts,
+            raw_payloads,
+            preprocess_kwargs_list,
+            item_modalities,
+            video_chunk_metas,
+        )
 
     async def process_mm_metadata_async(
         self,
@@ -1906,32 +2480,29 @@ class KimiK3ImageProcessor(
         ticket: int,
         max_req_input_len: Optional[int] = None,
         require_preprocess_cache: bool = True,
+        allow_video: bool = False,
     ) -> Optional[tuple[MultimodalProcessorOutput, DemandImageSources]]:
-        """Compose the prompt from image headers only, for demand preprocessing.
-
-        ``max_req_input_len`` is the argument ``process_mm_data_async`` gets.
-        Neither path truncates or rejects by it: the tokenizer and scheduler
-        length checks run on the composed prompt, which is identical.
-
-        Returns the request's items without features plus the retained sources
-        to materialize them later, or None when this request must take
-        ``process_mm_data_async``. Every rejection the full path would raise
-        (bad placeholder count, unreadable URL, content-hash mismatch) also
-        returns None, so the full path raises it with its usual message. An
-        image whose header parses but whose pixels are corrupt passes here and
-        fails at materialization with the full path's 400 error.
-        """
+        """Compose the prompt from media headers only, for demand preprocessing / EPD."""
         result = await self._process_mm_metadata_impl(
             image_data,
             input_text,
             request_obj,
             retain_sources=True,
             require_preprocess_cache=require_preprocess_cache,
+            allow_video=allow_video,
         )
         if result is None:
             return None
-        output, sources, digests, artifacts, raw_payloads, preprocess_kwargs = result
-        # The exact spans compose_request placed, so materialized items match.
+        (
+            output,
+            sources,
+            digests,
+            artifacts,
+            raw_payloads,
+            preprocess_kwargs,
+            item_modalities,
+            video_chunk_metas,
+        ) = result
         offsets = [item.offsets[0] for item in output.mm_items]
         return output, DemandImageSources(
             ticket=ticket,
@@ -1941,6 +2512,8 @@ class KimiK3ImageProcessor(
             offsets=offsets,
             raw_payloads=raw_payloads,
             preprocess_kwargs_list=preprocess_kwargs,
+            item_modalities=item_modalities,
+            video_chunk_metas=video_chunk_metas,
         )
 
     async def process_mm_metadata_only_async(
@@ -1951,15 +2524,12 @@ class KimiK3ImageProcessor(
         *,
         max_req_input_len: Optional[int] = None,
     ) -> Optional[MultimodalProcessorOutput]:
-        """Compose the prompt from image headers only, without keeping sources.
+        """Compose the prompt from image/video headers only, without keeping sources.
 
         Used on PD decode when feature tensors will be dropped before dispatch
-        (``SGLANG_DISAGG_DECODE_DROP_MM_FEATURES``): avoids pixel decoding,
+        (``SGLANG_DISAGG_DECODE_DROP_MM_FEATURES``): avoids pixel/video decoding,
         GPU preprocessing, and preprocess-cache churn while preserving the
-        exact ``input_ids``, offsets, grids, and cache identities. Returns None
-        when the request must fall back to ``process_mm_data_async``. An image
-        whose header parses but whose pixels are corrupt passes here (PD prefill
-        decodes and rejects it).
+        exact ``input_ids``, offsets, grids, and cache identities.
         """
         result = await self._process_mm_metadata_impl(
             image_data,
@@ -1967,10 +2537,11 @@ class KimiK3ImageProcessor(
             request_obj,
             retain_sources=False,
             require_preprocess_cache=False,
+            allow_video=True,
         )
         if result is None:
             return None
-        output, _, _, _, _, _ = result
+        output = result[0]
         return output
 
     def build_precomputed_demand_output(
@@ -2210,6 +2781,7 @@ class KimiK3ImageProcessor(
             )
             image_iter = iter(loaded_images)
             video_iter = iter(loaded_videos)
+            video_src_iter = iter(video_data)
             visual_items = []
             for source_index, modality in enumerate(modalities):
                 if modality == "image":
@@ -2232,6 +2804,25 @@ class KimiK3ImageProcessor(
                     continue
 
                 video = next(video_iter)
+                raw_video_source = next(video_src_iter)
+                video_content_digest = None
+                source_bytes = getattr(video, "_source_bytes", None)
+                if isinstance(source_bytes, (bytes, bytearray)):
+                    video_content_digest = (
+                        CONTENT_HASH_PREFIX
+                        + hashlib.sha256(bytes(source_bytes)).hexdigest()
+                    )
+                elif isinstance(raw_video_source, (bytes, bytearray)):
+                    video_content_digest = (
+                        CONTENT_HASH_PREFIX
+                        + hashlib.sha256(bytes(raw_video_source)).hexdigest()
+                    )
+                else:
+                    snap = await asyncio.get_running_loop().run_in_executor(
+                        self.io_executor, self._snapshot_video_bytes, raw_video_source
+                    )
+                    if snap is not None:
+                        video_content_digest = snap[1]
                 try:
                     # _split_k3_video decodes pixel frames synchronously
                     # (video.get_frames_as_tensor/get_frames_at can take
@@ -2250,7 +2841,10 @@ class KimiK3ImageProcessor(
                     # spinning up a dedicated executor.
                     chunks = await asyncio.get_running_loop().run_in_executor(
                         self.io_executor,
-                        _split_k3_video,
+                        functools.partial(
+                            _split_k3_video,
+                            content_digest=video_content_digest,
+                        ),
                         video,
                         self.media_proc_cfg,
                         source_index,
@@ -2341,11 +2935,23 @@ class KimiK3ImageProcessor(
 
         An image keeps the digest of its source bytes, so it shares cache
         entries with the same image in an image-only request. A video chunk
-        hashes its sampled frames together with the options that shaped them.
+        uses origin-based identity (raw video bytes digest + chunk frame
+        indices + sampling params + frame size) whenever ``content_digest`` and
+        ``chunk_frame_indices`` are known, so EPD P, non-EPD P, and D compute
+        identical cache keys without decoding pixels.
         """
         if item.media_type == "image":
             digest = item.content_digest or snapshot_media(item.frames[0]).content_digest
             return self._artifact_key(digest, item.frames[0])
+        if item.content_digest is not None and item.chunk_frame_indices is not None:
+            return _k3_video_chunk_artifact_key(
+                video_content_digest=item.content_digest,
+                chunk_frame_indices=item.chunk_frame_indices,
+                in_patch_limit=item.in_patch_limit,
+                timestamp_text=item.timestamp_text,
+                frame_size=item.size,
+                processor_fingerprint=self._kimi_config_fingerprint(),
+            )
         parts = [
             "video",
             str(item.in_patch_limit),
