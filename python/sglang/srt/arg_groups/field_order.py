@@ -578,5 +578,7 @@ POSITIONAL_FIELD_ORDER = (
     "cache_gt_redis_url",
     "cache_gt_timeout",
     "cache_gt_header_wait_ms",
+    # EPD canary local fallback addition preserves all existing positional slots.
+    "epd_enable_local_fallback",
 )
 # fmt: on
