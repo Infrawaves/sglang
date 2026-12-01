@@ -77,7 +77,11 @@ from sglang.srt.cache_accounting.metrics import CacheAccountingMetrics
 from sglang.srt.cache_accounting.multimodal import prepare_media_digests
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+from sglang.srt.disaggregation.encoder.receiver import (
+    EncodeItemSpec,
+    EncoderItemError,
+    create_mm_receiver,
+)
 from sglang.srt.disaggregation.mode import (
     MAX_DISAGGREGATION_TOP_LOGPROBS,
     DisaggregationMode,
@@ -1093,6 +1097,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 dtype=self.model_config.dtype,
                 hf_config=self.model_config.hf_config,
                 encode_urls=self.encoder_urls,
+                bootstrap_server=self.encoder_bootstrap_server,
             )
 
     def init_metric_collector_watchdog(self):
@@ -2045,7 +2050,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 not get_disagg().language_only
                 or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
             ):
-                if get_disagg().language_only:
+                epd_demand_attempted = False
+                if (
+                    get_disagg().language_only
+                    and self._epd_demand_enabled()
+                    and self._mm_demand_eligible(obj)
+                ):
+                    epd_demand_attempted = True
+                    demand_result = await self.mm_processor.process_mm_metadata_async(
+                        image_data=obj.image_data,
+                        input_text=mm_processor_input,
+                        request_obj=obj,
+                        ticket=next(self._mm_demand_tickets),
+                        max_req_input_len=self.max_req_input_len,
+                        require_preprocess_cache=False,
+                    )
+                    if demand_result is not None:
+                        mm_inputs, mm_demand = demand_result
+                        obj.need_wait_for_mm_inputs = False
+                if mm_inputs is None and get_disagg().language_only:
                     mm_inputs = await self.mm_receiver.recv_mm_data(
                         request_obj=obj,
                         mm_processor=self.mm_processor,
@@ -2068,7 +2091,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 max_req_input_len=self.max_req_input_len,
                             )
                         )
-                    elif self._mm_demand_eligible(obj):
+                    elif not epd_demand_attempted and self._mm_demand_eligible(obj):
                         demand_result = (
                             await self.mm_processor.process_mm_metadata_async(
                                 image_data=obj.image_data,
@@ -2647,6 +2670,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         )
 
+    def _epd_demand_enabled(self) -> bool:
+        """Whether EPD language-only mode uses demand metadata-first encoding."""
+        try:
+            disagg = get_disagg()
+        except Exception:
+            return False
+        if not disagg.language_only:
+            return False
+        if disagg.encoder_transfer_backend != "zmq_to_tokenizer":
+            return False
+        if not envs.SGLANG_K3_EPD_DEMAND_ENCODE.get():
+            return False
+        return (
+            hasattr(self, "mm_processor")
+            and self.mm_processor is not None
+            and hasattr(self.mm_processor, "process_mm_metadata_async")
+            and hasattr(self.mm_processor, "build_precomputed_demand_output")
+            and hasattr(self, "mm_receiver")
+            and self.mm_receiver is not None
+            and hasattr(self.mm_receiver, "encode_and_recv_items")
+        )
+
     def _check_mm_demand_disaggregation_mode(self) -> None:
         """Fail startup when demand image preprocessing runs without PD.
 
@@ -2669,11 +2714,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _mm_demand_unsupported_reason(self) -> Optional[str]:
         # Non-PD mode never gets here: _check_mm_demand_disaggregation_mode
         # fails startup. The reasons below only warn and keep the full path.
-        if not envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.get():
+        epd_demand = self._epd_demand_enabled()
+        if not epd_demand and not envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.get():
             return "disabled"
         if not hasattr(self.mm_processor, "process_mm_metadata_async"):
             return "the multimodal processor has no metadata path"
-        if (
+        if not epd_demand and (
             get_mm().mm_feature_transport != "cuda_vmm"
             or not self.mm_processor.keep_mm_features_on_device
         ):
@@ -2689,9 +2735,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return "it requires TP-only scheduling (no DP attention, dp 1, pp 1)"
         if self.disaggregation_mode == DisaggregationMode.DECODE:
             return "PD decode receives KV cache, not images"
-        if get_disagg().language_only:
+        if epd_demand and self.disaggregation_mode == DisaggregationMode.NULL:
+            return "EPD demand encoding requires PD prefill (--disaggregation-mode prefill)"
+        if not epd_demand and get_disagg().language_only:
             return "EPD language-only receives embeddings from the encoder"
-        if get_memory().disable_radix_cache:
+        if not epd_demand and get_memory().disable_radix_cache:
             return "without the radix cache no image is ever covered by a prefix"
         if get_exec().features.enable_encoder_swa_bounded_replay:
             return "encoder SWA bounded replay needs every image feature"
@@ -2865,6 +2913,73 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "Failed to send the demand image error reply rid=%s", recv_req.rid
             )
 
+    async def _materialize_images_epd(
+        self,
+        recv_req: MaterializeImagesReq,
+        demand: DemandImageSources,
+    ) -> MultimodalProcessorOutput:
+        """Encode only missing demand items on remote EPD encoder workers."""
+        from sglang.srt.multimodal.modality import Modality
+
+        indices = list(recv_req.image_indices)
+        specs: List[EncodeItemSpec] = []
+        for idx in indices:
+            artifact = demand.artifacts[idx]
+            payload = demand.raw_bytes_at(idx)
+            preprocess_kwargs = (
+                dict(demand.preprocess_kwargs_list[idx])
+                if demand.preprocess_kwargs_list is not None
+                and idx < len(demand.preprocess_kwargs_list)
+                else {}
+            )
+            grid_thw = tuple(int(v) for v in artifact.grid_thw)
+            specs.append(
+                EncodeItemSpec(
+                    item_index=idx,
+                    modality=Modality.IMAGE,
+                    payload=payload,
+                    content_hash=demand.content_digests[idx],
+                    expected_grid_thw=grid_thw,
+                    original_size=tuple(int(v) for v in artifact.original_size),
+                    patch_count=grid_thw[0] * grid_thw[1] * grid_thw[2],
+                    preprocess_kwargs=preprocess_kwargs,
+                )
+            )
+
+        time_stats_json = None
+        if getattr(self, "enable_trace", False):
+            state = self.rid_to_state.get(recv_req.rid)
+            if state is not None and state.time_stats is not None:
+                time_stats_json = state.time_stats.encode_json()
+
+        req_key = f"{recv_req.rid}:{recv_req.ticket}:{recv_req.materialization_id}"
+        encoded_results = await self.mm_receiver.encode_and_recv_items(
+            req_key,
+            specs,
+            time_stats_json=time_stats_json,
+        )
+        result_by_index = {res.item_index: res for res in encoded_results}
+        embeddings: List[torch.Tensor] = []
+        grid_thws: List[tuple[int, int, int]] = []
+        for idx in indices:
+            res = result_by_index.get(idx)
+            if res is None:
+                raise RuntimeError(
+                    f"EPD encoder reply missing item_index={idx} for rid={recv_req.rid}"
+                )
+            embeddings.append(res.embedding)
+            raw_grid = res.grid_thw
+            if isinstance(raw_grid, torch.Tensor):
+                raw_grid = raw_grid.detach().cpu().tolist()
+            elif hasattr(raw_grid, "tolist"):
+                raw_grid = raw_grid.tolist()
+            if isinstance(raw_grid, list) and raw_grid and isinstance(raw_grid[0], list):
+                raw_grid = raw_grid[0]
+            grid_thws.append(tuple(int(v) for v in raw_grid))
+        return self.mm_processor.build_precomputed_demand_output(
+            demand, indices, embeddings, grid_thws
+        )
+
     async def _materialize_images(self, recv_req: MaterializeImagesReq) -> None:
         """Answer one MaterializeImagesReq with features or an error, exactly once.
 
@@ -2883,9 +2998,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             demand = self._live_mm_demand(recv_req)
             if demand is None:
                 raise _MMDemandGone()
-            mm_inputs = await self.mm_processor.materialize_images_async(
-                demand, list(recv_req.image_indices)
-            )
+            if self._epd_demand_enabled():
+                mm_inputs = await self._materialize_images_epd(recv_req, demand)
+            else:
+                mm_inputs = await self.mm_processor.materialize_images_async(
+                    demand, list(recv_req.image_indices)
+                )
             # Same identity finalization as the full path in _tokenize_one_request.
             self.mm_processor.finalize_cache_identities(mm_inputs)
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
@@ -2904,6 +3022,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         except _MMDemandGone:
             reply.error_msg = "Request finished before its images were preprocessed."
             reply.status_code = int(HTTPStatus.BAD_REQUEST)
+        except EncoderItemError as error:
+            reply.error_msg = str(error)
+            reply.status_code = int(error.status_code)
         except ValueError as error:
             # Includes the full path's "Could not decode image: ..." rejection.
             reply.error_msg = str(error)
@@ -5030,6 +5151,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 break
 
         await self.close_cache_accounting()
+        mm_receiver = getattr(self, "mm_receiver", None)
+        if mm_receiver is not None and hasattr(mm_receiver, "close_tokenizer_receiver"):
+            try:
+                await mm_receiver.close_tokenizer_receiver()
+            except Exception:
+                logger.warning("Failed to close EPD tokenizer receiver", exc_info=True)
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:
             self._subprocess_watchdog.stop()

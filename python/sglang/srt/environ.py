@@ -2729,6 +2729,10 @@ class Envs:
     # Per-source pixel limit above which Kimi GPU bicubic resize falls back to
     # CPU to avoid OOM on a GPU shared with weights/KV cache. Set <= 0 to disable.
     SGLANG_K3_MAX_GPU_RESIZE_PIXELS = EnvInt(512 * 1024 * 1024 // (4 * (1 + 4)))
+    # Use the two-stage demand metadata path on EPD language-only prefill
+    # (zmq_to_tokenizer) so K3 images/videos get origin-based identities and
+    # skip encoder calls when wholly covered by device/host/L3 prefix cache.
+    SGLANG_K3_EPD_DEMAND_ENCODE = EnvBool(True)
     # MiB of idle preprocessing cache the Kimi-K3 tokenizer may keep on its GPU,
     # which it shares with TP rank 0; above this, all of it goes back to the driver.
     SGLANG_K3_PREPROCESS_RELEASE_THRESHOLD_MB = EnvInt(512)

@@ -82,6 +82,12 @@ _KIMI_K3_DEFAULT_ENCODER_MAX_BATCH_SIZE = 2
 _DP_RELEASE_AFTER_ENCODE = "release_after_encode"
 
 
+def _has_mm_leaf(items) -> bool:
+    if not isinstance(items, (list, tuple)):
+        return True
+    return any(_has_mm_leaf(item) for item in items)
+
+
 def validate_encode_request(request: dict) -> Optional[str]:
     """Return a client-facing error before an encode request is dispatched."""
     if not isinstance(request, dict):
@@ -100,7 +106,7 @@ def validate_encode_request(request: dict) -> Optional[str]:
         return f"unsupported modality: {modality}"
 
     mm_items = request.get("mm_items")
-    if mm_items is None or (isinstance(mm_items, (list, tuple)) and len(mm_items) == 0):
+    if mm_items is None or not _has_mm_leaf(mm_items):
         return "missing or empty mm_items"
 
     num_parts = request.get("num_parts")
@@ -1117,11 +1123,16 @@ async def _push_embedding_to_prefill(
 
     if backend == "zmq_to_tokenizer":
         try:
-            await enc.send(
+            sent = await enc.send(
                 req_id=req_id,
                 prefill_host=request["prefill_host"],
                 embedding_port=request["embedding_port"],
             )
+            if sent is False:
+                raise server_module.MMError(
+                    f"no staged embedding for req_id={req_id} (already released)",
+                    code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
         finally:
             await enc.release_request(req_id)
         return
@@ -1130,7 +1141,7 @@ async def _push_embedding_to_prefill(
         ports = request["embedding_port"]
         assert isinstance(ports, list)
         try:
-            await asyncio.gather(
+            results = await asyncio.gather(
                 *(
                     enc.send(
                         req_id=req_id,
@@ -1140,6 +1151,11 @@ async def _push_embedding_to_prefill(
                     for p in ports
                 )
             )
+            if any(sent is False for sent in results):
+                raise server_module.MMError(
+                    f"no staged embedding for req_id={req_id} (already released)",
+                    code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
         finally:
             await enc.release_request(req_id)
 

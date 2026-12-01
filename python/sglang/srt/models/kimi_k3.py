@@ -4278,6 +4278,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     encoder_media_processor_config = EncoderMediaProcessorConfig(
         image_decode_mode="nvjpeg_fancy",
         preserve_media_metadata=True,
+        discard_alpha_channel=False,
     )
 
     # Raw HF checkpoint prefixes, before hf_to_sglang_mapper is applied.

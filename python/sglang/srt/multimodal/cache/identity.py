@@ -28,7 +28,7 @@ _MEDIA_ENVELOPE_FIELDS = frozenset(
     {"type", "format", "url", "image", "video", "audio", "content_hash"}
 )
 # Deployment-role flags written onto hf_config by ModelConfig must not change
-# multimodal cache identities between prefill and decode workers.
+# multimodal cache identities between EPD prefill, non-EPD prefill, and decode.
 _IGNORED_HF_CONFIG_KEYS = frozenset(
     {"language_only", "encoder_only", "language_model_only", "skip_vision_modules"}
 )

@@ -2753,6 +2753,8 @@ class Scheduler(
                 )
             finally:
                 item.feature = None
+                if hasattr(item, "precomputed_embeddings"):
+                    item.precomputed_embeddings = None
 
     def _register_image_demand(self, req: Req, ticket: int) -> None:
         # One span per image item; prefix_len indexes the same origin_input_ids.
@@ -2804,27 +2806,35 @@ class Scheduler(
 
     @staticmethod
     def _attach_demand_features(req: Req, indices, items) -> Optional[str]:
-        """Move each reply item's feature onto the request's item at its index."""
+        """Move each reply item's feature or precomputed embedding onto the request item."""
         targets = req.multimodal_inputs.mm_items
         if len(items) != len(indices):
             return "Demand image reply does not match the requested images"
         for index, item in zip(indices, items):
             target = targets[index]
+            has_feature = item.feature is not None
+            has_precomputed = getattr(item, "precomputed_embeddings", None) is not None
             if (
                 target.hash != item.hash
                 or target.pad_value != item.pad_value
                 or [tuple(span) for span in target.offsets]
                 != [tuple(span) for span in item.offsets]
-                or item.feature is None
+                or has_feature == has_precomputed
             ):
                 return f"Demand image {index} does not match its metadata item"
         for index, item in zip(indices, items):
             target = targets[index]
-            target.feature = item.feature
+            if item.feature is not None:
+                target.feature = item.feature
+                item.feature = None
+            else:
+                target.precomputed_embeddings = item.precomputed_embeddings
+                if hasattr(item, "keep_device_embedding"):
+                    target.keep_device_embedding = item.keep_device_embedding
+                item.precomputed_embeddings = None
             # Carries the transport flags of the real item, e.g. deferred
             # CUDA IPC reconstruction; the rest equals the metadata item's.
             target.model_specific_data.update(item.model_specific_data)
-            item.feature = None
         return None
 
     def _prepare_demand_images(self, req: Req) -> None:

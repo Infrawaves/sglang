@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import itertools
 import logging
 import random
@@ -10,9 +11,10 @@ from abc import ABC, abstractmethod
 from array import array
 from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from enum import IntEnum
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import aiohttp
 import numpy as np
@@ -25,6 +27,10 @@ from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse, Response
 from transformers import PretrainedConfig
 
+from sglang.srt.disaggregation.encoder.wire import (
+    ENCODE_BIN_CONTENT_TYPE,
+    pack_encode_bin,
+)
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
@@ -439,6 +445,40 @@ async def _gather_blocking_grpc_calls(calls):
         if isinstance(result, Exception):
             raise result
     return results
+
+
+class EncoderItemError(Exception):
+    """Error raised while encoding one or more demand items on a remote encoder."""
+
+    def __init__(self, message: str, status_code: int = int(HTTPStatus.BAD_GATEWAY)):
+        super().__init__(message)
+        self.message = message
+        self.status_code = int(status_code)
+
+
+@dataclass
+class EncodeItemSpec:
+    """One logical media unit dispatched to an encoder via ``POST /encode_bin``."""
+
+    item_index: int
+    modality: Modality
+    payload: bytes
+    content_hash: Optional[str] = None
+    expected_grid_thw: Optional[Tuple[int, int, int]] = None
+    original_size: Optional[Tuple[int, int]] = None
+    patch_count: Optional[int] = None
+    preprocess_kwargs: Optional[Dict[str, Any]] = None
+    video_chunks: Optional[List[Dict[str, Any]]] = None
+
+
+@dataclass
+class EncodedItemResult:
+    """Result returned by ``MMReceiverHTTP.encode_and_recv_items`` for one item."""
+
+    item_index: int
+    embedding: torch.Tensor
+    grid_thw: Any
+    modality: Modality
 
 
 class EmbeddingData:
@@ -1875,6 +1915,7 @@ class MMReceiverBase(ABC):
         hf_config: Optional[PretrainedConfig] = None,
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
+        bootstrap_server: Optional["EncoderBootstrapServer"] = None,
     ):
         self.context = zmq.asyncio.Context(20)
         # Scheduler-side receive is polled synchronously. Keep one regular ZMQ
@@ -1890,6 +1931,15 @@ class MMReceiverBase(ABC):
         self.encode_urls: List[str] = (
             encode_urls if encode_urls is not None else list(get_disagg().encoder_urls)
         )
+        self.bootstrap_server = bootstrap_server
+        # Persistent tokenizer-side ZMQ PULL channel (lazily started on the
+        # running event loop when zmq_to_tokenizer demand encoding runs).
+        self._tokenizer_recv_port: Optional[int] = None
+        self._tokenizer_recv_socket = None
+        self._tokenizer_recv_task: Optional[asyncio.Task] = None
+        self._active_parts: Dict[str, asyncio.Future] = {}
+        self._dropped_stale_embeddings: int = 0
+        self._http_session: Optional[aiohttp.ClientSession] = None
         self.recv_timeout = envs.SGLANG_ENCODER_RECV_TIMEOUT.get()
         self.host = get_local_ip_auto(get_serving().host)
         # A scheduler-side receiver works across its TP group; the tokenizer
@@ -2681,6 +2731,7 @@ class MMReceiverHTTP(MMReceiverBase):
         hf_config: Optional[PretrainedConfig] = None,
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
+        bootstrap_server: Optional["EncoderBootstrapServer"] = None,
     ):
         super().__init__(
             server_args,
@@ -2688,7 +2739,328 @@ class MMReceiverHTTP(MMReceiverBase):
             hf_config=hf_config,
             scheduler=scheduler,
             encode_urls=encode_urls,
+            bootstrap_server=bootstrap_server,
         )
+
+    def _ensure_tokenizer_recv_loop(self) -> int:
+        """Bind a persistent ZMQ PULL socket on the tokenizer and start its router."""
+        if not hasattr(self, "_active_parts"):
+            self._active_parts = {}
+        if not hasattr(self, "_dropped_stale_embeddings"):
+            self._dropped_stale_embeddings = 0
+        if getattr(self, "_tokenizer_recv_socket", None) is None:
+            if getattr(self, "context", None) is None:
+                self.context = zmq.asyncio.Context.instance()
+            port, sock = get_zmq_socket_on_host(
+                self.context, zmq.PULL, host=self.host
+            )
+            self._tokenizer_recv_port = port
+            self._tokenizer_recv_socket = sock
+            logger.info(
+                "EPD tokenizer receiver bound persistent ZMQ PULL port %s on %s",
+                port,
+                self.host,
+            )
+        task = getattr(self, "_tokenizer_recv_task", None)
+        if task is None or task.done():
+            self._tokenizer_recv_task = asyncio.create_task(
+                self._tokenizer_recv_loop()
+            )
+        return self._tokenizer_recv_port
+
+    async def _tokenizer_recv_loop(self) -> None:
+        """Route incoming 2-frame ZMQ embeddings by exact part_req_id."""
+        sock = self._tokenizer_recv_socket
+        while True:
+            try:
+                parts = await sock.recv_multipart(copy=False)
+            except asyncio.CancelledError:
+                raise
+            except zmq.ZMQError as exc:
+                logger.warning("EPD tokenizer ZMQ recv stopped: %s", exc)
+                return
+            except Exception:
+                logger.exception("EPD tokenizer ZMQ recv error")
+                continue
+
+            if not parts:
+                continue
+            try:
+                recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
+            except Exception as exc:
+                logger.warning("Dropping malformed tokenizer embedding frame: %s", exc)
+                continue
+            if not isinstance(recv_obj, EmbeddingData):
+                continue
+
+            fut = self._active_parts.get(recv_obj.req_id)
+            if fut is None or fut.done():
+                self._dropped_stale_embeddings += 1
+                logger.debug(
+                    "Dropping stale/late encoder embedding req_id=%s", recv_obj.req_id
+                )
+                continue
+
+            if getattr(recv_obj, "error_msg", None) is not None:
+                code = int(
+                    getattr(recv_obj, "error_code", None)
+                    or HTTPStatus.INTERNAL_SERVER_ERROR
+                )
+                fut.set_exception(EncoderItemError(recv_obj.error_msg, code))
+                continue
+
+            if len(parts) < 2:
+                fut.set_exception(
+                    EncoderItemError(
+                        f"zmq_to_tokenizer expected 2 frames, got {len(parts)}",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
+                )
+                continue
+
+            try:
+                buffer = parts[1].buffer if hasattr(parts[1], "buffer") else parts[1]
+                # Clone so ZMQ can reclaim the frame buffer immediately.
+                recv_obj.embedding = (
+                    torch.frombuffer(buffer, dtype=recv_obj.dtype)
+                    .reshape(recv_obj.shape)
+                    .clone()
+                )
+            except Exception as exc:
+                fut.set_exception(
+                    EncoderItemError(
+                        f"Failed to materialize embedding tensor for {recv_obj.req_id}: {exc}",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
+                )
+                continue
+
+            fut.set_result(recv_obj)
+
+    async def close_tokenizer_receiver(self) -> None:
+        task = getattr(self, "_tokenizer_recv_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._tokenizer_recv_task = None
+        sock = getattr(self, "_tokenizer_recv_socket", None)
+        if sock is not None:
+            sock.close(linger=0)
+            self._tokenizer_recv_socket = None
+        self._tokenizer_recv_port = None
+        for fut in list(getattr(self, "_active_parts", {}).values()):
+            if not fut.done():
+                fut.cancel()
+        if hasattr(self, "_active_parts"):
+            self._active_parts.clear()
+        session = getattr(self, "_http_session", None)
+        if session is not None and not session.closed:
+            await session.close()
+        self._http_session = None
+
+    def _get_http_session(self) -> aiohttp.ClientSession:
+        session = getattr(self, "_http_session", None)
+        if session is None or session.closed:
+            connector = aiohttp.TCPConnector(limit=0)
+            session = aiohttp.ClientSession(connector=connector)
+            self._http_session = session
+        return session
+
+    def _build_encode_bin_body(
+        self,
+        part_req_id: str,
+        spec: EncodeItemSpec,
+        embedding_port: int,
+        *,
+        timeout_s: Optional[float] = None,
+        media_proc_cfg_hash: Optional[str] = None,
+        time_stats_json: Optional[str] = None,
+    ) -> bytes:
+        item_meta: Dict[str, Any] = {}
+        if spec.content_hash is not None:
+            item_meta["content_hash"] = spec.content_hash
+        if spec.expected_grid_thw is not None:
+            item_meta["expected_grid_thw"] = [int(v) for v in spec.expected_grid_thw]
+        if spec.original_size is not None:
+            item_meta["original_size"] = [int(v) for v in spec.original_size]
+        if spec.preprocess_kwargs:
+            item_meta.update(spec.preprocess_kwargs)
+        if spec.video_chunks is not None:
+            item_meta["video_chunks"] = spec.video_chunks
+
+        patch_count = spec.patch_count
+        if patch_count is None and spec.expected_grid_thw is not None:
+            t, h, w = spec.expected_grid_thw
+            patch_count = int(t) * int(h) * int(w)
+
+        header: Dict[str, Any] = {
+            "req_id": part_req_id,
+            "modality": spec.modality.name,
+            "num_parts": 1,
+            "part_idx": 0,
+            "prefill_host": self.host,
+            "embedding_port": embedding_port,
+            "items": [item_meta],
+        }
+        if patch_count is not None:
+            header["patch_count"] = int(patch_count)
+        if timeout_s is not None:
+            header["timeout_s"] = float(timeout_s)
+        if media_proc_cfg_hash is not None:
+            header["media_proc_cfg_hash"] = media_proc_cfg_hash
+        if time_stats_json is not None:
+            header["time_stats_json"] = time_stats_json
+        return pack_encode_bin(header, [spec.payload])
+
+    async def _post_encode_bin_once(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        body: bytes,
+        part_req_id: str,
+        timeout_s: float,
+    ) -> None:
+        client_timeout = aiohttp.ClientTimeout(total=timeout_s)
+        try:
+            async with session.post(
+                f"{url}/encode_bin",
+                data=body,
+                headers={"Content-Type": ENCODE_BIN_CONTENT_TYPE},
+                timeout=client_timeout,
+            ) as resp:
+                if resp.status == HTTPStatus.OK:
+                    return
+                try:
+                    err = await resp.json()
+                    msg = err.get("message", "Unknown error")
+                except Exception:
+                    msg = await resp.text()
+                raise EncoderItemError(
+                    f"Encoder {url} /encode_bin failed ({resp.status}): {msg}",
+                    int(resp.status),
+                )
+        except EncoderItemError:
+            raise
+        except asyncio.TimeoutError as exc:
+            raise EncoderItemError(
+                f"Encoder {url} /encode_bin timed out after {timeout_s:.2f}s for {part_req_id}",
+                int(HTTPStatus.GATEWAY_TIMEOUT),
+            ) from exc
+        except aiohttp.ClientError as exc:
+            raise EncoderItemError(
+                f"Encoder {url} /encode_bin connection error: {exc}",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+
+    async def _dispatch_and_wait_item(
+        self,
+        url: str,
+        part_req_id: str,
+        spec: EncodeItemSpec,
+        embedding_port: int,
+        timeout_s: float,
+        *,
+        media_proc_cfg_hash: Optional[str] = None,
+        time_stats_json: Optional[str] = None,
+    ) -> EncodedItemResult:
+        loop = asyncio.get_running_loop()
+        recv_fut: asyncio.Future = loop.create_future()
+        self._active_parts[part_req_id] = recv_fut
+        body = self._build_encode_bin_body(
+            part_req_id,
+            spec,
+            embedding_port,
+            timeout_s=timeout_s,
+            media_proc_cfg_hash=media_proc_cfg_hash,
+            time_stats_json=time_stats_json,
+        )
+        session = self._get_http_session()
+        http_task = asyncio.create_task(
+            self._post_encode_bin_once(session, url, body, part_req_id, timeout_s)
+        )
+        deadline = time.monotonic() + timeout_s
+        try:
+            done, _ = await asyncio.wait(
+                {http_task, recv_fut},
+                timeout=timeout_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise EncoderItemError(
+                    f"Encoder {url} timed out after {timeout_s:.2f}s waiting for {part_req_id}",
+                    int(HTTPStatus.GATEWAY_TIMEOUT),
+                )
+            if http_task in done:
+                exc = http_task.exception()
+                if exc is not None:
+                    raise exc
+            if not recv_fut.done():
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    recv_obj: EmbeddingData = await asyncio.wait_for(
+                        recv_fut, timeout=remaining
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise EncoderItemError(
+                        f"Encoder {url} timed out waiting for ZMQ embedding {part_req_id}",
+                        int(HTTPStatus.GATEWAY_TIMEOUT),
+                    ) from exc
+            else:
+                recv_obj = recv_fut.result()
+            if not http_task.done():
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(http_task, timeout=min(remaining, 1.0))
+                except Exception:
+                    pass
+            return EncodedItemResult(
+                item_index=spec.item_index,
+                embedding=recv_obj.embedding,
+                grid_thw=recv_obj.get_grid(),
+                modality=recv_obj.modality,
+            )
+        finally:
+            self._active_parts.pop(part_req_id, None)
+            if not http_task.done():
+                http_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await http_task
+
+    async def encode_and_recv_items(
+        self,
+        req_id: str,
+        specs: Sequence[EncodeItemSpec],
+        *,
+        media_proc_cfg_hash: Optional[str] = None,
+        time_stats_json: Optional[str] = None,
+    ) -> List[EncodedItemResult]:
+        """Encode a demand subset of items via ``POST /encode_bin`` + persistent ZMQ PULL."""
+        if not specs:
+            return []
+        encode_urls = list(self.encode_urls)
+        if not encode_urls:
+            raise EncoderItemError(
+                "No healthy encoder URLs available.",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+        embedding_port = self._ensure_tokenizer_recv_loop()
+        timeout_s = float(self.recv_timeout)
+
+        async def _encode_one(spec: EncodeItemSpec) -> EncodedItemResult:
+            url = random.choice(encode_urls)
+            part_req_id = f"{req_id}:{spec.item_index}#a0"
+            return await self._dispatch_and_wait_item(
+                url,
+                part_req_id,
+                spec,
+                embedding_port,
+                timeout_s,
+                media_proc_cfg_hash=media_proc_cfg_hash,
+                time_stats_json=time_stats_json,
+            )
+
+        return list(await asyncio.gather(*(_encode_one(spec) for spec in specs)))
 
     # For zmq_to_scheduler and mooncake
     def process_waiting_requests(self, recv_reqs):
@@ -2942,6 +3314,7 @@ def create_mm_receiver(
     scheduler: Optional["Scheduler"] = None,
     transport_mode: Optional[str] = None,
     encode_urls: Optional[List[str]] = None,
+    bootstrap_server: Optional["EncoderBootstrapServer"] = None,
 ):
     if transport_mode is None:
         transport_mode = envs.SGLANG_ENCODER_MM_RECEIVER_MODE.get()
@@ -2953,10 +3326,12 @@ def create_mm_receiver(
     receiver_cls = _MM_RECEIVER_BY_MODE.get(transport_mode)
     if receiver_cls is None:
         raise ValueError(f"Unsupported transport_mode: {transport_mode}")
-    return receiver_cls(
-        server_args,
+    kwargs = dict(
         dtype=dtype,
         hf_config=hf_config,
         scheduler=scheduler,
         encode_urls=encode_urls,
     )
+    if receiver_cls is MMReceiverHTTP:
+        kwargs["bootstrap_server"] = bootstrap_server
+    return receiver_cls(server_args, **kwargs)

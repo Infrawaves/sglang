@@ -1110,26 +1110,35 @@ class CudaVmmFeatureTransport:
 
         updates = []
         try:
-            pack_candidates = [
-                (item, item.feature)
-                for item in mm_items
-                if item.modality in (Modality.IMAGE, Modality.VIDEO)
-                and isinstance(item.feature, torch.Tensor)
-                and item.feature.numel() > 0
-                and not item.model_specific_data.get(
-                    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
-                )
-            ]
+            pack_candidates = []
+            for item in mm_items:
+                if item.modality not in (Modality.IMAGE, Modality.VIDEO):
+                    continue
+                if (
+                    isinstance(item.feature, torch.Tensor)
+                    and item.feature.numel() > 0
+                    and not item.model_specific_data.get(
+                        DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
+                    )
+                ):
+                    pack_candidates.append((item, "feature", item.feature))
+                elif (
+                    isinstance(item.precomputed_embeddings, torch.Tensor)
+                    and item.precomputed_embeddings.numel() > 0
+                ):
+                    pack_candidates.append(
+                        (item, "precomputed_embeddings", item.precomputed_embeddings)
+                    )
             if len(pack_candidates) >= 2:
                 packed = self.pool.wrap_tensors(
-                    [tensor for _, tensor in pack_candidates]
+                    [tensor for _, _, tensor in pack_candidates]
                 )
                 if packed is not None:
-                    for (item, tensor), proxy in zip(
+                    for (item, field, tensor), proxy in zip(
                         pack_candidates, packed, strict=True
                     ):
-                        item.feature = proxy
-                        updates.append((item, "feature", tensor, proxy))
+                        setattr(item, field, proxy)
+                        updates.append((item, field, tensor, proxy))
 
             for item in mm_items:
                 fields = (
