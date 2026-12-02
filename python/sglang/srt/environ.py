@@ -1931,6 +1931,9 @@ class Envs:
     # told apart only by their 62-bit pad sentinels: a match ending within the
     # first 3 tokens of a span is not collision-proof. Trusted traffic only.
     SGLANG_MM_DISABLE_REQUEST_CACHE_NAMESPACE = EnvBool(False)
+    # Namespace every multimodal request's KV by its media identities, even when
+    # its padding already carries them; disables text-prefix sharing across media.
+    SGLANG_FORCE_MM_KV_NAMESPACE = EnvBool(False)
     # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)
     # PD decode only: drop multimodal feature tensors in the tokenizer before
@@ -2727,6 +2730,11 @@ class Envs:
     # (zmq_to_tokenizer) so K3 images/videos get origin-based identities and
     # skip encoder calls when wholly covered by device/host/L3 prefix cache.
     SGLANG_K3_EPD_DEMAND_ENCODE = EnvBool(True)
+    # Non-positive values keep one vision launch per owning rank.
+    SGLANG_K3_VISION_MAX_FRAMES_PER_BATCH = EnvInt(0)
+    # Per-source pixel limit above which Kimi GPU bicubic resize falls back to
+    # CPU to avoid OOM on a GPU shared with weights/KV cache. Set <= 0 to disable.
+    SGLANG_K3_MAX_GPU_RESIZE_PIXELS = EnvInt(512 * 1024 * 1024 // (4 * (1 + 4)))
     # MiB of idle preprocessing cache the Kimi-K3 tokenizer may keep on its GPU,
     # which it shares with TP rank 0; above this, all of it goes back to the driver.
     SGLANG_K3_PREPROCESS_RELEASE_THRESHOLD_MB = EnvInt(512)

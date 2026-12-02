@@ -217,7 +217,10 @@ def _decode_encoded_image(image, gpu_image_decode):
     """Decode an ``_K3EncodedImage`` with an explicit backend; pass others through."""
     if not isinstance(image, _K3EncodedImage):
         return image
-    decoded, _ = load_image(image.data, gpu_image_decode)
+    from sglang.srt.multimodal.media_budget import decoding_admitted_media
+
+    with decoding_admitted_media(image.data):
+        decoded, _ = load_image(image.data, gpu_image_decode)
     if isinstance(decoded, Image.Image):
         decoded.load()
     return decoded
@@ -1950,6 +1953,17 @@ class KimiK3ImageProcessor(
             features, sizes, configs, grids = processor.prepare_image_features(
                 eager_images, use_gpu=use_gpu
             )
+            if len(eager_images) > 1:
+                # Own storage per retained artifact: prepare_image_features
+                # splits one batch tensor, so a CPU view would keep the whole
+                # batch alive and the cache would charge each image for all of
+                # it. A device feature needs no copy here: _make_artifact
+                # transfers it per image, or cache_value keeps it out of the
+                # entry altogether.
+                features = [
+                    feature.clone() if feature.device.type == "cpu" else feature
+                    for feature in features
+                ]
             for index, feature, size, resize_config, grid in zip(
                 eager_entry_indices, features, sizes, configs, grids
             ):
@@ -2690,7 +2704,10 @@ class KimiK3ImageProcessor(
         item_by_index: dict[int, MultimodalDataItem] = {}
 
         def _decode_video_group(payload: bytes, group_indices: list[int]):
-            video = load_video(payload, use_gpu=False)
+            from sglang.srt.multimodal.media_budget import decoding_admitted_media
+
+            with decoding_admitted_media(payload):
+                video = load_video(payload, use_gpu=False)
             try:
                 unique_frames = sorted(
                     {
@@ -3080,7 +3097,7 @@ class KimiK3ImageProcessor(
         *args,
         **kwargs,
     ):
-        audio_data = kwargs.get("audio_data") or request_obj.audio_data
+        audio_data = kwargs.get("audio_data") or getattr(request_obj, "audio_data", None)
         if audio_data:
             raise ValueError(
                 "Kimi-K3 supports image and video input (without audio track) only"

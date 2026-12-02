@@ -101,6 +101,11 @@ from torch.utils._contextlib import _DecoratorContextManager
 from typing_extensions import Literal
 
 from sglang.srt.environ import envs
+from sglang.srt.multimodal.media_budget import (
+    charge_base64,
+    charge_media_buffer,
+    charge_media_bytes,
+)
 from sglang.srt.observability.func_timer import enable_func_timer
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -1915,6 +1920,7 @@ def download_remote_media(url: str, timeout: float) -> bytes:
                     raise ValueError(
                         f"Remote media exceeds the {max_bytes} byte download limit"
                     )
+                charge_media_bytes(len(chunk))
                 content.extend(chunk)
             return bytes(content)
 
@@ -1951,6 +1957,22 @@ def _assert_local_media_allowed() -> None:
         raise ValueError("Local media files are not allowed")
 
 
+def _check_local_media_file(path: str) -> str:
+    """Validate and budget-charge a local media path without loading it."""
+    _assert_local_media_allowed()
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Media path is not a regular file: {path!r}")
+        max_bytes = _media_url_max_file_size_bytes
+        if max_bytes and st.st_size > max_bytes:
+            raise ValueError(f"Media file exceeds the {max_bytes} byte limit")
+        charge_media_bytes(st.st_size)
+    except OSError as e:
+        raise ValueError(f"Could not read media file {path!r}: {e}") from e
+    return path
+
+
 def read_local_media_file(path: str) -> bytes:
     """Read a client-named local media file under the URL download limits."""
     _assert_local_media_allowed()
@@ -1959,12 +1981,20 @@ def read_local_media_file(path: str) -> bytes:
             raise ValueError(f"Media path is not a regular file: {path!r}")
         max_bytes = _media_url_max_file_size_bytes
         with open(path, "rb") as f:
-            data = f.read(max_bytes + 1) if max_bytes else f.read()
+            blocks = bytearray()
+            while chunk := f.read(64 * 1024):
+                if max_bytes and len(blocks) + len(chunk) > max_bytes:
+                    raise ValueError(f"Media file exceeds the {max_bytes} byte limit")
+                charge_media_bytes(len(chunk))
+                blocks.extend(chunk)
+            return bytes(blocks)
     except OSError as e:
         raise ValueError(f"Could not read media file {path!r}: {e}") from e
-    if max_bytes and len(data) > max_bytes:
-        raise ValueError(f"Media file exceeds the {max_bytes} byte limit")
-    return data
+
+
+def _decode_bare_base64(value: str) -> bytes:
+    charge_base64(value)
+    return pybase64.b64decode(value, validate=True)
 
 
 def load_audio(
@@ -1975,20 +2005,19 @@ def load_audio(
 
     # Normalize input: resolve URL / base64 / file:// to bytes or path
     if isinstance(audio_file, bytes):
+        charge_media_buffer(audio_file)
         source = audio_file
     elif isinstance(audio_file, str) and audio_file.startswith("data:"):
-        source = pybase64.b64decode(audio_file.split(",")[1], validate=True)
+        source = _decode_bare_base64(audio_file.split(",", 1)[1])
     elif isinstance(audio_file, str) and (
         audio_file.startswith("http://") or audio_file.startswith("https://")
     ):
         timeout = envs.SGLANG_MEDIA_URL_TIMEOUT.get()
         source = download_remote_media(audio_file, timeout=timeout)
     elif isinstance(audio_file, str) and audio_file.startswith("file://"):
-        _assert_local_media_allowed()
-        source = unquote(urlparse(audio_file).path)
+        source = _check_local_media_file(unquote(urlparse(audio_file).path))
     elif isinstance(audio_file, str):
-        _assert_local_media_allowed()
-        source = audio_file
+        source = _check_local_media_file(audio_file)
     else:
         raise ValueError(f"Invalid audio format: {audio_file}")
 
@@ -2187,10 +2216,12 @@ def _load_image(
                 )
 
                 return decode_jpeg_with_fancy_upsampling(image_bytes)
-            from torchvision.io import decode_jpeg  # lazy: ~1 s of torch._dynamo
+            from torchvision.io import ImageReadMode, decode_jpeg  # lazy: torch._dynamo
 
             encoded_image = torch.frombuffer(image_bytes, dtype=torch.uint8)
-            image_tensor = decode_jpeg(encoded_image, device="cuda")
+            image_tensor = decode_jpeg(
+                encoded_image, mode=ImageReadMode.RGB, device="cuda"
+            )
             return image_tensor
         except Exception as e:
             if gpu_image_decode == "nvjpeg_fancy":
@@ -2267,6 +2298,7 @@ def load_image(
         image = _fully_load_pil_image(image_file)
         image_size = (image.width, image.height)
     elif isinstance(image_file, bytes):
+        charge_media_buffer(image_file)
         image = _load_image(image_bytes=image_file, gpu_image_decode=gpu_image_decode)
     elif isinstance(image_file, str) and image_file.startswith(("http://", "https://")):
         image = _load_image(image_file=image_file, gpu_image_decode=gpu_image_decode)
@@ -2295,6 +2327,7 @@ def load_image(
 def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
     """Normalize various image inputs into raw bytes."""
     if isinstance(image_file, bytes):
+        charge_media_buffer(image_file)
         return image_file
     if image_file.startswith(("http://", "https://")):
         timeout = envs.SGLANG_MEDIA_URL_TIMEOUT.get()
@@ -2307,14 +2340,14 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
         return read_local_media_file(image_file)
     if isinstance(image_file, str) and image_file.startswith("data:"):
         _, encoded = image_file.split(",", 1)
-        return pybase64.b64decode(encoded, validate=True)
+        return _decode_bare_base64(encoded)
     if isinstance(image_file, str):
-        return pybase64.b64decode(image_file, validate=True)
+        return _decode_bare_base64(image_file)
     raise NotImplementedError(f"Invalid image: {image_file}")
 
 
 def _normalize_video_input(
-    video_file: Union[str, bytes],
+    video_file: Union[str, bytes], *, read_local_bytes: bool = False
 ) -> Union[str, bytes, None]:
     """Normalize video input (URL, base64, file://, etc.) to a file path or bytes.
 
@@ -2323,6 +2356,7 @@ def _normalize_video_input(
     torchcodec and VideoDecoderWrapper accept bytes natively).
     """
     if isinstance(video_file, bytes):
+        charge_media_buffer(video_file)
         return video_file
     elif isinstance(video_file, str):
         if video_file.startswith(("http://", "https://")):
@@ -2330,15 +2364,18 @@ def _normalize_video_input(
             return download_remote_media(video_file, timeout=timeout)
         elif video_file.startswith("data:"):
             _, encoded = video_file.split(",", 1)
-            return pybase64.b64decode(encoded, validate=True)
+            return _decode_bare_base64(encoded)
         elif video_file.startswith("file://"):
-            _assert_local_media_allowed()
-            return unquote(urlparse(video_file).path)
+            path = unquote(urlparse(video_file).path)
         elif os.path.isfile(unquote(urlparse(video_file).path)):
-            _assert_local_media_allowed()
-            return video_file
+            path = video_file
         else:
-            return pybase64.b64decode(video_file, validate=True)
+            return _decode_bare_base64(video_file)
+        return (
+            read_local_media_file(path)
+            if read_local_bytes
+            else _check_local_media_file(path)
+        )
     else:
         return None
 
@@ -2348,12 +2385,9 @@ def get_video_bytes(video_file: Union[str, bytes, VideoData]) -> bytes:
     if isinstance(video_file, VideoData):
         video_file = video_file.url
 
-    source = _normalize_video_input(video_file)
+    source = _normalize_video_input(video_file, read_local_bytes=True)
     if isinstance(source, bytes):
         return source
-    if isinstance(source, str):
-        with open(source, "rb") as f:
-            return f.read()
     raise ValueError(f"Unsupported video input type: {type(video_file)}")
 
 

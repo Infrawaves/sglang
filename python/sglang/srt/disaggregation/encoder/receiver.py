@@ -34,6 +34,7 @@ from sglang.srt.disaggregation.encoder.wire import (
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     EncoderDispatchErrorReq,
     GenerateReqInput,
     TokenizedGenerateReqInput,
@@ -2425,21 +2426,8 @@ class MMReceiverBase(ABC):
                     )
                 continue
 
-            # Upstream #51519: process AbortReq for waiting EPD requests in the
-            # same tick before draining incoming embeddings.
-            if getattr(recv_req, "abort_all", False):
-                for waiting_req in list(self.waiting_by_rid.values()):
-                    waiting_req._fail_and_release(
-                        "Aborted by client", int(HTTPStatus.BAD_REQUEST)
-                    )
-                new_recv_reqs.append(recv_req)
-                continue
-            if type(recv_req).__name__ == "AbortReq" and getattr(recv_req, "rid", None):
-                waiting_req = self.waiting_by_rid.get(recv_req.rid)
-                if waiting_req is not None:
-                    waiting_req._fail_and_release(
-                        "Aborted by client", int(HTTPStatus.BAD_REQUEST)
-                    )
+            if isinstance(recv_req, AbortReq):
+                self.abort_waiting_requests(recv_req)
                 new_recv_reqs.append(recv_req)
                 continue
 
@@ -2636,7 +2624,7 @@ class MMReceiverBase(ABC):
         req = Req(
             recv_req.rid,
             recv_req.input_text,
-            recv_req.input_ids,
+            recv_req.input_ids if recv_req.input_ids is not None else array("q"),
             recv_req.sampling_params,
             return_logprob=recv_req.return_logprob,
             top_logprobs_num=recv_req.top_logprobs_num,

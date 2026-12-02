@@ -44,6 +44,7 @@ from sglang.srt.multimodal.cache import (
     parse_content_hash,
     snapshot_media,
 )
+from sglang.srt.multimodal.media_budget import decoding_admitted_media
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.utils import load_image
 
@@ -174,7 +175,8 @@ class MediaArtifactCacheMixin:
         if isinstance(data, Image.Image):
             data.load()
             return data
-        image, _ = load_image(data, self.gpu_image_decode)
+        with decoding_admitted_media(data):
+            image, _ = load_image(data, self.gpu_image_decode)
         if isinstance(image, Image.Image):
             image.load()
         return image
@@ -255,7 +257,7 @@ class MediaArtifactCacheMixin:
 
         Identity mismatches are corrupt entries and are evicted. A featureless
         entry that this request cannot use is left for the miss path, which
-        removes it temporarily and verifies the recomputed feature hash.
+        replaces it with the recomputed artifact and reports feature-hash drift.
         """
         artifact = self.mm_preprocess_cache.get_if_present(
             key,
@@ -378,7 +380,15 @@ class MediaArtifactCacheMixin:
             assert key is not None
             if key not in first_index_by_key:
                 first_index_by_key[key] = index
-                previous = self.mm_preprocess_cache.pop(key)
+                # An entry published since step 2 stays, so step 4 counts it as a hit.
+                previous = self.mm_preprocess_cache.pop_if(
+                    key,
+                    lambda artifact: (
+                        not self.artifact_usable(
+                            artifact, allow_featureless=featureless_hit_mask[index]
+                        )
+                    ),
+                )
                 if previous is not None:
                     previous_metadata[key] = previous
 
@@ -642,25 +652,28 @@ class MediaArtifactCacheMixin:
                     raise RuntimeError(
                         "prepare_artifact_batch must return one artifact per cache miss"
                     )
+                # Skipped hashing yields random hashes, which always differ.
+                check_drift = not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
                 for missed, entry, artifact in zip(
                     chunk, missed_media, missed_artifacts
                 ):
                     self.validate_artifact(artifact, entry)
                     previous = previous_metadata.get(missed.key)
                     if (
-                        previous is not None
+                        check_drift
+                        and previous is not None
                         and previous.feature_hash != artifact.feature_hash
                     ):
-                        if self.artifact_feature_hash_is_backend_stable:
-                            raise RuntimeError(
-                                "Cached media artifact feature hash changed for "
-                                f"identical identity {missed.key}"
-                            )
-                        logger.debug(
-                            "Media artifact %s refreshed with a new feature hash "
-                            "(preprocessing backend changed)",
+                        # The stale entry is already removed and the new hash matches
+                        # the new feature, so serve and cache it; drift is only reported.
+                        logger.warning(
+                            "Media artifact %s was re-made with feature hash %x, but "
+                            "its cached entry had %x; replacing the cached entry.",
                             missed.key,
+                            artifact.feature_hash,
+                            previous.feature_hash,
                         )
+                        self.mm_preprocess_cache.record_drift()
                     cache_value = artifact.cache_value()
                     self.validate_artifact(cache_value, entry)
                     # 3. return full artifacts and retain cache-safe copies

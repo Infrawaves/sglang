@@ -26,6 +26,11 @@ from sglang.srt.multimodal.encoder_preprocessing import (
     EncoderPreprocessOutput,
     invoke_encoder_preprocessor,
 )
+from sglang.srt.multimodal.media_budget import (
+    MediaThreadPool,
+    decoding_admitted_media,
+    media_budget,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import (
     _glm_effective_presize_budget,
@@ -157,10 +162,10 @@ class EncoderPreprocessor:
         self.model_audio_sr = self._resolve_audio_sr()
         logger.info(f"Resolved model audio sample rate: {self.model_audio_sr} Hz")
 
-        self.preproc_executor = concurrent.futures.ThreadPoolExecutor(
+        self.preproc_executor = MediaThreadPool(
             max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
         )
-        self.io_executor = concurrent.futures.ThreadPoolExecutor(
+        self.io_executor = MediaThreadPool(
             max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
         )
 
@@ -335,6 +340,7 @@ class EncoderPreprocessor:
                 return data
         try:
             if modality == Modality.IMAGE:
+                admitted_data = None
                 if content_hash is not None and not isinstance(data, (bytes, bytearray)):
                     snapshot = snapshot_media(data)
                     if snapshot.content_digest != content_hash:
@@ -343,6 +349,7 @@ class EncoderPreprocessor:
                             f"expected {content_hash}, got {snapshot.content_digest}"
                         )
                     data = snapshot.data
+                    admitted_data = data
                 elif isinstance(data, bytearray):
                     data = bytes(data)
                 gpu_image_decode = (
@@ -350,7 +357,8 @@ class EncoderPreprocessor:
                     if self.use_image_processor_gpu
                     else False
                 )
-                img, _ = load_image(data, gpu_image_decode)
+                with decoding_admitted_media(admitted_data):
+                    img, _ = load_image(data, gpu_image_decode)
                 if (
                     discard_alpha_channel
                     and not isinstance(img, torch.Tensor)
@@ -710,7 +718,12 @@ class EncoderPreprocessor:
     ) -> tuple[EncoderPreprocessResult, List[int]]:
         """Flatten requests, run the processor once, and return batch layout."""
         flat_items, items_per_req = self._flatten_batch_requests(requests, modality)
-        result = await self.process_mm_items(flat_items, modality)
+        # Bound encoded media bytes per request (scale linearly for fused multi-request batches).
+        from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES
+
+        batch_limit = MAX_REQUEST_BYTES * max(len(requests), 1)
+        with media_budget(batch_limit):
+            result = await self.process_mm_items(flat_items, modality)
         return result, items_per_req
 
     def _flatten_batch_requests(

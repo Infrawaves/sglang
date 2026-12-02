@@ -288,8 +288,27 @@ async def _drain_health_encode(
 @app.post("/encode_bin")
 async def handle_encode_bin_request(raw_request: Request):
     """Binary /encode endpoint carrying raw media bytes without base64 inflation."""
+    from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES
+
+    content_length = raw_request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            declared = 0
+        if declared > MAX_REQUEST_BYTES:
+            return ORJSONResponse(
+                status_code=HTTPStatus.BAD_REQUEST,
+                content={
+                    "status": "error",
+                    "message": "Media exceeds the request byte budget",
+                    "req_id": None,
+                },
+            )
     try:
         body = await raw_request.body()
+        if len(body) > MAX_REQUEST_BYTES:
+            raise ValueError("Media exceeds the request byte budget")
         request = unpack_encode_bin(body)
     except ValueError as e:
         return ORJSONResponse(
