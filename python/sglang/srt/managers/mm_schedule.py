@@ -445,6 +445,7 @@ def _batch_encode_per_image_misses(
                 if precomp.ndim != 2:
                     precomp = precomp.reshape(-1, precomp.shape[-1])
                 hash_to_embedding[cache_key] = precomp
+                unique_misses.pop(cache_key, None)
                 continue
             if prefetched is not None:
                 early = prefetched.prefetched(item.cache_key, expected_token_count)

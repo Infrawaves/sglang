@@ -131,6 +131,7 @@ class EncoderPreprocessor:
         model_config: ModelConfig,
         encoder_media_processor_config: EncoderMediaProcessorConfig,
         model_preprocessor: Optional[Callable] = None,
+        gpu_id: Optional[int] = None,
     ):
         self.server_args = server_args
         self.model_config = model_config
@@ -141,12 +142,19 @@ class EncoderPreprocessor:
         ).lower()
 
         self.device = get_device().device
+        self.gpu_id = gpu_id
 
         use_image_processor_gpu = envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
         self.use_image_processor_gpu = (
             use_image_processor_gpu
             and resolve_image_processor_backend(get_mm()) != "pil"
         )
+        video_gpu_env = envs.SGLANG_ENCODER_VIDEO_DECODE_USE_GPU
+        self.use_video_decode_gpu = (
+            bool(video_gpu_env.get())
+            if video_gpu_env.is_set()
+            else self.use_image_processor_gpu
+        ) and self.device == "cuda"
 
         self._load_mm_processor(server_args)
         self._supported_modalities = frozenset(
@@ -162,11 +170,21 @@ class EncoderPreprocessor:
         self.model_audio_sr = self._resolve_audio_sr()
         logger.info(f"Resolved model audio sample rate: {self.model_audio_sr} Hz")
 
+        def _init_worker_device():
+            if (
+                self.gpu_id is not None
+                and self.device == "cuda"
+                and torch.cuda.is_available()
+            ):
+                torch.cuda.set_device(self.gpu_id)
+
         self.preproc_executor = MediaThreadPool(
-            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get(),
+            initializer=_init_worker_device,
         )
         self.io_executor = MediaThreadPool(
-            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
+            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get(),
+            initializer=_init_worker_device,
         )
 
     # ------------------------------------------------------------------
@@ -323,22 +341,22 @@ class EncoderPreprocessor:
 
         media_metadata = {}
         content_hash = None
-        if isinstance(data, dict):
-            if "bytes" in data:
-                media_metadata = {
-                    key: value for key, value in data.items() if key != "bytes"
-                }
-                content_hash = parse_content_hash(data.get("content_hash"))
-                data = data["bytes"]
-            elif "url" in data:
-                media_metadata = {
-                    key: value for key, value in data.items() if key != "url"
-                }
-                content_hash = parse_content_hash(data.get("content_hash"))
-                data = data["url"]
-            else:
-                return data
         try:
+            if isinstance(data, dict):
+                if "bytes" in data:
+                    media_metadata = {
+                        key: value for key, value in data.items() if key != "bytes"
+                    }
+                    content_hash = parse_content_hash(data.get("content_hash"))
+                    data = data["bytes"]
+                elif "url" in data:
+                    media_metadata = {
+                        key: value for key, value in data.items() if key != "url"
+                    }
+                    content_hash = parse_content_hash(data.get("content_hash"))
+                    data = data["url"]
+                else:
+                    return data
             if modality == Modality.IMAGE:
                 admitted_data = None
                 if content_hash is not None and not isinstance(data, (bytes, bytearray)):
@@ -378,7 +396,11 @@ class EncoderPreprocessor:
             elif modality == Modality.VIDEO:
                 if isinstance(data, bytearray):
                     data = bytes(data)
-                vid = load_video(data, frame_count_limit)
+                use_video_gpu = bool(getattr(self, "use_video_decode_gpu", False))
+                gpu_id = getattr(self, "gpu_id", None)
+                if use_video_gpu and gpu_id is not None and torch.cuda.is_available():
+                    torch.cuda.set_device(gpu_id)
+                vid = load_video(data, use_gpu=use_video_gpu)
                 if (
                     media_metadata
                     and self.encoder_media_processor_config.preserve_media_metadata
@@ -445,10 +467,19 @@ class EncoderPreprocessor:
             )
 
             async_futures = [asyncio.wrap_future(f) for f in futures]
-            results = await asyncio.gather(*async_futures)
+            raw_results = await asyncio.gather(*async_futures, return_exceptions=True)
+            first_error = next(
+                (r for r in raw_results if isinstance(r, BaseException)), None
+            )
+            if first_error is not None:
+                if modality == Modality.VIDEO:
+                    self._close_video_decoders(
+                        [r for r in raw_results if not isinstance(r, BaseException)]
+                    )
+                raise first_error
 
             nested_results = [[] for _ in range(len(mm_items))]
-            for idx, result in zip(flat_indices, results):
+            for idx, result in zip(flat_indices, raw_results):
                 nested_results[idx].append(result)
 
             return nested_results
@@ -458,7 +489,17 @@ class EncoderPreprocessor:
                 mm_items, [modality] * len(mm_items)
             )
             async_futures = [asyncio.wrap_future(f) for f in futures]
-            return await asyncio.gather(*async_futures)
+            raw_results = await asyncio.gather(*async_futures, return_exceptions=True)
+            first_error = next(
+                (r for r in raw_results if isinstance(r, BaseException)), None
+            )
+            if first_error is not None:
+                if modality == Modality.VIDEO:
+                    self._close_video_decoders(
+                        [r for r in raw_results if not isinstance(r, BaseException)]
+                    )
+                raise first_error
+            return raw_results
 
     async def _flatten_and_load_images(self, mm_items):
         return await self._flatten_and_load_data_by_modality(mm_items, Modality.IMAGE)
@@ -724,6 +765,25 @@ class EncoderPreprocessor:
         batch_limit = MAX_REQUEST_BYTES * max(len(requests), 1)
         with media_budget(batch_limit):
             result = await self.process_mm_items(flat_items, modality)
+        if (
+            self.model_type in ("kimi_k3", "kimi_k31")
+            and modality == Modality.VIDEO
+            and len(requests) == 1
+        ):
+            # Direct /encode video calls without pre-planned video_chunks can
+            # expand to >1 chunk grids during preprocessing; align layout to
+            # actual produced grids for single-request video batches.
+            actual_grids = len(result.grid_thw)
+            if actual_grids > 0 and items_per_req[0] != actual_grids:
+                leaves = self._flatten_nested_items(requests[0]["mm_items"])
+                has_explicit_chunks = any(
+                    isinstance(leaf, dict)
+                    and isinstance(leaf.get("video_chunks"), list)
+                    and len(leaf["video_chunks"]) > 0
+                    for leaf in leaves
+                )
+                if not has_explicit_chunks:
+                    items_per_req = [actual_grids]
         return result, items_per_req
 
     def _flatten_batch_requests(
@@ -744,7 +804,7 @@ class EncoderPreprocessor:
         if not (self.image_processor or model_preprocessor):
             raise ValueError("No image processor available")
         images = await self._flatten_and_load_images(mm_items)
-        if self.model_type in ["kimi_k25", "kimi_k3", "kimi_vl"]:
+        if self.model_type in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl"):
             images = self._normalize_kimi_encoder_images(images)
         original_image_sizes = [_get_original_image_size(item) for item in images]
         if model_preprocessor:
@@ -781,7 +841,7 @@ class EncoderPreprocessor:
             self.preproc_executor,
             functools.partial(self.image_processor, images=images, **image_config),
         )
-        if self.model_type == "kimi_k3":
+        if self.model_type in ("kimi_k3", "kimi_k31"):
             processor_input["original_image_sizes"] = original_image_sizes
         return processor_input
 
@@ -789,7 +849,7 @@ class EncoderPreprocessor:
         if model_preprocessor:
             if (
                 not self.encoder_media_processor_config.preprocess_off_event_loop
-                and self.model_type != "kimi_k3"
+                and self.model_type not in ("kimi_k3", "kimi_k31")
             ):
                 return invoke_encoder_preprocessor(
                     model_preprocessor,
@@ -942,9 +1002,9 @@ class EncoderPreprocessor:
         attrs = _mm_grid_attrs[modality]
         model_type = (self.model_type or "").lower()
         if modality == Modality.IMAGE:
-            # Kimi K2.5/K3 emit grid_thws, while Kimi-VL emits image_grid_hws.
+            # Kimi K2.5/K3/K3.1 emit grid_thws, while Kimi-VL emits image_grid_hws.
             # Other model types keep the generic attr order above.
-            if model_type in ("kimi_k25", "kimi_k3"):
+            if model_type in ("kimi_k25", "kimi_k3", "kimi_k31"):
                 attrs = ("grid_thws", "image_grid_thw", "image_grid_hws")
             elif model_type == "kimi_vl":
                 attrs = ("image_grid_hws", "image_grid_thw", "grid_thws")
@@ -1008,7 +1068,7 @@ class EncoderPreprocessor:
             return self._get_feat_extract_output_lengths(input_length)
         else:
             if (
-                self.model_type in ["kimi_k25", "kimi_k3", "kimi_vl"]
+                self.model_type in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl")
                 and modality in (Modality.IMAGE, Modality.VIDEO)
             ):
                 return self._kimi_tokens_from_patch_grid(grid)
@@ -1112,7 +1172,7 @@ class EncoderPreprocessor:
         a leaf shaped {"type": "image", "image": [pil1, pil2, ...]} into N grids, and
         Kimi-K3 video requests with explicit ``video_chunks`` expand into M chunk grids.
         """
-        if self.model_type == "kimi_k3" and modality == Modality.VIDEO:
+        if self.model_type in ("kimi_k3", "kimi_k31") and modality == Modality.VIDEO:
             counts = []
             for leaf in leaves:
                 if (
@@ -1126,7 +1186,7 @@ class EncoderPreprocessor:
             return counts
 
         if (
-            self.model_type not in ("kimi_k25", "kimi_k3", "kimi_vl")
+            self.model_type not in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl")
             or modality != Modality.IMAGE
         ):
             return [1] * len(leaves)
