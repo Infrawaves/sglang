@@ -2093,6 +2093,15 @@ class Envs:
     # 0 disables (per-request register/deregister). 4096 = 4GB default per TP
     SGLANG_EMBEDDING_POOL_SIZE_MB = EnvInt(4096)
     SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT = EnvInt(64)
+    # Encoder plain inflight-patch LB, fixed per-item timeout, retry, and
+    # request-level failure circuit breaker.
+    # Fixed per-item / video-slice encode timeout (seconds); bounded on P by
+    # SGLANG_ENCODER_RECV_TIMEOUT and on E by SGLANG_ENCODER_REQ_TIMEOUT and
+    # client_timeout_s + 1.0.
+    SGLANG_ENCODER_ITEM_TIMEOUT_S = EnvFloat(30.0)
+    SGLANG_ENCODER_MAX_RETRIES = EnvInt(2)
+    SGLANG_ENCODER_FAIL_EVICT_THRESHOLD = EnvInt(5)
+    SGLANG_ENCODER_FAIL_EVICT_WINDOW_S = EnvFloat(30.0)
 
     # ===================================================================
     # Native gRPC server

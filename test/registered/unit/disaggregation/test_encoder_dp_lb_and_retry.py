@@ -1,0 +1,612 @@
+"""Phase 2 unit tests: plain inflight-patch LB, fixed per-item timeout,
+early queued cancellation, /release, attempt-numbered retry, stale ZMQ drop,
+and EncoderBootstrapServer request-level circuit breaker.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import pickle
+import threading
+from collections import deque
+from http import HTTPStatus
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import aiohttp
+import aiohttp.web
+import pytest
+import torch
+import zmq
+import zmq.asyncio
+
+from sglang.srt.disaggregation.encoder import http_server
+from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
+from sglang.srt.disaggregation.encoder.receiver import (
+    EmbeddingData,
+    EncodeItemSpec,
+    EncoderBootstrapServer,
+    EncoderItemError,
+    MMReceiverHTTP,
+)
+from sglang.srt.disaggregation.encoder.runtime import (
+    DPDispatcher,
+    EncoderScheduler,
+    _retire_abandoned_encode,
+    compute_encoder_timeout,
+    estimate_request_patch_count,
+)
+from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin
+from sglang.srt.environ import envs
+from sglang.srt.multimodal.modality import Modality
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+
+
+def _make_dispatcher(dp_size: int = 4) -> DPDispatcher:
+    return DPDispatcher(
+        dp_size=dp_size,
+        dispatch_sockets=[object() for _ in range(dp_size)],
+        release_sockets=[object() for _ in range(dp_size)],
+        result_socket=object(),
+        worker_processes=[],
+    )
+
+
+def _req(req_id: str, patch_count: int, **extra) -> dict:
+    return {
+        "req_id": req_id,
+        "modality": "IMAGE",
+        "num_parts": 1,
+        "part_idx": 0,
+        "mm_items": [{"bytes": b"x"}],
+        "patch_count": patch_count,
+        **extra,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Plain inflight_patches LB + RR tie-break + accounting conservation
+# ---------------------------------------------------------------------------
+
+
+def test_dp_dispatcher_patch_weighted_lb_and_accounting_conservation():
+    async def run():
+        dispatcher = _make_dispatcher(dp_size=4)
+        routed_ranks: list[int] = []
+
+        async def fake_send(_sock, _payload):
+            return None
+
+        with patch.object(encoder_runtime, "async_sock_send", fake_send):
+            # Dispatch 1 heavy (10000 patches) + 4 light (1000 patches) items.
+            # Heavy lands on rank 0 -> next 3 light go to ranks 1, 2, 3
+            # (never rank 0 while it has 10000 inflight).
+            tasks = []
+            for req_id, patches in (
+                ("heavy", 10000),
+                ("l1", 1000),
+                ("l2", 1000),
+                ("l3", 1000),
+                ("l4", 1000),
+            ):
+                t = asyncio.create_task(dispatcher.dispatch(_req(req_id, patches)))
+                tasks.append((req_id, t))
+                await asyncio.sleep(0)
+                routed_ranks.append(dispatcher.req_id_to_rank[req_id])
+
+            assert routed_ranks[0] == 0
+            assert routed_ranks[1:4] == [1, 2, 3]
+            # 5th item (l4) picks rank 1 (1000 patches, lowest + RR), not rank 0 (10000).
+            assert routed_ranks[4] == 1
+            assert dispatcher.inflight_patches == [10000, 2000, 1000, 1000]
+
+            # Complete via simulated result envelopes and verify exact conservation.
+            for req_id, _t in tasks:
+                rank = dispatcher.req_id_to_rank[req_id]
+                fut = dispatcher.pending_futures[rank].pop(req_id)
+                dispatcher._release_inflight_patches(req_id)
+                fut.set_result({"req_id": req_id, "_dp_type": "encode", "content": None})
+
+            await asyncio.gather(*(t for _, t in tasks))
+            assert dispatcher.inflight_patches == [0, 0, 0, 0]
+            assert dispatcher.req_id_to_patches == {}
+
+    asyncio.run(run())
+
+
+def test_estimate_request_patch_count_fallbacks():
+    assert estimate_request_patch_count({"patch_count": 4096}) == 4096
+    assert (
+        estimate_request_patch_count(
+            {"mm_items": [{"expected_grid_thw": [2, 16, 16]}]}
+        )
+        == 512
+    )
+    assert estimate_request_patch_count({"mm_items": [{"bytes": b"a"}, {"bytes": b"b"}]}) == 2048
+    assert estimate_request_patch_count({}) == 1024
+
+
+# ---------------------------------------------------------------------------
+# 2. Fixed timeout + accounting conservation across all 5 exit paths
+# ---------------------------------------------------------------------------
+
+
+def test_fixed_timeout_and_accounting_conservation_on_all_exit_paths():
+    assert envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.get() == pytest.approx(30.0)
+    with envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.override(25.0):
+        assert compute_encoder_timeout(max_timeout=180.0) == pytest.approx(25.0)
+        assert compute_encoder_timeout(max_timeout=10.0) == pytest.approx(10.0)
+        assert compute_encoder_timeout(
+            max_timeout=180.0, client_timeout_s=5.0
+        ) == pytest.approx(6.0)
+    with envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.override(0.01):
+        assert compute_encoder_timeout(max_timeout=180.0) == pytest.approx(0.05)
+
+    async def run():
+        dispatcher = _make_dispatcher(dp_size=2)
+        with envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.override(0.05):
+            # Path A: send failure drops accounting.
+            with patch.object(
+                encoder_runtime,
+                "async_sock_send",
+                AsyncMock(side_effect=RuntimeError("send boom")),
+            ):
+                with pytest.raises(RuntimeError, match="send boom"):
+                    await dispatcher.dispatch(_req("send-fail", 2048))
+            assert dispatcher.inflight_patches == [0, 0]
+
+            # Path B: timeout drops accounting and triggers _release_abandoned_encode.
+            released: list[tuple[int, str]] = []
+            with (
+                patch.object(encoder_runtime, "async_sock_send", AsyncMock()),
+                patch.object(
+                    dispatcher,
+                    "_release_abandoned_encode",
+                    side_effect=lambda r, rid: released.append((r, rid)),
+                ),
+            ):
+                res = await dispatcher.dispatch(_req("timeout-req", 1024, timeout_s=0.05))
+            assert res["_error_code"] == int(HTTPStatus.GATEWAY_TIMEOUT)
+            assert dispatcher.inflight_patches == [0, 0]
+            assert released and released[0][1] == "timeout-req"
+
+        with envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.override(5.0):
+            # Path C: explicit /release drops accounting cleanly.
+            with (
+                patch.object(encoder_runtime, "async_sock_send", AsyncMock()),
+                patch.object(http_server, "dp_dispatcher", dispatcher),
+            ):
+                t_rel = asyncio.create_task(dispatcher.dispatch(_req("rel-req", 3072)))
+                await asyncio.sleep(0)
+                assert sum(dispatcher.inflight_patches) == 3072
+                rel_resp = await http_server.handle_release_request({"req_id": "rel-req"})
+                assert rel_resp.status_code == 200
+                res_rel = await t_rel
+                assert res_rel["_error_code"] == int(HTTPStatus.GATEWAY_TIMEOUT)
+                assert dispatcher.release("unknown-id") is False
+            assert dispatcher.inflight_patches == [0, 0]
+
+            # Path D: worker death zeroes rank accounting.
+            with patch.object(encoder_runtime, "async_sock_send", AsyncMock()):
+                t = asyncio.create_task(dispatcher.dispatch(_req("die-req", 4096, timeout_s=5.0)))
+                await asyncio.sleep(0)
+                rank = dispatcher.req_id_to_rank["die-req"]
+                assert dispatcher.inflight_patches[rank] == 4096
+                dispatcher._fail_pending_for_rank(rank, "died", "WorkerDied")
+                res_die = await t
+            assert res_die["_error_code"] == int(HTTPStatus.SERVICE_UNAVAILABLE)
+            assert dispatcher.inflight_patches == [0, 0]
+
+            # Path E: all workers dead returns 503 via HTTP handler (never 429).
+            dispatcher._dead_ranks = {0, 1}
+            with patch.object(http_server, "dp_dispatcher", dispatcher):
+                resp503 = await http_server.handle_encode_request(_req("dead-req", 1024))
+                assert resp503.status_code == int(HTTPStatus.SERVICE_UNAVAILABLE)
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# 3. Early queued cancellation skips ViT completely in EncoderScheduler
+# ---------------------------------------------------------------------------
+
+
+def test_encoder_scheduler_cancel_queued_skips_vit():
+    async def run():
+        vit_calls: list[str] = []
+        block_first = asyncio.Event()
+
+        async def fake_batch_encode(requests, modality):
+            ids = [r["req_id"] for r in requests]
+            vit_calls.extend(ids)
+            if "r1" in ids:
+                await block_first.wait()
+            return [(0, 0, 0, None, None) for _ in requests]
+
+        enc = SimpleNamespace(
+            encode_dispatch_lock=asyncio.Lock(),
+            batch_encode=fake_batch_encode,
+            release_request=AsyncMock(),
+            abandon_request=AsyncMock(),
+        )
+        sched = EncoderScheduler(
+            encoder=enc,
+            send_sockets=[],
+            max_batch_size=1,
+            coalesce_same_turn=False,
+            request_timeout=10.0,
+        )
+        sched.start()
+        try:
+            t1 = asyncio.create_task(sched.submit(_req("r1", 3000)))
+            await asyncio.sleep(0.02)
+            # r1 is now inside batch_encode; enqueue r2 and r3 (no admission rejection).
+            t2 = asyncio.create_task(sched.submit(_req("r2", 2000)))
+            t3 = asyncio.create_task(sched.submit(_req("r3", 4000)))
+            await asyncio.sleep(0.01)
+            assert sched.inflight_patches == 9000
+
+            # Cancel queued r2 via _retire_abandoned_encode before r1 finishes.
+            await _retire_abandoned_encode(enc, t2, "r2", sched=sched)
+            block_first.set()
+            await t1
+            await t3
+            with pytest.raises(asyncio.CancelledError):
+                await t2
+            assert vit_calls == ["r1", "r3"]
+            assert sched.inflight_patches == 0
+        finally:
+            await sched.stop()
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# 4. P-side attempt retry: 5xx/timeout failover, /release + stale drop,
+#    400 fast-fail, unexpected 429 normalized to 503, partial item retention,
+#    and circuit breaker eviction/revival
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_e_server(behavior):
+    """Spawn a programmable aiohttp server returning HTTP status and/or ZMQ."""
+    release_ids: list[str] = []
+    encode_ids: list[str] = []
+
+    async def handle_encode_bin(request: aiohttp.web.Request):
+        body = await request.read()
+        req = unpack_encode_bin(body)
+        encode_ids.append(req["req_id"])
+        action = await behavior(req)
+        if action["status"] != 200:
+            return aiohttp.web.json_response(
+                {"status": "error", "message": action.get("message", "err")},
+                status=action["status"],
+            )
+        emb: torch.Tensor = action["embedding"]
+        grid = action.get("grid", [1, 2, 2])
+        delay = action.get("zmq_delay", 0.0)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        meta = EmbeddingData(
+            req_id=req["req_id"],
+            num_parts=1,
+            part_idx=0,
+            grid_dim=torch.tensor([grid], dtype=torch.int64),
+            modality=Modality.IMAGE,
+            embedding=emb,
+        )
+        ctx = zmq.asyncio.Context.instance()
+        push = ctx.socket(zmq.PUSH)
+        push.setsockopt(zmq.LINGER, 1000)
+        try:
+            push.connect(f"tcp://{req['prefill_host']}:{req['embedding_port']}")
+            await push.send_multipart(
+                [pickle.dumps(meta.copy_without_embedding()), emb.contiguous().numpy()]
+            )
+        finally:
+            push.close(linger=1000)
+        return aiohttp.web.json_response({"status": "ok", "req_id": req["req_id"]})
+
+    async def handle_release(request: aiohttp.web.Request):
+        data = await request.json()
+        release_ids.append(data["req_id"])
+        return aiohttp.web.json_response({"status": "ok"})
+
+    app = aiohttp.web.Application()
+    app.router.add_post("/encode_bin", handle_encode_bin)
+    app.router.add_post("/release", handle_release)
+    return app, encode_ids, release_ids
+
+
+def _make_bare_receiver(urls: list[str], bootstrap=None) -> MMReceiverHTTP:
+    r = MMReceiverHTTP.__new__(MMReceiverHTTP)
+    r.host = "127.0.0.1"
+    r.encode_urls = urls
+    r.bootstrap_server = bootstrap
+    r.recv_timeout = 10.0
+    r._active_parts = {}
+    r._tokenizer_recv_socket = None
+    r._tokenizer_recv_port = None
+    r._tokenizer_recv_task = None
+    r._http_session = None
+    r._dropped_stale_embeddings = 0
+    return r
+
+
+def test_p_retry_on_503_timeout_stale_packet_drop_and_400_fast_fail():
+    async def run():
+        emb_ok = torch.full((4, 8), 7.0, dtype=torch.float32)
+        emb_stale = torch.full((4, 8), -99.0, dtype=torch.float32)
+        late_send_gate = asyncio.Event()
+
+        # E1: returns 503 on "case503", unexpected 429 on "case429", stalls & sends
+        # late stale packet on "casetimeout", returns 400 on "case400".
+        async def e1_behavior(req):
+            rid = req["req_id"]
+            if "case503" in rid:
+                return {"status": 503, "message": "worker unavailable"}
+            if "case429" in rid:
+                return {"status": 429, "message": "external proxy rate limit"}
+            if "case400" in rid:
+                return {"status": 400, "message": "corrupt image"}
+            if "casetimeout" in rid:
+                await late_send_gate.wait()
+                return {"status": 200, "embedding": emb_stale}
+            return {"status": 200, "embedding": emb_ok}
+
+        # E2: fails with 429 on "case429_all", otherwise always succeeds.
+        async def e2_behavior(req):
+            if "case429_all" in req["req_id"]:
+                return {"status": 429, "message": "external proxy rate limit"}
+            return {"status": 200, "embedding": emb_ok}
+
+        app1, e1_enc, e1_rel = _make_mock_e_server(e1_behavior)
+        app2, e2_enc, _e2_rel = _make_mock_e_server(e2_behavior)
+        r1 = aiohttp.web.AppRunner(app1)
+        r2 = aiohttp.web.AppRunner(app2)
+        await r1.setup()
+        await r2.setup()
+        s1 = aiohttp.web.TCPSite(r1, "127.0.0.1", 0)
+        s2 = aiohttp.web.TCPSite(r2, "127.0.0.1", 0)
+        await s1.start()
+        await s2.start()
+        url1 = f"http://127.0.0.1:{s1._server.sockets[0].getsockname()[1]}"
+        url2 = f"http://127.0.0.1:{s2._server.sockets[0].getsockname()[1]}"
+
+        # Minimal bootstrap stub tracking circuit-breaker calls.
+        bootstrap = object.__new__(EncoderBootstrapServer)
+        bootstrap._urls = [url1, url2]
+        bootstrap._lock = threading.Lock()
+        bootstrap._health_fail_counts = {}
+        bootstrap._evicted_urls = {}
+        bootstrap._req_fail_timestamps = {}
+
+        receiver = _make_bare_receiver(bootstrap._urls, bootstrap=bootstrap)
+        try:
+            spec = EncodeItemSpec(
+                item_index=0,
+                modality=Modality.IMAGE,
+                payload=b"img-bytes",
+                expected_grid_thw=(1, 2, 2),
+                patch_count=4,
+            )
+
+            # A. 503 on E1 -> fails over to E2, succeeds, and records 1 failure on E1.
+            with patch(
+                "sglang.srt.disaggregation.encoder.receiver.random.choice",
+                side_effect=lambda seq: seq[0],
+            ):
+                [res503] = await receiver.encode_and_recv_items("case503", [spec])
+            assert torch.equal(res503.embedding, emb_ok)
+            assert any("#a0" in r for r in e1_enc)
+            assert any("#a1" in r for r in e2_enc)
+            assert len(bootstrap._req_fail_timestamps.get(url1, ())) == 1
+
+            # B. Unexpected upstream 429 on all encoders is normalized to 503 (never 429).
+            bootstrap._req_fail_timestamps.clear()
+            with (
+                patch(
+                    "sglang.srt.disaggregation.encoder.receiver.random.choice",
+                    side_effect=lambda seq: seq[0],
+                ),
+                pytest.raises(EncoderItemError) as exc429,
+            ):
+                await receiver.encode_and_recv_items("case429_all", [spec])
+            assert exc429.value.status_code == int(HTTPStatus.SERVICE_UNAVAILABLE)
+
+            # C. 400 on E1 -> fails immediately with 400, NO retry on E2, NO eviction.
+            bootstrap._req_fail_timestamps.clear()
+            e2_before = len(e2_enc)
+            with (
+                patch(
+                    "sglang.srt.disaggregation.encoder.receiver.random.choice",
+                    side_effect=lambda seq: seq[0],
+                ),
+                pytest.raises(EncoderItemError) as exc400,
+            ):
+                await receiver.encode_and_recv_items("case400", [spec])
+            assert exc400.value.status_code == 400
+            assert len(e2_enc) == e2_before
+            assert bootstrap._req_fail_timestamps.get(url1, deque()) == deque()
+
+            # D. Fixed timeout on E1 (#a0) -> sends POST /release to E1, retries #a1 on E2,
+            #    gets emb_ok, and late #a0 packet from E1 is dropped cleanly.
+            with (
+                envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.override(0.15),
+                patch(
+                    "sglang.srt.disaggregation.encoder.receiver.random.choice",
+                    side_effect=lambda seq: seq[0],
+                ),
+            ):
+                [res_to] = await receiver.encode_and_recv_items("casetimeout", [spec])
+            assert torch.equal(res_to.embedding, emb_ok)
+            # Release gate so E1 emits the late #a0 ZMQ packet; _recv_loop must drop it.
+            late_send_gate.set()
+            await asyncio.sleep(0.15)
+            assert any("casetimeout:0#a0" == rid for rid in e1_rel)
+            assert receiver._dropped_stale_embeddings >= 1
+            assert len(bootstrap._req_fail_timestamps.get(url1, ())) == 1
+        finally:
+            await receiver.close_tokenizer_receiver()
+            await r1.cleanup()
+            await r2.cleanup()
+
+    asyncio.run(run())
+
+
+def test_p_partial_retry_retains_succeeded_sibling_items():
+    """In a 2-item MaterializeImagesReq, item 0 succeeds on first try while
+    item 1 hits 503 on E1 and retries on E2; item 0 must NOT be re-encoded."""
+
+    async def run():
+        emb0 = torch.full((4, 8), 1.0, dtype=torch.float32)
+        emb1 = torch.full((4, 8), 2.0, dtype=torch.float32)
+        item0_calls = 0
+
+        async def e1_behavior(req):
+            nonlocal item0_calls
+            if req["req_id"].startswith("req:0#"):
+                item0_calls += 1
+                return {"status": 200, "embedding": emb0}
+            return {"status": 503, "message": "transient e1 error"}
+
+        async def e2_behavior(req):
+            nonlocal item0_calls
+            if req["req_id"].startswith("req:0#"):
+                item0_calls += 1
+                return {"status": 200, "embedding": emb0}
+            return {"status": 200, "embedding": emb1}
+
+        app1, _, _ = _make_mock_e_server(e1_behavior)
+        app2, _, _ = _make_mock_e_server(e2_behavior)
+        r1 = aiohttp.web.AppRunner(app1)
+        r2 = aiohttp.web.AppRunner(app2)
+        await r1.setup()
+        await r2.setup()
+        s1 = aiohttp.web.TCPSite(r1, "127.0.0.1", 0)
+        s2 = aiohttp.web.TCPSite(r2, "127.0.0.1", 0)
+        await s1.start()
+        await s2.start()
+        url1 = f"http://127.0.0.1:{s1._server.sockets[0].getsockname()[1]}"
+        url2 = f"http://127.0.0.1:{s2._server.sockets[0].getsockname()[1]}"
+
+        receiver = _make_bare_receiver([url1, url2])
+        try:
+            specs = [
+                EncodeItemSpec(0, Modality.IMAGE, b"a", expected_grid_thw=(1, 2, 2), patch_count=4),
+                EncodeItemSpec(1, Modality.IMAGE, b"b", expected_grid_thw=(1, 2, 2), patch_count=4),
+            ]
+            with patch(
+                "sglang.srt.disaggregation.encoder.receiver.random.choice",
+                side_effect=lambda seq: seq[0],
+            ):
+                results = await receiver.encode_and_recv_items("req", specs)
+            assert len(results) == 2
+            assert torch.equal(results[0].embedding, emb0)
+            assert torch.equal(results[1].embedding, emb1)
+            assert item0_calls == 1
+        finally:
+            await receiver.close_tokenizer_receiver()
+            await r1.cleanup()
+            await r2.cleanup()
+
+    asyncio.run(run())
+
+
+def test_bootstrap_circuit_breaker_sliding_window_evict_and_revive():
+    bootstrap = object.__new__(EncoderBootstrapServer)
+    bootstrap._urls = ["http://e1:8000", "http://e2:8000"]
+    bootstrap._lock = threading.Lock()
+    bootstrap._health_fail_counts = {}
+    bootstrap._evicted_urls = {}
+    bootstrap._req_fail_timestamps = {}
+
+    with (
+        envs.SGLANG_ENCODER_FAIL_EVICT_THRESHOLD.override(3),
+        envs.SGLANG_ENCODER_FAIL_EVICT_WINDOW_S.override(10.0),
+    ):
+        # 2 failures at t=100, then window expires at t=115 -> does not evict yet.
+        assert bootstrap.record_request_failure("http://e1:8000", now=100.0) is False
+        assert bootstrap.record_request_failure("http://e1:8000", now=101.0) is False
+        assert bootstrap.record_request_failure("http://e1:8000", now=115.0) is False
+        assert "http://e1:8000" in bootstrap._urls
+
+        # 2 more within 10s -> hits threshold 3 -> evicted into _evicted_urls!
+        assert bootstrap.record_request_failure("http://e1:8000", now=116.0) is False
+        assert bootstrap.record_request_failure("http://e1:8000", now=117.0) is True
+        assert "http://e1:8000" not in bootstrap._urls
+        assert "http://e1:8000" in bootstrap._evicted_urls
+
+        # Subsequent register / health revival restores it cleanly.
+        bootstrap.register("http://e1:8000")
+        assert "http://e1:8000" in bootstrap._urls
+        assert "http://e1:8000" not in bootstrap._evicted_urls
+
+
+def test_burst_queues_without_rejection_and_never_emits_429():
+    """Heavy bursts queue purely with plain inflight_patches balancing on both
+    DPDispatcher and EncoderScheduler, with zero admission rejections."""
+
+    async def run():
+        # 1. DPDispatcher: queue 6 * 100k = 600k patches across 2 ranks cleanly.
+        dispatcher = _make_dispatcher(dp_size=2)
+        with patch.object(encoder_runtime, "async_sock_send", AsyncMock()):
+            tasks = []
+            for i in range(6):
+                rid = f"burst-{i}"
+                t = asyncio.create_task(dispatcher.dispatch(_req(rid, 100000)))
+                tasks.append((rid, t))
+                await asyncio.sleep(0)
+            assert dispatcher.inflight_patches == [300000, 300000]
+            for rid, _t in tasks:
+                rank = dispatcher.req_id_to_rank[rid]
+                fut = dispatcher.pending_futures[rank].pop(rid)
+                dispatcher._release_inflight_patches(rid)
+                fut.set_result({"req_id": rid, "_dp_type": "encode", "content": None})
+            await asyncio.gather(*(t for _, t in tasks))
+            assert dispatcher.inflight_patches == [0, 0]
+            assert dispatcher.req_id_to_patches == {}
+
+        # 2. EncoderScheduler (single-rank mode): queue 3 * 100k = 300k patches cleanly.
+        block_first = asyncio.Event()
+        executed: list[str] = []
+
+        async def fake_batch_encode(requests, modality):
+            ids = [r["req_id"] for r in requests]
+            executed.extend(ids)
+            if "s0" in ids:
+                await block_first.wait()
+            return [(0, 0, 0, None, None) for _ in requests]
+
+        enc = SimpleNamespace(
+            encode_dispatch_lock=asyncio.Lock(),
+            batch_encode=fake_batch_encode,
+            release_request=AsyncMock(),
+            abandon_request=AsyncMock(),
+        )
+        sched = EncoderScheduler(
+            encoder=enc,
+            send_sockets=[],
+            max_batch_size=1,
+            coalesce_same_turn=False,
+            request_timeout=10.0,
+        )
+        sched.start()
+        try:
+            stasks = [
+                asyncio.create_task(sched.submit(_req(f"s{i}", 100000)))
+                for i in range(3)
+            ]
+            await asyncio.sleep(0.02)
+            assert sched.inflight_patches == 300000
+            block_first.set()
+            await asyncio.gather(*stasks)
+            assert executed == ["s0", "s1", "s2"]
+            assert sched.inflight_patches == 0
+        finally:
+            await sched.stop()
+
+    asyncio.run(run())

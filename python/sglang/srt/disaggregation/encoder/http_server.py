@@ -303,6 +303,31 @@ async def handle_encode_bin_request(raw_request: Request):
     return await handle_encode_request(request)
 
 
+@app.post("/release")
+async def handle_release_request(request: dict):
+    """Best-effort early cancellation/release of an abandoned encode request."""
+    req_id = request.get("req_id") if isinstance(request, dict) else None
+    if not isinstance(req_id, str) or not req_id:
+        return ORJSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content={"status": "error", "message": "missing or invalid req_id"},
+        )
+    released = False
+    if dp_dispatcher is not None:
+        released = dp_dispatcher.release(req_id)
+    else:
+        if encoder_scheduler is not None:
+            released = encoder_scheduler.cancel_queued(req_id)
+        if encoder is not None:
+            try:
+                await encoder.release_request(req_id)
+            except Exception:
+                logger.warning("Encoder /release cleanup failed for req_id=%s", req_id, exc_info=True)
+    return ORJSONResponse(
+        content={"status": "ok", "req_id": req_id, "released": released}
+    )
+
+
 @app.post("/encode")
 async def handle_encode_request(request: dict):
     if err := validate_encode_request(request):
