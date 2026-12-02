@@ -7,10 +7,12 @@ from xgrammar.structural_tag import (
     ConstStringFormat,
     ExcludeTokenFormat,
     Format,
+    GrammarFormat,
     JSONSchemaFormat,
     OptionalFormat,
     OrFormat,
     RegexFormat,
+    RepeatFormat,
     SequenceFormat,
     StarFormat,
     TagFormat,
@@ -54,6 +56,26 @@ _JSON_TO_XTML_TYPE = {
     "null": "null",
 }
 _STRING_KEYWORDS = {"format", "maxLength", "minLength", "pattern"}
+_LENGTH_ONLY_STRING_KEYS = frozenset(
+    {
+        "type",
+        "minLength",
+        "maxLength",
+        "description",
+        "title",
+        "default",
+        "examples",
+        "$comment",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+        "$defs",
+        "definitions",
+    }
+)
+# Longer than ~99.9% of vocab tokens (the rest are runs of spaces or
+# separators); keeps the EBNF small while avoiding slow mask fills near minLength.
+_MIN_LENGTH_SPELLED_OUT_CHARS = 32
 _NUMBER_KEYWORDS = {
     "exclusiveMaximum",
     "exclusiveMinimum",
@@ -371,6 +393,48 @@ def _value_format(
 ) -> Format:
     if loose_string and json_type == "string":
         return AnyTextFormat()
+    if (
+        json_type == "string"
+        and isinstance(schema, dict)
+        and _LENGTH_ONLY_STRING_KEYS.issuperset(schema)
+    ):
+        min_length = schema.get("minLength", 0)
+        max_length = schema.get("maxLength")
+        if (
+            isinstance(min_length, int)
+            and not isinstance(min_length, bool)
+            and min_length >= 0
+            and (
+                "maxLength" not in schema
+                or (
+                    isinstance(max_length, int)
+                    and not isinstance(max_length, bool)
+                    and max_length >= min_length
+                )
+            )
+        ):
+            # XGrammar 0.2.7 qwen_xml strings admit <|close|>, allowing early stop;
+            # remove once length bounds work with excludes (mlc-ai/xgrammar#989).
+            tail = AnyTextFormat(
+                excludes=[_CLOSE_TOKEN],
+                max_chars=None if max_length is None else max_length - min_length,
+            )
+            if min_length == 0:
+                return tail
+            if max_length is None:
+                # Spell out trailing chars so XGrammar precomputes masks across minLength.
+                spelled_out = min(min_length, _MIN_LENGTH_SPELLED_OUT_CHARS)
+                prefix_format = GrammarFormat(
+                    grammar=f"root ::= [^<]{{{min_length - spelled_out}}}"
+                    + " [^<]" * spelled_out
+                )
+            else:
+                prefix_format = RepeatFormat(
+                    min=min_length,
+                    max=min_length,
+                    content=RegexFormat(pattern=r"[^<]"),
+                )
+            return SequenceFormat(elements=[prefix_format, tail])
     # XGrammar 0.2.1 miscompiles a one-sided negative integer lower bound:
     # {"type": "integer", "minimum": -N} accepts the incomplete value "-"
     # and rejects every valid negative integer. Splitting the range at zero

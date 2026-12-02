@@ -1446,5 +1446,143 @@ def test_walle_degrades_a_contradicting_single_anyof_branch_to_any_value():
     assert _accepts(grammar, _kvv_call(_argument("v", "number", "1")))
 
 
+def _matcher_at_string_value_start(value_schema):
+    grammar = _grammar([_value_tool(value_schema)], tool_choice="required")
+    call = _tools_section(_call("emit", 1, _argument("value", "string", "")))
+    matcher = xgr.GrammarMatcher(_TOKEN_COMPILER.compile_grammar(grammar))
+    for token_id in call[: call.index(ARGUMENT_CLOSE)].encode():
+        assert matcher.accept_token(token_id)
+    return matcher
+
+
+def _close_token_allowed(matcher):
+    bitmask = xgr.allocate_token_bitmask(1, _TOKENIZER_INFO.vocab_size)
+    matcher.fill_next_token_bitmask(bitmask)
+    word = int(bitmask[0, _CLOSE_TOKEN_ID // 32])
+    return bool((word >> (_CLOSE_TOKEN_ID % 32)) & 1)
+
+
+def _close_text_allowed(value_schema, prefix):
+    matcher = _matcher_at_string_value_start(value_schema)
+    return all(
+        matcher.accept_token(token_id) for token_id in (prefix + _CLOSE_TOKEN).encode()
+    )
+
+
+@pytest.mark.parametrize(
+    "min_length, value_schema",
+    [
+        (
+            1,
+            {
+                "type": "string",
+                "minLength": 1,
+                "description": "Shell command",
+                "title": "Command",
+                "default": "ls",
+                "examples": ["ls"],
+                "$comment": "",
+                "deprecated": False,
+                "readOnly": False,
+                "writeOnly": False,
+                "$defs": {},
+                "definitions": {},
+            },
+        ),
+        (40, {"type": "string", "minLength": 40}),
+        (20, {"minLength": 20, "anyOf": [{"type": "string", "minLength": 10}]}),
+        (20, {"type": "string", "minLength": 20, "maxLength": 25}),
+    ],
+)
+def test_string_min_length_masks_close_until_reached(min_length, value_schema):
+    """<|close|> before minLength lets the model emit <|close|>tools<|sep|>,
+    the server stop string, and end the call with a too-short value."""
+    matcher = _matcher_at_string_value_start(value_schema)
+    for length in range(min_length + 1):
+        allowed = length == min_length
+        assert _close_token_allowed(matcher) is allowed, length
+        assert (
+            _close_text_allowed(value_schema=value_schema, prefix="a" * length)
+            is allowed
+        ), length
+        if length < min_length:
+            assert matcher.accept_token(ord("a"))
+    # minLength counts characters, not UTF-8 bytes, and only "<" is held back.
+    for char in ("é", "中", "\n"):
+        for length, allowed in ((min_length - 1, False), (min_length, True)):
+            prefix = char * length
+            matcher = _matcher_at_string_value_start(value_schema)
+            assert all(matcher.accept_token(token_id) for token_id in prefix.encode())
+            assert _close_token_allowed(matcher) is allowed
+            assert (
+                _close_text_allowed(value_schema=value_schema, prefix=prefix) is allowed
+            )
+
+
+def _accepts_string_value(value_schema, value):
+    grammar = _grammar([_value_tool(value_schema)], tool_choice="required")
+    call = _call("emit", 1, _argument("value", "string", value))
+    return _accepts(grammar, _tools_section(call))
+
+
+@pytest.mark.parametrize(
+    "value_schema",
+    [
+        {"type": "string"},
+        {"type": ["string", "null"]},
+        {"type": "string", "minLength": 2},
+        {"type": "string", "minLength": 2, "maxLength": 40},
+    ],
+)
+def test_string_value_excludes_close_text_but_admits_angle_brackets(value_schema):
+    for close_text in (TOOLS_CLOSE, f"{_CLOSE_TOKEN}x"):
+        assert not _accepts_string_value(value_schema, f"ab{close_text}")
+    assert _accepts_string_value(value_schema, "ab < c <div> </parameter> <|>")
+
+
+@pytest.mark.parametrize(
+    "value_schema, argument_type, accepted, rejected",
+    [
+        ({"type": "string", "format": "date"}, "string", "2026-12-02", "soon"),
+        ({"type": "string", "const": "ls"}, "string", "ls", "pwd"),
+        ({"type": "integer"}, "number", "3", "three"),
+    ],
+)
+def test_close_free_path_keeps_other_keywords_and_types(
+    value_schema, argument_type, accepted, rejected
+):
+    grammar = _grammar([_value_tool(value_schema)], tool_choice="required")
+    for value, expected in ((accepted, True), (rejected, False)):
+        call = _call("emit", 1, _argument("value", argument_type, value))
+        assert _accepts(grammar, _tools_section(call)) is expected, value
+
+
+@pytest.mark.parametrize(
+    "value_schema",
+    [
+        {"type": "string", "maxLength": 5},
+        {"type": "string", "minLength": 2, "maxLength": 5},
+    ],
+)
+def test_string_max_length_bounds_the_value(value_schema):
+    for char in ("a", "é"):
+        assert _accepts_string_value(value_schema, char * 5)
+        assert not _accepts_string_value(value_schema, char * 6)
+
+
+def test_string_non_int_and_inverted_length_bounds_fall_back_to_json_schema():
+    """Non-integer or contradictory length bounds fall through to JSONSchemaFormat,
+    so they behave as on base (inverted bounds still fail to compile)."""
+    float_min = {"type": "string", "minLength": 20.0}
+    assert _accepts_string_value(float_min, "a" * 20)
+    assert not _accepts_string_value(float_min, "a" * 19)
+
+    with pytest.raises(RuntimeError):
+        _grammar(
+            [_value_tool({"type": "string", "minLength": 10, "maxLength": 5})],
+            tool_choice="required",
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
