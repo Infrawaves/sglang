@@ -303,9 +303,21 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
                     target_device, consumer_count=consumer_count
                 )
         if isinstance(self.precomputed_embeddings, CudaIpcTensorTransportProxy):
-            self.precomputed_embeddings = (
-                self.precomputed_embeddings.reconstruct_on_target_device(target_device)
+            consumer_count = self._resolve_transport_consumer_count(
+                self.precomputed_embeddings, ipc_consumer_count
             )
+            if consumer_count == 1:
+                self.precomputed_embeddings = (
+                    self.precomputed_embeddings.reconstruct_on_target_device(
+                        target_device
+                    )
+                )
+            else:
+                self.precomputed_embeddings = (
+                    self.precomputed_embeddings.reconstruct_on_target_device(
+                        target_device, consumer_count=consumer_count
+                    )
+                )
         for extra_key in self.model_specific_data:
             if extra_key == RETAINED_CUDA_IPC_FEATURE_PROXY_KEY:
                 continue
@@ -702,6 +714,7 @@ class MultimodalInputs:
                 )
             finally:
                 item.feature = None
+                item.precomputed_embeddings = None
 
     @staticmethod
     def from_processor_output(

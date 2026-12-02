@@ -1987,6 +1987,14 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             documentation="Number of requests aborted.",
             labelnames=labels.keys(),
         )
+        self.epd_local_fallback_total = Counter(
+            name="sglang:epd_local_fallback_total",
+            documentation=(
+                "Total demand items that fell back from remote EPD encoders "
+                "to local P-side vision."
+            ),
+            labelnames=["reason"],
+        )
 
         if bucket_time_to_first_token is None:
             bucket_time_to_first_token = [
@@ -2210,6 +2218,9 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
 
     def observe_one_aborted_request(self, labels: Dict[str, str]):
         self.num_aborted_requests_total.labels(**labels).inc(1)
+
+    def observe_epd_local_fallback(self, reason: str, count: int = 1):
+        self.epd_local_fallback_total.labels(reason=reason).inc(count)
 
 
 @dataclass

@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import errno
 import itertools
 import logging
 import random
@@ -130,7 +131,12 @@ class EncoderBootstrapServer:
 
         self.host = host
         self.port = port
-        self._urls: List[str] = urls if urls is not None else []
+        if urls is not None:
+            for i in range(len(urls)):
+                urls[i] = self._normalize_url(urls[i])
+            self._urls: List[str] = urls
+        else:
+            self._urls = []
         self._lock = threading.Lock()
         self._server: Optional[uvicorn.Server] = None  # set in _run_server
         self._health_check_interval = (
@@ -215,11 +221,18 @@ class EncoderBootstrapServer:
     # ------------------------------------------------------------------ #
     # In-process API (thread-safe; safe to call from any thread)         #
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _normalize_url(url: str) -> str:
+        return url.rstrip("/")
+
     def register(self, url: str) -> bool:
         """Add *url* if not already present.  Returns True if added."""
+        url = self._normalize_url(url)
         with self._lock:
             self._health_fail_counts.pop(url, None)
             self._evicted_urls.pop(url, None)
+            if hasattr(self, "_req_fail_timestamps"):
+                self._req_fail_timestamps.pop(url, None)
             if url not in self._urls:
                 self._urls.append(url)
                 logger.info(f"Registered encoder URL: {url}")
@@ -233,12 +246,15 @@ class EncoderBootstrapServer:
         An explicit unregister also drops the URL from the health-check
         revival set so it does not come back automatically.
         """
+        url = self._normalize_url(url)
         with self._lock:
             removed = url in self._urls or url in self._evicted_urls
             if url in self._urls:
                 self._urls.remove(url)
             self._evicted_urls.pop(url, None)
             self._health_fail_counts.pop(url, None)
+            if hasattr(self, "_req_fail_timestamps"):
+                self._req_fail_timestamps.pop(url, None)
             if removed:
                 logger.info(f"Unregistered encoder URL: {url}")
             return removed
@@ -255,7 +271,12 @@ class EncoderBootstrapServer:
 
         Returns True if this call evicted ``url`` from active rotation (the
         existing health-check loop keeps probing ``_evicted_urls`` for revival).
+        When health checking is disabled (``_health_check_interval <= 0``),
+        never evict because nothing could revive the URL later.
         """
+        url = self._normalize_url(url)
+        if getattr(self, "_health_check_interval", 1.0) <= 0:
+            return False
         threshold = max(1, int(envs.SGLANG_ENCODER_FAIL_EVICT_THRESHOLD.get()))
         window_s = max(0.0, float(envs.SGLANG_ENCODER_FAIL_EVICT_WINDOW_S.get()))
         ts = time.time() if now is None else float(now)
@@ -274,7 +295,7 @@ class EncoderBootstrapServer:
                 self._urls.remove(url)
                 self._evicted_urls[url] = ts
                 self._health_fail_counts.pop(url, None)
-                dq.clear()
+                self._req_fail_timestamps.pop(url, None)
                 evicted = True
         if evicted:
             logger.warning(
@@ -288,6 +309,7 @@ class EncoderBootstrapServer:
 
     def record_request_success(self, url: str) -> None:
         """Clear sliding-window request failures after a healthy response."""
+        url = self._normalize_url(url)
         with self._lock:
             if hasattr(self, "_req_fail_timestamps"):
                 self._req_fail_timestamps.pop(url, None)
@@ -329,6 +351,8 @@ class EncoderBootstrapServer:
                         for url in expired:
                             self._evicted_urls.pop(url, None)
                             self._health_fail_counts.pop(url, None)
+                            if hasattr(self, "_req_fail_timestamps"):
+                                self._req_fail_timestamps.pop(url, None)
                     candidates = list(
                         dict.fromkeys(self._urls + list(self._evicted_urls))
                     )
@@ -352,6 +376,8 @@ class EncoderBootstrapServer:
                             self._health_fail_counts.pop(url, None)
                             if url in self._evicted_urls:
                                 self._evicted_urls.pop(url, None)
+                                if hasattr(self, "_req_fail_timestamps"):
+                                    self._req_fail_timestamps.pop(url, None)
                                 if url not in self._urls:
                                     self._urls.append(url)
                                 revived.append(url)
@@ -365,6 +391,8 @@ class EncoderBootstrapServer:
                                     self._urls.remove(url)
                                 self._evicted_urls[url] = now
                                 self._health_fail_counts.pop(url, None)
+                                if hasattr(self, "_req_fail_timestamps"):
+                                    self._req_fail_timestamps.pop(url, None)
                                 evicted.append(url)
                 if revived:
                     logger.info(
@@ -498,7 +526,11 @@ async def _gather_blocking_grpc_calls(calls):
 class EncoderItemError(Exception):
     """Error raised while encoding one or more demand items on a remote encoder."""
 
-    def __init__(self, message: str, status_code: int = int(HTTPStatus.BAD_GATEWAY)):
+    def __init__(
+        self,
+        message: str,
+        status_code: int = int(HTTPStatus.BAD_GATEWAY),
+    ):
         super().__init__(message)
         self.message = message
         self.status_code = int(status_code)
@@ -889,7 +921,9 @@ def create_part_req_id(original_req_id: str, part_idx: int) -> str:
 
 
 def extract_original_req_id(part_req_id: str) -> str:
-    """Extract the original request ID from a part request ID."""
+    """Extract the original request ID from a part or DP-split request ID."""
+    if "_dpitem_" in part_req_id:
+        part_req_id = part_req_id.rsplit("_dpitem_", 1)[0]
     if "_local_part_" in part_req_id:
         return part_req_id.rsplit("_local_part_", 1)[0]
     return part_req_id
@@ -1977,7 +2011,9 @@ class MMReceiverBase(ABC):
         # When None (e.g. in a scheduler subprocess that has no in-process
         # bootstrap), fall back to a snapshot of the static --encoder-urls.
         self.encode_urls: List[str] = (
-            encode_urls if encode_urls is not None else list(get_disagg().encoder_urls)
+            encode_urls
+            if encode_urls is not None
+            else [u.rstrip("/") for u in get_disagg().encoder_urls]
         )
         self.bootstrap_server = bootstrap_server
         # Persistent tokenizer-side ZMQ PULL channel (lazily started on the
@@ -2162,7 +2198,12 @@ class MMReceiverBase(ABC):
             # server (when running) so it always reflects the current set.
             # Snapshot once for the duration of this request to avoid races
             # against concurrent register / unregister.
-            encode_urls = list(self.encode_urls)
+            bootstrap = getattr(self, "bootstrap_server", None)
+            encode_urls = (
+                bootstrap.list_urls()
+                if bootstrap is not None and hasattr(bootstrap, "list_urls")
+                else list(self.encode_urls)
+            )
 
             if len(encode_urls) == 0 or not need_wait_for_mm_inputs:
                 return None
@@ -2304,7 +2345,12 @@ class MMReceiverBase(ABC):
         # ``self.encode_urls`` is the shared list maintained by the bootstrap
         # server (and pre-populated with --encoder-urls); take a snapshot for
         # the duration of this dispatch.
-        encode_urls = list(self.encode_urls)
+        bootstrap = getattr(self, "bootstrap_server", None)
+        encode_urls = (
+            bootstrap.list_urls()
+            if bootstrap is not None and hasattr(bootstrap, "list_urls")
+            else list(self.encode_urls)
+        )
 
         if mm_data and encode_urls:
             logger.info(
@@ -2821,6 +2867,13 @@ class MMReceiverHTTP(MMReceiverBase):
             )
         return self._tokenizer_recv_port
 
+    def _list_healthy_urls(self) -> List[str]:
+        """Thread-safe snapshot of currently active encoder URLs."""
+        bootstrap = getattr(self, "bootstrap_server", None)
+        if bootstrap is not None and hasattr(bootstrap, "list_urls"):
+            return [u.rstrip("/") for u in bootstrap.list_urls()]
+        return [u.rstrip("/") for u in list(self.encode_urls)]
+
     async def _tokenizer_recv_loop(self) -> None:
         """Route incoming 2-frame ZMQ embeddings by exact part_req_id."""
         sock = self._tokenizer_recv_socket
@@ -2830,7 +2883,24 @@ class MMReceiverHTTP(MMReceiverBase):
             except asyncio.CancelledError:
                 raise
             except zmq.ZMQError as exc:
-                logger.warning("EPD tokenizer ZMQ recv stopped: %s", exc)
+                if exc.errno in (errno.EINTR, errno.EAGAIN, zmq.EAGAIN):
+                    continue
+                logger.warning("EPD tokenizer ZMQ recv stopped fatally: %s", exc)
+                err = EncoderItemError(
+                    f"Tokenizer ZMQ receiver socket failed: {exc}",
+                    int(HTTPStatus.BAD_GATEWAY),
+                )
+                for fut in list(self._active_parts.values()):
+                    if not fut.done():
+                        fut.set_exception(err)
+                self._active_parts.clear()
+                if getattr(self, "_tokenizer_recv_socket", None) is sock:
+                    try:
+                        sock.close(linger=0)
+                    except Exception:
+                        pass
+                    self._tokenizer_recv_socket = None
+                    self._tokenizer_recv_port = None
                 return
             except Exception:
                 logger.exception("EPD tokenizer ZMQ recv error")
@@ -2989,6 +3059,7 @@ class MMReceiverHTTP(MMReceiverBase):
                 timeout=client_timeout,
             ) as resp:
                 if resp.status == HTTPStatus.OK:
+                    await resp.read()
                     return
                 try:
                     err = await resp.json()
@@ -3137,7 +3208,7 @@ class MMReceiverHTTP(MMReceiverBase):
         failures = 0
 
         while True:
-            healthy_urls = list(self.encode_urls)
+            healthy_urls = self._list_healthy_urls()
             if not healthy_urls:
                 raise last_error or EncoderItemError(
                     "No healthy encoder URLs available.",
@@ -3147,6 +3218,18 @@ class MMReceiverHTTP(MMReceiverBase):
             untried = [u for u in healthy_urls if u not in tried_failed]
             if untried:
                 url = random.choice(untried)
+            elif (
+                len(healthy_urls) == 1
+                and failures <= max_retries
+                and last_error is not None
+                and int(last_error.status_code)
+                in (
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                    int(HTTPStatus.GATEWAY_TIMEOUT),
+                )
+            ):
+                await asyncio.sleep(random.uniform(0.05, 0.15))
+                url = healthy_urls[0]
             else:
                 raise last_error or EncoderItemError(
                     "All healthy encoders failed for item.",
@@ -3187,7 +3270,10 @@ class MMReceiverHTTP(MMReceiverBase):
                 last_error = err
                 # Timeout / connection / 5xx: release abandoned attempt on old E,
                 # record request failure for circuit breaker, and fail over.
-                if status == int(HTTPStatus.GATEWAY_TIMEOUT):
+                if status in (
+                    int(HTTPStatus.GATEWAY_TIMEOUT),
+                    int(HTTPStatus.BAD_GATEWAY),
+                ):
                     self._fire_and_forget_release(url, part_req_id)
                 tried_failed.add(url)
                 failures += 1
@@ -3221,10 +3307,13 @@ class MMReceiverHTTP(MMReceiverBase):
         When ``return_exceptions=True``, returns a mixed list of
         ``EncodedItemResult`` and ``Exception`` (used by local fallback so
         succeeded sibling items are retained and only failed items fall back).
+        When ``return_exceptions=False``, any item failure cancels all
+        remaining in-flight sibling tasks so each accepted sibling immediately
+        fires ``POST /release`` instead of leaking encoder capacity.
         """
         if not specs:
             return []
-        if not self.encode_urls:
+        if not self._list_healthy_urls():
             err = EncoderItemError(
                 "No healthy encoder URLs available.",
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
@@ -3233,21 +3322,28 @@ class MMReceiverHTTP(MMReceiverBase):
                 return [err for _ in specs]
             raise err
         embedding_port = self._ensure_tokenizer_recv_loop()
-        return list(
-            await asyncio.gather(
-                *(
-                    self._encode_one_with_retry(
-                        req_id,
-                        spec,
-                        embedding_port,
-                        media_proc_cfg_hash=media_proc_cfg_hash,
-                        time_stats_json=time_stats_json,
-                    )
-                    for spec in specs
-                ),
-                return_exceptions=return_exceptions,
+        tasks = [
+            asyncio.create_task(
+                self._encode_one_with_retry(
+                    req_id,
+                    spec,
+                    embedding_port,
+                    media_proc_cfg_hash=media_proc_cfg_hash,
+                    time_stats_json=time_stats_json,
+                )
             )
-        )
+            for spec in specs
+        ]
+        if return_exceptions:
+            return list(await asyncio.gather(*tasks, return_exceptions=True))
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     # For zmq_to_scheduler and mooncake
     def process_waiting_requests(self, recv_reqs):

@@ -396,9 +396,11 @@ def test_encoder_video_preprocess_token_count_and_cfg_hash_check():
     assert out["video_grid_thw"].tolist() == [[4, 2, 4]]
     assert out.mm_items[0].feature.shape == (4, 3, 28, 56)
 
-    # Wrong media_proc_cfg_hash must fail loudly.
+    # Wrong media_proc_cfg_hash must fail with InternalError (HTTP 500) so P can retry/fallback.
+    from sglang.srt.disaggregation.encoder.server import InternalError
+
     bad_entry = dict(entry, media_proc_cfg_hash="sha256:" + "ff" * 32)
-    with pytest.raises(ValueError, match="media_proc_cfg mismatch"):
+    with pytest.raises(InternalError, match="media_proc_cfg mismatch"):
         prepare_kimi_k3_encoder_video_inputs([bad_entry], img_proc)
 
     # EncoderPreprocessor.get_num_tokens must apply temporal pooling for K3 VIDEO:
@@ -589,3 +591,119 @@ def test_end_to_end_video_chunk_prefix_hit_and_auto_slicing():
             reset_context()
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# 5. Live-4090 regression fixes: non-EPD video identity order (BUG-1),
+#    NTSC 1-ULP FPS normalization (BUG-4), E GPU video decode flag (BUG-3),
+#    and calibrated 4090 defaults (BUG-2)
+# ---------------------------------------------------------------------------
+
+
+def test_non_epd_video_postprocess_identity_matches_epd_metadata_and_finalize():
+    """BUG-1: _postprocess_mm_items_before_transport must assign identity BEFORE
+    super() binds processor_fingerprint, so non-EPD video matches EPD Stage-1 & D."""
+    from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+    from sglang.srt.multimodal.modality import Modality
+    from sglang.srt.multimodal.processors.kimi_k3 import _split_k3_video
+
+    mp4 = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
+    prompt = [1, _IMAGE_TOKEN_ID, 2]
+    req_obj = SimpleNamespace(
+        rid="vid-id-order",
+        audio_data=None,
+        video_data=[mp4],
+        modalities=["video"],
+        mm_content_hashes=None,
+        mm_hashes=None,
+    )
+
+    proc_epd = _make_k3_processor(language_only=True, mm_feature_transport="cuda_vmm")
+    try:
+        out_epd, _ = asyncio.run(
+            proc_epd.process_mm_metadata_async(
+                [],
+                prompt,
+                req_obj,
+                ticket=1,
+                require_preprocess_cache=False,
+                allow_video=True,
+            )
+        )
+        proc_epd.finalize_cache_identities(out_epd)
+        epd_identities = [it.identity for it in out_epd.mm_items]
+        epd_pads = [it.pad_values for it in out_epd.mm_items]
+    finally:
+        proc_epd.shutdown()
+        reset_context()
+
+    proc_std = _make_k3_processor(language_only=False, mm_feature_transport="cuda_vmm")
+    try:
+        dec = _PyAVDecoderStub(mp4)
+        vid_digest = "sha256:" + __import__("hashlib").sha256(mp4).hexdigest()
+        chunks = _split_k3_video(dec, _MEDIA_PROC_CFG, source_index=0, content_digest=vid_digest)
+        raw_items = [
+            MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=torch.zeros((32, 3, 14, 14), dtype=torch.float32),
+                offsets=[(1 + i * 2, 2 + i * 2)],
+                model_specific_data={
+                    "image_grid_thw": torch.tensor([[4, 2, 4]], dtype=torch.int64)
+                },
+            )
+            for i in range(len(chunks))
+        ]
+        processed = proc_std._postprocess_mm_items_before_transport(raw_items, images=chunks)
+        out_std = MultimodalProcessorOutput(
+            input_ids=out_epd.input_ids,
+            mm_items=processed,
+            im_token_id=_IMAGE_TOKEN_ID,
+        )
+        proc_std.finalize_cache_identities(out_std)
+        assert [it.identity for it in out_std.mm_items] == epd_identities
+        assert [it.pad_values for it in out_std.mm_items] == epd_pads
+    finally:
+        proc_std.shutdown()
+        reset_context()
+
+
+def test_ntsc_1ulp_fps_normalization_produces_identical_timestamps():
+    """BUG-4: 1-ULP PyAV vs TorchCodec avg_fps diff on 29.97fps must not drift timestamps."""
+    plan_av = _plan_k3_video(420, 29.97002997002997, 1280, 720, _MEDIA_PROC_CFG)
+    plan_tc = _plan_k3_video(420, 29.970029970029973, 1280, 720, _MEDIA_PROC_CFG)
+    assert plan_av.frame_indices == plan_tc.frame_indices
+    assert [c.timestamp_text for c in plan_av.chunks] == [
+        c.timestamp_text for c in plan_tc.chunks
+    ]
+
+
+def test_encoder_preprocessor_video_decode_follows_gpu_flag_and_defaults():
+    """BUG-3 & BUG-2: video decode on E honors use_video_decode_gpu and default caps."""
+    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+    from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
+
+    preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
+    preproc.use_image_processor_gpu = True
+    preproc.use_video_decode_gpu = True
+    preproc.gpu_id = None
+    preproc.encoder_media_processor_config = EncoderMediaProcessorConfig()
+
+    captured = {}
+
+    def fake_load_video(data, use_gpu=True):
+        captured["use_gpu"] = use_gpu
+        return SimpleNamespace(close=lambda: None)
+
+    with patch(
+        "sglang.srt.disaggregation.encoder.preprocessor.load_video",
+        side_effect=fake_load_video,
+    ):
+        preproc._load_single_item({"bytes": b"mp4"}, Modality.VIDEO)
+    assert captured["use_gpu"] is True
+
+    # Fixed per-item timeout default (30s) and direct video slice cap default (90k).
+    assert envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.get() == 30.0
+    assert envs.SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES.get() == 90000
+    assert TokenizerManager._resolve_epd_video_group_max_patches() == 90000
+    with envs.SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES.override(0):
+        assert TokenizerManager._resolve_epd_video_group_max_patches() == 90000

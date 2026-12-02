@@ -432,7 +432,7 @@ def handle_encoder_disaggregation(server_args: Any):
     epd_local_fallback = bool(
         cfg.epd_enable_local_fallback or envs.SGLANG_EPD_ENABLE_LOCAL_FALLBACK.get()
     )
-    if epd_local_fallback and not cfg.epd_enable_local_fallback:
+    if epd_local_fallback and cfg.language_only and not cfg.epd_enable_local_fallback:
         declare_resolution(
             server_args,
             "_handle_encoder_disaggregation",

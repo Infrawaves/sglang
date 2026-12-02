@@ -332,9 +332,44 @@ def test_encode_bin_pack_unpack_roundtrip_and_malformed_400():
     with pytest.raises(ValueError, match="shorter than"):
         unpack_encode_bin(b"\x00\x01")
 
-    # Upstream #54265: nested empty lists have no leaf media item.
-    assert validate_encode_request({"mm_items": [[]]}) is not None
-    assert validate_encode_request({"mm_items": [{"bytes": b""}]}) is not None
+    # Upstream #54265: nested empty lists / empty bytes / empty dicts have no leaf media item.
+    base_req = {"req_id": "r1", "modality": "IMAGE", "num_parts": 1, "part_idx": 0}
+    assert validate_encode_request({**base_req, "mm_items": [[]]}) is not None
+    assert validate_encode_request({**base_req, "mm_items": [{"bytes": b""}]}) is not None
+    assert validate_encode_request({**base_req, "mm_items": [{}]}) is not None
+    assert validate_encode_request({**base_req, "mm_items": [None]}) is not None
+    assert validate_encode_request({**base_req, "mm_items": [b""]}) is not None
+    # Non-finite / non-positive patch_count / expected_grid_thw must be rejected with 400.
+    assert (
+        validate_encode_request(
+            {**base_req, "mm_items": [{"bytes": b"x"}], "patch_count": float("nan")}
+        )
+        is not None
+    )
+    assert (
+        validate_encode_request(
+            {**base_req, "mm_items": [{"bytes": b"x"}], "patch_count": 0}
+        )
+        is not None
+    )
+    assert (
+        validate_encode_request(
+            {
+                **base_req,
+                "mm_items": [{"bytes": b"x", "expected_grid_thw": [1, 0, 2]}],
+            }
+        )
+        is not None
+    )
+    assert (
+        validate_encode_request(
+            {
+                **base_req,
+                "mm_items": [{"bytes": b"x", "expected_grid_thw": [1, "bad", 2]}],
+            }
+        )
+        is not None
+    )
 
 
 def test_encoder_preprocessor_preserves_rgba_for_kimi_k3_raw_bytes():
@@ -676,6 +711,7 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
     "scenario, expected_status",
     [
         ("bad_request_400", 400),
+        ("overloaded_429_maps_to_503", 503),
         ("overloaded_503", 503),
         ("grid_mismatch", 500),
     ],
@@ -717,6 +753,8 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
                 return_status=(
                     400
                     if scenario == "bad_request_400"
+                    else 429
+                    if scenario == "overloaded_429_maps_to_503"
                     else 503 if scenario == "overloaded_503" else None
                 ),
             )
@@ -765,6 +803,7 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
             )
             with (
                 envs.SGLANG_MM_PRECOMPUTE_HASH.override(False),
+                envs.SGLANG_ENCODER_MAX_RETRIES.override(0),
                 patch(
                     "sglang.srt.managers.tokenizer_manager.wrap_shm_features",
                     side_effect=lambda r: r,
@@ -776,10 +815,76 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
             reply = dispatched[0]
             assert reply.mm_inputs is None
             assert reply.status_code == expected_status
+            assert reply.status_code != int(HTTPStatus.TOO_MANY_REQUESTS)
             assert reply.error_msg is not None
 
             await receiver.close_tokenizer_receiver()
             await runner.cleanup()
+        finally:
+            proc.shutdown()
+            reset_context()
+
+    asyncio.run(run())
+
+
+def test_encode_epd_sync_never_exposes_http_429_externally():
+    """Even when an opt-in encoder cap returns HTTP 429 and retries exhaust,
+    TokenizerManager._encode_epd_sync() must surface HTTP 503 (never 429)."""
+    import fastapi
+
+    payload = _png_bytes(28, 28, 35)
+    prompt = [1, _IMAGE_TOKEN_ID, 2]
+
+    async def run():
+        proc = _make_k3_processor(
+            language_only=True,
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+        )
+        try:
+            tm = object.__new__(TokenizerManager)
+            tm.disaggregation_mode = DisaggregationMode.NULL
+            tm.mm_processor = proc
+            tm.mm_receiver = SimpleNamespace(
+                encode_and_recv_items=AsyncMock(
+                    side_effect=EncoderItemError(
+                        "Encoder overloaded", int(HTTPStatus.TOO_MANY_REQUESTS)
+                    )
+                )
+            )
+            tm.enable_trace = False
+            tm.max_req_input_len = 4096
+            tm.rid_to_state = {}
+
+            obj = GenerateReqInput(
+                input_ids=prompt,
+                image_data=[_image_data(payload)],
+                rid="req-sync-429",
+            )
+            with (
+                patch(
+                    "sglang.srt.multimodal.processors.kimi_k3.is_cuda",
+                    return_value=True,
+                ),
+                pytest.raises(fastapi.HTTPException) as exc_info,
+            ):
+                await tm._encode_epd_sync(obj, prompt)
+            assert exc_info.value.status_code == int(HTTPStatus.SERVICE_UNAVAILABLE)
+
+            # Client bad media (400 / 422) and server 504 are preserved intact.
+            for preserved in (400, 422, 502, 503, 504):
+                tm.mm_receiver.encode_and_recv_items = AsyncMock(
+                    side_effect=EncoderItemError(f"err {preserved}", preserved)
+                )
+                with (
+                    patch(
+                        "sglang.srt.multimodal.processors.kimi_k3.is_cuda",
+                        return_value=True,
+                    ),
+                    pytest.raises(fastapi.HTTPException) as exc_keep,
+                ):
+                    await tm._encode_epd_sync(obj, prompt)
+                assert exc_keep.value.status_code == preserved
         finally:
             proc.shutdown()
             reset_context()

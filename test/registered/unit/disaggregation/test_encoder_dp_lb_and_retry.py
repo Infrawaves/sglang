@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import pickle
 import threading
+import time
 from collections import deque
 from http import HTTPStatus
 from types import SimpleNamespace
@@ -36,6 +37,7 @@ from sglang.srt.disaggregation.encoder.runtime import (
     compute_encoder_timeout,
     estimate_request_patch_count,
 )
+from sglang.srt.disaggregation.encoder.server import EncoderCancelledError
 from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.modality import Modality
@@ -253,7 +255,7 @@ def test_encoder_scheduler_cancel_queued_skips_vit():
             block_first.set()
             await t1
             await t3
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(EncoderCancelledError):
                 await t2
             assert vit_calls == ["r1", "r3"]
             assert sched.inflight_patches == 0
@@ -266,7 +268,7 @@ def test_encoder_scheduler_cancel_queued_skips_vit():
 # ---------------------------------------------------------------------------
 # 4. P-side attempt retry: 5xx/timeout failover, /release + stale drop,
 #    400 fast-fail, unexpected 429 normalized to 503, partial item retention,
-#    and circuit breaker eviction/revival
+#    sibling cancel, and circuit breaker eviction/revival
 # ---------------------------------------------------------------------------
 
 
@@ -457,6 +459,54 @@ def test_p_retry_on_503_timeout_stale_packet_drop_and_400_fast_fail():
     asyncio.run(run())
 
 
+def test_p_single_encoder_503_transient_retry():
+    """Single-encoder 503/504 does bounded brief-backoff retry up to MAX_RETRIES."""
+
+    async def run():
+        emb_ok = torch.full((4, 8), 3.0, dtype=torch.float32)
+        calls = 0
+
+        async def e_behavior(_req):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                return {"status": 503, "message": "transient"}
+            return {"status": 200, "embedding": emb_ok}
+
+        app, enc_ids, _ = _make_mock_e_server(e_behavior)
+        runner = aiohttp.web.AppRunner(app)
+        await runner.setup()
+        site = aiohttp.web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+
+        receiver = _make_bare_receiver([url])
+        spec = EncodeItemSpec(
+            item_index=0,
+            modality=Modality.VIDEO,
+            payload=b"vid",
+            expected_grid_thw=(2, 2, 2),
+            patch_count=8,
+        )
+        try:
+            with (
+                envs.SGLANG_ENCODER_MAX_RETRIES.override(2),
+                patch(
+                    "sglang.srt.disaggregation.encoder.receiver.asyncio.sleep",
+                    new=AsyncMock(return_value=None),
+                ),
+            ):
+                [res] = await receiver.encode_and_recv_items("transient", [spec])
+            assert torch.equal(res.embedding, emb_ok)
+            assert calls == 3
+            assert "transient:0#a2" in enc_ids
+        finally:
+            await receiver.close_tokenizer_receiver()
+            await runner.cleanup()
+
+    asyncio.run(run())
+
+
 def test_p_partial_retry_retains_succeeded_sibling_items():
     """In a 2-item MaterializeImagesReq, item 0 succeeds on first try while
     item 1 hits 503 on E1 and retries on E2; item 0 must NOT be re-encoded."""
@@ -544,6 +594,64 @@ def test_bootstrap_circuit_breaker_sliding_window_evict_and_revive():
         bootstrap.register("http://e1:8000")
         assert "http://e1:8000" in bootstrap._urls
         assert "http://e1:8000" not in bootstrap._evicted_urls
+
+
+def test_p_fail_fast_cancels_and_releases_in_flight_siblings():
+    """BUG-6 regression: when encode_and_recv_items(return_exceptions=False)
+    fails on one item (e.g. 400), all in-flight sibling tasks are cancelled and
+    send POST /release so E does not leak inflight_patches."""
+
+    async def run():
+        sib0_started = asyncio.Event()
+        sib2_started = asyncio.Event()
+        unblock = asyncio.Event()
+
+        async def e_behavior(req):
+            rid = req["req_id"]
+            if rid.startswith("multi:1#"):
+                await asyncio.wait_for(
+                    asyncio.gather(sib0_started.wait(), sib2_started.wait()),
+                    timeout=2.0,
+                )
+                return {"status": 400, "message": "bad item 1"}
+            if rid.startswith("multi:0#"):
+                sib0_started.set()
+            elif rid.startswith("multi:2#"):
+                sib2_started.set()
+            await unblock.wait()
+            return {"status": 200, "embedding": torch.zeros((4, 8), dtype=torch.float32)}
+
+        app, _, rel_ids = _make_mock_e_server(e_behavior)
+        runner = aiohttp.web.AppRunner(app)
+        await runner.setup()
+        site = aiohttp.web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+
+        receiver = _make_bare_receiver([url])
+        specs = [
+            EncodeItemSpec(i, Modality.IMAGE, b"img", expected_grid_thw=(1, 2, 2), patch_count=4)
+            for i in range(3)
+        ]
+        try:
+            with pytest.raises(EncoderItemError) as exc_info:
+                await receiver.encode_and_recv_items("multi", specs)
+            assert exc_info.value.status_code == 400
+            # Wait briefly for fire-and-forget /release POSTs to land.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (
+                "multi:0#a0" not in rel_ids or "multi:2#a0" not in rel_ids
+            ):
+                await asyncio.sleep(0.02)
+            assert "multi:0#a0" in rel_ids
+            assert "multi:2#a0" in rel_ids
+            assert "multi:1#a0" not in rel_ids
+        finally:
+            unblock.set()
+            await receiver.close_tokenizer_receiver()
+            await runner.cleanup()
+
+    asyncio.run(run())
 
 
 def test_burst_queues_without_rejection_and_never_emits_429():
