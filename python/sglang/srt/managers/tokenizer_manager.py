@@ -2795,13 +2795,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             return "it requires --mm-feature-transport cuda_vmm"
         parallel = get_parallel()
-        # Readiness is replicated by the TP request broadcast; DP attention and
-        # PP route requests and control messages through other channels.
-        if (
-            parallel.attn_dp_enabled
-            or parallel.num_dp_ranks != 1
-            or parallel.pp_size != 1
-        ):
+        # Readiness is replicated by the TP request broadcast (and, for EPD
+        # demand encoding, by PP0-authoritative status ACKs relayed across PP
+        # stages). Non-EPD demand preprocessing requires cuda_vmm (pp_size == 1).
+        if parallel.attn_dp_enabled or parallel.num_dp_ranks != 1:
+            return "it requires no DP attention and dp 1"
+        if not epd_demand and parallel.pp_size != 1:
             return "it requires TP-only scheduling (no DP attention, dp 1, pp 1)"
         if self.disaggregation_mode == DisaggregationMode.DECODE:
             return "PD decode receives KV cache, not images"
