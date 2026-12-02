@@ -31,6 +31,10 @@ from sglang.srt.multimodal.cache import (
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.media_budget import (
+    MediaThreadPool,
+    clear_inherited_media_budget,
+)
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
@@ -232,6 +236,7 @@ def _forget_parent_executor_wakeups():
     # thread may hold at fork time; since Python 3.12.8 / 3.13.1 the worker's exit
     # hook takes those locks, so the worker would never exit.
     concurrent.futures.process._threads_wakeups.clear()
+    clear_inherited_media_budget()
 
 
 class BaseMultimodalProcessor(ABC):
@@ -356,7 +361,7 @@ class BaseMultimodalProcessor(ABC):
         else:
             self.mm_io_worker_num = self.auto_mm_io_worker_num
             io_worker_source = "auto"
-        self.io_executor = concurrent.futures.ThreadPoolExecutor(
+        self.io_executor = MediaThreadPool(
             max_workers=self.mm_io_worker_num,
             thread_name_prefix="sglang-mm-io",
         )

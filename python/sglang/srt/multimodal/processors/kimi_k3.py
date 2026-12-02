@@ -217,7 +217,10 @@ def _decode_encoded_image(image, gpu_image_decode):
     """Decode an ``_K3EncodedImage`` with an explicit backend; pass others through."""
     if not isinstance(image, _K3EncodedImage):
         return image
-    decoded, _ = load_image(image.data, gpu_image_decode)
+    from sglang.srt.multimodal.media_budget import decoding_admitted_media
+
+    with decoding_admitted_media(image.data):
+        decoded, _ = load_image(image.data, gpu_image_decode)
     if isinstance(decoded, Image.Image):
         decoded.load()
     return decoded
@@ -2702,7 +2705,10 @@ class KimiK3ImageProcessor(
         item_by_index: dict[int, MultimodalDataItem] = {}
 
         def _decode_video_group(payload: bytes, group_indices: list[int]):
-            video = load_video(payload, use_gpu=False)
+            from sglang.srt.multimodal.media_budget import decoding_admitted_media
+
+            with decoding_admitted_media(payload):
+                video = load_video(payload, use_gpu=False)
             try:
                 unique_frames = sorted(
                     {
@@ -3092,7 +3098,7 @@ class KimiK3ImageProcessor(
         *args,
         **kwargs,
     ):
-        audio_data = kwargs.get("audio_data") or request_obj.audio_data
+        audio_data = kwargs.get("audio_data") or getattr(request_obj, "audio_data", None)
         if audio_data:
             raise ValueError(
                 "Kimi-K3 supports image and video input (without audio track) only"
