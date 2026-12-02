@@ -1556,6 +1556,25 @@ class HybridCacheController(BaseHiCacheController):
                 raise RuntimeError(f"PP HiCache ticket thread exited: req={rid}")
             return state.ready_event.is_set()
 
+    def get_pp_prefetch_prefix_hint(self, rid: str) -> Optional[int]:
+        """Return early-preparation prefix hint for a PP buffer-mode ticket.
+
+        Returns ``None`` while the ticket is still in flight (so PP0 waits for
+        the L3 hit query before requesting demand images), the agreed prefix
+        end once the ticket completes, or ``0`` if no active ticket exists.
+        """
+        with self.pp_prefetch_state_lock:
+            decision = self.pp_prefetch_decisions.get(rid)
+            if decision is not PPPrefetchDecision.TICKETED:
+                return 0
+            state = self.pp_prefetch_states.get(rid)
+            if state is None or state.consumed or not state.ready_event.is_set():
+                return None
+            op = state.operation
+            if op.host_indices is None or op.completed_tokens <= 0:
+                return 0
+            return op.storage_start + op.completed_tokens
+
     def take_ready_pp_prefetch(self, rid: str) -> Optional[PPPrefetchState]:
         with self.pp_prefetch_state_lock:
             state = self.pp_prefetch_states.get(rid)

@@ -49,9 +49,9 @@ def needed_image_indices(
 class ImageDemandState:
     """Scheduler-side readiness of one request's images.
 
-    Every TP rank keeps an identical copy: it is created from the broadcast
-    request, advanced only by the scheduling loop (which makes the same
-    decisions on every rank) and by broadcast ImagesReadyReq messages.
+    Every TP/PP rank keeps an identical readiness state: created from the
+    broadcast/relayed request, advanced by the lockstep scheduling loop and by
+    broadcast (or PP0-relayed ACK) ImagesReadyReq messages.
     """
 
     ticket: int
@@ -131,6 +131,45 @@ class ImageDemandState:
         if expected is None or expected != tuple(indices):
             return False
         del self.pending[materialization_id]
+        return True
+
+    def apply_pp_ack(
+        self,
+        ticket: int,
+        materialization_id: int,
+        indices: Sequence[int],
+        *,
+        error_msg: Optional[str] = None,
+        status_code: Optional[int] = None,
+    ) -> bool:
+        """Apply an authoritative ready/failed ACK relayed from PP rank 0.
+
+        Clears any matching local pending entry (and advances
+        ``next_materialization_id`` past ``materialization_id``) so PP>0 stays
+        in lockstep with PP0 even if early preparation had not yet opened the
+        same pending round locally.
+        """
+        if ticket != self.ticket:
+            return False
+        if any(index < 0 or index >= len(self.status) for index in indices):
+            return False
+        expected = self.pending.get(materialization_id)
+        if expected is not None and expected == tuple(indices):
+            del self.pending[materialization_id]
+        else:
+            settled = set(indices)
+            for mid, pending_indices in list(self.pending.items()):
+                remaining = tuple(idx for idx in pending_indices if idx not in settled)
+                if not remaining:
+                    del self.pending[mid]
+                elif len(remaining) != len(pending_indices):
+                    self.pending[mid] = remaining
+        if materialization_id >= self.next_materialization_id:
+            self.next_materialization_id = materialization_id + 1
+        if error_msg is not None:
+            self.mark_failed(indices, error_msg, status_code or 500)
+        else:
+            self.mark_ready(indices)
         return True
 
     def mark_ready(self, indices: Sequence[int]) -> None:

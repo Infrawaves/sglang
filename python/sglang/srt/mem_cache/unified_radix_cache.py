@@ -2796,6 +2796,13 @@ class UnifiedRadixCache(BasePrefixCache):
         return handle in self.ongoing_prefetch
 
     def get_prefetch_prefix_hint(self, handle: CacheRequestHandle) -> Optional[int]:
+        if (
+            self.cache_controller is not None
+            and hasattr(self.cache_controller, "get_pp_prefetch_prefix_hint")
+            and self.cache_controller.pp_prefetch_decisions.get(handle.rid)
+            is PPPrefetchDecision.TICKETED
+        ):
+            return self.cache_controller.get_pp_prefetch_prefix_hint(handle.rid)
         info = self.ongoing_prefetch.get(handle)
         if info is not None:
             return info.operation.scheduler_prefix_hint

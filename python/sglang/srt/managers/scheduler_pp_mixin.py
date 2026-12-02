@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
+import msgspec
 import torch
 import torch.distributed
 
@@ -16,6 +17,14 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.io_struct import (
+    BatchTokenizedEmbeddingReqInput,
+    BatchTokenizedGenerateReqInput,
+    ImagesReadyReq,
+    TokenizedEmbeddingReqInput,
+    TokenizedGenerateReqInput,
+)
+from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
@@ -151,7 +160,7 @@ class SchedulerPPMixin:
                     self._pp_commit_comm_work(self.send_req_work)
                     with torch.profiler.record_function("send_reqs_to_next_stage"):
                         self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                            recv_reqs,
+                            self._pp_prepare_recv_reqs_for_relay(recv_reqs),
                             async_send=True,
                         )
                 with torch.profiler.record_function("get_next_batch_to_run"):
@@ -362,7 +371,8 @@ class SchedulerPPMixin:
                     self.process_disagg_prefill_transfer_queue(next_release_rids)
                 if not self.pp_group.is_last_rank:
                     self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                        recv_reqs, async_send=True
+                        self._pp_prepare_recv_reqs_for_relay(recv_reqs),
+                        async_send=True,
                     )
                     send_transfer_work = self._pp_send_pyobj_to_next_stage(
                         transferred_rids, async_send=True
@@ -545,7 +555,8 @@ class SchedulerPPMixin:
 
                 if not self.pp_group.is_last_rank:
                     self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                        recv_reqs, async_send=True
+                        self._pp_prepare_recv_reqs_for_relay(recv_reqs),
+                        async_send=True,
                     )
                     send_retract_work = self._pp_send_pyobj_to_next_stage(
                         retract_rids, async_send=True
@@ -782,6 +793,62 @@ class SchedulerPPMixin:
             self.pp_outputs,
         )
         return next_pp_outputs, next_batch_result, d2h_event
+
+    def _pp_prepare_recv_reqs_for_relay(self: Scheduler, recv_reqs: List) -> List:
+        """Prepare ingested requests for PP relay without shipping MM tensors.
+
+        - On PP rank 0, replace each ``ImagesReadyReq`` with the lightweight
+          ``pp_ack_only`` verdict recorded by ``handle_images_ready`` (or omit
+          it if PP0 ignored it as stale). On PP>0, ``pp_ack_only`` messages are
+          already lightweight and are forwarded unchanged.
+        - On PP rank 0, strip plain CPU/GPU feature and precomputed_embeddings
+          tensors from shallow copies of tokenized requests so cross-node Gloo
+          relay never pickles multi-MB visual payloads that PP>0 never consumes
+          (while leaving PP0's live ``Req.multimodal_inputs`` untouched).
+        """
+        if not recv_reqs or self._pp_topology_safe()[1] != 0:
+            return recv_reqs
+
+        relay_outcomes = getattr(self, "_pp_images_ready_relay", None)
+        relayed: List = []
+        changed = False
+        for req in recv_reqs:
+            if isinstance(req, ImagesReadyReq):
+                changed = True
+                if relay_outcomes is not None and id(req) in relay_outcomes:
+                    ack = relay_outcomes[id(req)]
+                    if ack is not None:
+                        relayed.append(ack)
+                elif req.pp_ack_only:
+                    relayed.append(req)
+                continue
+            if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+                stripped_mm = strip_mm_features_for_pp_relay(req.mm_inputs)
+                if stripped_mm is not req.mm_inputs:
+                    req = msgspec.structs.replace(req, mm_inputs=stripped_mm)
+                    changed = True
+                relayed.append(req)
+                continue
+            if isinstance(
+                req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+            ):
+                new_batch = []
+                batch_changed = False
+                for sub_req in req.batch:
+                    stripped_mm = strip_mm_features_for_pp_relay(sub_req.mm_inputs)
+                    if stripped_mm is not sub_req.mm_inputs:
+                        sub_req = msgspec.structs.replace(
+                            sub_req, mm_inputs=stripped_mm
+                        )
+                        batch_changed = True
+                    new_batch.append(sub_req)
+                if batch_changed:
+                    req = msgspec.structs.replace(req, batch=new_batch)
+                    changed = True
+                relayed.append(req)
+                continue
+            relayed.append(req)
+        return relayed if changed else recv_reqs
 
     @scheduler_stage_method(SCHEDULER_STAGE_PP_COMM_WAIT)
     def _pp_send_pyobj_to_next_stage(self: Scheduler, data, async_send: bool = False):
