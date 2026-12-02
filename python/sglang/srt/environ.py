@@ -1947,6 +1947,9 @@ class Envs:
     # told apart only by their 62-bit pad sentinels: a match ending within the
     # first 3 tokens of a span is not collision-proof. Trusted traffic only.
     SGLANG_MM_DISABLE_REQUEST_CACHE_NAMESPACE = EnvBool(False)
+    # Namespace every multimodal request's KV by its media identities, even when
+    # its padding already carries them; disables text-prefix sharing across media.
+    SGLANG_FORCE_MM_KV_NAMESPACE = EnvBool(False)
     # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)
     # PD decode only: drop multimodal feature tensors in the tokenizer before
