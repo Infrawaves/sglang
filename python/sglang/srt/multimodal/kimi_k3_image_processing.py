@@ -62,6 +62,7 @@ def prepare_kimi_k3_encoder_inputs(
     item and are executed by ``KimiK3ForConditionalGeneration`` only for images
     assigned to the local vision rank.
     """
+    from sglang.srt.disaggregation.encoder.server import InternalError
     from sglang.srt.managers.req_types import MultimodalDataItem
     from sglang.srt.multimodal.encoder_preprocessing import (
         EncoderPreprocessOutput,
@@ -101,17 +102,29 @@ def prepare_kimi_k3_encoder_inputs(
             + ", ".join(missing)
         )
 
+    expected_cfg_hash = kimi_k3_media_proc_cfg_hash(media_proc_cfg)
     concrete_images = []
     content_digests = []
+    expected_grids = []
     for image in images:
         content_digest = None
+        req_cfg_hash = None
+        expected_grid = None
         if isinstance(image, dict):
             if image.get("type") != "image" or "image" not in image:
                 raise ValueError(f"Unsupported Kimi-K3 encoder media item: {image}")
             content_digest = image.get("content_hash")
+            req_cfg_hash = image.get("media_proc_cfg_hash")
+            expected_grid = image.get("expected_grid_thw")
             image = image["image"]
+        if req_cfg_hash is not None and req_cfg_hash != expected_cfg_hash:
+            raise InternalError(
+                "Kimi-K3 P/E media_proc_cfg mismatch: "
+                f"prefill sent {req_cfg_hash}, encoder has {expected_cfg_hash}"
+            )
         concrete_images.append(image)
         content_digests.append(content_digest)
+        expected_grids.append(expected_grid)
 
     patch_size = int(media_proc_cfg["patch_size"])
     merge_kernel_size = int(media_proc_cfg["merge_kernel_size"])
@@ -126,7 +139,9 @@ def prepare_kimi_k3_encoder_inputs(
     items = []
     grids = []
     original_image_sizes = []
-    for image, content_digest in zip(concrete_images, content_digests):
+    for image, content_digest, expected_grid in zip(
+        concrete_images, content_digests, expected_grids
+    ):
         width, height = (
             (int(image.shape[-1]), int(image.shape[-2]))
             if isinstance(image, torch.Tensor)
@@ -142,6 +157,13 @@ def prepare_kimi_k3_encoder_inputs(
             media_proc_cfg.get("fixed_output_tokens"),
         )
         grid_thw = _grid_thw_from_resize_config(resize_config, patch_size)
+        if expected_grid is not None and tuple(int(v) for v in expected_grid) != tuple(
+            grid_thw
+        ):
+            raise InternalError(
+                "Kimi-K3 image grid mismatch on encoder: "
+                f"computed {tuple(grid_thw)}, expected {tuple(int(v) for v in expected_grid)}"
+            )
         grid_tensor = torch.tensor([grid_thw], dtype=torch.int64)
         model_specific_data = {
             "grid_thws": grid_tensor,
@@ -197,7 +219,7 @@ def prepare_kimi_k3_encoder_video_inputs(
     P's ``/encode_bin`` payload, or a bare ``VideoDecoderWrapper`` (fallback for
     direct JSON calls without explicit chunk planning).
     """
-    from sglang.srt.disaggregation.encoder.server import BadRequestError
+    from sglang.srt.disaggregation.encoder.server import BadRequestError, InternalError
     from sglang.srt.environ import envs
     from sglang.srt.managers.req_types import MultimodalDataItem
     from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
@@ -241,7 +263,7 @@ def prepare_kimi_k3_encoder_video_inputs(
             video = entry
 
         if req_cfg_hash is not None and req_cfg_hash != expected_cfg_hash:
-            raise ValueError(
+            raise InternalError(
                 "Kimi-K3 P/E media_proc_cfg mismatch: "
                 f"prefill sent {req_cfg_hash}, encoder has {expected_cfg_hash}"
             )
@@ -321,7 +343,7 @@ def prepare_kimi_k3_encoder_video_inputs(
             grid_thw = (len(chunk_indices), int(gh), int(gw))
             expected_grid = chunk.get("expected_grid_thw")
             if expected_grid is not None and tuple(int(v) for v in expected_grid) != grid_thw:
-                raise ValueError(
+                raise InternalError(
                     f"Kimi-K3 video chunk grid mismatch on encoder: "
                     f"computed {grid_thw}, expected {tuple(int(v) for v in expected_grid)}"
                 )

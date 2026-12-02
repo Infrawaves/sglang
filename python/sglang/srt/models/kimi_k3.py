@@ -4586,6 +4586,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
                                 post_resize=lambda x: fill_transparent_bg(
                                     x, first_config.transparent_bg_config
                                 ),
+                                output_dtype=target_dtype,
                             )
                             produced_list = []
                             offset = 0
@@ -4609,6 +4610,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
                                 post_resize=lambda x: fill_transparent_bg(
                                     x, first_config.transparent_bg_config
                                 ),
+                                output_dtype=target_dtype,
                             )
                         expected_grids = grid_thws_host[global_indices]
                         if not torch.equal(produced_grids.cpu(), expected_grids):

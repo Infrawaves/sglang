@@ -2080,10 +2080,16 @@ class Envs:
     SGLANG_ENCODER_MM_RECEIVER_MODE = EnvStr("http")
     SGLANG_ENCODER_RECV_TIMEOUT = EnvFloat(180.0)
     SGLANG_ENCODER_SEND_TIMEOUT = EnvFloat(180.0)
+    # Shorter per-send ZMQ timeout for zmq_to_tokenizer so a vanished P tokenizer
+    # cannot pin an encoder send-pool thread for the full 180s mooncake sweep TTL.
+    SGLANG_ENCODER_TOKENIZER_SEND_TIMEOUT = EnvFloat(15.0)
     SGLANG_ENCODER_HTTP_TIMEOUT = EnvFloat(1800.0)
     SGLANG_ENCODER_REQ_TIMEOUT = EnvFloat(180.0)
     SGLANG_ENCODER_DISPATCH_MIN_ITEMS = EnvInt(2)
     SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU = EnvBool(False)
+    # Video decode device on E: when unset, follows SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU
+    # (uses NVDEC via TorchCodec with automatic runtime CUDA->CPU fallback).
+    SGLANG_ENCODER_VIDEO_DECODE_USE_GPU = EnvBool(False)
     SGLANG_ENCODER_MAX_BATCH_SIZE = EnvInt(8)
     SGLANG_ENCODER_PREPROC_WORKERS = EnvInt(8)
     SGLANG_ENCODER_MM_LOAD_WORKERS = EnvInt(4)

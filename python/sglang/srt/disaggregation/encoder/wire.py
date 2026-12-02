@@ -153,24 +153,65 @@ def unpack_encode_bin(body: bytes) -> Dict[str, Any]:
     return header
 
 
-def extract_expected_grid_thws(request: Dict[str, Any]) -> Tuple[List[Tuple[int, int, int]], int]:
+def _validate_positive_grid_thw(grid: Any) -> Tuple[int, int, int]:
+    """Validate and parse a 3-element positive integer ``expected_grid_thw``."""
+    if not isinstance(grid, (list, tuple)) or len(grid) != 3:
+        raise ValueError(f"expected_grid_thw must be a 3-element list, got {grid!r}")
+    dims: List[int] = []
+    for dim in grid:
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+            raise ValueError(
+                f"expected_grid_thw elements must be positive integers, got {grid!r}"
+            )
+        dims.append(int(dim))
+    return dims[0], dims[1], dims[2]
+
+
+def extract_expected_grid_thws(
+    request: Dict[str, Any], *, strict: bool = False
+) -> Tuple[List[Tuple[int, int, int]], int]:
     """Return per-item ``expected_grid_thw`` entries (if present) and patch sum."""
     grids: List[Tuple[int, int, int]] = []
     patch_sum = 0
     for item in request.get("mm_items") or ():
         if not isinstance(item, dict):
             continue
-        if "video_chunks" in item and isinstance(item["video_chunks"], list):
-            for chunk in item["video_chunks"]:
-                g = chunk.get("expected_grid_thw") if isinstance(chunk, dict) else None
-                if isinstance(g, (list, tuple)) and len(g) == 3:
-                    t, h, w = int(g[0]), int(g[1]), int(g[2])
-                    grids.append((t, h, w))
-                    patch_sum += t * h * w
+        if "video_chunks" in item:
+            chunks = item["video_chunks"]
+            if chunks is None:
+                continue
+            if not isinstance(chunks, list):
+                if strict:
+                    raise ValueError(
+                        f"video_chunks must be a list, got {type(chunks).__name__}"
+                    )
+                continue
+            for chunk in chunks:
+                if not isinstance(chunk, dict):
+                    if strict:
+                        raise ValueError("each video_chunks entry must be a dict")
+                    continue
+                g = chunk.get("expected_grid_thw")
+                if g is None:
+                    continue
+                try:
+                    t, h, w = _validate_positive_grid_thw(g)
+                except ValueError:
+                    if strict:
+                        raise
+                    continue
+                grids.append((t, h, w))
+                patch_sum += t * h * w
             continue
         g = item.get("expected_grid_thw")
-        if isinstance(g, (list, tuple)) and len(g) == 3:
-            t, h, w = int(g[0]), int(g[1]), int(g[2])
-            grids.append((t, h, w))
-            patch_sum += t * h * w
+        if g is None:
+            continue
+        try:
+            t, h, w = _validate_positive_grid_thw(g)
+        except ValueError:
+            if strict:
+                raise
+            continue
+        grids.append((t, h, w))
+        patch_sum += t * h * w
     return grids, patch_sum

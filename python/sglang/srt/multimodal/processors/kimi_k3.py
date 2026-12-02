@@ -309,32 +309,8 @@ class KimiK3VideoPlan:
     chunks: tuple[KimiK3VideoChunkPlan, ...]
 
 
-def _extract_stream_rotation_degrees(stream) -> int:
-    """Return display rotation degrees (0/90/180/270) from PyAV stream metadata/side_data."""
-    rotate = None
-    metadata = getattr(stream, "metadata", None) or {}
-    if "rotate" in metadata:
-        try:
-            rotate = int(round(float(metadata["rotate"])))
-        except (TypeError, ValueError):
-            rotate = None
-    if rotate is None:
-        side_data = getattr(stream, "side_data", None)
-        if isinstance(side_data, dict):
-            dm = side_data.get("DISPLAYMATRIX") or side_data.get("displaymatrix")
-            if isinstance(dm, (int, float)):
-                rotate = int(round(float(dm)))
-            elif isinstance(dm, (bytes, bytearray, memoryview)) and len(dm) >= 16:
-                import struct
-
-                # FFmpeg AVDisplayMatrix: 3x3 int32 16.16 fixed-point matrix
-                a, b, _, c, d = struct.unpack_from("<iiiii", dm, 0)
-                a_f, b_f = a / 65536.0, b / 65536.0
-                if abs(a_f) > 1e-6 or abs(b_f) > 1e-6:
-                    rotate = int(round(math.degrees(math.atan2(b_f, a_f))))
-    if rotate is None:
-        return 0
-    return abs(rotate) % 360
+_VIDEO_HEADER_MAX_DEMUX_PACKETS = 100_000
+_VIDEO_HEADER_DEMUX_TIMEOUT_S = 5.0
 
 
 def _probe_video_metadata(payload: bytes) -> Optional[KimiK3VideoHeader]:
@@ -366,12 +342,17 @@ def _probe_video_metadata(payload: bytes) -> Optional[KimiK3VideoHeader]:
             total_frames = int(stream.frames or 0)
             if total_frames <= 0:
                 # Container header omitted frame count (e.g. MKV/WebM/fragmented MP4):
-                # count demuxed video packets without decoding any pixels.
-                total_frames = sum(
-                    1
-                    for pkt in container.demux(stream)
-                    if pkt.dts is not None or pkt.size > 0
-                )
+                # count demuxed video packets without decoding any pixels, bounded
+                # by packet cap and wall-clock timeout against hostile streams.
+                deadline = time.monotonic() + _VIDEO_HEADER_DEMUX_TIMEOUT_S
+                total_frames = 0
+                for pkt in container.demux(stream):
+                    if pkt.size > 0 and pkt.dts is not None:
+                        total_frames += 1
+                        if total_frames > _VIDEO_HEADER_MAX_DEMUX_PACKETS:
+                            return None
+                    if (total_frames & 0x3FF) == 0 and time.monotonic() > deadline:
+                        return None
             if total_frames <= 0:
                 return None
 
@@ -401,6 +382,19 @@ def _probe_video_metadata(payload: bytes) -> Optional[KimiK3VideoHeader]:
         return None
 
 
+def _normalize_k3_video_fps(avg_fps: float) -> float:
+    """Normalize minor 1-ULP container-vs-content FPS differences (e.g. 29.97 NTSC).
+
+    PyAV reports ``stream.average_rate`` (e.g. ``30000/1001 == 29.97002997002997``),
+    while TorchCodec's content scan can differ by 1 ULP (``29.970029970029973``),
+    flipping ``int((t % 1) * 1000)`` across an exact millisecond boundary.
+    Rounding to 6 decimal places preserves micro-FPS accuracy while guaranteeing
+    bit-identical timestamps, ``input_ids``, and chunk identities across EPD P,
+    non-EPD P, and PD D.
+    """
+    return round(float(avg_fps), 6)
+
+
 def _plan_k3_video(
     total_frames: int,
     avg_fps: float,
@@ -415,6 +409,7 @@ def _plan_k3_video(
     avg_fps = float(avg_fps or 0)
     if avg_fps <= 0:
         raise ValueError("Kimi-K3 video input must report a positive frame rate.")
+    avg_fps = _normalize_k3_video_fps(avg_fps)
 
     sample_fps = min(float(media_proc_cfg.get("sample_fps", 8.0)), avg_fps)
     sampled_nframes = max(round(total_frames * sample_fps / avg_fps), 1)
@@ -592,6 +587,7 @@ def _split_k3_video(
     avg_fps = float(getattr(video, "avg_fps", 0) or 0)
     if avg_fps <= 0:
         raise ValueError("Kimi-K3 video input must report a positive frame rate.")
+    avg_fps = _normalize_k3_video_fps(avg_fps)
 
     sample_fps = min(float(media_proc_cfg.get("sample_fps", 8.0)), avg_fps)
     sampled_nframes = max(round(total_frames * sample_fps / avg_fps), 1)
@@ -1490,6 +1486,7 @@ class KimiK3ImageProcessor(
         payload = super().preprocess_fingerprint_payload()
         payload.pop("feature_transport", None)
         payload.pop("gpu_image_decode", None)
+        payload.pop("image_processor_backend", None)
         return payload
 
     @asynccontextmanager
@@ -2087,6 +2084,7 @@ class KimiK3ImageProcessor(
         retain_sources: bool,
         require_preprocess_cache: bool = True,
         allow_video: bool = False,
+        raise_on_corrupt_media: bool = False,
     ) -> Optional[
         tuple[
             MultimodalProcessorOutput,
@@ -2105,6 +2103,9 @@ class KimiK3ImageProcessor(
         demand encode), also validates and returns the retained source envelopes
         needed to materialize items later. When False (D-side metadata-only),
         skips retaining raw bytes and does not require the preprocess cache.
+        When ``raise_on_corrupt_media`` is True (EPD ``--language-only``), client
+        media fetch/probe/hash errors raise ``ValueError`` (HTTP 400) directly
+        instead of returning ``None``.
         """
         if has_valid_data(request_obj.audio_data):
             return None
@@ -2136,6 +2137,11 @@ class KimiK3ImageProcessor(
         if placeholder_count is None and isinstance(input_text, str):
             placeholder_count = input_text.count(self.mm_tokens.image_token)
         if placeholder_count is None or placeholder_count != expected_media_count:
+            if raise_on_corrupt_media:
+                raise ValueError(
+                    f"Kimi-K3 prompt placeholder count ({placeholder_count}) does not "
+                    f"match multimodal input count ({expected_media_count})."
+                )
             return None
 
         if video_data:
@@ -2144,6 +2150,8 @@ class KimiK3ImageProcessor(
                     request_obj, len(image_data), len(video_data)
                 )
             except ValueError:
+                if raise_on_corrupt_media:
+                    raise
                 return None
         else:
             modalities = ["image"] * len(image_data)
@@ -2152,10 +2160,17 @@ class KimiK3ImageProcessor(
             None
         ] * len(image_data)
         if len(content_hashes) != len(image_data):
+            if raise_on_corrupt_media:
+                raise ValueError(
+                    f"mm_content_hashes has {len(content_hashes)} entries for "
+                    f"{len(image_data)} images"
+                )
             return None
         try:
             content_hashes = [parse_content_hash(value) for value in content_hashes]
         except ValueError:
+            if raise_on_corrupt_media:
+                raise
             return None
 
         loop = asyncio.get_running_loop()
@@ -2189,7 +2204,9 @@ class KimiK3ImageProcessor(
                 if video_data
                 else []
             )
-        except Exception:
+        except Exception as exc:
+            if raise_on_corrupt_media:
+                raise ValueError(f"Could not load multimodal media: {exc}") from exc
             return None
 
         # Ensure processor_fingerprint is populated even when the preprocess
@@ -2202,17 +2219,26 @@ class KimiK3ImageProcessor(
             sources, digests, artifacts = [], [], []
             raw_payloads: list[bytes] = []
             preprocess_kwargs_list: list[dict[str, Any]] = []
-            for source, snapshot, caller_hash in zip(
-                image_data, image_snapshots, content_hashes
+            for img_i, (source, snapshot, caller_hash) in enumerate(
+                zip(image_data, image_snapshots, content_hashes)
             ):
                 payload = snapshot.data
                 if not isinstance(payload, (bytes, bytearray)):
                     return None
                 if caller_hash is not None and caller_hash != snapshot.content_digest:
+                    if raise_on_corrupt_media:
+                        raise ValueError(
+                            f"content hash mismatch for image_data[{img_i}]: "
+                            f"expected {caller_hash}, got {snapshot.content_digest}"
+                        )
                     return None
                 payload = bytes(payload)
                 encoded = _probe_encoded_image(payload)
                 if encoded is None:
+                    if raise_on_corrupt_media:
+                        raise ValueError(
+                            f"Could not decode image header for image_data[{img_i}]"
+                        )
                     return None
                 artifact_key = self._artifact_key(snapshot.content_digest, source)
                 if retain_sources:
@@ -2284,6 +2310,8 @@ class KimiK3ImageProcessor(
         if any(snap is None for snap in video_snapshots) or any(
             hdr is None for hdr in video_headers
         ):
+            if raise_on_corrupt_media:
+                raise ValueError(CORRUPT_VIDEO_MESSAGE)
             return None
 
         img_idx = 0
@@ -2304,15 +2332,25 @@ class KimiK3ImageProcessor(
                 source = image_data[img_idx]
                 snapshot = image_snapshots[img_idx]
                 caller_hash = content_hashes[img_idx]
+                cur_img_idx = img_idx
                 img_idx += 1
                 payload = snapshot.data
                 if not isinstance(payload, (bytes, bytearray)):
                     return None
                 if caller_hash is not None and caller_hash != snapshot.content_digest:
+                    if raise_on_corrupt_media:
+                        raise ValueError(
+                            f"content hash mismatch for image_data[{cur_img_idx}]: "
+                            f"expected {caller_hash}, got {snapshot.content_digest}"
+                        )
                     return None
                 payload = bytes(payload)
                 encoded = _probe_encoded_image(payload)
                 if encoded is None:
+                    if raise_on_corrupt_media:
+                        raise ValueError(
+                            f"Could not decode image header for image_data[{cur_img_idx}]"
+                        )
                     return None
                 artifact_key = self._artifact_key(snapshot.content_digest, source)
                 if retain_sources:
@@ -2381,6 +2419,8 @@ class KimiK3ImageProcessor(
                     config,
                 )
             except ValueError:
+                if raise_on_corrupt_media:
+                    raise
                 return None
 
             total_sampled_frames += plan.sampled_nframes
@@ -2389,7 +2429,7 @@ class KimiK3ImageProcessor(
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                     detail=(
                         "Kimi-K3 video request rejected: "
-                        f"{source_index + 1} video(s) in this request "
+                        f"{vid_idx} video(s) in this request "
                         f"sampled {total_sampled_frames} frames total, "
                         "exceeding this server's "
                         "SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES="
@@ -2495,6 +2535,7 @@ class KimiK3ImageProcessor(
         max_req_input_len: Optional[int] = None,
         require_preprocess_cache: bool = True,
         allow_video: bool = False,
+        raise_on_corrupt_media: bool = False,
     ) -> Optional[tuple[MultimodalProcessorOutput, DemandImageSources]]:
         """Compose the prompt from media headers only, for demand preprocessing / EPD."""
         result = await self._process_mm_metadata_impl(
@@ -2504,6 +2545,7 @@ class KimiK3ImageProcessor(
             retain_sources=True,
             require_preprocess_cache=require_preprocess_cache,
             allow_video=allow_video,
+            raise_on_corrupt_media=raise_on_corrupt_media,
         )
         if result is None:
             return None
@@ -2778,6 +2820,10 @@ class KimiK3ImageProcessor(
                     item.set_identity(
                         kimi_image_identity(expected.artifact_key, expected.grid_thw)
                     )
+                if self.keep_mm_features_on_device and item.feature is not None:
+                    item.model_specific_data[
+                        DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY
+                    ] = True
                 item_by_index[idx] = item
 
         items = [item_by_index[idx] for idx in indices]

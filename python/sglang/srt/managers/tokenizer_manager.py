@@ -310,6 +310,20 @@ def _wrap_shm_with_pending(obj, pending_handles: list):
     return wrap_shm_features(obj)
 
 
+def _external_encoder_error_status(status_code: int) -> int:
+    """Map internal encoder status codes to external HTTP status codes.
+
+    The inference engine must never emit HTTP 429 externally — 429 is reserved
+    exclusively for gateway / manual request-level RPM rate limiting. Any
+    unexpected upstream 429 is surfaced as 503 Service Unavailable, while
+    client media errors (400/422) and 5xx codes are preserved verbatim.
+    """
+    code = int(status_code)
+    if code == int(HTTPStatus.TOO_MANY_REQUESTS):
+        return int(HTTPStatus.SERVICE_UNAVAILABLE)
+    return code
+
+
 def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
     """Do not silently turn a failed EPD request into local vision work."""
     disagg = get_disagg()
@@ -961,6 +975,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._mm_demand_supported: Optional[bool] = None
         self._mm_demand_tickets = itertools.count(1)
         self._mm_demand_tasks: Set[asyncio.Task] = set()
+        self._mm_demand_tasks_by_rid: Dict[str, Set[asyncio.Task]] = {}
 
         # Health check
         self.server_status = ServerStatus.Starting
@@ -2057,21 +2072,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if (
                         get_disagg().language_only
                         and self._epd_demand_enabled()
-                        and self._mm_demand_eligible(obj)
+                        and obj.need_wait_for_mm_inputs is not False
                     ):
-                        epd_demand_attempted = True
-                        demand_result = await self.mm_processor.process_mm_metadata_async(
-                            image_data=obj.image_data,
-                            input_text=mm_processor_input,
-                            request_obj=obj,
-                            ticket=next(self._mm_demand_tickets),
-                            max_req_input_len=self.max_req_input_len,
-                            require_preprocess_cache=False,
-                            allow_video=True,
-                        )
-                        if demand_result is not None:
-                            mm_inputs, mm_demand = demand_result
-                            obj.need_wait_for_mm_inputs = False
+                        if self._mm_demand_eligible(obj):
+                            epd_demand_attempted = True
+                            demand_result = await self.mm_processor.process_mm_metadata_async(
+                                image_data=obj.image_data,
+                                input_text=mm_processor_input,
+                                request_obj=obj,
+                                ticket=next(self._mm_demand_tickets),
+                                max_req_input_len=self.max_req_input_len,
+                                require_preprocess_cache=False,
+                                allow_video=True,
+                                raise_on_corrupt_media=True,
+                            )
+                            if demand_result is not None:
+                                mm_inputs, mm_demand = demand_result
+                                obj.need_wait_for_mm_inputs = False
+                        elif not has_valid_data(obj.audio_data) and obj.input_embeds is None:
+                            epd_demand_attempted = True
+                            mm_inputs = await self._encode_epd_sync(
+                                obj, mm_processor_input
+                            )
+                            if mm_inputs is not None:
+                                obj.need_wait_for_mm_inputs = False
                     if mm_inputs is None and get_disagg().language_only:
                         mm_inputs = await self.mm_receiver.recv_mm_data(
                             request_obj=obj,
@@ -2692,6 +2716,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _inc_epd_local_fallback_metric(self, reason: str, count: int = 1) -> None:
         if not getattr(self, "enable_metrics", False):
             return
+        collector = getattr(self, "metrics_collector", None)
+        if collector is not None and hasattr(collector, "observe_epd_local_fallback"):
+            collector.observe_epd_local_fallback(reason, count)
+            return
+        # Fallback for unit tests that instantiate TokenizerManager without
+        # calling init_metric_collector_watchdog().
         counter = getattr(self, "_epd_local_fallback_counter", None)
         if counter is None:
             from prometheus_client import REGISTRY, Counter
@@ -2800,9 +2830,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self._mm_demand_supported is None:
             reason = self._mm_demand_unsupported_reason()
             if reason is not None and reason != "disabled":
-                logger.warning(
-                    "SGLANG_K3_IMAGE_DEMAND_PREPROCESS is ignored: %s.", reason
+                setting_name = (
+                    "SGLANG_K3_EPD_DEMAND_ENCODE"
+                    if self._epd_demand_enabled()
+                    else "SGLANG_K3_IMAGE_DEMAND_PREPROCESS"
                 )
+                logger.warning("%s is ignored: %s.", setting_name, reason)
             self._mm_demand_supported = reason is None
         if not self._mm_demand_supported:
             return False
@@ -2898,10 +2931,40 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _handle_materialize_images_req(self, recv_req: MaterializeImagesReq) -> None:
         task = asyncio.create_task(self._materialize_images(recv_req))
         self._mm_demand_tasks.add(task)
-        task.add_done_callback(self._mm_demand_tasks.discard)
+        by_rid = getattr(self, "_mm_demand_tasks_by_rid", None)
+        if by_rid is None:
+            by_rid = {}
+            self._mm_demand_tasks_by_rid = by_rid
+        rid_tasks = by_rid.setdefault(recv_req.rid, set())
+        rid_tasks.add(task)
+
+        def _cleanup_task(done: asyncio.Task, rid: str = recv_req.rid) -> None:
+            self._mm_demand_tasks.discard(done)
+            bucket = by_rid.get(rid)
+            if bucket is not None:
+                bucket.discard(done)
+                if not bucket:
+                    by_rid.pop(rid, None)
+
+        task.add_done_callback(_cleanup_task)
         task.add_done_callback(
             lambda done: self._on_materialize_images_done(recv_req, done)
         )
+
+    def _cancel_mm_demand_tasks(
+        self, rid: str = "", *, abort_all: bool = False
+    ) -> None:
+        by_rid = getattr(self, "_mm_demand_tasks_by_rid", None)
+        if abort_all:
+            for task in list(getattr(self, "_mm_demand_tasks", ())):
+                if not task.done():
+                    task.cancel()
+            return
+        if not by_rid or not rid:
+            return
+        for task in list(by_rid.get(rid, ())):
+            if not task.done():
+                task.cancel()
 
     def _on_materialize_images_done(
         self, recv_req: MaterializeImagesReq, task: asyncio.Task
@@ -3061,6 +3124,64 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         return [tuple(int(v) for v in row) for row in rows]
 
+    async def _encode_epd_sync(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        mm_processor_input: Any,
+    ) -> Optional[MultimodalProcessorOutput]:
+        """Synchronously encode non-demand-eligible EPD requests via ``/encode_bin``.
+
+        Reuses Stage-1 header metadata (origin-based identities + video chunk
+        planning) and ``_materialize_images_epd`` (retry, circuit-breaker,
+        video chunk grouping, and ``--epd-enable-local-fallback``) for requests
+        that cannot use the two-stage scheduler demand handshake (e.g. ``n > 1``,
+        ``beam_width > 1``, sessions, ``cache_ttl_seconds``, or non-PD mode).
+        """
+        ticket = (
+            next(self._mm_demand_tickets)
+            if hasattr(self, "_mm_demand_tickets")
+            else 0
+        )
+        demand_result = await self.mm_processor.process_mm_metadata_async(
+            image_data=obj.image_data,
+            input_text=mm_processor_input,
+            request_obj=obj,
+            ticket=ticket,
+            max_req_input_len=self.max_req_input_len,
+            require_preprocess_cache=False,
+            allow_video=True,
+            raise_on_corrupt_media=True,
+        )
+        if demand_result is None:
+            return None
+        meta_output, demand = demand_result
+        all_indices = list(range(len(demand.artifacts)))
+        if not all_indices:
+            return meta_output
+        req_rid = (
+            obj.rid
+            if isinstance(getattr(obj, "rid", None), str) and obj.rid
+            else uuid.uuid4().hex
+        )
+        synthetic_req = MaterializeImagesReq(
+            rid=req_rid,
+            ticket=demand.ticket,
+            materialization_id=0,
+            image_indices=all_indices,
+        )
+        try:
+            materialized = await self._materialize_images_epd(synthetic_req, demand)
+        except EncoderItemError as error:
+            raise fastapi.HTTPException(
+                status_code=_external_encoder_error_status(error.status_code),
+                detail=str(error),
+            ) from error
+        return MultimodalProcessorOutput(
+            input_ids=meta_output.input_ids,
+            mm_items=materialized.mm_items,
+            im_token_id=meta_output.im_token_id,
+        )
+
     async def _materialize_images_epd(
         self,
         recv_req: MaterializeImagesReq,
@@ -3094,11 +3215,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         emb_by_index: Dict[int, torch.Tensor] = {}
         grid_by_index: Dict[int, tuple[int, int, int]] = {}
         fallback_indices: List[int] = []
-        fallback_reasons: List[str] = []
 
         for spec, res in zip(specs, raw_results):
             sub_indices = spec_to_indices[spec.item_index]
             if isinstance(res, BaseException):
+                # Never swallow CancelledError / KeyboardInterrupt / SystemExit.
+                if not isinstance(res, Exception):
+                    raise res
                 status_code = getattr(res, "status_code", None)
                 # Client media errors (400 / 422) never fall back locally.
                 if status_code in (
@@ -3110,7 +3233,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     raise res
                 fallback_indices.extend(sub_indices)
                 reason = f"http_{status_code}" if status_code is not None else type(res).__name__
-                fallback_reasons.append(reason)
                 self._inc_epd_local_fallback_metric(reason, len(sub_indices))
                 logger.warning(
                     "EPD remote encode failed for rid=%s indices=%s (%s); "
@@ -3235,7 +3357,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             reply.status_code = int(HTTPStatus.BAD_REQUEST)
         except EncoderItemError as error:
             reply.error_msg = str(error)
-            reply.status_code = int(error.status_code)
+            reply.status_code = _external_encoder_error_status(error.status_code)
         except ValueError as error:
             # Includes the full path's "Could not decode image: ..." rejection.
             reply.error_msg = str(error)
@@ -4061,6 +4183,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for pending in self.rid_to_state.values():
                 if not pending.dispatched and not pending.waiting_at_pause_gate:
                     pending.abort_sent = True
+        self._cancel_mm_demand_tasks(rid=rid, abort_all=abort_all)
         if self.enable_metrics:
             # TODO: also use custom_labels from the request
             self.metrics_collector.observe_one_aborted_request(
