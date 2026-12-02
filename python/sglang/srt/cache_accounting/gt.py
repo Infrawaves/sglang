@@ -35,12 +35,9 @@ logger = logging.getLogger(__name__)
 GT_HEADER = "X-Sgl-Cache-Gt"
 GT_WINDOW_MS = 7_200_000
 GT_KEY_PREFIX = b"g1:"
-# Present in Redis -> every worker stops accounting (status "off") for a while.
-GT_OFF_KEY = b"g1:off"
-GT_STATUSES = ("ok", "err", "off", "media", "skip")
+GT_STATUSES = ("ok", "err", "media", "skip")
 _GT_DOMAIN = b"sglang:cache-gt:v1\x00"
 _ERROR_PAUSE_SECONDS = 5.0
-_OFF_PAUSE_SECONDS = 60.0
 # Text after the first media item: b"t" + big-endian uint32, as in page_cache.
 _TYPED_TEXT = np.dtype([("t", "S1"), ("v", ">u4")])
 # Same clock as sglang.srt.observability.req_time_stats.monotonic_time, which
@@ -201,8 +198,8 @@ def format_gt_header(meta: Any) -> Optional[str]:
     return "v=1;st=ok;" + ";".join(f"{name}={meta[name]}" for name in fields)
 
 
-# KEYS[1] is GT_OFF_KEY; KEYS[2..] are the request's complete blocks in prefix
-# order. ARGV: window (ms), milliseconds since the request reached this worker.
+# KEYS are the request's complete blocks in prefix order. ARGV: window (ms),
+# milliseconds since the request reached this worker.
 # A block value is its first-write time (ms); its TTL is last appearance + 2h,
 # so the last appearance is now - (window - PTTL). One request touches its whole
 # prefix at once: earlier blocks are never older, which keeps hits a prefix
@@ -210,18 +207,15 @@ def format_gt_header(meta: Any) -> Optional[str]:
 _GT_LUA = r"""
 local w = tonumber(ARGV[1])
 local elapsed = tonumber(ARGV[2])
-if #ARGV ~= 2 or #KEYS < 2 or w ~= 7200000 or not elapsed or elapsed < 0
+if #ARGV ~= 2 or #KEYS < 1 or w ~= 7200000 or not elapsed or elapsed < 0
     or elapsed ~= math.floor(elapsed) then
     return redis.error_reply('invalid cache gt arguments')
-end
-if redis.call('EXISTS', KEYS[1]) == 1 then
-    return {-1}
 end
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local arrival = now - elapsed
 local hit, concurrent, hit_1h, hit_5m = 0, 0, 0, 0
-local i = 2
+local i = 1
 while i <= #KEYS do
     local pttl = redis.call('PTTL', KEYS[i])
     if pttl < 0 then
@@ -248,7 +242,7 @@ end
 for j = i, #KEYS do
     redis.call('SET', KEYS[j], now, 'PX', w)
 end
-return {#KEYS - 1, hit, concurrent, hit_1h, hit_5m}
+return {#KEYS, hit, concurrent, hit_1h, hit_5m}
 """
 
 
@@ -303,26 +297,24 @@ class RedisGtStore:
 
     async def account(
         self, keys: Sequence[bytes], *, elapsed_ms: int
-    ) -> Optional[tuple[int, int, int, int, int]]:
+    ) -> tuple[int, int, int, int, int]:
         """Return block counts (total, hit, concurrent, hit_1h, hit_5m).
 
-        Returns None when GT_OFF_KEY disables accounting. Raises CacheGtError
-        when the outcome is unknown; a timed-out script may still have run.
+        Raises CacheGtError when the outcome is unknown; a timed-out script may
+        still have run.
         """
         if not keys:
             return (0, 0, 0, 0, 0)
         try:
             self._client()
             result = await asyncio.wait_for(
-                self._script(keys=[GT_OFF_KEY, *keys], args=[GT_WINDOW_MS, elapsed_ms]),
+                self._script(keys=list(keys), args=[GT_WINDOW_MS, elapsed_ms]),
                 timeout=self._timeout_seconds,
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             raise CacheGtError(type(exc).__name__) from exc
-        if isinstance(result, (list, tuple)) and list(result) == [-1]:
-            return None
         if (
             not isinstance(result, (list, tuple))
             or len(result) != 5
@@ -385,7 +377,6 @@ class CacheGtAccountant:
         self._metrics = metrics
         self._tasks: set[asyncio.Task] = set()
         self._paused_until = 0.0
-        self._paused_status = "err"
         self._closing = False
 
     def track(
@@ -510,7 +501,7 @@ class CacheGtAccountant:
             )
             return GtResult("err")
         if keys and _clock() < self._paused_until:
-            return GtResult(self._paused_status)
+            return GtResult("err")
         # A client-supplied received_time must not reach beyond the window.
         elapsed_ms = min(
             GT_WINDOW_MS, max(0, int((_clock() - request.arrival) * 1000))
@@ -533,12 +524,12 @@ class CacheGtAccountant:
     async def _redis_account(
         self, keys: Sequence[bytes], elapsed_ms: int, rid: Optional[str]
     ):
-        """Block counts from Redis, or an err/off result after pausing access."""
+        """Block counts from Redis, or an err result after pausing access."""
         started = _clock()
         try:
             counts = await self._store.account(keys, elapsed_ms=elapsed_ms)
         except CacheGtError as exc:
-            self._pause("err", _ERROR_PAUSE_SECONDS)
+            self._paused_until = _clock() + _ERROR_PAUSE_SECONDS
             self._observe_redis("error", _clock() - started)
             logger.warning(
                 "Cache GT Redis failed rid=%s blocks=%d error=%s; pausing %.0fs",
@@ -548,21 +539,8 @@ class CacheGtAccountant:
                 _ERROR_PAUSE_SECONDS,
             )
             return GtResult("err")
-        if counts is None:
-            self._pause("off", _OFF_PAUSE_SECONDS)
-            self._observe_redis("off", _clock() - started)
-            return GtResult("off")
         self._observe_redis("success", _clock() - started)
         return counts
-
-    def _pause(self, status: str, seconds: float) -> None:
-        # An operator's "off" window is never shortened by a later error.
-        now = _clock()
-        operator_off = self._paused_status == "off" and self._paused_until > now
-        if status == "err" and operator_off:
-            return
-        self._paused_status = status
-        self._paused_until = max(self._paused_until, now + seconds)
 
     async def attach(self, request: GtRequest, meta_info: Optional[dict]) -> None:
         """Put the decision into an output's meta_info, waiting once if needed."""

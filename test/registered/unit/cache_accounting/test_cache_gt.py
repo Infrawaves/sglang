@@ -14,7 +14,6 @@ from unittest.mock import patch
 from sglang.srt.cache_accounting import gt
 from sglang.srt.cache_accounting.gt import (
     GT_KEY_PREFIX,
-    GT_OFF_KEY,
     GT_WINDOW_MS,
     CacheGtAccountant,
     CacheGtError,
@@ -79,7 +78,6 @@ class TestChainDigests(CustomTestCase):
         for key in keys:
             self.assertTrue(key.startswith(GT_KEY_PREFIX))
             self.assertEqual(len(key), len(GT_KEY_PREFIX) + 16)
-        self.assertNotIn(GT_OFF_KEY, keys)
         self.assertEqual(build_gt_keys(ids, NS), keys)
         self.assertNotEqual(build_gt_keys(ids, NS + " "), keys)
         ledger = build_page_cache_plan(ids, "user", NS, 256, 300).page_keys
@@ -127,7 +125,7 @@ class TestHeader(CustomTestCase):
         self.assertEqual(
             format_gt_header(ok), "v=1;st=ok;p=1000;h=768;c=256;h1=512;m5=256"
         )
-        for status in ("late", "err", "off", "media", "skip"):
+        for status in ("late", "err", "media", "skip"):
             self.assertEqual(
                 format_gt_header(GtResult(status).to_meta()), f"v=1;st={status}"
             )
@@ -391,50 +389,6 @@ class TestAccountant(CustomTestCase):
 
         self._run(case())
 
-    def test_off_switch_reports_off_and_pauses(self):
-        async def case():
-            store = _FakeStore(result=None)
-            accountant = CacheGtAccountant(store, wait_seconds=1.0)
-            for _ in range(2):
-                request = await self._text_request(accountant, 512)
-                self.assertEqual(
-                    await self._decide(accountant, request, 512), {"st": "off"}
-                )
-            self.assertEqual(len(store.calls), 1)
-
-        self._run(case())
-
-    def test_an_error_never_shortens_an_off_window(self):
-        async def case():
-            class RacingStore(_FakeStore):
-                entered = asyncio.Event()
-                fail = asyncio.Event()
-
-                async def account(self, keys, *, elapsed_ms):
-                    self.calls.append((tuple(keys), elapsed_ms))
-                    if len(self.calls) > 1:
-                        return None  # the operator's off key
-                    self.entered.set()
-                    await self.fail.wait()
-                    raise CacheGtError("TimeoutError")
-
-            store = RacingStore()
-            accountant = CacheGtAccountant(store, wait_seconds=1.0)
-            in_flight = await self._text_request(accountant, 512)
-            accountant.start(
-                in_flight, prompt_tokens=512, completion_tokens=1, finish_reason=None
-            )
-            await store.entered.wait()  # in_flight passed the pause check
-            off = await self._text_request(accountant, 512)
-            self.assertEqual(await self._decide(accountant, off, 512), {"st": "off"})
-            store.fail.set()
-            await in_flight.task  # fails after "off" was seen
-            later = await self._text_request(accountant, 512)
-            self.assertEqual(await self._decide(accountant, later, 512), {"st": "off"})
-            self.assertEqual(len(store.calls), 2)
-
-        self._run(case())
-
     def test_multimodal_keys_come_from_the_final_input(self):
         async def case():
             store = _FakeStore(result=_all_hit)
@@ -551,6 +505,7 @@ class TestRedisGtStore(CustomTestCase):
         for key in keys:
             self.assertGreater(self.redis.pttl(key), GT_WINDOW_MS - 10000)
         self.assertEqual(self._account(keys), (4, 4, 0, 4, 4))
+        self.assertEqual(self._account(keys[:1]), (1, 1, 0, 1, 1))
         longer = build_gt_keys(list(range(2048)), NS)
         self.assertEqual(self._account(longer), (8, 4, 0, 4, 4))
 
@@ -585,12 +540,6 @@ class TestRedisGtStore(CustomTestCase):
         self.assertEqual(self._account(keys), (2, 0, 0, 0, 0))
         for key in keys:
             self.assertGreater(self.redis.pttl(key), GT_WINDOW_MS - 10000)
-
-    def test_off_key_disables_accounting_without_writes(self):
-        self.redis.set(GT_OFF_KEY, b"1")
-        keys = build_gt_keys(list(range(512)), NS)
-        self.assertIsNone(self._account(keys))
-        self.assertFalse(any(self.redis.exists(key) for key in keys))
 
 
 if __name__ == "__main__":
