@@ -3081,6 +3081,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             f"Missing DemandVideoChunkMeta for video item index={idx}"
                         )
                     g = chunk_meta.expected_grid_thw
+                    orig_w, orig_h = demand.artifacts[idx].original_size
                     total_patches += int(g[0]) * int(g[1]) * int(g[2])
                     video_chunks_payload.append(
                         {
@@ -3088,6 +3089,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             "frame_indices": list(chunk_meta.frame_indices),
                             "in_patch_limit": int(chunk_meta.in_patch_limit),
                             "expected_grid_thw": [int(v) for v in g],
+                            "expected_frame_size": [int(orig_w), int(orig_h)],
+                            "expected_num_tokens": int(chunk_meta.num_tokens),
                         }
                     )
                 spec_id = len(specs)

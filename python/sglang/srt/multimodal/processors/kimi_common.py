@@ -33,6 +33,7 @@ class KimiLoadedImage:
 
     image: Any
     content_digest: str
+    source: Any = None
 
 
 def unwrap_kimi_images(images):
@@ -91,7 +92,7 @@ class KimiGridMMDataMixin:
         snapshot = snapshot_media(data)
         with decoding_admitted_media(snapshot.data):
             image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
-        return KimiLoadedImage(image, snapshot.content_digest)
+        return KimiLoadedImage(image, snapshot.content_digest, source=data)
 
     def process_mm_data(self, input_text, images=None, **kwargs):
         return super().process_mm_data(

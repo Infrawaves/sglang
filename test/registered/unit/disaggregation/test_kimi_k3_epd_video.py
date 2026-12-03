@@ -7,9 +7,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
+import os
 import pickle
+import shutil
+import subprocess
+import tempfile
 import weakref
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -52,13 +58,16 @@ from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
 )
 from sglang.srt.multimodal.kimi_k3_image_processing import (  # noqa: E402
     kimi_k3_media_proc_cfg_hash,
+    prepare_kimi_k3_encoder_inputs,
     prepare_kimi_k3_encoder_video_inputs,
 )
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.kimi_k3 import (  # noqa: E402
     KimiK3ImageProcessor,
     _plan_k3_video,
+    _probe_video_header_for_planner,
     _probe_video_metadata,
+    _probe_video_metadata_from_decoder,
     _split_k3_video,
 )
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
@@ -115,6 +124,12 @@ class _Tokenizer:
         if text == "<|media_end|>":
             return [14]
         return []
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(
+            "<|media_pad|>" if int(tok) == _IMAGE_TOKEN_ID else f"t{int(tok)}"
+            for tok in ids
+        )
 
 
 _MEDIA_PROC_CFG = {
@@ -226,13 +241,12 @@ def test_probe_video_metadata_zero_decode_and_rotation_and_split_parity():
     assert header.avg_fps == pytest.approx(4.0)
     assert (header.width, header.height) == (64, 48)
 
-    # Probed dimensions must match actual decoded frames (including MP4 with
-    # display rotation matrix, since TorchCodec/decord/PyAV emit coded dims).
-    mp4_rot = _make_synthetic_mp4(num_frames=4, width=64, height=48, fps=4)
-    hdr_rot = _probe_video_metadata(mp4_rot)
-    dec_rot = _PyAVDecoderStub(mp4_rot)
-    assert hdr_rot is not None
-    assert (hdr_rot.height, hdr_rot.width) == dec_rot.frame_shape
+    # Standard unrotated MP4 dimensions match actual decoded frames.
+    mp4_unrot = _make_synthetic_mp4(num_frames=4, width=64, height=48, fps=4)
+    hdr_unrot = _probe_video_metadata(mp4_unrot)
+    dec_unrot = _PyAVDecoderStub(mp4_unrot)
+    assert hdr_unrot is not None
+    assert (hdr_unrot.height, hdr_unrot.width) == dec_unrot.frame_shape
 
     # Corrupt bytes return None gracefully.
     assert _probe_video_metadata(b"not a valid mp4") is None
@@ -667,14 +681,562 @@ def test_non_epd_video_postprocess_identity_matches_epd_metadata_and_finalize():
         reset_context()
 
 
-def test_ntsc_1ulp_fps_normalization_produces_identical_timestamps():
-    """BUG-4: 1-ULP PyAV vs TorchCodec avg_fps diff on 29.97fps must not drift timestamps."""
-    plan_av = _plan_k3_video(420, 29.97002997002997, 1280, 720, _MEDIA_PROC_CFG)
-    plan_tc = _plan_k3_video(420, 29.970029970029973, 1280, 720, _MEDIA_PROC_CFG)
-    assert plan_av.frame_indices == plan_tc.frame_indices
-    assert [c.timestamp_text for c in plan_av.chunks] == [
-        c.timestamp_text for c in plan_tc.chunks
-    ]
+def test_ntsc_fps_and_unrounded_chunk_count_parity():
+    """No round(fps, 6) drift on unrounded VideoDecoderWrapper rates, plus real NTSC parity."""
+    # Regression: round(avg_fps, 6) flipped 4679 frames @ 12.5086046 fps from
+    # 2993 sampled frames (749 chunks) to 2992 frames (748 chunks) at sample_fps=8.
+    cfg_8fps = dict(_MEDIA_PROC_CFG, sample_fps=8.0)
+    plan = _plan_k3_video(4679, 12.5086046, 128, 96, cfg_8fps)
+    assert plan.sampled_nframes == 2993
+    assert len(plan.chunks) == 749
+
+    # Real NTSC 29.97fps (30000/1001) MP4 parity across EPD P, non-EPD P, and PD D.
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "ntsc_420.mp4")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=30000/1001",
+                "-frames:v",
+                "420",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                p,
+            ],
+            check=True,
+        )
+        ntsc_mp4 = open(p, "rb").read()
+
+    _assert_video_role_parity(ntsc_mp4, rid="ntsc-2997-parity")
+
+
+def _run_ffmpeg(args: list[str]) -> None:
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed ({args}): {proc.stderr}")
+
+
+def _make_exotic_videos() -> dict[str, bytes]:
+    """Synthesize real containers for all 4 exotic categories via ffmpeg/PyAV."""
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+
+    out: dict[str, bytes] = {}
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Edit-list MP4: 30 coded frames @ 10fps trimmed by 0.3s -> 27 presented frames.
+        src = os.path.join(td, "src_gop.mp4")
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3:size=128x96:rate=10",
+                "-c:v",
+                "libx264",
+                "-g",
+                "10",
+                "-bf",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                src,
+            ]
+        )
+        trim_mp4 = os.path.join(td, "editlist_trim.mp4")
+        _run_ffmpeg(["-ss", "0.3", "-i", src, "-c", "copy", "-use_editlist", "1", trim_mp4])
+        out["editlist_trim_mp4"] = open(trim_mp4, "rb").read()
+
+        # 2. DTS-missing MKV: H.264 with B-frames in Matroska (stream.frames==0, pkt.dts is None).
+        mkv_path = os.path.join(td, "bframes.mkv")
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=128x96:rate=10",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "2",
+                "-g",
+                "10",
+                "-pix_fmt",
+                "yuv420p",
+                mkv_path,
+            ]
+        )
+        out["dts_missing_mkv"] = open(mkv_path, "rb").read()
+
+        # 3a. VFR MP4 via ffmpeg -fps_mode vfr.
+        vfr_mp4 = os.path.join(td, "vfr.mp4")
+        _run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=128x96:rate=30",
+                "-vf",
+                "select=not(mod(n\\,5))+lt(n\\,10)",
+                "-fps_mode",
+                "vfr",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                vfr_mp4,
+            ]
+        )
+        out["vfr_mp4"] = open(vfr_mp4, "rb").read()
+
+        # 3b. VFR MKV constructed via PyAV with non-uniform timestamps.
+        buf = io.BytesIO()
+        with av.open(buf, mode="w", format="matroska") as c:
+            s = c.add_stream("mpeg4", rate=30)
+            s.width, s.height, s.pix_fmt = 128, 96, "yuv420p"
+            s.time_base = Fraction(1, 1000)
+            for i, t_ms in enumerate(
+                [0, 50, 100, 150, 200, 700, 1200, 1700, 2200, 2300, 2400, 3000]
+            ):
+                arr = np.full((96, 128, 3), (i * 21) % 256, dtype=np.uint8)
+                frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+                frame.pts = t_ms
+                frame.time_base = Fraction(1, 1000)
+                for pkt in s.encode(frame):
+                    c.mux(pkt)
+            for pkt in s.encode():
+                c.mux(pkt)
+        out["vfr_mkv"] = buf.getvalue()
+
+        # 4a/4b. Rotated 90° and 270° MP4 (coded 128x96 with tkhd Display Matrix).
+        for angle in ("90", "270"):
+            rot_mp4 = os.path.join(td, f"rot{angle}.mp4")
+            _run_ffmpeg(
+                [
+                    "-display_rotation:v:0",
+                    angle,
+                    "-i",
+                    src,
+                    "-c",
+                    "copy",
+                    rot_mp4,
+                ]
+            )
+            out[f"rotated_{angle}_mp4"] = open(rot_mp4, "rb").read()
+
+    return out
+
+
+def _cpu_fake_gpu_preprocess_k3_visual_items(
+    visual_items, resize_configs, _scale, _bias, patch_size, _bg_cfg
+):
+    from sglang.srt.multimodal.processors.kimi_k25 import _grid_thw_from_resize_config
+
+    grids = []
+    total_rows = 0
+    for item, cfg in zip(visual_items, resize_configs):
+        _, gh, gw = _grid_thw_from_resize_config(cfg, patch_size)
+        t_len = len(item.frames)
+        grids.append((t_len, int(gh), int(gw)))
+        total_rows += t_len * int(gh) * int(gw)
+    return (
+        torch.zeros((total_rows, 3, patch_size, patch_size), dtype=torch.float32),
+        torch.tensor(grids, dtype=torch.int64),
+    )
+
+
+def _run_full_mm_data_async(proc, image_data, prompt, req_obj):
+    if torch.cuda.is_available():
+        out = asyncio.run(proc.process_mm_data_async(image_data, prompt, req_obj))
+    else:
+        with (
+            patch(
+                "sglang.srt.multimodal.processors.kimi_k3.torch.cuda.is_available",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.kimi_k3._gpu_preprocess_k3_visual_items",
+                side_effect=_cpu_fake_gpu_preprocess_k3_visual_items,
+            ),
+        ):
+            out = asyncio.run(proc.process_mm_data_async(image_data, prompt, req_obj))
+    proc.finalize_cache_identities(out)
+    return out
+
+
+def _assert_video_role_parity(
+    payload: bytes,
+    *,
+    rid: str,
+    image_data: list | None = None,
+    modalities: list[str] | None = None,
+):
+    """Assert 100% bit-identical planning/identity across EPD P, non-EPD P, PD D, and E."""
+    from sglang.srt.utils.common import load_video
+
+    image_data = list(image_data or [])
+    if modalities is None:
+        modalities = ["image"] * len(image_data) + ["video"]
+    prompt = [1]
+    for idx in range(len(modalities)):
+        prompt.extend([_IMAGE_TOKEN_ID, 2 + idx])
+    req_obj = SimpleNamespace(
+        rid=rid,
+        audio_data=None,
+        video_data=[payload],
+        modalities=modalities,
+        mm_content_hashes=None,
+        mm_hashes=None,
+    )
+
+    # 1. EPD P (demand metadata path, raise_on_corrupt_media=True)
+    proc_epd = _make_k3_processor(language_only=True, mm_feature_transport="cuda_vmm")
+    try:
+        out_epd, demand = asyncio.run(
+            proc_epd.process_mm_metadata_async(
+                image_data,
+                prompt,
+                req_obj,
+                ticket=1,
+                require_preprocess_cache=False,
+                allow_video=True,
+                raise_on_corrupt_media=True,
+            )
+        )
+        proc_epd.finalize_cache_identities(out_epd)
+    finally:
+        proc_epd.shutdown()
+        reset_context()
+
+    # 2. Non-EPD P (full path via VideoDecoderWrapper)
+    proc_full = _make_k3_processor(language_only=False, mm_feature_transport="cpu")
+    try:
+        out_full = _run_full_mm_data_async(proc_full, image_data, prompt, req_obj)
+    finally:
+        proc_full.shutdown()
+        reset_context()
+
+    # 3. PD D (metadata-only path with fallback to full path if declined)
+    proc_dec = _make_k3_processor(language_only=False, mm_feature_transport="cpu")
+    try:
+        out_dec = asyncio.run(
+            proc_dec.process_mm_metadata_only_async(image_data, prompt, req_obj)
+        )
+        if out_dec is None:
+            out_dec = _run_full_mm_data_async(proc_dec, image_data, prompt, req_obj)
+        else:
+            proc_dec.finalize_cache_identities(out_dec)
+    finally:
+        proc_dec.shutdown()
+        reset_context()
+
+    assert out_epd.input_ids == out_full.input_ids == out_dec.input_ids
+    assert len(out_epd.mm_items) == len(out_full.mm_items) == len(out_dec.mm_items)
+    for epd_item, full_item, dec_item in zip(
+        out_epd.mm_items, out_full.mm_items, out_dec.mm_items
+    ):
+        assert epd_item.offsets == full_item.offsets == dec_item.offsets
+        assert (
+            epd_item.model_specific_data["image_grid_thw"].tolist()
+            == full_item.model_specific_data["image_grid_thw"].tolist()
+            == dec_item.model_specific_data["image_grid_thw"].tolist()
+        )
+        assert epd_item.identity == full_item.identity == dec_item.identity
+        assert epd_item.hash == full_item.hash == dec_item.hash
+        assert epd_item.pad_value == full_item.pad_value == dec_item.pad_value
+        assert epd_item.pad_values == full_item.pad_values == dec_item.pad_values
+
+    # 4. E side: execute pre-planned video_chunks on real VideoDecoderWrapper
+    video_chunks_payload = []
+    for idx, mod in enumerate(demand.item_modalities):
+        if mod != "video":
+            continue
+        cm = demand.video_chunk_at(idx)
+        orig_w, orig_h = demand.artifacts[idx].original_size
+        video_chunks_payload.append(
+            {
+                "chunk_idx": int(cm.chunk_idx),
+                "frame_indices": list(cm.frame_indices),
+                "in_patch_limit": int(cm.in_patch_limit),
+                "expected_grid_thw": [int(v) for v in cm.expected_grid_thw],
+                "expected_frame_size": [int(orig_w), int(orig_h)],
+                "expected_num_tokens": int(cm.num_tokens),
+            }
+        )
+    assert video_chunks_payload
+    vid_dec = load_video(payload, use_gpu=False)
+    try:
+        enc_out = prepare_kimi_k3_encoder_video_inputs(
+            [
+                {
+                    "type": "video",
+                    "video": vid_dec,
+                    "content_hash": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                    "media_proc_cfg_hash": kimi_k3_media_proc_cfg_hash(_MEDIA_PROC_CFG),
+                    "video_chunks": video_chunks_payload,
+                }
+            ],
+            SimpleNamespace(media_proc_cfg=dict(_MEDIA_PROC_CFG)),
+        )
+    finally:
+        vid_dec.close()
+
+    expected_video_grids = [c["expected_grid_thw"] for c in video_chunks_payload]
+    assert enc_out["video_grid_thw"].tolist() == expected_video_grids
+    return out_epd, out_full, out_dec, demand
+
+
+@pytest.mark.parametrize("source_style", ["ImageData", "dict"])
+def test_mixed_image_video_detail_high_identity_parity(source_style):
+    """Mixed image+video with detail='high' must align keys/identities across P, D, full, and E."""
+    mp4 = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
+    img_bytes = _png_bytes(56, 28, 17)
+    data_uri = "data:image/png;base64," + base64.b64encode(img_bytes).decode()
+
+    def _make_source(detail: str):
+        if source_style == "ImageData":
+            return ImageData(url=data_uri, detail=detail)
+        return {"url": data_uri, "detail": detail}
+
+    out_high, out_full_high, out_dec_high, demand_high = _assert_video_role_parity(
+        mp4,
+        rid=f"mixed-detail-high-{source_style}",
+        image_data=[_make_source("high")],
+        modalities=["image", "video"],
+    )
+    out_auto, _, _, demand_auto = _assert_video_role_parity(
+        mp4,
+        rid=f"mixed-detail-auto-{source_style}",
+        image_data=[_make_source("auto")],
+        modalities=["image", "video"],
+    )
+
+    # detail="high" must propagate into artifact_key / identity and differ from detail="auto".
+    assert demand_high.preprocess_kwargs_list[0] == {"detail": "high"}
+    assert demand_auto.preprocess_kwargs_list[0] == {}
+    assert demand_high.artifacts[0].artifact_key != demand_auto.artifacts[0].artifact_key
+    assert out_high.mm_items[0].identity != out_auto.mm_items[0].identity
+    assert out_high.mm_items[0].pad_value != out_auto.mm_items[0].pad_value
+    assert (
+        out_high.mm_items[0].identity
+        == out_full_high.mm_items[0].identity
+        == out_dec_high.mm_items[0].identity
+    )
+
+    # Verify E image preprocessor accepts detail="high" metadata without error.
+    pil_img = Image.open(io.BytesIO(img_bytes))
+    enc_img_out = prepare_kimi_k3_encoder_inputs(
+        [
+            {
+                "type": "image",
+                "image": pil_img,
+                "detail": "high",
+                "content_hash": demand_high.content_digests[0],
+                "media_proc_cfg_hash": kimi_k3_media_proc_cfg_hash(_MEDIA_PROC_CFG),
+                "expected_grid_thw": list(demand_high.artifacts[0].grid_thw),
+            }
+        ],
+        SimpleNamespace(media_proc_cfg=dict(_MEDIA_PROC_CFG)),
+        use_gpu_preprocessing=True,
+    )
+    assert enc_img_out["grid_thws"].tolist() == [list(demand_high.artifacts[0].grid_thw)]
+
+
+def test_exotic_video_containers_full_parity_and_corrupt_rejection():
+    """Real parity tests for all 4 exotic container categories + corrupt video 400 rejection."""
+    videos = _make_exotic_videos()
+
+    # 1. Pure PyAV _probe_video_metadata behavior on each exotic container:
+    # - Edit-list trim, VFR MP4/MKV, and rotated 90°/270° MP4 must return None
+    #   (forcing decoder-backed metadata probe instead of drifting from VideoDecoderWrapper).
+    assert _probe_video_metadata(videos["editlist_trim_mp4"]) is None
+    assert _probe_video_metadata(videos["vfr_mp4"]) is None
+    assert _probe_video_metadata(videos["vfr_mkv"]) is None
+    assert _probe_video_metadata(videos["rotated_90_mp4"]) is None
+    assert _probe_video_metadata(videos["rotated_270_mp4"]) is None
+
+    # - DTS-missing MKV (H.264 B-frames) must count ALL 20 frames (not 18!) in PyAV probe.
+    mkv_hdr = _probe_video_metadata(videos["dts_missing_mkv"])
+    assert mkv_hdr is not None
+    assert mkv_hdr.total_frames == 20
+    assert mkv_hdr.avg_fps == pytest.approx(10.0)
+    assert (mkv_hdr.width, mkv_hdr.height) == (128, 96)
+
+    # 2. Decoder-backed metadata probe + planner parity across EPD P, non-EPD P, PD D, and E:
+    for name, payload in videos.items():
+        hdr_dec = _probe_video_metadata_from_decoder(payload)
+        hdr_planner = _probe_video_header_for_planner(payload)
+        assert hdr_dec is not None, f"decoder probe failed for {name}"
+        assert hdr_planner == hdr_dec, f"planner/decoder header mismatch for {name}"
+        if name == "editlist_trim_mp4":
+            assert hdr_planner.total_frames == 27
+        elif name == "dts_missing_mkv":
+            assert hdr_planner.total_frames == 20
+        elif name in ("rotated_90_mp4", "rotated_270_mp4"):
+            from sglang.srt.utils import video_decoder
+
+            if video_decoder._BACKEND == "torchcodec":
+                assert (hdr_planner.width, hdr_planner.height) == (96, 128)
+        _assert_video_role_parity(payload, rid=f"exotic-{name}")
+
+    # 3. Truly corrupt video bytes must STILL raise ValueError (400) on EPD P
+    #    and return None on PD D metadata-only so D falls back cleanly.
+    corrupt_req = SimpleNamespace(
+        rid="corrupt-video",
+        audio_data=None,
+        video_data=[b"not-a-valid-video-payload"],
+        modalities=["video"],
+        mm_content_hashes=None,
+        mm_hashes=None,
+    )
+    proc_epd = _make_k3_processor(language_only=True, mm_feature_transport="cuda_vmm")
+    try:
+        with pytest.raises(ValueError, match="video"):
+            asyncio.run(
+                proc_epd.process_mm_metadata_async(
+                    [],
+                    [1, _IMAGE_TOKEN_ID, 2],
+                    corrupt_req,
+                    ticket=1,
+                    require_preprocess_cache=False,
+                    allow_video=True,
+                    raise_on_corrupt_media=True,
+                )
+            )
+    finally:
+        proc_epd.shutdown()
+        reset_context()
+
+    proc_dec = _make_k3_processor(language_only=False, mm_feature_transport="cpu")
+    try:
+        assert (
+            asyncio.run(
+                proc_dec.process_mm_metadata_only_async(
+                    [], [1, _IMAGE_TOKEN_ID, 2], corrupt_req
+                )
+            )
+            is None
+        )
+    finally:
+        proc_dec.shutdown()
+        reset_context()
+
+
+def test_encoder_video_chunks_bounds_and_dimension_validation():
+    """E-side video_chunks validation rejects out-of-range indices and dimension/grid/token drift."""
+    from sglang.srt.disaggregation.encoder.server import BadRequestError, InternalError
+
+    mp4 = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
+    decoder = _PyAVDecoderStub(mp4)
+    img_proc = SimpleNamespace(media_proc_cfg=dict(_MEDIA_PROC_CFG))
+    cfg_hash = kimi_k3_media_proc_cfg_hash(_MEDIA_PROC_CFG)
+
+    def _entry(chunks):
+        return {
+            "type": "video",
+            "video": decoder,
+            "content_hash": "sha256:" + "22" * 32,
+            "media_proc_cfg_hash": cfg_hash,
+            "video_chunks": chunks,
+        }
+
+    # Out-of-bounds max frame index (>= len(video) == 8) -> ValueError (HTTP 400).
+    with pytest.raises(ValueError, match="out of bounds"):
+        prepare_kimi_k3_encoder_video_inputs(
+            [_entry([{"chunk_idx": 0, "frame_indices": [0, 4, 8], "in_patch_limit": 512}])],
+            img_proc,
+        )
+
+    # Negative frame index -> ValueError (HTTP 400).
+    with pytest.raises(ValueError, match="out of bounds"):
+        prepare_kimi_k3_encoder_video_inputs(
+            [_entry([{"chunk_idx": 0, "frame_indices": [-1, 0], "in_patch_limit": 512}])],
+            img_proc,
+        )
+
+    # Empty chunk frame_indices -> BadRequestError.
+    with pytest.raises(BadRequestError, match="no frame_indices"):
+        prepare_kimi_k3_encoder_video_inputs(
+            [_entry([{"chunk_idx": 0, "frame_indices": [], "in_patch_limit": 512}])],
+            img_proc,
+        )
+
+    # Mismatched expected_frame_size (e.g. rotated dimensions) -> ValueError.
+    with pytest.raises(ValueError, match="decoded frame dimensions mismatch"):
+        prepare_kimi_k3_encoder_video_inputs(
+            [
+                _entry(
+                    [
+                        {
+                            "chunk_idx": 0,
+                            "frame_indices": [0, 1, 2, 3],
+                            "in_patch_limit": 512,
+                            "expected_frame_size": [28, 56],
+                        }
+                    ]
+                )
+            ],
+            img_proc,
+        )
+
+    # Mismatched expected_grid_thw -> InternalError.
+    with pytest.raises(InternalError, match="grid mismatch"):
+        prepare_kimi_k3_encoder_video_inputs(
+            [
+                _entry(
+                    [
+                        {
+                            "chunk_idx": 0,
+                            "frame_indices": [0, 1, 2, 3],
+                            "in_patch_limit": 512,
+                            "expected_grid_thw": [4, 4, 2],
+                        }
+                    ]
+                )
+            ],
+            img_proc,
+        )
+
+    # Mismatched expected_num_tokens -> ValueError.
+    with pytest.raises(ValueError, match="token count mismatch"):
+        prepare_kimi_k3_encoder_video_inputs(
+            [
+                _entry(
+                    [
+                        {
+                            "chunk_idx": 0,
+                            "frame_indices": [0, 1, 2, 3],
+                            "in_patch_limit": 512,
+                            "expected_num_tokens": 99,
+                        }
+                    ]
+                )
+            ],
+            img_proc,
+        )
+
+    # Backward compatibility: omitting optional expected_* fields still succeeds.
+    out = prepare_kimi_k3_encoder_video_inputs(
+        [_entry([{"chunk_idx": 0, "frame_indices": [0, 1, 2, 3], "in_patch_limit": 512}])],
+        img_proc,
+    )
+    assert out["video_grid_thw"].tolist() == [[4, 2, 4]]
 
 
 def test_encoder_preprocessor_video_decode_follows_gpu_flag_and_defaults():

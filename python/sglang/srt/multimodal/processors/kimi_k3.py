@@ -15,6 +15,7 @@ import io
 import logging
 import math
 import re
+import struct
 import threading
 import time
 from collections.abc import Mapping
@@ -271,6 +272,10 @@ class _KimiK3VisualItem:
     content_digest: Optional[str] = None
     chunk_frame_indices: Optional[tuple[int, ...]] = None
     frame_size: Optional[tuple[int, int]] = None
+    # Request-level preprocess options (e.g. detail="high") preserved for image
+    # items in mixed image+video requests so _visual_item_digest matches the
+    # pure-image and header-metadata paths bit-for-bit.
+    preprocess_kwargs: Optional[Mapping[str, Any]] = None
 
     @property
     def size(self) -> tuple[int, int]:
@@ -311,22 +316,221 @@ class KimiK3VideoPlan:
 
 _VIDEO_HEADER_MAX_DEMUX_PACKETS = 100_000
 _VIDEO_HEADER_DEMUX_TIMEOUT_S = 5.0
+_ISOBMFF_TOP_LEVEL_TYPES = frozenset(
+    (b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"uuid", b"pdin", b"styp")
+)
+
+
+@dataclass(frozen=True)
+class _MP4VideoTrackTraits:
+    """Lightweight ISOBMFF traits parsed from MP4/MOV headers without pixel decode."""
+
+    has_rotation: bool = False
+    has_exotic_elst: bool = False
+    has_media_time_elst: bool = False
+    is_vfr_stts: bool = False
+
+
+def _iter_isobmff_boxes(data: bytes, start: int, end: int):
+    """Yield ``(box_type, payload_start, payload_end)`` for sibling ISOBMFF boxes."""
+    pos = start
+    while pos + 8 <= end:
+        size, btype = struct.unpack_from(">I4s", data, pos)
+        hdr = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = struct.unpack_from(">Q", data, pos + 8)[0]
+            hdr = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr or pos + size > end:
+            break
+        yield btype, pos + hdr, pos + size
+        pos += size
+
+
+def _inspect_mp4_video_track_boxes(payload: bytes) -> _MP4VideoTrackTraits:
+    """Inspect MP4/MOV video track boxes for rotation, edit lists, and VFR stts."""
+    if len(payload) < 12 or payload[4:8] not in _ISOBMFF_TOP_LEVEL_TYPES:
+        return _MP4VideoTrackTraits()
+
+    moov_range = None
+    for btype, pstart, pend in _iter_isobmff_boxes(payload, 0, len(payload)):
+        if btype == b"moov":
+            moov_range = (pstart, pend)
+            break
+    if moov_range is None:
+        return _MP4VideoTrackTraits()
+
+    mvhd_timescale = 0
+    traks: list[tuple[int, int]] = []
+    for btype, pstart, pend in _iter_isobmff_boxes(payload, *moov_range):
+        if btype == b"mvhd" and pend - pstart >= 16:
+            ver = payload[pstart]
+            ts_off = pstart + (20 if ver == 1 else 12)
+            if ts_off + 4 <= pend:
+                mvhd_timescale = struct.unpack_from(">I", payload, ts_off)[0]
+        elif btype == b"trak":
+            traks.append((pstart, pend))
+
+    for tstart, tend in traks:
+        tkhd_range = None
+        edts_range = None
+        mdia_range = None
+        for btype, pstart, pend in _iter_isobmff_boxes(payload, tstart, tend):
+            if btype == b"tkhd":
+                tkhd_range = (pstart, pend)
+            elif btype == b"edts":
+                edts_range = (pstart, pend)
+            elif btype == b"mdia":
+                mdia_range = (pstart, pend)
+        if mdia_range is None:
+            continue
+
+        is_video = False
+        mdhd_timescale = 0
+        minf_range = None
+        for btype, pstart, pend in _iter_isobmff_boxes(payload, *mdia_range):
+            if btype == b"hdlr" and pend - pstart >= 12:
+                if payload[pstart + 8 : pstart + 12] == b"vide":
+                    is_video = True
+            elif btype == b"mdhd" and pend - pstart >= 20:
+                ver = payload[pstart]
+                ts_off = pstart + (20 if ver == 1 else 12)
+                if ts_off + 4 <= pend:
+                    mdhd_timescale = struct.unpack_from(">I", payload, ts_off)[0]
+            elif btype == b"minf":
+                minf_range = (pstart, pend)
+        if not is_video:
+            continue
+
+        has_rotation = False
+        if tkhd_range is not None:
+            tp, te = tkhd_range
+            if te - tp >= 76:
+                ver = payload[tp]
+                mat_off = tp + (52 if ver == 1 else 40)
+                if mat_off + 36 <= te:
+                    matrix = struct.unpack_from(">9i", payload, mat_off)
+                    # Non-zero off-diagonal terms (b, c) indicate 90/270 rotation
+                    # (or shear) where coded vs display dimensions diverge.
+                    if matrix[1] != 0 or matrix[3] != 0:
+                        has_rotation = True
+
+        is_vfr_stts = False
+        has_ctts = False
+        stts_samples = 0
+        stts_duration = 0
+        if minf_range is not None:
+            stbl_range = None
+            for btype, pstart, pend in _iter_isobmff_boxes(payload, *minf_range):
+                if btype == b"stbl":
+                    stbl_range = (pstart, pend)
+                    break
+            if stbl_range is not None:
+                for btype, pstart, pend in _iter_isobmff_boxes(payload, *stbl_range):
+                    if btype == b"ctts":
+                        has_ctts = True
+                    elif btype == b"stts" and pend - pstart >= 8:
+                        entry_count = struct.unpack_from(">I", payload, pstart + 4)[0]
+                        first_delta = None
+                        off = pstart + 8
+                        for _ in range(min(entry_count, 65536)):
+                            if off + 8 > pend:
+                                break
+                            sc, sd = struct.unpack_from(">II", payload, off)
+                            off += 8
+                            if sc > 0:
+                                stts_samples += sc
+                                stts_duration += sc * sd
+                                if sd > 0:
+                                    if first_delta is None:
+                                        first_delta = sd
+                                    elif sd != first_delta:
+                                        is_vfr_stts = True
+                                        break
+
+        has_exotic_elst = False
+        has_media_time_elst = False
+        if edts_range is not None:
+            for btype, pstart, pend in _iter_isobmff_boxes(payload, *edts_range):
+                if btype != b"elst" or pend - pstart < 8:
+                    continue
+                ver = payload[pstart]
+                entry_count = struct.unpack_from(">I", payload, pstart + 4)[0]
+                if entry_count == 0:
+                    continue
+                if entry_count > 1:
+                    has_exotic_elst = True
+                    break
+                entry_size = 20 if ver == 1 else 12
+                if pstart + 8 + entry_size > pend:
+                    has_exotic_elst = True
+                    break
+                if ver == 1:
+                    seg_dur, media_time = struct.unpack_from(">Qq", payload, pstart + 8)
+                    rate_int, rate_frac = struct.unpack_from(
+                        ">hh", payload, pstart + 24
+                    )
+                else:
+                    seg_dur, media_time = struct.unpack_from(">Ii", payload, pstart + 8)
+                    rate_int, rate_frac = struct.unpack_from(
+                        ">hh", payload, pstart + 16
+                    )
+                if media_time < 0 or (rate_int, rate_frac) != (1, 0):
+                    has_exotic_elst = True
+                    break
+                if media_time > 0:
+                    has_media_time_elst = True
+                    if not has_ctts:
+                        # Positive media_time without B-frame composition offsets
+                        # trims leading frames from presentation.
+                        has_exotic_elst = True
+                        break
+                if (
+                    mvhd_timescale > 0
+                    and mdhd_timescale > 0
+                    and stts_samples > 0
+                    and stts_duration > 0
+                ):
+                    elst_dur_s = seg_dur / mvhd_timescale
+                    media_dur_s = stts_duration / mdhd_timescale
+                    frame_dur_s = media_dur_s / stts_samples
+                    if abs(elst_dur_s - media_dur_s) >= 0.5 * frame_dur_s:
+                        has_exotic_elst = True
+                        break
+
+        return _MP4VideoTrackTraits(
+            has_rotation=has_rotation,
+            has_exotic_elst=has_exotic_elst,
+            has_media_time_elst=has_media_time_elst,
+            is_vfr_stts=is_vfr_stts,
+        )
+
+    return _MP4VideoTrackTraits()
 
 
 def _probe_video_metadata(payload: bytes) -> Optional[KimiK3VideoHeader]:
     """Read (total_frames, avg_fps, width, height) from container headers only.
 
-    Uses PyAV demux without calling ``container.decode()`` so zero pixels are
-    decoded and no temporary files are written. Reports raw coded dimensions
-    matching TorchCodec/decord/PyAV decoded frames (none of which auto-rotate
-    frames by display matrix). Returns None when the stream cannot be probed
-    cleanly so the caller can fall back or raise 400.
+    Uses ISOBMFF box checks plus PyAV demux without calling
+    ``container.decode()`` so zero pixels are decoded and no temporary files
+    are written. Returns ``None`` whenever the container cannot be probed or
+    exhibits exotic traits whose exact frame count, FPS, or display dimensions
+    depend on the active decoder backend (edit-list trims/delays, VFR, or
+    90/270° display-matrix rotation), so the caller can run the lightweight
+    decoder metadata probe or fall back cleanly.
     """
     from sglang.srt.utils.video_metadata_fallback import _positive_rate
 
     try:
         import av
     except ImportError:
+        return None
+
+    traits = _inspect_mp4_video_track_boxes(payload)
+    if traits.has_rotation or traits.has_exotic_elst or traits.is_vfr_stts:
         return None
 
     try:
@@ -339,32 +543,114 @@ def _probe_video_metadata(payload: bytes) -> Optional[KimiK3VideoHeader]:
             if width <= 0 or height <= 0:
                 return None
 
+            # Reject rotated streams: display-matrix handling is backend-dependent
+            # (TorchCodec auto-rotates 90/270° frames; PyAV/decord keep coded WxH).
+            for key, value in (stream.metadata or {}).items():
+                if str(key).lower() == "rotate":
+                    try:
+                        if abs(float(value)) % 360.0 not in (0.0, 180.0):
+                            return None
+                    except (TypeError, ValueError):
+                        return None
+            side_data = getattr(stream, "side_data", None)
+            if side_data and any("DISPLAYMATRIX" in str(sd).upper() for sd in side_data):
+                return None
+            if stream.start_time is not None and stream.start_time != 0:
+                return None
+
             total_frames = int(stream.frames or 0)
-            if total_frames <= 0:
-                # Container header omitted frame count (e.g. MKV/WebM/fragmented MP4):
-                # count demuxed video packets without decoding any pixels, bounded
-                # by packet cap and wall-clock timeout against hostile streams.
+            if total_frames > 0:
+                if traits.has_media_time_elst:
+                    # Verify edit list media_time only compensates B-frame CTS
+                    # rather than trimming leading frames (which yields pts < 0).
+                    checked = 0
+                    for pkt in container.demux(stream):
+                        if pkt.size > 0:
+                            if pkt.pts is not None and pkt.pts < 0:
+                                return None
+                            checked += 1
+                            if checked >= 8:
+                                break
+            else:
+                # Container header omitted frame count (e.g. MKV/WebM/fMP4):
+                # count non-empty demuxed packets without decoding pixels.
+                # Note: Matroska H.264 B-frame reorder packets have pkt.dts=None
+                # with pkt.size>0 and valid pkt.pts, whereas flush packets have
+                # pkt.size==0; count by pkt.size > 0 so DTS-missing MKVs stay exact.
                 deadline = time.monotonic() + _VIDEO_HEADER_DEMUX_TIMEOUT_S
                 total_frames = 0
+                timestamps: list[int] = []
                 for pkt in container.demux(stream):
-                    if pkt.size > 0 and pkt.dts is not None:
+                    if pkt.size > 0:
                         total_frames += 1
                         if total_frames > _VIDEO_HEADER_MAX_DEMUX_PACKETS:
                             return None
+                        ts = pkt.pts if pkt.pts is not None else pkt.dts
+                        if ts is not None:
+                            if ts < 0:
+                                return None
+                            timestamps.append(int(ts))
                     if (total_frames & 0x3FF) == 0 and time.monotonic() > deadline:
+                        return None
+                if len(timestamps) >= 3:
+                    timestamps.sort()
+                    min_delta = None
+                    max_delta = None
+                    for i in range(len(timestamps) - 1):
+                        delta = timestamps[i + 1] - timestamps[i]
+                        if delta > 0:
+                            if min_delta is None or delta < min_delta:
+                                min_delta = delta
+                            if max_delta is None or delta > max_delta:
+                                max_delta = delta
+                    # Allow 1-tick container quantization jitter (e.g. 33/34ms
+                    # for 30fps in 1ms MKV timebase), but fall back for VFR.
+                    if (
+                        min_delta is not None
+                        and max_delta is not None
+                        and max_delta > min_delta + 1
+                        and max_delta > min_delta * 1.05
+                    ):
                         return None
             if total_frames <= 0:
                 return None
 
             average_rate = _positive_rate(stream.average_rate)
-            duration = (
+            stream_duration = (
                 _positive_rate(stream.duration * stream.time_base)
                 if stream.duration is not None and stream.time_base is not None
                 else None
             )
-            if duration is None and container.duration is not None:
-                duration = _positive_rate(container.duration / 1_000_000.0)
+            container_duration = (
+                _positive_rate(container.duration / 1_000_000.0)
+                if container.duration is not None
+                else None
+            )
+            duration = stream_duration or container_duration
             guessed_rate = _positive_rate(stream.guessed_rate)
+
+            if (
+                average_rate is not None
+                and guessed_rate is not None
+                and abs(average_rate - guessed_rate) / max(average_rate, guessed_rate)
+                > 0.02
+            ):
+                return None
+            if (
+                stream_duration is not None
+                and average_rate is not None
+                and abs(total_frames - stream_duration * average_rate) >= 0.5
+            ):
+                return None
+            if (
+                stream_duration is None
+                and container_duration is not None
+                and average_rate is not None
+                and abs(total_frames - container_duration * average_rate)
+                > max(1.5, 0.02 * total_frames)
+            ):
+                return None
+
             avg_fps = (
                 average_rate
                 or (_positive_rate(total_frames / duration) if duration else None)
@@ -382,17 +668,69 @@ def _probe_video_metadata(payload: bytes) -> Optional[KimiK3VideoHeader]:
         return None
 
 
-def _normalize_k3_video_fps(avg_fps: float) -> float:
-    """Normalize minor 1-ULP container-vs-content FPS differences (e.g. 29.97 NTSC).
+def _probe_video_metadata_from_decoder(payload: bytes) -> Optional[KimiK3VideoHeader]:
+    """Read exact ``(total_frames, avg_fps, width, height)`` via ``VideoDecoderWrapper``.
 
-    PyAV reports ``stream.average_rate`` (e.g. ``30000/1001 == 29.97002997002997``),
-    while TorchCodec's content scan can differ by 1 ULP (``29.970029970029973``),
-    flipping ``int((t % 1) * 1000)`` across an exact millisecond boundary.
-    Rounding to 6 decimal places preserves micro-FPS accuracy while guaranteeing
-    bit-identical timestamps, ``input_ids``, and chunk identities across EPD P,
-    non-EPD P, and PD D.
+    Runs CPU metadata inspection (zero ViT, zero GPU, zero multi-frame pixel
+    decode; under TorchCodec this scans container packet metadata in ~1-3ms
+    with zero pixel decoding). Always closes the decoder before returning.
+    Returns ``None`` on unreadable/corrupt video or missing decoder backend.
     """
-    return round(float(avg_fps), 6)
+    from sglang.srt.multimodal.media_budget import decoding_admitted_media
+    from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+
+    video = None
+    try:
+        with decoding_admitted_media(payload):
+            video = VideoDecoderWrapper(payload, device="cpu")
+        total_frames = int(len(video))
+        avg_fps = float(getattr(video, "avg_fps", 0) or 0)
+        if total_frames <= 0 or not math.isfinite(avg_fps) or avg_fps <= 0:
+            return None
+        height, width = video.frame_shape
+        if height <= 0 or width <= 0:
+            return None
+        return KimiK3VideoHeader(
+            total_frames=total_frames,
+            avg_fps=avg_fps,
+            width=int(width),
+            height=int(height),
+        )
+    except MemoryError:
+        raise
+    except Exception:
+        return None
+    finally:
+        close = getattr(video, "close", None)
+        if callable(close):
+            close()
+
+
+def _probe_video_header_for_planner(payload: bytes) -> Optional[KimiK3VideoHeader]:
+    """Probe video metadata with guaranteed parity against ``VideoDecoderWrapper``.
+
+    When TorchCodec is the active decoder backend, ``VideoDecoderWrapper``
+    performs a zero-pixel-decode CPU metadata scan (~1-3ms, zero GPU, zero
+    temp files) that matches non-EPD P, PD D, and E bit-for-bit across standard
+    CFR, NTSC rational rates, edit-list MP4s, DTS-missing MKVs, VFR containers,
+    and rotated display-matrix videos without FPS rounding drift.
+
+    On non-TorchCodec backends (e.g. decord or PyAV-only test environments),
+    fast container-header probing runs first and falls back to the active
+    decoder metadata probe whenever exotic traits are detected.
+    """
+    from sglang.srt.utils import video_decoder
+
+    if video_decoder._BACKEND == "torchcodec":
+        header = _probe_video_metadata_from_decoder(payload)
+        if header is not None:
+            return header
+        return None
+
+    header = _probe_video_metadata(payload)
+    if header is not None:
+        return header
+    return _probe_video_metadata_from_decoder(payload)
 
 
 def _plan_k3_video(
@@ -409,7 +747,6 @@ def _plan_k3_video(
     avg_fps = float(avg_fps or 0)
     if avg_fps <= 0:
         raise ValueError("Kimi-K3 video input must report a positive frame rate.")
-    avg_fps = _normalize_k3_video_fps(avg_fps)
 
     sample_fps = min(float(media_proc_cfg.get("sample_fps", 8.0)), avg_fps)
     sampled_nframes = max(round(total_frames * sample_fps / avg_fps), 1)
@@ -517,6 +854,11 @@ def _plan_k3_video_from_decoder(video, media_proc_cfg: dict) -> KimiK3VideoPlan:
     )
 
 
+def _sha256_content_digest(data: Union[bytes, bytearray, memoryview]) -> str:
+    """Compute a ``sha256:<hex>`` content digest without copying the buffer."""
+    return CONTENT_HASH_PREFIX + hashlib.sha256(data).hexdigest()
+
+
 def _k3_video_chunk_artifact_key(
     *,
     video_content_digest: str,
@@ -587,7 +929,6 @@ def _split_k3_video(
     avg_fps = float(getattr(video, "avg_fps", 0) or 0)
     if avg_fps <= 0:
         raise ValueError("Kimi-K3 video input must report a positive frame rate.")
-    avg_fps = _normalize_k3_video_fps(avg_fps)
 
     sample_fps = min(float(media_proc_cfg.get("sample_fps", 8.0)), avg_fps)
     sampled_nframes = max(round(total_frames * sample_fps / avg_fps), 1)
@@ -2072,8 +2413,27 @@ class KimiK3ImageProcessor(
             return None
         if not isinstance(payload, (bytes, bytearray)) or not payload:
             return None
-        raw = bytes(payload)
-        return raw, CONTENT_HASH_PREFIX + hashlib.sha256(raw).hexdigest()
+        raw = payload if isinstance(payload, bytes) else bytes(payload)
+        return raw, _sha256_content_digest(raw)
+
+    async def _compute_video_content_digest_async(
+        self, video: Any, raw_video_source: Any
+    ) -> Optional[str]:
+        """Compute a video's ``sha256:`` digest on ``io_executor`` off the event loop."""
+        loop = asyncio.get_running_loop()
+        source_bytes = getattr(video, "_source_bytes", None)
+        if isinstance(source_bytes, (bytes, bytearray, memoryview)):
+            return await loop.run_in_executor(
+                self.io_executor, _sha256_content_digest, source_bytes
+            )
+        if isinstance(raw_video_source, (bytes, bytearray, memoryview)):
+            return await loop.run_in_executor(
+                self.io_executor, _sha256_content_digest, raw_video_source
+            )
+        snap = await loop.run_in_executor(
+            self.io_executor, self._snapshot_video_bytes, raw_video_source
+        )
+        return snap[1] if snap is not None else None
 
     async def _process_mm_metadata_impl(
         self,
@@ -2294,12 +2654,12 @@ class KimiK3ImageProcessor(
                 video_chunk_metas,
             )
 
-        # Video or mixed image+video path: probe container headers off the event loop.
+        # Video or mixed image+video path: probe container/decoder metadata off the event loop.
         video_headers = await asyncio.gather(
             *(
                 loop.run_in_executor(
                     self.io_executor,
-                    _probe_video_metadata,
+                    _probe_video_header_for_planner,
                     snap[0],
                 )
                 if snap is not None
@@ -2352,6 +2712,9 @@ class KimiK3ImageProcessor(
                             f"Could not decode image header for image_data[{cur_img_idx}]"
                         )
                     return None
+                img_preprocess_kwargs = dict(
+                    self.artifact_preprocess_kwargs(source, Modality.IMAGE)
+                )
                 artifact_key = self._artifact_key(snapshot.content_digest, source)
                 if retain_sources:
                     retained = _retain_image_source(source, payload)
@@ -2365,9 +2728,7 @@ class KimiK3ImageProcessor(
                     sources.append(retained)
                     digests.append(snapshot.content_digest)
                     raw_payloads.append(payload)
-                    preprocess_kwargs_list.append(
-                        dict(self.artifact_preprocess_kwargs(source, Modality.IMAGE))
-                    )
+                    preprocess_kwargs_list.append(img_preprocess_kwargs)
                 resize_config = navit_resize_config(
                     encoded.width,
                     encoded.height,
@@ -2386,6 +2747,7 @@ class KimiK3ImageProcessor(
                         in_patch_limit=config.in_patch_limit,
                         content_digest=snapshot.content_digest,
                         frame_size=(encoded.width, encoded.height),
+                        preprocess_kwargs=img_preprocess_kwargs,
                     )
                 )
                 resize_configs.append(resize_config)
@@ -2871,9 +3233,10 @@ class KimiK3ImageProcessor(
         self, image_data, input_text, request_obj, **kwargs
     ):
         """Uncached path; under the "auto" budget, pick the backend first."""
+        original_image_data = list(image_data or [])
         video_data = request_obj.video_data
         staged = (
-            await self._stage_raw_images(list(image_data or []))
+            await self._stage_raw_images(original_image_data)
             if self._gpu_preprocess_budget_bytes is not None and not video_data
             else None
         )
@@ -2886,22 +3249,36 @@ class KimiK3ImageProcessor(
         try:
             if use_gpu:
                 # The loader decodes raw bytes with nvJPEG as before.
-                image_data = [
+                staged_image_data = [
                     i.data if isinstance(i, _K3EncodedImage) else i for i in staged
                 ]
             else:
-                image_data = await self._decode_images_for_backend(staged, False)
+                staged_image_data = await self._decode_images_for_backend(staged, False)
             return await self._process_mm_data_uncached_impl(
-                image_data, input_text, request_obj, use_gpu=use_gpu, **kwargs
+                staged_image_data,
+                input_text,
+                request_obj,
+                use_gpu=use_gpu,
+                raw_image_sources=original_image_data,
+                **kwargs,
             )
         finally:
             self._release_gpu_preprocess(reserved)
 
     async def _process_mm_data_uncached_impl(
-        self, image_data, input_text, request_obj, use_gpu=None, **kwargs
+        self,
+        image_data,
+        input_text,
+        request_obj,
+        use_gpu=None,
+        raw_image_sources=None,
+        **kwargs,
     ):
         """Compatibility path for precomputed inputs and lightweight test stubs."""
         image_data = list(image_data or [])
+        raw_image_sources = (
+            list(raw_image_sources) if raw_image_sources is not None else image_data
+        )
         video_data = list(request_obj.video_data or [])
         expected_image_count = len(image_data or [])
         placeholder_count = self.count_image_placeholders(
@@ -2952,17 +3329,26 @@ class KimiK3ImageProcessor(
                 request_obj, expected_image_count, len(video_data)
             )
             image_iter = iter(loaded_images)
+            image_src_iter = iter(raw_image_sources)
             video_iter = iter(loaded_videos)
             video_src_iter = iter(video_data)
             visual_items = []
             for source_index, modality in enumerate(modalities):
                 if modality == "image":
                     image = next(image_iter)
+                    raw_image_source = next(image_src_iter)
+                    img_source = (
+                        image.source
+                        if isinstance(image, KimiLoadedImage)
+                        and image.source is not None
+                        else raw_image_source
+                    )
                     visual_items.append(
                         _KimiK3VisualItem(
                             media_type="image",
                             # MoonViT preprocessing reads the decoded image;
-                            # the loader's digest stays the item's identity.
+                            # the loader's digest and request preprocess kwargs
+                            # stay the item's identity.
                             frames=tuple(unwrap_kimi_images([image])),
                             source_index=source_index,
                             in_patch_limit=int(self.media_proc_cfg["in_patch_limit"]),
@@ -2971,31 +3357,23 @@ class KimiK3ImageProcessor(
                                 if isinstance(image, KimiLoadedImage)
                                 else None
                             ),
+                            preprocess_kwargs=dict(
+                                self.artifact_preprocess_kwargs(
+                                    img_source, Modality.IMAGE
+                                )
+                            ),
                         )
                     )
                     continue
 
                 video = next(video_iter)
                 raw_video_source = next(video_src_iter)
-                video_content_digest = None
-                source_bytes = getattr(video, "_source_bytes", None)
-                if isinstance(source_bytes, (bytes, bytearray)):
-                    video_content_digest = (
-                        CONTENT_HASH_PREFIX
-                        + hashlib.sha256(bytes(source_bytes)).hexdigest()
-                    )
-                elif isinstance(raw_video_source, (bytes, bytearray)):
-                    video_content_digest = (
-                        CONTENT_HASH_PREFIX
-                        + hashlib.sha256(bytes(raw_video_source)).hexdigest()
-                    )
-                else:
-                    snap = await asyncio.get_running_loop().run_in_executor(
-                        self.io_executor, self._snapshot_video_bytes, raw_video_source
-                    )
-                    if snap is not None:
-                        video_content_digest = snap[1]
                 try:
+                    video_content_digest = (
+                        await self._compute_video_content_digest_async(
+                            video, raw_video_source
+                        )
+                    )
                     # _split_k3_video decodes pixel frames synchronously
                     # (video.get_frames_as_tensor/get_frames_at can take
                     # seconds for a long video) with no internal await --
@@ -3066,6 +3444,11 @@ class KimiK3ImageProcessor(
             # dimension distinguishes temporal video chunks from still images.
             base_output.images = visual_items
             base_output.videos = []
+        elif len(loaded_images) == len(raw_image_sources):
+            base_output.images = [
+                replace(img, source=src) if isinstance(img, KimiLoadedImage) else img
+                for img, src in zip(loaded_images, raw_image_sources)
+            ]
 
         if use_gpu is not False and self._should_defer_gpu_preprocessing(
             base_output.images
@@ -3093,27 +3476,31 @@ class KimiK3ImageProcessor(
         self._kimi_config_fingerprint()
         if isinstance(media, _KimiK3VisualItem):
             return self._visual_item_digest(media)
-        digest = (
-            media.content_digest
-            if isinstance(media, KimiLoadedImage)
-            else snapshot_media(media).content_digest
-        )
-        return self._artifact_key(
-            digest, media.image if isinstance(media, KimiLoadedImage) else media
-        )
+        if isinstance(media, KimiLoadedImage):
+            source = media.source if media.source is not None else media.image
+            return self._artifact_key(media.content_digest, source)
+        return self._artifact_key(snapshot_media(media).content_digest, media)
 
     def _visual_item_digest(self, item: _KimiK3VisualItem) -> str:
         """Identity of one MoonViT grid of a mixed image/video request.
 
-        An image keeps the digest of its source bytes, so it shares cache
-        entries with the same image in an image-only request. A video chunk
-        uses origin-based identity (raw video bytes digest + chunk frame
-        indices + sampling params + frame size) whenever ``content_digest`` and
-        ``chunk_frame_indices`` are known, so EPD P, non-EPD P, and D compute
-        identical cache keys without decoding pixels.
+        An image keeps the digest of its source bytes and request preprocess
+        options (e.g. ``detail="high"``), so it shares cache entries with the
+        same image in an image-only request and matches header-metadata paths.
+        A video chunk uses origin-based identity (raw video bytes digest +
+        chunk frame indices + sampling params + frame size) whenever
+        ``content_digest`` and ``chunk_frame_indices`` are known, so EPD P,
+        non-EPD P, and D compute identical cache keys without decoding pixels.
         """
         if item.media_type == "image":
             digest = item.content_digest or snapshot_media(item.frames[0]).content_digest
+            if item.preprocess_kwargs is not None:
+                return build_artifact_key(
+                    digest,
+                    modality="image",
+                    processor_fingerprint=self._kimi_config_fingerprint(),
+                    preprocess_kwargs=item.preprocess_kwargs,
+                )
             return self._artifact_key(digest, item.frames[0])
         if item.content_digest is not None and item.chunk_frame_indices is not None:
             return _k3_video_chunk_artifact_key(
