@@ -72,8 +72,10 @@ _LENGTH_ONLY_STRING_KEYS = frozenset(
         "definitions",
     }
 )
-# Longer than ~99.9% of vocab tokens (the rest are runs of spaces or
-# separators); keeps the EBNF small while avoiding slow mask fills near minLength.
+# Caps the 2-state `<|` DFA so uncached compile stays under ~200 ms.
+_MAX_CLOSE_FREE_DFA_MIN_LENGTH = 32
+# Longer than ~99.9% of vocab tokens (the rest are runs of spaces or separators),
+# avoiding slow mask fills across the minLength boundary in the `[^<]` fallback.
 _MIN_LENGTH_SPELLED_OUT_CHARS = 32
 _NUMBER_KEYWORDS = {
     "exclusiveMaximum",
@@ -450,16 +452,16 @@ def _value_format(
             # remove once length bounds work with excludes (mlc-ai/xgrammar#989).
             if min_length == 0:
                 return AnyTextFormat(excludes=[_CLOSE_TOKEN], max_chars=max_length)
-            if min_length <= _MIN_LENGTH_SPELLED_OUT_CHARS:
+            if min_length <= _MAX_CLOSE_FREE_DFA_MIN_LENGTH:
                 return _length_bounded_close_free_string(
                     min_length=min_length, max_length=max_length
                 )
             # Spell out trailing chars so XGrammar precomputes masks across minLength.
-            spelled_out = _MIN_LENGTH_SPELLED_OUT_CHARS
-            prefix_format = GrammarFormat(
-                grammar=f"root ::= [^<]{{{min_length - spelled_out}}}"
-                + " [^<]" * spelled_out
-            )
+            spelled_out = min(min_length, _MIN_LENGTH_SPELLED_OUT_CHARS)
+            remainder = min_length - spelled_out
+            prefix_terms = [f"[^<]{{{remainder}}}"] if remainder else []
+            prefix_terms.extend(["[^<]"] * spelled_out)
+            prefix_format = GrammarFormat(grammar="root ::= " + " ".join(prefix_terms))
             if max_length == min_length:
                 return prefix_format
             return SequenceFormat(
