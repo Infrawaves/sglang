@@ -108,7 +108,7 @@ renders the model:
 ## Checklist (DeepSeek-V4 case that covers each)
 
 - **Message dump**: roles lowercased; unknown and null fields dropped; `user`
-  reduced to role and content; null content becomes `""`; history tool calls keep
+  reduced to role, content and name; null content becomes `""`; history tool calls keep
   only `ToolCall`'s fields. (`ignored_fields`, `tool_results`; GLM-5.3's `tool_call_extra_fields`)
 - **Content parts**: which part types survive and the join separator. (`parts`)
 - **Tools**: all request tools or only those `tool_choice` allows; field order
