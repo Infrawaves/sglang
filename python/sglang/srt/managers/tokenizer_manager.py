@@ -1179,6 +1179,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 password=os.environ.get("SGLANG_CACHE_GT_REDIS_PASSWORD"),
             ),
             wait_seconds=cfg.cache_gt_header_wait_ms / 1000,
+            close_wait_seconds=cfg.cache_gt_timeout,
             metrics=CacheGtMetrics(role=role) if self.enable_metrics else None,
         )
         # Every worker of one cluster must report the same namespace digest.
@@ -1603,25 +1604,31 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         out["meta_info"]["cache_usage"] = state.cache_usage.to_dict()
 
     async def close_cache_accounting(self) -> None:
-        # First: it never raises, so a billing-ledger close error cannot skip it.
-        if getattr(self, "_cache_gt", None) is not None:
-            await self._cache_gt.aclose()
-        if self._cache_store is not None:
-            self._cache_accounting_closing = True
-            if self._cache_tasks:
-                # In-flight confirmations may still register a final renewal.
-                await asyncio.gather(*tuple(self._cache_tasks), return_exceptions=True)
-            renewals = getattr(self, "_cache_renewal_tasks", {})
-            renewal_tasks = tuple(renewals)
-            # Let a terminal response finish its bounded Redis renewal. Cancelling
-            # it would also interrupt a response awaiting that task via shield.
-            # Signal active maintainers too, so forced shutdown never waits for
-            # another engine output.
-            for finished_event in tuple(renewals.values()):
-                finished_event.set()
-            if renewal_tasks:
-                await asyncio.gather(*renewal_tasks, return_exceptions=True)
-            await self._cache_store.aclose()
+        try:
+            if self._cache_store is not None:
+                self._cache_accounting_closing = True
+                if self._cache_tasks:
+                    # In-flight confirmations may still register a final renewal.
+                    await asyncio.gather(
+                        *tuple(self._cache_tasks), return_exceptions=True
+                    )
+                renewals = getattr(self, "_cache_renewal_tasks", {})
+                renewal_tasks = tuple(renewals)
+                # Let a terminal response finish its bounded Redis renewal.
+                # Cancelling it would also interrupt a response awaiting that
+                # task via shield. Signal active maintainers too, so forced
+                # shutdown never waits for another engine output.
+                for finished_event in tuple(renewals.values()):
+                    finished_event.set()
+                if renewal_tasks:
+                    await asyncio.gather(*renewal_tasks, return_exceptions=True)
+                await self._cache_store.aclose()
+        finally:
+            # The observation goes last, even if the billing ledger failed to
+            # close; it never raises and waits at most --cache-gt-timeout for
+            # its decisions in flight.
+            if getattr(self, "_cache_gt", None) is not None:
+                await self._cache_gt.aclose()
 
     async def _prepare_cache_media_digests(self, obj, mm_inputs) -> None:
         if not isinstance(obj, GenerateReqInput) or mm_inputs is None:

@@ -531,6 +531,43 @@ class TestCacheGtWiring(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state.cache_gt.task)
         self.assertEqual(self.store.calls, 0)
 
+    async def test_billing_ledger_closes_before_the_shadow_ledger(self):
+        """The shadow ledger closes last, even after a billing-ledger close
+        error, and a stuck decision does not hold the shutdown."""
+        closed = []
+
+        class _BillingStore:
+            async def aclose(self):
+                closed.append("billing")
+                raise RuntimeError("billing ledger close failed")
+
+        class _ShadowStore(_GtStore):
+            async def aclose(self):
+                closed.append("shadow")
+
+        self.tm._cache_store = _BillingStore()
+        self.tm._cache_tasks = set()
+        self.tm._cache_renewal_tasks = {}
+        store = _ShadowStore()
+        self.tm._cache_gt = CacheGtAccountant(
+            store, wait_seconds=0, close_wait_seconds=0.01
+        )
+        request = self.tm._cache_gt.track(
+            arrival=None, supported=True, multimodal=False, namespace="ns"
+        )
+        self.tm._cache_gt.prepare_text(request, array("q", range(512)))
+        self.tm._cache_gt.start(
+            request, prompt_tokens=512, completion_tokens=1, finish_reason=None
+        )
+        await asyncio.wait_for(store.called.wait(), timeout=5)
+
+        with self.assertRaisesRegex(RuntimeError, "billing ledger close failed"):
+            await asyncio.wait_for(self.tm.close_cache_accounting(), timeout=5)
+        self.assertEqual(closed, ["billing", "shadow"])
+        self.assertFalse(request.task.done())
+        store.release.set()
+        self.assertEqual((await request.task).status, "ok")
+
 
 class TestRidToStateCleanupOnAbort(CustomTestCase):
     """Test that _handle_abort_req removes rid from rid_to_state."""

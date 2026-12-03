@@ -383,18 +383,31 @@ class CacheGtAccountant:
     ``attach`` lets a response wait at most ``wait_seconds`` after the first
     output before reporting "late". A late decision still completes and is
     counted in metrics, so later (non-streaming) outputs carry the real result.
+    ``aclose`` waits at most ``close_wait_seconds`` for decisions in flight.
     """
 
-    def __init__(self, store: Any, *, wait_seconds: float, metrics: Any = None):
-        if (
-            isinstance(wait_seconds, bool)
-            or not isinstance(wait_seconds, (int, float))
-            or not math.isfinite(wait_seconds)
-            or wait_seconds < 0
+    def __init__(
+        self,
+        store: Any,
+        *,
+        wait_seconds: float,
+        close_wait_seconds: float = 0.5,
+        metrics: Any = None,
+    ):
+        for name, value in (
+            ("wait_seconds", wait_seconds),
+            ("close_wait_seconds", close_wait_seconds),
         ):
-            raise ValueError("wait_seconds must be finite and nonnegative")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise ValueError(f"{name} must be finite and nonnegative")
         self._store = store
         self._wait_seconds = wait_seconds
+        self._close_wait_seconds = close_wait_seconds
         self._metrics = metrics
         self._tasks: set[asyncio.Task] = set()
         self._paused_until = 0.0
@@ -597,7 +610,9 @@ class CacheGtAccountant:
     async def aclose(self) -> None:
         self._closing = True
         if self._tasks:
-            await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
+            # Shutdown must not wait long on an observation. Tasks still running
+            # are not cancelled: a response may still be waiting for one.
+            await asyncio.wait(tuple(self._tasks), timeout=self._close_wait_seconds)
         try:
             await self._store.aclose()
         except Exception as exc:  # the rest of the shutdown must still run

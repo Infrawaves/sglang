@@ -451,6 +451,24 @@ class TestAccountant(CustomTestCase):
 
         self._run(case())
 
+    def test_close_does_not_wait_past_its_limit_for_a_stuck_decision(self):
+        """A decision that never returns cannot hold the shutdown that follows."""
+
+        async def case():
+            store = _FakeStore(result=_all_hit, delay=3600)
+            accountant = CacheGtAccountant(
+                store, wait_seconds=0.0, close_wait_seconds=0.01
+            )
+            request = await self._text_request(accountant, 512)
+            accountant.start(
+                request, prompt_tokens=512, completion_tokens=1, finish_reason=None
+            )
+            await asyncio.wait_for(accountant.aclose(), timeout=5)
+            self.assertTrue(store.closed)
+            self.assertFalse(request.task.done())  # left running, not cancelled
+
+        self._run(case())
+
     def test_close_survives_a_failing_redis_close(self):
         """Shutdown continues (scheduler release, sidecars) if closing fails."""
 
