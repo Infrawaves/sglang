@@ -921,8 +921,10 @@ def test_dp_dispatcher_broadcast_does_not_inflate_pending_counts_or_gauge():
                 dispatcher.broadcast({"_dp_type": "health_encode"}, timeout=5.0)
             )
             await asyncio.sleep(0)
-            # 4 broadcast futures are in pending_futures, but pending_counts stays [1, 0, 0, 0].
-            assert len(dispatcher._broadcast_req_ids) == 4
+            # Rank 0 is actively encoding within budget so health_encode only
+            # probes idle ranks 1..3 (3 broadcast futures), and pending_counts
+            # excludes all control broadcasts -> stays [1, 0, 0, 0].
+            assert len(dispatcher._broadcast_req_ids) == 3
             assert dispatcher.pending_counts == [1, 0, 0, 0]
             dispatcher._update_pending_gauge()
             assert gauge_values == {"0": 1, "1": 0, "2": 0, "3": 0}
@@ -992,5 +994,94 @@ def test_bootstrap_health_check_loop_startup_jitter_and_default_timeout(monkeypa
         # 3 failures evicted http://e1:8000, and the 4th probe revived it cleanly.
         assert bs.list_urls() == ["http://e1:8000"]
         assert bs._evicted_urls == {}
+
+    asyncio.run(run())
+
+
+def test_dp_dispatcher_health_skips_busy_ranks_and_detects_wedged_or_timed_out_ranks():
+    """Dispatcher-level /health skips ranks actively executing encodes within
+    budget (avoiding stalls behind synchronous GPU ViT forwards), refreshes
+    progress on completions, immediately returns 503 if any rank stalls past
+    the hang budget, and forces a real probe after a request timeout."""
+
+    async def run():
+        http_server.reset_health_cache()
+        dispatcher = _make_dispatcher(dp_size=2)
+        sent_sockets: list[object] = []
+
+        async def fake_send(sock, _payload):
+            sent_sockets.append(sock)
+
+        with (
+            patch.object(encoder_runtime, "async_sock_send", fake_send),
+            patch.object(http_server, "dp_dispatcher", dispatcher),
+        ):
+            # 1. Both ranks actively encoding -> /health returns 200 immediately
+            #    with ZERO health_encode messages sent to worker sockets.
+            t0 = asyncio.create_task(dispatcher.dispatch(_req("vid-0", 80000, modality="VIDEO")))
+            t1 = asyncio.create_task(dispatcher.dispatch(_req("vid-1", 80000, modality="VIDEO")))
+            await asyncio.sleep(0)
+            assert dispatcher.pending_counts == [1, 1]
+            sends_before = len(sent_sockets)
+
+            resp = await http_server.health_generate()
+            assert resp.status_code == 200
+            assert len(sent_sockets) == sends_before
+
+            # 2. Simulate rank 0 stalled past hang budget -> /health returns 503 immediately.
+            http_server.reset_health_cache()
+            dispatcher._rank_busy_since[0] = time.monotonic() - 35.0
+            probe_ranks, wedged_ranks = dispatcher.select_health_probe_ranks()
+            assert wedged_ranks == [0]
+            assert probe_ranks == []
+            resp_wedged = await http_server.health_generate()
+            assert resp_wedged.status_code == 503
+
+            # 3. Completing a request on rank 0 via _result_listener refreshes
+            #    _rank_busy_since[0] when another request is still queued there.
+            t0b = asyncio.create_task(dispatcher.dispatch(_req("img-0b", 1000)))
+            await asyncio.sleep(0)
+            assert dispatcher.req_id_to_rank["img-0b"] == 0
+            recv_mock = AsyncMock(
+                side_effect=[
+                    {"req_id": "vid-0", "_dp_type": "encode", "content": None},
+                    asyncio.CancelledError(),
+                ]
+            )
+            with patch.object(encoder_runtime, "async_sock_recv", recv_mock):
+                listener = asyncio.create_task(dispatcher._result_listener())
+                await asyncio.wait_for(t0, timeout=1.0)
+                with pytest.raises(asyncio.CancelledError):
+                    await listener
+            assert dispatcher._rank_busy_since[0] is not None
+            assert (time.monotonic() - dispatcher._rank_busy_since[0]) < 1.0
+            assert dispatcher.select_health_probe_ranks() == ([], [])
+
+            # Clean up remaining in-flight tasks.
+            for rid in ("vid-1", "img-0b"):
+                r = dispatcher.req_id_to_rank[rid]
+                fut = dispatcher.pending_futures[r].pop(rid)
+                dispatcher._release_inflight_patches(rid)
+                dispatcher._rank_busy_since[r] = None
+                fut.set_result({"req_id": rid, "_dp_type": "encode", "content": None})
+            await asyncio.gather(t1, t0b)
+
+            # 4. A request timeout on a rank marks it in _rank_needs_health_probe
+            #    so select_health_probe_ranks() requires a real probe even if busy.
+            with envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.override(0.05):
+                res_to = await dispatcher.dispatch(_req("hang-req", 5000, timeout_s=0.05))
+            assert res_to["_error_code"] == int(HTTPStatus.GATEWAY_TIMEOUT)
+            assert len(dispatcher._rank_needs_health_probe) == 1
+            timed_out_rank = next(iter(dispatcher._rank_needs_health_probe))
+            # Even with a fresh user request pending on timed_out_rank, it MUST be probed.
+            dispatcher.pending_futures[timed_out_rank]["after-to"] = (
+                asyncio.get_running_loop().create_future()
+            )
+            dispatcher._rank_busy_since[timed_out_rank] = time.monotonic()
+            probe_ranks, wedged_ranks = dispatcher.select_health_probe_ranks()
+            assert timed_out_rank in probe_ranks
+            assert wedged_ranks == []
+
+        http_server.reset_health_cache()
 
     asyncio.run(run())

@@ -628,14 +628,39 @@ async def handle_scheduler_receive_url_request(request: dict):
 
 
 async def _probe_dp_health(dispatcher: DPDispatcher) -> bool:
-    """Run one shared DP health broadcast and cache positive outcomes briefly."""
+    """Run one shared DP health probe and cache positive outcomes briefly."""
     global _health_cache_ok_until, _health_cache_dispatcher
     global _health_inflight_task, _health_inflight_dispatcher
     try:
-        results = await dispatcher.broadcast(
-            {"_dp_type": "health_encode"},
-            timeout=HEALTH_CHECK_TIMEOUT,
-        )
+        if hasattr(dispatcher, "select_health_probe_ranks"):
+            probe_ranks, wedged_ranks = dispatcher.select_health_probe_ranks()
+            if wedged_ranks:
+                logger.error(
+                    "Encoder DP health check failed: rank(s) %s stalled past "
+                    "encode hang budget without forward progress",
+                    wedged_ranks,
+                )
+                if _health_cache_dispatcher is dispatcher:
+                    _health_cache_ok_until = 0.0
+                return False
+            if not probe_ranks:
+                ok = dispatcher.all_ranks_alive
+                if ok:
+                    _health_cache_dispatcher = dispatcher
+                    _health_cache_ok_until = time.monotonic() + _HEALTH_CACHE_TTL_S
+                elif _health_cache_dispatcher is dispatcher:
+                    _health_cache_ok_until = 0.0
+                return ok
+            results = await dispatcher.broadcast(
+                {"_dp_type": "health_encode"},
+                timeout=HEALTH_CHECK_TIMEOUT,
+                ranks=probe_ranks,
+            )
+        else:
+            results = await dispatcher.broadcast(
+                {"_dp_type": "health_encode"},
+                timeout=HEALTH_CHECK_TIMEOUT,
+            )
         ok = dispatcher.all_ranks_alive and not any(r.get("_error") for r in results)
         if ok:
             _health_cache_dispatcher = dispatcher
