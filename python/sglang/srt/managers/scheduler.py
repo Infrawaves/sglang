@@ -2732,7 +2732,13 @@ class Scheduler(
         recv_req.error_msg = f"Multimodal feature reconstruction failed ({details})"
         recv_req.status_code = int(HTTPStatus.INTERNAL_SERVER_ERROR)
         logger.error(recv_req.error_msg)
-        self._release_demand_items(recv_req.mm_inputs.mm_items)
+        # Ranks where from_processor_output raised already released proxies inside
+        # its except block; only release on ranks where reconstruction succeeded
+        # (or where mm_inputs still carries valid items without local failure).
+        if local_error is None and isinstance(
+            recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
+        ):
+            self._release_demand_items(recv_req.mm_inputs.mm_items)
         recv_req.mm_inputs = None
 
     @staticmethod
@@ -2822,9 +2828,10 @@ class Scheduler(
         return None
 
     def _prepare_demand_images(self, req: Req) -> None:
+        demand = req.mm_demand
         if (
-            req.mm_demand is None
-            or not req.mm_demand.has_unrequested()
+            demand is None
+            or not demand.has_unrequested()
             or req.finished()
             or req.to_finish is not None
             or req.multimodal_inputs is None
@@ -2836,6 +2843,17 @@ class Scheduler(
         )
         if storage_prefix is None:
             return
+        # Skip repeated radix matching once early preparation has already run
+        # for this storage hint (even when historical images stay NOT_REQUESTED
+        # because they are covered by the prefix). Re-probe if the storage hint
+        # shrinks (e.g. partial host allocation or dropped prefetch); device/host
+        # eviction is still caught authoritatively at PrefillAdder admission.
+        if (
+            demand.prepared_storage_hint is not None
+            and storage_prefix >= demand.prepared_storage_hint
+        ):
+            return
+        demand.prepared_storage_hint = storage_prefix
         # Early matching must not allocate a Mamba slot or queue load-back.
         req.init_next_round_input(self.tree_cache, cow_mamba=False)
         prefix_len = max(req.prefix_len + req.host_hit_length, storage_prefix)
@@ -2849,7 +2867,6 @@ class Scheduler(
             if self.disagg_prefill_bootstrap_queue is not None
             else (),
             self.waiting_queue,
-            self.suspended_prefill_queue,
         )
         for queue in queues:
             for req in queue:

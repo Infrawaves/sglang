@@ -27,6 +27,11 @@ _SHA256_HEX_LENGTH = 64
 _MEDIA_ENVELOPE_FIELDS = frozenset(
     {"type", "format", "url", "image", "video", "audio", "content_hash"}
 )
+# Deployment-role flags written onto hf_config by ModelConfig must not change
+# multimodal cache identities between prefill and decode workers.
+_IGNORED_HF_CONFIG_KEYS = frozenset(
+    {"language_only", "encoder_only", "language_model_only", "skip_vision_modules"}
+)
 
 
 @runtime_checkable
@@ -419,7 +424,11 @@ def build_processor_fingerprint(
         if isinstance(processor, PreprocessFingerprintProvider)
         else {}
     )
-    hf_payload = hf_config.to_dict()
+    hf_payload = {
+        key: value
+        for key, value in hf_config.to_dict().items()
+        if key not in _IGNORED_HF_CONFIG_KEYS
+    }
     payload = {
         "transformers": transformers.__version__,
         "processor_class": f"{type(processor).__module__}.{type(processor).__qualname__}",

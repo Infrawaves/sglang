@@ -62,6 +62,9 @@ class ImageDemandState:
     next_materialization_id: int = 0
     # Prefix length of the admission attempt that last found images missing.
     blocked_prefix_len: int = 0
+    # Storage prefix hint last evaluated by early pre-admission preparation;
+    # None before the first early preparation has run.
+    prepared_storage_hint: Optional[int] = None
     error_msg: Optional[str] = None
     status_code: Optional[int] = None
 
