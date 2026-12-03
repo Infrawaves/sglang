@@ -482,16 +482,19 @@ const GENERIC_MESSAGE_KEYS: [&str; 7] = [
 ];
 
 /// Normalize a message as SGLang's pydantic dump does before rendering: roles
-/// lowercased, unknown and null fields dropped, `user` reduced to role and
-/// content, null content blanked.
+/// lowercased, unknown and null fields dropped, `user` reduced to role, content
+/// and name, null content blanked.
 fn engine_message(message: &JsonValue) -> JsonValue {
     let role = message["role"].as_str().unwrap_or_default().to_lowercase();
     let mut out = serde_json::Map::new();
-    if role != "user" {
-        for key in GENERIC_MESSAGE_KEYS {
-            if let Some(v) = message.get(key).filter(|v| !v.is_null()) {
-                out.insert(key.into(), v.clone());
-            }
+    let kept: &[&str] = if role == "user" {
+        &["name"]
+    } else {
+        &GENERIC_MESSAGE_KEYS
+    };
+    for &key in kept {
+        if let Some(v) = message.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.into(), v.clone());
         }
     }
     let content = match &message["content"] {

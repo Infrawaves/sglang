@@ -909,6 +909,8 @@ class ChatCompletionMessageGenericParam(BaseModel):
 class ChatCompletionMessageUserParam(BaseModel):
     role: Literal["user"]
     content: Union[str, List[ChatCompletionMessageContentPart]]
+    # The Kimi K3 encoding renders it as an attribute of the message tag.
+    name: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_thinking_parts_role(self):
@@ -919,6 +921,15 @@ class ChatCompletionMessageUserParam(BaseModel):
                         "thinking content parts are only valid in assistant messages"
                     )
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        # An unnamed message dumps without a "name" key: a null one would still
+        # satisfy a template's `message.name is defined`.
+        data = handler(self)
+        if data.get("name") is None:
+            data.pop("name", None)
+        return data
 
 
 ChatCompletionMessageParam = Union[

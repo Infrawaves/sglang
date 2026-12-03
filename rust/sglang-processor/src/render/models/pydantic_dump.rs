@@ -31,7 +31,7 @@ pub(crate) fn split_continuation(messages: &mut Vec<Value>, continuing: bool) ->
 }
 
 /// The pydantic dump SGLang renders: roles lowercased, unknown and null fields
-/// dropped, `user` reduced to role and content, null content blanked.
+/// dropped, `user` reduced to role, content and name, null content blanked.
 pub(super) fn engine_message(message: Value) -> Value {
     let mut message = match message {
         Value::Object(message) => message,
@@ -43,7 +43,7 @@ pub(super) fn engine_message(message: Value) -> Value {
         .unwrap_or_default()
         .to_lowercase();
     let kept: &[&str] = if role == "user" {
-        &["content"]
+        &["content", "name"]
     } else {
         &[
             "content",

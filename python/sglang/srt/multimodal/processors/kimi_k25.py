@@ -148,8 +148,17 @@ def _ensure_chw_rgb(image: torch.Tensor) -> torch.Tensor:
     return image[:3]
 
 
+def _default_max_gpu_resize_pixels() -> Optional[int]:
+    limit = int(envs.SGLANG_K3_MAX_GPU_RESIZE_PIXELS.get())
+    return limit if limit > 0 else None
+
+
 def _resize_bicubic_if_needed(
-    image: torch.Tensor, target_height: int, target_width: int
+    image: torch.Tensor,
+    target_height: int,
+    target_width: int,
+    *,
+    max_gpu_resize_pixels: Optional[int] = None,
 ) -> torch.Tensor:
     """Track the checkpoint processor's ``PIL.Image.resize(..., BICUBIC)``.
 
@@ -162,12 +171,22 @@ def _resize_bicubic_if_needed(
     8-bit levels of residual remain -- against PIL's float path we agree to 5e-3,
     i.e. the kernel matches and only the arithmetic differs.
     """
-    image = image.float()
     if image.shape[-2:] == (target_height, target_width):
-        return image
+        return image.float()
+    # ``max_gpu_resize_pixels`` (per source image, ``None`` for no cap): the
+    # fp32 copy of a very large source can exhaust a GPU that also holds the
+    # weights and KV cache, so resize oversized sources on the CPU and move the
+    # smaller result back to the original device.
+    device = image.device
+    if (
+        max_gpu_resize_pixels is not None
+        and max_gpu_resize_pixels > 0
+        and image.shape[-2] * image.shape[-1] > max_gpu_resize_pixels
+    ):
+        image = image.cpu()
     return (
         F.interpolate(
-            image,
+            image.float(),
             size=(target_height, target_width),
             mode="bicubic",
             align_corners=False,
@@ -175,6 +194,7 @@ def _resize_bicubic_if_needed(
         )
         .round_()
         .clamp_(0.0, 255.0)
+        .to(device)
     )
 
 
@@ -198,23 +218,40 @@ def _resize_chunk_size(source_batch: torch.Tensor, scratch_bytes_per_image: int)
 
 
 def _resize_bicubic_chunked(
-    source_batch: torch.Tensor, target_height: int, target_width: int
+    source_batch: torch.Tensor,
+    target_height: int,
+    target_width: int,
+    *,
+    max_gpu_resize_pixels: Optional[int] = None,
 ) -> torch.Tensor:
     """``_resize_bicubic_if_needed`` over batch slices that fit in free memory."""
     batch_size = source_batch.shape[0]
-    if batch_size <= 1:
-        return _resize_bicubic_if_needed(source_batch, target_height, target_width)
+    if batch_size <= 1 or not source_batch.is_cuda:
+        return _resize_bicubic_if_needed(
+            source_batch,
+            target_height,
+            target_width,
+            max_gpu_resize_pixels=max_gpu_resize_pixels,
+        )
 
     channels = source_batch.shape[-3]
     per_image_floats = source_batch[0].numel() + channels * target_height * target_width
     chunk = _resize_chunk_size(source_batch, per_image_floats * 4)
     if chunk >= batch_size:
-        return _resize_bicubic_if_needed(source_batch, target_height, target_width)
+        return _resize_bicubic_if_needed(
+            source_batch,
+            target_height,
+            target_width,
+            max_gpu_resize_pixels=max_gpu_resize_pixels,
+        )
 
     return torch.cat(
         [
             _resize_bicubic_if_needed(
-                source_batch[start : start + chunk], target_height, target_width
+                source_batch[start : start + chunk],
+                target_height,
+                target_width,
+                max_gpu_resize_pixels=max_gpu_resize_pixels,
             )
             for start in range(0, batch_size, chunk)
         ],
@@ -243,6 +280,7 @@ def _process_single_image(
     to_chw: Callable[[Union[torch.Tensor, Image.Image]], torch.Tensor] = _to_cuda_chw,
     post_resize: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     output_dtype: Optional[torch.dtype] = None,
+    max_gpu_resize_pixels: Optional[int] = None,
 ) -> torch.Tensor:
     """Process a single image on GPU: resize -> pad -> normalize -> patchify.
 
@@ -257,7 +295,12 @@ def _process_single_image(
     padded_h = new_h + config["pad_height"]
     padded_w = new_w + config["pad_width"]
 
-    x = _resize_bicubic_if_needed(image.unsqueeze(0), new_h, new_w)
+    x = _resize_bicubic_if_needed(
+        image.unsqueeze(0),
+        new_h,
+        new_w,
+        max_gpu_resize_pixels=max_gpu_resize_pixels,
+    )
     # The resize starts with .float(), so x never aliases the uint8 source.
     # For a large source that source outweighs the resized image, and holding
     # it keeps it resident across patchify, where the peak allocation lands.
@@ -277,6 +320,8 @@ def _resize_images_by_source_shape(
     indexed_images: list[tuple[int, torch.Tensor]],
     target_height: int,
     target_width: int,
+    *,
+    max_gpu_resize_pixels: Optional[int] = None,
 ) -> list[torch.Tensor]:
     """Resize images while batching only inputs with an identical source layout.
 
@@ -294,13 +339,19 @@ def _resize_images_by_source_shape(
         if len(images) == 1:
             index, image = images[0]
             resized_by_index[index] = _resize_bicubic_if_needed(
-                image.unsqueeze(0), target_height, target_width
+                image.unsqueeze(0),
+                target_height,
+                target_width,
+                max_gpu_resize_pixels=max_gpu_resize_pixels,
             )
             continue
 
         source_batch = torch.cat([image.unsqueeze(0) for _, image in images], dim=0)
         resized_batch = _resize_bicubic_chunked(
-            source_batch, target_height, target_width
+            source_batch,
+            target_height,
+            target_width,
+            max_gpu_resize_pixels=max_gpu_resize_pixels,
         )
         for local_index, (index, _) in enumerate(images):
             resized_by_index[index] = resized_batch[local_index : local_index + 1]
@@ -326,6 +377,7 @@ def _preprocess_group_streamed(
     patch_size: int,
     post_resize: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     output_dtype: Optional[torch.dtype] = None,
+    max_gpu_resize_pixels: Optional[int] = None,
 ) -> torch.Tensor:
     """Resize, post_resize and patchify one target-size group chunk by chunk.
 
@@ -362,7 +414,12 @@ def _preprocess_group_streamed(
             batch = torch.stack([indexed_images[p][1] for p in part])
             for p in part:
                 indexed_images[p] = (indexed_images[p][0], None)
-            x = _resize_bicubic_if_needed(batch, target_height, target_width)
+            x = _resize_bicubic_if_needed(
+                batch,
+                target_height,
+                target_width,
+                max_gpu_resize_pixels=max_gpu_resize_pixels,
+            )
             del batch
             if post_resize is not None:
                 x = post_resize(x)
@@ -383,6 +440,9 @@ def _preprocess_group_streamed(
     return out
 
 
+_UNSET = object()
+
+
 def _gpu_preprocess_images(
     images: list[Union[torch.Tensor, Image.Image]],
     resize_configs: list[dict],
@@ -393,6 +453,7 @@ def _gpu_preprocess_images(
     post_resize: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     per_image: bool = False,
     output_dtype: Optional[torch.dtype] = None,
+    max_gpu_resize_pixels: Optional[int] = _UNSET,
 ) -> tuple[Union[torch.Tensor, list[torch.Tensor]], torch.Tensor]:
     """GPU preprocessing pipeline for a batch of images.
 
@@ -412,7 +473,14 @@ def _gpu_preprocess_images(
     full-precision output never exists for the whole request at once. It must be passed for *both* branches below or
     not at all -- a mix leaves the single-image groups at the wider dtype, and
     the packed ``torch.cat`` would promote the narrow ones back to match.
+
+    ``max_gpu_resize_pixels`` caps per-source pixel count for GPU bicubic
+    resizing; oversized sources fall back to CPU bicubic resize and return to
+    the target device. Defaults to ``SGLANG_K3_MAX_GPU_RESIZE_PIXELS``; pass
+    ``None`` to force GPU resize unconditionally.
     """
+    if max_gpu_resize_pixels is _UNSET:
+        max_gpu_resize_pixels = _default_max_gpu_resize_pixels()
     n = len(images)
     empty_grids = torch.empty(0, 3, dtype=torch.int64)
     if n == 0:
@@ -447,6 +515,7 @@ def _gpu_preprocess_images(
                 to_chw=to_chw,
                 post_resize=post_resize,
                 output_dtype=output_dtype,
+                max_gpu_resize_pixels=max_gpu_resize_pixels,
             )
             all_patches[idx] = patches
             all_grids[idx] = _grid_thw_from_resize_config(config, patch_size)
@@ -467,6 +536,7 @@ def _gpu_preprocess_images(
                 patch_size,
                 post_resize=post_resize,
                 output_dtype=output_dtype,
+                max_gpu_resize_pixels=max_gpu_resize_pixels,
             )
             del indexed_images
 

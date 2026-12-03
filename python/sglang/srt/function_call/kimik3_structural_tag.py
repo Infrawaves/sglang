@@ -1,3 +1,4 @@
+import logging
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
 from xgrammar import StructuralTag
@@ -7,6 +8,7 @@ from xgrammar.structural_tag import (
     ConstStringFormat,
     ExcludeTokenFormat,
     Format,
+    GrammarFormat,
     JSONSchemaFormat,
     OptionalFormat,
     OrFormat,
@@ -33,6 +35,8 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_OPEN,
 )
 
+logger = logging.getLogger(__name__)
+
 _JSON_TYPES = (
     "string",
     "number",
@@ -54,6 +58,28 @@ _JSON_TO_XTML_TYPE = {
     "null": "null",
 }
 _STRING_KEYWORDS = {"format", "maxLength", "minLength", "pattern"}
+_LENGTH_ONLY_STRING_KEYS = frozenset(
+    {
+        "type",
+        "minLength",
+        "maxLength",
+        "description",
+        "title",
+        "default",
+        "examples",
+        "$comment",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+        "$defs",
+        "definitions",
+    }
+)
+# Caps the 2-state `<|` DFA so uncached compile stays under ~200 ms.
+_MAX_CLOSE_FREE_DFA_MIN_LENGTH = 32
+# Longer than ~99.9% of vocab tokens (the rest are runs of spaces or separators),
+# avoiding slow mask fills across the minLength boundary in the `[^<]` fallback.
+_MIN_LENGTH_SPELLED_OUT_CHARS = 32
 _NUMBER_KEYWORDS = {
     "exclusiveMaximum",
     "exclusiveMinimum",
@@ -364,6 +390,38 @@ def _restrict_schema_type(
     return _with_root_definitions(result, root_schema)
 
 
+def _length_bounded_close_free_string(
+    min_length: int,
+    max_length: Optional[int],
+) -> GrammarFormat:
+    # 2-state DFA over the first min_length codepoints: s{k} is normal,
+    # and t{k} follows "<" to forbid "|"; t0 carries that guard across the seam.
+    lines = [f"root ::= s{min_length}"]
+    for k in range(min_length, 0, -1):
+        lines.append(f's{k} ::= [^<] s{k - 1} | "<" t{k - 1}')
+        if k < min_length:
+            lines.append(f't{k} ::= [^<|] s{k - 1} | "<" t{k - 1}')
+    if max_length == min_length:
+        lines.append('s0 ::= ""')
+        lines.append('t0 ::= ""')
+    else:
+        tail_dispatch = (
+            f'TagDispatch(loop_after_dispatch=false, excludes=("{_CLOSE_TOKEN}"))'
+        )
+        if max_length is None:
+            lines.append(f"s0 ::= {tail_dispatch}")
+            lines.append('t0 ::= "" | [^<|] s0 | "<" t0')
+        else:
+            rem = max_length - min_length
+            lines.append(f"s0[max_chars={rem}] ::= {tail_dispatch}")
+            lines.append(f"tail0_raw ::= {tail_dispatch}")
+            lines.append(
+                f't0[max_chars={rem}] ::= "" | [^<|] tail0_raw | "<" tail1_inner'
+            )
+            lines.append('tail1_inner ::= "" | [^<|] tail0_raw | "<" tail1_inner')
+    return GrammarFormat(grammar="\n".join(lines))
+
+
 def _value_format(
     schema: Union[bool, Dict[str, Any]],
     json_type: str,
@@ -371,6 +429,68 @@ def _value_format(
 ) -> Format:
     if loose_string and json_type == "string":
         return AnyTextFormat()
+    if (
+        json_type == "string"
+        and isinstance(schema, dict)
+        and _LENGTH_ONLY_STRING_KEYS.issuperset(schema)
+    ):
+        min_length = schema.get("minLength", 0)
+        max_length = schema.get("maxLength")
+        if (
+            isinstance(min_length, int)
+            and not isinstance(min_length, bool)
+            and min_length >= 0
+            and (
+                "maxLength" not in schema
+                or (
+                    isinstance(max_length, int)
+                    and not isinstance(max_length, bool)
+                    and max_length >= min_length
+                )
+            )
+        ):
+            # XGrammar 0.2.7 qwen_xml strings admit <|close|>, allowing early stop;
+            # remove once length bounds work with excludes (mlc-ai/xgrammar#989).
+            if max_length is not None and (min_length == 0 or max_length > min_length):
+                logger.warning(
+                    "Kimi-K3 strict string uses XGrammar max_chars budget "
+                    "(min_length=%d, max_length=%d), which may increase "
+                    "fill_next_token_bitmask latency near the length boundary.",
+                    min_length,
+                    max_length,
+                )
+            if min_length == 0:
+                return AnyTextFormat(excludes=[_CLOSE_TOKEN], max_chars=max_length)
+            if min_length <= _MAX_CLOSE_FREE_DFA_MIN_LENGTH:
+                return _length_bounded_close_free_string(
+                    min_length=min_length, max_length=max_length
+                )
+            logger.warning(
+                "Kimi-K3 strict string min_length=%d exceeds close-free DFA "
+                "threshold (%d); falling back to [^<] prefix (higher uncached "
+                "compile latency and '<' disallowed in prefix).",
+                min_length,
+                _MAX_CLOSE_FREE_DFA_MIN_LENGTH,
+            )
+            # Spell out trailing chars so XGrammar precomputes masks across minLength.
+            spelled_out = min(min_length, _MIN_LENGTH_SPELLED_OUT_CHARS)
+            remainder = min_length - spelled_out
+            prefix_terms = [f"[^<]{{{remainder}}}"] if remainder else []
+            prefix_terms.extend(["[^<]"] * spelled_out)
+            prefix_format = GrammarFormat(grammar="root ::= " + " ".join(prefix_terms))
+            if max_length == min_length:
+                return prefix_format
+            return SequenceFormat(
+                elements=[
+                    prefix_format,
+                    AnyTextFormat(
+                        excludes=[_CLOSE_TOKEN],
+                        max_chars=(
+                            None if max_length is None else max_length - min_length
+                        ),
+                    ),
+                ]
+            )
     # XGrammar 0.2.1 miscompiles a one-sided negative integer lower bound:
     # {"type": "integer", "minimum": -N} accepts the incomplete value "-"
     # and rejects every valid negative integer. Splitting the range at zero

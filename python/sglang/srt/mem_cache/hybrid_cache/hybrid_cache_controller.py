@@ -249,6 +249,9 @@ class PrefetchOperation(StorageOperation):
         self._lock = threading.Lock()
         self._terminated_flag = False
         self.storage_hit_count = 0
+        # A background query may finish at different times across ranks. Only
+        # the scheduler's consensus drain publishes this preparation hint.
+        self.scheduler_prefix_hint: Optional[int] = None
         # KV pages the hit-time plan skips in front of the KV transfer: the
         # device trim, then the span head a component's block groups serve.
         self.prefetch_kv_page_offset = 0
