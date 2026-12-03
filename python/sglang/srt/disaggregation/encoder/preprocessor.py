@@ -765,25 +765,27 @@ class EncoderPreprocessor:
         batch_limit = MAX_REQUEST_BYTES * max(len(requests), 1)
         with media_budget(batch_limit):
             result = await self.process_mm_items(flat_items, modality)
-        if (
-            self.model_type in ("kimi_k3", "kimi_k31")
-            and modality == Modality.VIDEO
-            and len(requests) == 1
-        ):
-            # Direct /encode video calls without pre-planned video_chunks can
-            # expand to >1 chunk grids during preprocessing; align layout to
-            # actual produced grids for single-request video batches.
+        if self.model_type in ("kimi_k3", "kimi_k31") and modality == Modality.VIDEO:
             actual_grids = len(result.grid_thw)
-            if actual_grids > 0 and items_per_req[0] != actual_grids:
-                leaves = self._flatten_nested_items(requests[0]["mm_items"])
+            expected_grids = sum(items_per_req)
+            if actual_grids != expected_grids:
                 has_explicit_chunks = any(
                     isinstance(leaf, dict)
                     and isinstance(leaf.get("video_chunks"), list)
                     and len(leaf["video_chunks"]) > 0
-                    for leaf in leaves
+                    for req in requests
+                    for leaf in self._flatten_nested_items(req["mm_items"])
                 )
-                if not has_explicit_chunks:
+                if len(requests) == 1 and actual_grids > 0 and not has_explicit_chunks:
+                    # Direct /encode video calls without pre-planned video_chunks can
+                    # expand to >1 chunk grids during preprocessing; align layout to
+                    # actual produced grids for single-request video batches.
                     items_per_req = [actual_grids]
+                elif has_explicit_chunks:
+                    raise ValueError(
+                        f"Kimi-K3 explicit video_chunks grid count mismatch: "
+                        f"planned {expected_grids}, produced {actual_grids}"
+                    )
         return result, items_per_req
 
     def _flatten_batch_requests(

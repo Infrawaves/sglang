@@ -918,11 +918,12 @@ def test_sock_send_and_dispatch_return_enqueue_future_on_async_zmq_socket(
     "req_kwargs, expected",
     [
         ({"image_data": ["image.png"]}, True),
-        ({"video_data": ["clip.mp4"]}, False),
-        ({"image_data": ["image.png"], "video_data": ["clip.mp4"]}, False),
+        ({"video_data": ["clip.mp4"]}, True),
+        ({"image_data": ["image.png"], "video_data": ["clip.mp4"]}, True),
+        ({"image_data": ["image.png"], "audio_data": ["clip.wav"]}, False),
     ],
 )
-def test_decode_metadata_only_eligible_allows_pure_image_only(req_kwargs, expected):
+def test_decode_metadata_only_eligible_allows_image_and_video(req_kwargs, expected):
     manager = object.__new__(TokenizerManager)
     manager._drop_decode_mm_features = True
     manager.mm_processor = SimpleNamespace(process_mm_metadata_only_async=AsyncMock())

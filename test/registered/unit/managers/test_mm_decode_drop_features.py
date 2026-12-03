@@ -28,12 +28,12 @@ from sglang.srt.managers.mm_utils import (  # noqa: E402
     MultiModalityDataPaddingPatternMultimodalTokens,
     drop_mm_features_for_decode,
 )
-from sglang.srt.managers.schedule_batch import (  # noqa: E402
-    Modality,
+from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
 )
+from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
     CudaIpcTensorTransportProxy,
@@ -75,7 +75,9 @@ def test_drop_keeps_metadata_and_precomputed_hash():
 def test_drop_derives_pad_value_from_feature_first():
     item = _image_item((1, 2))
     reference = MultimodalDataItem(
-        modality=Modality.IMAGE, feature=item.feature.clone()
+        modality=Modality.IMAGE,
+        feature=item.feature.clone(),
+        model_specific_data=dict(item.model_specific_data),
     )
     reference.set_pad_value()
 
@@ -116,12 +118,16 @@ def test_decode_scheduler_builds_inputs_from_metadata_only():
     assert len(wire) * 10 < full_size
     mm_inputs = MultimodalInputs.from_processor_output(received)
     pads = [item.pad_value for item in items]
+    pad_tuples = [item.pad_values for item in items]
     assert [item.pad_value for item in mm_inputs.mm_items] == pads
+    assert [item.pad_values for item in mm_inputs.mm_items] == pad_tuples
     assert all(item.feature is None for item in mm_inputs.mm_items)
     padded = MultiModalityDataPaddingPatternMultimodalTokens().pad_input_tokens(
         array("q", received.input_ids), mm_inputs
     )
-    assert padded == array("q", [0, pads[0], pads[0], 0, pads[1], pads[1]])
+    assert padded == array(
+        "q", [0, pad_tuples[0][0], pad_tuples[0][1], 0, pad_tuples[1][0], pad_tuples[1][1]]
+    )
 
 
 @pytest.mark.parametrize(
@@ -153,7 +159,8 @@ def test_switch_applies_to_decode_only(mode, enabled, expected):
         (True, True, True, {}, False),
         (True, False, False, {}, False),
         (True, False, True, {"image_data": None}, False),
-        (True, False, True, {"video_data": ["clip.mp4"]}, False),
+        (True, False, True, {"video_data": ["clip.mp4"]}, True),
+        (True, False, True, {"image_data": None, "video_data": ["clip.mp4"]}, True),
         (True, False, True, {"audio_data": ["clip.wav"]}, False),
         (True, False, True, {"input_embeds": [[0.1]]}, False),
     ],

@@ -279,15 +279,52 @@ def prepare_kimi_k3_encoder_video_inputs(
                     "frame_indices": list(c.frame_indices),
                     "in_patch_limit": int(c.in_patch_limit),
                     "expected_grid_thw": list(c.grid_thw),
+                    "expected_frame_size": [
+                        int(plan.header.width),
+                        int(plan.header.height),
+                    ],
+                    "expected_num_tokens": int(c.num_tokens),
                 }
                 for c in plan.chunks
             ]
 
+        all_chunk_indices: list[list[int]] = []
+        for chunk_pos, chunk in enumerate(video_chunks):
+            if not isinstance(chunk, dict):
+                raise ValueError(
+                    f"Kimi-K3 video_chunks[{chunk_pos}] must be a dict, "
+                    f"got {type(chunk).__name__}"
+                )
+            raw_indices = chunk.get("frame_indices")
+            if not isinstance(raw_indices, (list, tuple)) or not raw_indices:
+                raise BadRequestError(
+                    f"Kimi-K3 video_chunks[{chunk_pos}] specified no frame_indices"
+                )
+            parsed_indices: list[int] = []
+            for raw_idx in raw_indices:
+                if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                    raise ValueError(
+                        f"Kimi-K3 video_chunks[{chunk_pos}] contains non-integer "
+                        f"frame index: {raw_idx!r}"
+                    )
+                parsed_indices.append(int(raw_idx))
+            all_chunk_indices.append(parsed_indices)
+
         unique_indices = sorted(
-            {int(idx) for chunk in video_chunks for idx in chunk["frame_indices"]}
+            {idx for indices in all_chunk_indices for idx in indices}
         )
         if not unique_indices:
             raise BadRequestError("Kimi-K3 video_chunks specified no frame_indices")
+
+        total_frames = int(len(video))
+        if total_frames <= 0:
+            raise ValueError("Kimi-K3 video contains no decodable frames")
+        min_idx, max_idx = unique_indices[0], unique_indices[-1]
+        if min_idx < 0 or max_idx >= total_frames:
+            raise ValueError(
+                f"Kimi-K3 video_chunks frame_indices out of bounds: "
+                f"min={min_idx}, max={max_idx}, video_total_frames={total_frames}"
+            )
 
         try:
             if hasattr(video, "get_frames_as_tensor"):
@@ -302,6 +339,12 @@ def prepare_kimi_k3_encoder_video_inputs(
             if is_corrupt_video_error(exc):
                 raise BadRequestError(CORRUPT_VIDEO_MESSAGE) from exc
             raise
+
+        if len(decoded) != len(unique_indices):
+            raise ValueError(
+                f"Kimi-K3 video decoder returned {len(decoded)} frame(s) for "
+                f"{len(unique_indices)} requested frame indices"
+            )
 
         frame_map: dict[int, torch.Tensor] = {}
         for idx, raw_frame in zip(unique_indices, decoded):
@@ -322,11 +365,36 @@ def prepare_kimi_k3_encoder_video_inputs(
                 frame = to_chw_uint8(frame)
             frame_map[idx] = frame
 
-        for chunk in video_chunks:
-            chunk_indices = [int(i) for i in chunk["frame_indices"]]
+        for chunk_pos, (chunk, chunk_indices) in enumerate(
+            zip(video_chunks, all_chunk_indices)
+        ):
             chunk_frames = [frame_map[i] for i in chunk_indices]
+            first_shape = tuple(chunk_frames[0].shape)
+            for f in chunk_frames[1:]:
+                if tuple(f.shape) != first_shape:
+                    raise ValueError(
+                        f"Kimi-K3 video chunk {chunk_pos} has inconsistent frame "
+                        f"shapes: {tuple(f.shape)} != {first_shape}"
+                    )
             stacked = torch.stack(chunk_frames, dim=0)  # [T_c, C, H, W] uint8
             height, width = int(stacked.shape[-2]), int(stacked.shape[-1])
+            expected_frame_size = chunk.get("expected_frame_size")
+            if expected_frame_size is not None:
+                if (
+                    not isinstance(expected_frame_size, (list, tuple))
+                    or len(expected_frame_size) != 2
+                ):
+                    raise ValueError(
+                        f"Kimi-K3 video chunk {chunk_pos} has invalid "
+                        f"expected_frame_size: {expected_frame_size!r}"
+                    )
+                exp_w, exp_h = int(expected_frame_size[0]), int(expected_frame_size[1])
+                if (width, height) != (exp_w, exp_h):
+                    raise ValueError(
+                        f"Kimi-K3 video chunk {chunk_pos} decoded frame dimensions "
+                        f"mismatch on encoder: decoded ({width}, {height}), "
+                        f"expected ({exp_w}, {exp_h})"
+                    )
             in_patch_limit = int(
                 chunk.get("in_patch_limit") or media_proc_cfg["in_patch_limit"]
             )
@@ -346,6 +414,15 @@ def prepare_kimi_k3_encoder_video_inputs(
                 raise InternalError(
                     f"Kimi-K3 video chunk grid mismatch on encoder: "
                     f"computed {grid_thw}, expected {tuple(int(v) for v in expected_grid)}"
+                )
+            expected_num_tokens = chunk.get("expected_num_tokens")
+            if expected_num_tokens is not None and int(
+                resize_config["num_tokens"]
+            ) != int(expected_num_tokens):
+                raise ValueError(
+                    f"Kimi-K3 video chunk {chunk_pos} token count mismatch on encoder: "
+                    f"computed {int(resize_config['num_tokens'])}, "
+                    f"expected {int(expected_num_tokens)}"
                 )
             grid_tensor = torch.tensor([grid_thw], dtype=torch.int64)
             model_specific_data: dict[str, Any] = {
