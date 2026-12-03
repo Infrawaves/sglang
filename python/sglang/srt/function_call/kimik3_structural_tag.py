@@ -1,3 +1,5 @@
+import functools
+import logging
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
 from xgrammar import StructuralTag
@@ -32,6 +34,24 @@ from sglang.srt.function_call.kimik3_format import (
     THINK_OPEN,
     TOOLS_CLOSE,
     TOOLS_OPEN,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(None)
+def _warn_once(msg: str) -> None:
+    logger.warning(msg)
+
+
+_MAX_CHARS_WARNING = (
+    "Kimi-K3 strict string maxLength uses XGrammar max_chars budget, which may "
+    "increase fill_next_token_bitmask latency near the length boundary."
+)
+_MIN_LENGTH_FALLBACK_WARNING = (
+    "Kimi-K3 strict string minLength exceeds the close-free DFA threshold; "
+    "falling back to [^<] prefix (higher uncached compile latency and '<' "
+    "disallowed in prefix)."
 )
 
 _JSON_TYPES = (
@@ -450,12 +470,15 @@ def _value_format(
         ):
             # XGrammar 0.2.7 qwen_xml strings admit <|close|>, allowing early stop;
             # remove once length bounds work with excludes (mlc-ai/xgrammar#989).
+            if max_length is not None and (min_length == 0 or max_length > min_length):
+                _warn_once(_MAX_CHARS_WARNING)
             if min_length == 0:
                 return AnyTextFormat(excludes=[_CLOSE_TOKEN], max_chars=max_length)
             if min_length <= _MAX_CLOSE_FREE_DFA_MIN_LENGTH:
                 return _length_bounded_close_free_string(
                     min_length=min_length, max_length=max_length
                 )
+            _warn_once(_MIN_LENGTH_FALLBACK_WARNING)
             # Spell out trailing chars so XGrammar precomputes masks across minLength.
             spelled_out = min(min_length, _MIN_LENGTH_SPELLED_OUT_CHARS)
             remainder = min_length - spelled_out

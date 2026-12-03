@@ -1,4 +1,5 @@
 import json
+import logging
 import sys
 from unittest.mock import Mock
 
@@ -33,6 +34,9 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_OPEN,
 )
 from sglang.srt.function_call.kimik3_structural_tag import (
+    _MAX_CHARS_WARNING,
+    _MIN_LENGTH_FALLBACK_WARNING,
+    _warn_once,
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_json_response_structural_tag,
     get_kimik3_structural_tag,
@@ -1679,6 +1683,45 @@ def test_string_non_int_and_inverted_length_bounds_fall_back_to_json_schema():
             [_value_tool({"type": "string", "minLength": 10, "maxLength": 5})],
             tool_choice="required",
         )
+
+
+def test_string_length_workaround_warnings_logged_once(caplog):
+    _warn_once.cache_clear()
+    try:
+        with caplog.at_level(
+            logging.WARNING,
+            logger="sglang.srt.function_call.kimik3_structural_tag",
+        ):
+            _grammar(
+                [_value_tool({"type": "string", "minLength": 1})],
+                tool_choice="required",
+            )
+            assert caplog.messages == []
+
+            _grammar(
+                [_value_tool({"type": "string", "maxLength": 10})],
+                tool_choice="required",
+            )
+            _grammar(
+                [_value_tool({"type": "string", "minLength": 2, "maxLength": 20})],
+                tool_choice="required",
+            )
+            assert caplog.messages == [_MAX_CHARS_WARNING]
+
+            _grammar(
+                [_value_tool({"type": "string", "minLength": 33})],
+                tool_choice="required",
+            )
+            _grammar(
+                [_value_tool({"type": "string", "minLength": 40})],
+                tool_choice="required",
+            )
+            assert caplog.messages == [
+                _MAX_CHARS_WARNING,
+                _MIN_LENGTH_FALLBACK_WARNING,
+            ]
+    finally:
+        _warn_once.cache_clear()
 
 
 if __name__ == "__main__":
