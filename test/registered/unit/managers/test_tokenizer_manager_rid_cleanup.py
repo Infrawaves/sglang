@@ -491,6 +491,7 @@ class TestCacheGtWiring(unittest.IsolatedAsyncioTestCase):
     async def test_first_stream_chunk_waits_for_the_decision(self):
         state = self._track("gt_stream", stream=True, wait_seconds=30)
         stream = self.tm._wait_one_response(state.obj)
+        self.addAsyncCleanup(stream.aclose)
         self.store.release.set()
         await self._publish(state, 1, _NOT_FINISHED)
         first = await anext(stream)
@@ -524,6 +525,7 @@ class TestCacheGtWiring(unittest.IsolatedAsyncioTestCase):
     async def test_aborted_first_output_decides_nothing(self):
         state = self._track("gt_abort", stream=True, wait_seconds=30)
         stream = self.tm._wait_one_response(state.obj)
+        self.addAsyncCleanup(stream.aclose)
         await self._publish(state, 3, {"type": "abort", "message": "client gone"})
         out = await anext(stream)
         self.assertEqual(out["meta_info"]["finish_reason"]["type"], "abort")
