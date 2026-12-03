@@ -8957,6 +8957,107 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         ][0]
         self.assertEqual(terminal["finish_reason"], "tool_calls")
 
+    def test_nested_object_tool_argument_streams_with_provenance_and_logprobs(self):
+        """Nested object arguments stream per token with exact token ID and logprob attribution."""
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(
+            tools=[{"type": "function", "function": {"name": "CallMcpTool"}}],
+            logprobs=True,
+            stream_options={
+                "include_internal_content": True,
+                "include_usage": True,
+            },
+        )
+        pieces = [
+            TOOLS_OPEN,
+            '<|open|>call tool="CallMcpTool" index="1"<|sep|>',
+            '<|open|>argument key="server" type="string"<|sep|>',
+            "user-nocode",
+            "<|close|>argument<|sep|>",
+            '<|open|>argument key="arguments" type="object"<|sep|>',
+            '{"contents": "',
+            "<!DOCTYPE html>\\n",
+            "<html><body>hi</body></html>",
+            '"}',
+            "<|close|>argument<|sep|>",
+            "<|close|>call<|sep|>",
+            TOOLS_CLOSE,
+        ]
+        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = lambda i: (
+            pieces[i - 200].encode()
+        )
+        events = [
+            self._logprob_event(
+                piece,
+                [200 + i],
+                completion_tokens=i + 1,
+                finish={"type": "stop"} if i == len(pieces) - 1 else None,
+            )
+            for i, piece in enumerate(pieces)
+        ]
+
+        lp = lambda tid: -0.1 * (tid + 1)
+        frames = self._frames(self._stream(events, req))
+        arg_frames = []
+        claimed_tokens = []
+        for frame in frames:
+            if not frame["choices"]:
+                continue
+            choice = frame["choices"][0]
+            delta = choice["delta"]
+            if choice.get("logprobs") and choice["logprobs"].get("content"):
+                claimed_tokens.extend(
+                    entry["token"] for entry in choice["logprobs"]["content"]
+                )
+            if delta.get("tool_calls"):
+                call = delta["tool_calls"][0]
+                internal = choice["internal_content"][0]
+                if "id" in call:
+                    self.assertEqual(call["function"]["arguments"], "")
+                    self.assertEqual(internal["token_ids"], [201])
+                    self.assertEqual(internal["logprobs"], [lp(201)])
+                else:
+                    arg_frames.append(
+                        (
+                            call["function"]["arguments"],
+                            internal["token_ids"],
+                            internal["logprobs"],
+                        )
+                    )
+
+        self.assertEqual(
+            arg_frames,
+            [
+                ("{", [201], [lp(201)]),
+                ('"server": "', [202], [lp(202)]),
+                ("user-nocode", [203], [lp(203)]),
+                ('"', [204], [lp(204)]),
+                (', "arguments": ', [205], [lp(205)]),
+                ('{"contents": "', [206], [lp(206)]),
+                ("<!DOCTYPE html>\\n", [207], [lp(207)]),
+                ("<html><body>hi</body></html>", [208], [lp(208)]),
+                ('"}', [209], [lp(209)]),
+                ("}", [210, 211], [lp(210), lp(211)]),
+            ],
+        )
+        self.assertEqual(
+            json.loads("".join(fragment for fragment, _, _ in arg_frames)),
+            {
+                "server": "user-nocode",
+                "arguments": {
+                    "contents": "<!DOCTYPE html>\n<html><body>hi</body></html>"
+                },
+            },
+        )
+        self.assertEqual(claimed_tokens, [f"t{200 + i}" for i in range(len(pieces))])
+        self._assert_no_logprobs_only_frame(frames)
+        terminal = [
+            f["choices"][0]
+            for f in frames
+            if f["choices"] and f["choices"][0]["finish_reason"]
+        ][0]
+        self.assertEqual(terminal["finish_reason"], "tool_calls")
+
     def test_one_engine_batch_has_separate_reasoning_and_content_token_ids(self):
         self.chat.reasoning_parser = "kimi_k3"
         self.template_manager.force_reasoning = True
