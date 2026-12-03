@@ -3,7 +3,11 @@
 
 At a request's first output, one Redis script records which complete 256-token
 prompt blocks appeared in any request during the previous two hours and makes
-this request's blocks visible for the next two hours. Results are observations
+this request's blocks visible for the next two hours. A non-streaming request's
+first output reaches the tokenizer only after SGLANG_FORCE_STREAM_INTERVAL
+tokens (default 50) or at finish, so its decision and its writes come that much
+later than a streaming request's: blocks others write in between count as hits
+(and as concurrent). Results are observations
 only: they never change billing, usage, or response bodies, and are exposed
 through the internal ``X-Sgl-Cache-Gt`` header and Prometheus metrics.
 
@@ -275,6 +279,7 @@ class RedisGtStore:
         self._password = password
         self._redis: Any = None
         self._script: Any = None
+        self._standalone_checked = False
 
     def _client(self):
         if self._redis is None:
@@ -306,12 +311,14 @@ class RedisGtStore:
         if not keys:
             return (0, 0, 0, 0, 0)
         try:
-            self._client()
+            client = self._client()
+            if not self._standalone_checked:
+                await self._check_standalone(client)
             result = await asyncio.wait_for(
                 self._script(keys=list(keys), args=[GT_WINDOW_MS, elapsed_ms]),
                 timeout=self._timeout_seconds,
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, CacheGtError):
             raise
         except Exception as exc:
             raise CacheGtError(type(exc).__name__) from exc
@@ -329,6 +336,20 @@ class RedisGtStore:
         ):
             raise CacheGtError("invalid result")
         return total, hit, concurrent, hit_1h, hit_5m
+
+    async def _check_standalone(self, client) -> None:
+        """Refuse a Redis Cluster: the multi-key script fails there (CROSSSLOT)."""
+        from redis.exceptions import ResponseError
+
+        try:
+            info = await asyncio.wait_for(
+                client.info("cluster"), timeout=self._timeout_seconds
+            )
+        except ResponseError:  # INFO not permitted, e.g. by an ACL: cannot check
+            info = {}
+        if info.get("cluster_enabled"):
+            raise CacheGtError("Redis Cluster is unsupported; use a standalone Redis")
+        self._standalone_checked = True
 
     async def aclose(self) -> None:
         client, self._redis, self._script = self._redis, None, None
@@ -428,7 +449,11 @@ class CacheGtAccountant:
         input_metadata: Optional[dict] = None,
         rid: Optional[str] = None,
     ) -> None:
-        """Begin the decision at the first output; same trigger as the ledger."""
+        """Begin the decision at the first output; same trigger as the ledger.
+
+        For a non-streaming request that output comes after
+        SGLANG_FORCE_STREAM_INTERVAL tokens or at finish, not at the first token.
+        """
         if self._closing or request.task is not None or request.result is not None:
             return
         reason = finish_reason.get("type") if isinstance(finish_reason, dict) else None

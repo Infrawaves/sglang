@@ -478,6 +478,40 @@ class TestAccountant(CustomTestCase):
 
         self._run(case())
 
+    def test_store_refuses_a_redis_cluster(self):
+        """The multi-key script fails on a cluster; name the cause, never run it."""
+        from redis.exceptions import NoPermissionError
+
+        class _Redis:
+            def __init__(self, info):
+                self._info = info
+
+            async def info(self, section):
+                if isinstance(self._info, Exception):
+                    raise self._info
+                return self._info
+
+        script_calls = []
+
+        async def script(*, keys, args):
+            script_calls.append(len(keys))
+            return [len(keys), 0, 0, 0, 0]
+
+        async def case(info):
+            store = RedisGtStore("redis://unused")
+            store._redis, store._script = _Redis(info), script
+            keys = build_gt_keys(list(range(256)), NS)
+            return await store.account(keys, elapsed_ms=0)
+
+        with self.assertRaisesRegex(CacheGtError, "Redis Cluster is unsupported"):
+            self._run(case({"cluster_enabled": 1}))
+        self.assertEqual(script_calls, [])
+        # A standalone Redis, or an ACL that denies INFO, still runs the script.
+        for info in ({"cluster_enabled": 0}, NoPermissionError("NOPERM")):
+            with self.subTest(info=info):
+                self.assertEqual(self._run(case(info)), (1, 0, 0, 0, 0))
+        self.assertEqual(script_calls, [1, 1])
+
 
 @unittest.skipUnless(_REDIS_URL, "set SGLANG_TEST_REDIS_URL to a disposable Redis")
 class TestRedisGtStore(CustomTestCase):

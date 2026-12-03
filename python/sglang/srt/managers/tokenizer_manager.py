@@ -1603,6 +1603,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         out["meta_info"]["cache_usage"] = state.cache_usage.to_dict()
 
     async def close_cache_accounting(self) -> None:
+        # First: it never raises, so a billing-ledger close error cannot skip it.
+        if getattr(self, "_cache_gt", None) is not None:
+            await self._cache_gt.aclose()
         if self._cache_store is not None:
             self._cache_accounting_closing = True
             if self._cache_tasks:
@@ -1619,18 +1622,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if renewal_tasks:
                 await asyncio.gather(*renewal_tasks, return_exceptions=True)
             await self._cache_store.aclose()
-        if getattr(self, "_cache_gt", None) is not None:
-            await self._cache_gt.aclose()
 
     async def _prepare_cache_media_digests(self, obj, mm_inputs) -> None:
-        if (
-            not isinstance(obj, GenerateReqInput)
-            or mm_inputs is None
-            or (
-                (obj.cache_ttl_seconds is None or obj.cache_user_id is None)
-                and getattr(self, "_cache_gt", None) is None
-            )
-        ):
+        if not isinstance(obj, GenerateReqInput) or mm_inputs is None:
+            return
+        needs_ledger = (
+            obj.cache_ttl_seconds is not None and obj.cache_user_id is not None
+        )
+        # Only requests the theoretical ledger will decide (see _track_cache_gt).
+        needs_gt = (
+            getattr(self, "_cache_gt", None) is not None
+            and obj.log_metrics
+            and self._cache_request_shape_supported(obj)
+        )
+        if not needs_ledger and not needs_gt:
             return
         try:
             # Hash real processor payloads before transport/release, off the
@@ -1638,7 +1643,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.to_thread(prepare_media_digests, mm_inputs)
         except Exception as exc:
             logger.warning(
-                "Cache accounting multimodal identity unavailable rid=%s error_type=%s",
+                "%s multimodal identity unavailable rid=%s error_type=%s",
+                "Cache accounting" if needs_ledger else "Cache GT",
                 obj.rid,
                 type(exc).__name__,
             )
