@@ -22,7 +22,10 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from grpc_reflection.v1alpha import reflection
 from smg_grpc_proto import sglang_encoder_pb2, sglang_encoder_pb2_grpc
 
-from sglang.srt.disaggregation.encoder.runtime import validate_encode_request
+from sglang.srt.disaggregation.encoder.runtime import (
+    _hold_encode_dispatch_lock,
+    validate_encode_request,
+)
 from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     await_task_completion_on_cancel,
@@ -117,7 +120,7 @@ class SGLangEncoderServer(SGLangEncoderServicer):
             # gRPC encode is image-only; the request follows the configured
             # cache and transfer backend. Keep TP dispatch and rank-0 collective
             # launch order identical when gRPC handlers run concurrently.
-            async with self.encoder.encode_dispatch_lock:
+            async with _hold_encode_dispatch_lock(self.encoder):
                 encode_task = asyncio.create_task(self._dispatch_encode(request_dict))
                 result = await await_task_completion_on_cancel(
                     encode_task, f"Encoder request {request.req_id}"
