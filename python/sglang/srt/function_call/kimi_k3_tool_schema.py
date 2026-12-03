@@ -345,6 +345,19 @@ def _invalid_schema_message(field_name: str, rejection: str) -> str:
     )
 
 
+def _go_value(value: Any) -> str:
+    # Go %v-style, as the official text renders it. Only the list form
+    # ("[object null]") is measured; the other forms are inferred.
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        return "[" + " ".join(map(_go_value, value)) + "]"
+    if isinstance(value, dict):
+        items = sorted(value.items())
+        return "map[" + " ".join(f"{k}:{_go_value(v)}" for k, v in items) + "]"
+    return str(value)
+
+
 async def resolve_kimi_k3_tool_schemas(
     tools: List[Tool],
 ) -> Tuple[List[Optional[Dict[str, Any]]], Optional[str]]:
@@ -362,14 +375,20 @@ async def resolve_kimi_k3_tool_schemas(
     if not schemas:
         return canonical, None
     # The official API's own check, made before Walle: {} is accepted.
-    if any(
-        isinstance(schema, dict) and schema and schema.get("type") != "object"
-        for schema in schemas.values()
-    ):
-        return [], (
-            "Invalid request: tools.function.parameters.type is required "
-            'and must be "object"'
-        )
+    for schema in schemas.values():
+        if not isinstance(schema, dict) or not schema:
+            continue
+        root_type = schema.get("type")
+        if root_type is None:
+            return [], (
+                "Invalid request: tools.function.parameters.type is required "
+                'and must be "object"'
+            )
+        if root_type != "object":
+            return [], (
+                'Invalid request: tools.function.parameters.type must be "object", '
+                f"got {_go_value(root_type)}"
+            )
     verdicts = await _process_walle_resolver().verdicts(schemas)
     for index, (parameters, rejection) in verdicts.items():
         if rejection is not None:

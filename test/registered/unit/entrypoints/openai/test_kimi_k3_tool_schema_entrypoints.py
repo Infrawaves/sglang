@@ -490,6 +490,14 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                 rejection,
             ),
             "type_object": ({"parameters": {"type": "object"}}, None),
+            "type_array": (
+                {"parameters": {"type": "array"}},
+                'Invalid request: tools.function.parameters.type must be "object", got array',
+            ),
+            "type_object_or_null": (
+                {"parameters": {"type": ["object", "null"]}},
+                'Invalid request: tools.function.parameters.type must be "object", got [object null]',
+            ),
         }
         tokenize = OpenAIServingTokenize(self.serving.tokenizer_manager)
         tokenize.chat_serving = self.serving
