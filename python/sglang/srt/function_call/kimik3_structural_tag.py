@@ -37,16 +37,6 @@ from sglang.srt.function_call.kimik3_format import (
 
 logger = logging.getLogger(__name__)
 
-_MAX_CHARS_WARNING = (
-    "Kimi-K3 strict string maxLength uses XGrammar max_chars budget, which may "
-    "increase fill_next_token_bitmask latency near the length boundary."
-)
-_MIN_LENGTH_FALLBACK_WARNING = (
-    "Kimi-K3 strict string minLength exceeds the close-free DFA threshold; "
-    "falling back to [^<] prefix (higher uncached compile latency and '<' "
-    "disallowed in prefix)."
-)
-
 _JSON_TYPES = (
     "string",
     "number",
@@ -462,14 +452,26 @@ def _value_format(
             # XGrammar 0.2.7 qwen_xml strings admit <|close|>, allowing early stop;
             # remove once length bounds work with excludes (mlc-ai/xgrammar#989).
             if max_length is not None and (min_length == 0 or max_length > min_length):
-                logger.warning_once(_MAX_CHARS_WARNING)
+                logger.warning(
+                    "Kimi-K3 strict string uses XGrammar max_chars budget "
+                    "(min_length=%d, max_length=%d), which may increase "
+                    "fill_next_token_bitmask latency near the length boundary.",
+                    min_length,
+                    max_length,
+                )
             if min_length == 0:
                 return AnyTextFormat(excludes=[_CLOSE_TOKEN], max_chars=max_length)
             if min_length <= _MAX_CLOSE_FREE_DFA_MIN_LENGTH:
                 return _length_bounded_close_free_string(
                     min_length=min_length, max_length=max_length
                 )
-            logger.warning_once(_MIN_LENGTH_FALLBACK_WARNING)
+            logger.warning(
+                "Kimi-K3 strict string min_length=%d exceeds close-free DFA "
+                "threshold (%d); falling back to [^<] prefix (higher uncached "
+                "compile latency and '<' disallowed in prefix).",
+                min_length,
+                _MAX_CLOSE_FREE_DFA_MIN_LENGTH,
+            )
             # Spell out trailing chars so XGrammar precomputes masks across minLength.
             spelled_out = min(min_length, _MIN_LENGTH_SPELLED_OUT_CHARS)
             remainder = min_length - spelled_out

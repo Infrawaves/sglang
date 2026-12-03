@@ -34,8 +34,6 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_OPEN,
 )
 from sglang.srt.function_call.kimik3_structural_tag import (
-    _MAX_CHARS_WARNING,
-    _MIN_LENGTH_FALLBACK_WARNING,
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_json_response_structural_tag,
     get_kimik3_structural_tag,
@@ -1684,43 +1682,51 @@ def test_string_non_int_and_inverted_length_bounds_fall_back_to_json_schema():
         )
 
 
-def test_string_length_workaround_warnings_logged_once(caplog):
-    logging.Logger.warning_once.cache_clear()
-    try:
-        with caplog.at_level(
-            logging.WARNING,
-            logger="sglang.srt.function_call.kimik3_structural_tag",
-        ):
-            _grammar(
-                [_value_tool({"type": "string", "minLength": 1})],
-                tool_choice="required",
-            )
-            assert caplog.messages == []
+def test_string_length_workaround_warnings_logged(caplog):
+    with caplog.at_level(
+        logging.WARNING,
+        logger="sglang.srt.function_call.kimik3_structural_tag",
+    ):
+        _grammar(
+            [_value_tool({"type": "string", "minLength": 1})],
+            tool_choice="required",
+        )
+        assert caplog.messages == []
 
-            _grammar(
-                [_value_tool({"type": "string", "maxLength": 10})],
-                tool_choice="required",
-            )
-            _grammar(
-                [_value_tool({"type": "string", "minLength": 2, "maxLength": 20})],
-                tool_choice="required",
-            )
-            assert caplog.messages == [_MAX_CHARS_WARNING]
+        _grammar(
+            [_value_tool({"type": "string", "maxLength": 10})],
+            tool_choice="required",
+        )
+        _grammar(
+            [_value_tool({"type": "string", "minLength": 2, "maxLength": 20})],
+            tool_choice="required",
+        )
+        assert len(caplog.messages) == 2
+        assert "max_chars" in caplog.messages[0]
+        assert "min_length=0, max_length=10" in caplog.messages[0]
+        assert "max_chars" in caplog.messages[1]
+        assert "min_length=2, max_length=20" in caplog.messages[1]
 
-            _grammar(
-                [_value_tool({"type": "string", "minLength": 33})],
-                tool_choice="required",
-            )
-            _grammar(
-                [_value_tool({"type": "string", "minLength": 40})],
-                tool_choice="required",
-            )
-            assert caplog.messages == [
-                _MAX_CHARS_WARNING,
-                _MIN_LENGTH_FALLBACK_WARNING,
-            ]
-    finally:
-        logging.Logger.warning_once.cache_clear()
+        caplog.clear()
+        _grammar(
+            [_value_tool({"type": "string", "minLength": 33})],
+            tool_choice="required",
+        )
+        assert len(caplog.messages) == 1
+        assert "min_length=33" in caplog.messages[0]
+        assert "threshold (32)" in caplog.messages[0]
+        assert "max_chars" not in caplog.messages[0]
+
+        caplog.clear()
+        _grammar(
+            [_value_tool({"type": "string", "minLength": 40, "maxLength": 50})],
+            tool_choice="required",
+        )
+        assert len(caplog.messages) == 2
+        assert "max_chars" in caplog.messages[0]
+        assert "min_length=40, max_length=50" in caplog.messages[0]
+        assert "min_length=40" in caplog.messages[1]
+        assert "threshold (32)" in caplog.messages[1]
 
 
 if __name__ == "__main__":
