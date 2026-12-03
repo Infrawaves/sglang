@@ -1,6 +1,6 @@
 import json
 import sys
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import xgrammar as xgr
@@ -1444,6 +1444,171 @@ def test_walle_degrades_a_contradicting_single_anyof_branch_to_any_value():
     for length in (1, 30):
         assert _accepts(grammar, _kvv_call(_argument("v", "string", "a" * length)))
     assert _accepts(grammar, _kvv_call(_argument("v", "number", "1")))
+
+
+def test_auto_hook_constrains_required_optional_and_ambiguous_container_arguments():
+    """Auto tool-call grammar constrains object/array values to valid JSON across all paths."""
+    mcp_tool = Tool(
+        type="function",
+        function=Function(
+            name="CallMcpTool",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "arguments": {"type": "object"},
+                    "todos": {"type": "array"},
+                    'a"&b': {"type": "string"},
+                },
+                "required": ["server", "arguments"],
+            },
+        ),
+    )
+    ambiguous_tool = Tool(
+        type="function",
+        function=Function(
+            name="ask_user",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "questions": {"type": ["string", "array"]},
+                },
+                "required": ["questions"],
+            },
+        ),
+    )
+    structural_tag = get_kimik3_auto_tool_call_structural_tag(
+        [mcp_tool, ambiguous_tool]
+    )
+    assert structural_tag is not None
+
+    assert _token_accepts(
+        structural_tag,
+        _tools_section(
+            _call(
+                "CallMcpTool",
+                1,
+                _argument("server", "string", "user-nocode"),
+                _argument(
+                    "arguments",
+                    "object",
+                    '{"path":"index.html","html":"<html>a < b <|open|> <|close|x></html>","nested":[1,2]}',
+                ),
+                _argument("todos", "array", '[{"content":"ship it","done":false}]'),
+                _argument("a&quot;&amp;b", "string", "raw & text"),
+            )
+        ),
+    )
+    assert _token_accepts(
+        structural_tag,
+        _tools_section(
+            _call("ask_user", 2, _argument("questions", "array", '[{"header":"Q"}]'))
+        ),
+    )
+
+    for bad_obj in (
+        '{"content":"Fix "bug""}',
+        '{"options": "" as any}',
+        '{"a":1,}',
+        '{"a":1',
+        "",
+    ):
+        assert not _token_accepts(
+            structural_tag,
+            _tools_section(
+                _call(
+                    "CallMcpTool",
+                    1,
+                    _argument("server", "string", "user-nocode"),
+                    _argument("arguments", "object", bad_obj),
+                )
+            ),
+        )
+
+    for bad_array in (
+        '[{"content":"Fix "bug""}]',
+        '[{"header":"Q","options": "" as any}]',
+        "[1,2,]",
+        "[1,2",
+    ):
+        assert not _token_accepts(
+            structural_tag,
+            _tools_section(
+                _call(
+                    "CallMcpTool",
+                    1,
+                    _argument("server", "string", "user-nocode"),
+                    _argument("arguments", "object", "{}"),
+                    _argument("todos", "array", bad_array),
+                )
+            ),
+        )
+        assert not _token_accepts(
+            structural_tag,
+            _tools_section(
+                _call("ask_user", 2, _argument("questions", "array", bad_array))
+            ),
+        )
+
+
+def test_auto_hook_caps_container_json_whitespace_and_respects_server_config():
+    """Structural whitespace in auto container JSON is bounded while string contents stay unbounded."""
+    tool = Tool(
+        type="function",
+        function=Function(
+            name="emit",
+            parameters={
+                "type": "object",
+                "properties": {"payload": {"type": "object"}},
+                "required": ["payload"],
+            },
+        ),
+    )
+
+    default_tag = get_kimik3_auto_tool_call_structural_tag([tool])
+    assert default_tag is not None
+    assert _token_accepts(
+        default_tag,
+        _tools_section(
+            _call("emit", 1, _argument("payload", "object", '{"a":""' + " " * 16 + "}"))
+        ),
+    )
+    assert not _token_accepts(
+        default_tag,
+        _tools_section(
+            _call("emit", 1, _argument("payload", "object", '{"a":""' + " " * 17 + "}"))
+        ),
+    )
+    assert _token_accepts(
+        default_tag,
+        _tools_section(
+            _call(
+                "emit", 1, _argument("payload", "object", '{"a":"' + " " * 128 + '"}')
+            )
+        ),
+    )
+
+    class _ServingStub:
+        constrained_json_max_whitespace_cnt = 4
+
+    with patch(
+        "sglang.srt.function_call.kimik3_structural_tag.get_serving",
+        return_value=_ServingStub(),
+    ):
+        configured_tag = get_kimik3_auto_tool_call_structural_tag([tool])
+    assert configured_tag is not None
+    assert _token_accepts(
+        configured_tag,
+        _tools_section(
+            _call("emit", 1, _argument("payload", "object", '{"a":""' + " " * 4 + "}"))
+        ),
+    )
+    assert not _token_accepts(
+        configured_tag,
+        _tools_section(
+            _call("emit", 1, _argument("payload", "object", '{"a":""' + " " * 5 + "}"))
+        ),
+    )
 
 
 if __name__ == "__main__":
