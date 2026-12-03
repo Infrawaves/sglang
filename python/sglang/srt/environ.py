@@ -2708,6 +2708,11 @@ class Envs:
     # TP-only scheduling (no DP attention, no PP) and the preprocess cache;
     # any other request keeps the full tokenizer path.
     SGLANG_K3_IMAGE_DEMAND_PREPROCESS = EnvBool(False)
+    # Non-positive values keep one vision launch per owning rank.
+    SGLANG_K3_VISION_MAX_FRAMES_PER_BATCH = EnvInt(0)
+    # Per-source pixel limit above which Kimi GPU bicubic resize falls back to
+    # CPU to avoid OOM on a GPU shared with weights/KV cache. Set <= 0 to disable.
+    SGLANG_K3_MAX_GPU_RESIZE_PIXELS = EnvInt(512 * 1024 * 1024 // (4 * (1 + 4)))
     # MiB of idle preprocessing cache the Kimi-K3 tokenizer may keep on its GPU,
     # which it shares with TP rank 0; above this, all of it goes back to the driver.
     SGLANG_K3_PREPROCESS_RELEASE_THRESHOLD_MB = EnvInt(512)

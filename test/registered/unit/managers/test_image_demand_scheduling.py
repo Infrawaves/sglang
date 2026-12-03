@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import msgspec
 import pytest
 import torch
+import zmq
+import zmq.asyncio
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -29,6 +31,8 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     ImagesReadyReq,
     MaterializeImagesReq,
     TokenizedGenerateReqInput,
+    async_sock_recv,
+    sock_send,
 )
 from sglang.srt.managers.mm_utils import (  # noqa: E402
     ShmPointerMMData,
@@ -45,6 +49,7 @@ from sglang.srt.multimodal.demand_preprocess import (  # noqa: E402
     DemandImageSources,
     ImageDemandStatus,
 )
+from sglang.srt.utils.network import await_zmq_send  # noqa: E402
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -828,3 +833,100 @@ def test_batch_capacity_does_not_delay_image_preparation():
     plan = scheduler.get_new_batch_prefill(running)
     assert plan.batch_to_run is None
     assert req.mm_demand.pending == {0: (0, 1, 2)}
+
+
+@pytest.mark.parametrize("use_pickle_ipc", [False, True])
+def test_sock_send_and_dispatch_return_enqueue_future_on_async_zmq_socket(
+    use_pickle_ipc,
+):
+    async def main():
+        ctx = zmq.asyncio.Context()
+        endpoint = f"inproc://test-sock-send-{id(ctx)}-{int(use_pickle_ipc)}"
+        receiver = ctx.socket(zmq.PULL)
+        sender = ctx.socket(zmq.PUSH)
+        try:
+            receiver.bind(endpoint)
+            sender.connect(endpoint)
+
+            payload = ImagesReadyReq(
+                rid="r",
+                ticket=3,
+                materialization_id=0,
+                image_indices=[0],
+                error_msg="ok",
+                status_code=200,
+            )
+
+            sent = False
+
+            def mark_sent():
+                nonlocal sent
+                sent = True
+
+            with patch(
+                "sglang.srt.managers.io_struct._USE_PICKLE_IPC", use_pickle_ipc
+            ):
+                fut = sock_send(sender, payload)
+                assert asyncio.isfuture(fut)
+                await await_zmq_send(fut, mark_sent, require_future=True)
+                assert sent is True
+
+                received = await async_sock_recv(receiver)
+                assert isinstance(received, ImagesReadyReq)
+                assert (
+                    received.rid,
+                    received.ticket,
+                    received.materialization_id,
+                    received.image_indices,
+                    received.error_msg,
+                    received.status_code,
+                ) == ("r", 3, 0, [0], "ok", 200)
+
+                manager = object.__new__(TokenizerManager)
+                manager.tokenizer_ipc_name = None
+                manager.send_to_scheduler = sender
+                dispatched = False
+
+                def mark_dispatched():
+                    nonlocal dispatched
+                    dispatched = True
+
+                dispatch_fut = manager._dispatch_to_scheduler(payload)
+                assert asyncio.isfuture(dispatch_fut)
+                await await_zmq_send(
+                    dispatch_fut, mark_dispatched, require_future=True
+                )
+                assert dispatched is True
+
+                received2 = await async_sock_recv(receiver)
+                assert isinstance(received2, ImagesReadyReq)
+                assert (
+                    received2.rid,
+                    received2.ticket,
+                    received2.materialization_id,
+                    received2.image_indices,
+                ) == ("r", 3, 0, [0])
+        finally:
+            sender.close(linger=0)
+            receiver.close(linger=0)
+            ctx.term()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    "req_kwargs, expected",
+    [
+        ({"image_data": ["image.png"]}, True),
+        ({"video_data": ["clip.mp4"]}, False),
+        ({"image_data": ["image.png"], "video_data": ["clip.mp4"]}, False),
+    ],
+)
+def test_decode_metadata_only_eligible_allows_pure_image_only(req_kwargs, expected):
+    manager = object.__new__(TokenizerManager)
+    manager._drop_decode_mm_features = True
+    manager.mm_processor = SimpleNamespace(process_mm_metadata_only_async=AsyncMock())
+    request = GenerateReqInput(text="hi", rid="r", **req_kwargs)
+
+    with envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(False):
+        assert manager._decode_mm_metadata_only_eligible(request) is expected
