@@ -782,7 +782,8 @@ class TestResolveToolAndResponseSchemas(CustomTestCase):
                 )
                 self.assertEqual(canonical, [])
                 self.assertIn(
-                    "tool 'f': Invalid tool parameters schema: infinite recursion",
+                    "Invalid request: tools.function.parameters is not a valid "
+                    "moonshot flavored json schema, details: <infinite recursion>",
                     error,
                 )
         self.assertGreaterEqual(pool.calls, 2)
@@ -842,7 +843,8 @@ class TestResolveToolAndResponseSchemas(CustomTestCase):
                 )
                 self.assertIsNone(canonical)
                 self.assertIn(
-                    "response_format.json_schema: Invalid JSON schema: infinite recursion",
+                    "Invalid request: response_format.json_schema is not a valid "
+                    "moonshot flavored json schema, details: <infinite recursion>",
                     error,
                 )
         # Same valid and bad schemas hit the SHA-256 LRU cache after first ask.

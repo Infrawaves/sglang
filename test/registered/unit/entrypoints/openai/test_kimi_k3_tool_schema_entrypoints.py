@@ -79,7 +79,10 @@ _SERVED = {
     "properties": {"b": {"type": "integer"}, "a": {"type": "boolean"}},
     "required": ["a", "undeclared"],
 }
-_REJECTION = "tool 'f': Invalid tool parameters schema:"
+_REJECTION = (
+    "Invalid request: tools.function.parameters is not a valid moonshot "
+    "flavored json schema, details: <"
+)
 
 
 def _object_schema():
@@ -410,6 +413,50 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
 
         self._assert_grammar(accepts=(k2_call(7),), rejects=(k2_call(8),))
 
+    def test_walle_sees_the_original_schema(self):
+        """Walle lite alone decides, on the schema the client sent: no metaschema
+        pre-check and no rewriting of type aliases such as "varchar"."""
+
+        def schema(**prop):
+            return {"type": "object", "properties": {"a": prop}}
+
+        cases = {
+            "type_5": (schema(type=5), "type must be string or array of strings"),
+            "varchar": (schema(type="varchar"), "invalid type"),
+            "min_length_-1": (schema(type="string", minLength=-1), None),
+            "title_123": ({**schema(type="string", title=123), "title": 123}, None),
+        }
+        anthropic = AnthropicServing(self.serving)
+        for case, (parameters, rejection) in cases.items():
+            routes = {
+                "chat": lambda: self._chat(_tool(parameters)),
+                "anthropic": lambda: _run(
+                    anthropic.handle_messages(
+                        AnthropicMessagesRequest.model_validate(
+                            self._anthropic_body(parameters)
+                        ),
+                        Mock(headers={}),
+                    )
+                ),
+                "tokenize": lambda: self._tokenize(parameters),
+            }
+            for route, call in routes.items():
+                with self.subTest(case=case, route=route):
+                    self.internal_request = None
+                    response = call()
+                    if rejection is None:
+                        if route == "tokenize":
+                            self.assertIsInstance(response, TokenizeResponse)
+                        else:
+                            self.assertIsNotNone(self.internal_request)
+                        continue
+                    self.assertEqual(response.status_code, 400)
+                    body = json.loads(response.body)
+                    message = body.get("message") or body["error"]["message"]
+                    self.assertIn(_REJECTION, message)
+                    self.assertIn(f"At path 'properties.a': {rejection}>", message)
+                    self.assertIsNone(self.internal_request)
+
     def test_walle_lite_gate_regressions_over_real_walle(self):
         """Real Walle v0.1.19 validate_schema(lite) gate at Chat Completions:
         - Case 1 (bad_circular) in response_format.json_schema (strict=True/False) -> 400
@@ -564,7 +611,7 @@ class TestKimiK3ToolSchemaErrors(_ToolSchemaServingTest):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(
             json.loads(response.body)["error"]["message"],
-            "tool 'A': Invalid tool parameters schema: infinite recursion",
+            _REJECTION + "infinite recursion>",
         )
 
         self.assertEqual(self._chat(b).status_code, 503)
@@ -664,34 +711,6 @@ class TestKimiK3ToolSchemaErrors(_ToolSchemaServingTest):
         self.assertEqual(routes["anthropic"][1]["error"]["type"], "api_error")
         self.assertIsNone(self.internal_request)
 
-    def test_malformed_schema_keeps_its_metaschema_error(self):
-        """The metaschema check runs first: walle never sees such a schema, and
-        the client gets the error naming the malformed keyword."""
-        malformed = {"type": "object", "properties": {"a": {"type": 5}}}
-        unreachable = AssertionError("walle asked about a malformed schema")
-        anthropic = AnthropicServing(self.serving)
-        with patch.object(_WalleSchemaResolver, "verdicts", side_effect=unreachable):
-            routes = {
-                "chat": self._chat(_tool(malformed)),
-                "anthropic": _run(
-                    anthropic.handle_messages(
-                        AnthropicMessagesRequest.model_validate(
-                            self._anthropic_body(malformed)
-                        ),
-                        Mock(headers={}),
-                    )
-                ),
-                "tokenize": self._tokenize(malformed),
-            }
-        for route, response in routes.items():
-            with self.subTest(route=route):
-                self.assertEqual(response.status_code, 400)
-                body = json.loads(response.body)
-                self.assertIn(
-                    "invalid 'parameters' schema",
-                    body.get("message") or body["error"]["message"],
-                )
-
 
 class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
     """Non-strict tools and response_format.json_schema across every entry point."""
@@ -736,9 +755,7 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
                 self.internal_request = None
                 resp = self._chat(_tool(_REJECTED, strict=strict))
                 self.assertEqual(resp.status_code, 400)
-                self.assertIn(
-                    "tool 'f': Invalid tool parameters schema:", resp.body.decode()
-                )
+                self.assertIn(_REJECTION, resp.body.decode())
                 self.assertIsNone(self.internal_request)
 
             with self.subTest(strict=strict, case="accepted"):
@@ -772,7 +789,9 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
                     resp = call(_REJECTED, strict=strict)
                     self.assertEqual(resp.status_code, 400)
                     self.assertIn(
-                        f"{field_name}: Invalid JSON schema:", resp.body.decode()
+                        f"Invalid request: {field_name} is not a valid moonshot "
+                        "flavored json schema, details: <",
+                        resp.body.decode(),
                     )
                     self.assertIsNone(self.internal_request)
 
@@ -811,7 +830,8 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
                 payload = json.loads(resp.body)
                 self.assertEqual(payload["error"]["type"], "invalid_request_error")
                 self.assertIn(
-                    "response_format.json_schema:", payload["error"]["message"]
+                    "response_format.json_schema is not a valid",
+                    payload["error"]["message"],
                 )
                 self.assertIsNone(self.internal_request)
 
@@ -834,7 +854,10 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
             with self.subTest(route="tokenize", strict=strict):
                 rejected = self._tokenize(response_format=rf_bad)
                 self.assertEqual(rejected.status_code, 400)
-                self.assertIn("response_format.json_schema:", rejected.body.decode())
+                self.assertIn(
+                    "response_format.json_schema is not a valid",
+                    rejected.body.decode(),
+                )
                 ok = self._tokenize(response_format=rf_ok)
                 self.assertIsInstance(ok, TokenizeResponse)
 

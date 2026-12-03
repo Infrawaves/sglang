@@ -3108,8 +3108,11 @@ class ServingChatTestCase(CustomTestCase):
                 self.chat._resolve_kimi_k3_tool_schemas(request)
             )
 
-        self.assertIn("parameters schema", validate(parameters=recursive, strict=True))
-        self.assertIn("parameters schema", validate(parameters=recursive, strict=False))
+        for strict in (True, False):
+            self.assertIn(
+                "tools.function.parameters is not a valid",
+                validate(parameters=recursive, strict=strict),
+            )
         # Deeper than the interpreter stack: served, not a 500.
         self.assertIsNone(validate(parameters=deep_alias_chain, strict=True))
 

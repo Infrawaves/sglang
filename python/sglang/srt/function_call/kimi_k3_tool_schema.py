@@ -337,6 +337,14 @@ class WalleWorkerPool:
 _check_walle_worker_starts = functools.cache(run_walle_worker_once)
 
 
+def _invalid_schema_message(field_name: str, rejection: str) -> str:
+    # Moonshot's official wording, so clients can match it.
+    return (
+        f"Invalid request: {field_name} is not a valid moonshot flavored json "
+        f"schema, details: <{rejection}>"
+    )
+
+
 async def resolve_kimi_k3_tool_schemas(
     tools: List[Tool],
 ) -> Tuple[List[Optional[Dict[str, Any]]], Optional[str]]:
@@ -358,7 +366,7 @@ async def resolve_kimi_k3_tool_schemas(
         if rejection is not None:
             return (
                 [],
-                f"tool {tools[index].function.name!r}: Invalid tool parameters schema: {rejection}",
+                _invalid_schema_message("tools.function.parameters", rejection),
             )
         if needs_canonical_parameters(tools[index]):
             canonical[index] = parameters
@@ -379,7 +387,7 @@ async def resolve_kimi_k3_response_schema(
     verdicts = await _process_walle_resolver().verdicts({0: schema})
     canonical, rejection = verdicts[0]
     if rejection is not None:
-        return None, f"{field_name}: Invalid JSON schema: {rejection}"
+        return None, _invalid_schema_message(field_name, rejection)
     return (canonical if strict is not False else None), None
 
 

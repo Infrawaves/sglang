@@ -1929,17 +1929,21 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # Validate tool definitions. This runs on the event loop of every entry
         # point that validates chat requests (chat, Anthropic, tokenize).
-        started = monotonic_time()
-        error_msg, python_fallbacks = self._validate_tool_schemas(effective_tools)
-        warn_if_slow_preprocessing(
-            "tool schema validation on the event loop",
-            monotonic_time() - started,
-            request,
-            tools=len(effective_tools),
-            python_fallbacks=python_fallbacks,
-        )
-        if error_msg:
-            return error_msg
+        # Under Kimi K3, Walle alone judges the original schema, as the
+        # official API does; this check would reject what Walle accepts and
+        # rewrite type aliases Walle rejects.
+        if not self._resolves_kimi_k3_tool_schemas():
+            started = monotonic_time()
+            error_msg, python_fallbacks = self._validate_tool_schemas(effective_tools)
+            warn_if_slow_preprocessing(
+                "tool schema validation on the event loop",
+                monotonic_time() - started,
+                request,
+                tools=len(effective_tools),
+                python_fallbacks=python_fallbacks,
+            )
+            if error_msg:
+                return error_msg
 
         max_output_tokens = request.max_completion_tokens or request.max_tokens
         server_context_length = get_model().context_length
