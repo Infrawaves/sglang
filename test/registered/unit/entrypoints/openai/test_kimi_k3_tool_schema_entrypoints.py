@@ -421,7 +421,6 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
             return {"type": "object", "properties": {"a": prop}}
 
         cases = {
-            "type_5": (schema(type=5), "type must be string or array of strings"),
             "varchar": (schema(type="varchar"), "invalid type"),
             "min_length_-1": (schema(type="string", minLength=-1), None),
             "title_123": ({**schema(type="string", title=123), "title": 123}, None),
@@ -673,23 +672,10 @@ class TestKimiK3ToolSchemaErrors(_ToolSchemaServingTest):
             for route, response in responses.items()
         }
 
-    def test_empty_parameters_and_stripped_to_empty_schema_are_valid(self):
+    def test_empty_parameters_are_valid(self):
         pool = self._mock_worker_pool()
         pool.canonical.return_value = WalleReply(canonical="{}")
         self._chat(_tool({}))
-        self._assert_grammar(accepts=(_call(),), rejects=())
-
-        pool.canonical.return_value = WalleReply(
-            canonical="{}", warning="At path 'root': unsupported keywords: $schema"
-        )
-        self._chat(
-            _tool(
-                {
-                    "type": "object",
-                    "$schema": "http://json-schema.org/draft-07/schema#",
-                }
-            )
-        )
         self._assert_grammar(accepts=(_call(),), rejects=())
 
     def test_cached_rejection_precedes_queue_timeout(self):

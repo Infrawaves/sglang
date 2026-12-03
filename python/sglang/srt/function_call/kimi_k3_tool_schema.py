@@ -345,19 +345,6 @@ def _invalid_schema_message(field_name: str, rejection: str) -> str:
     )
 
 
-def _go_value(value: Any) -> str:
-    # Go %v-style, as the official text renders it. Only the list form
-    # ("[object null]") is measured; the other forms are inferred.
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, list):
-        return "[" + " ".join(map(_go_value, value)) + "]"
-    if isinstance(value, dict):
-        items = sorted(value.items())
-        return "map[" + " ".join(f"{k}:{_go_value(v)}" for k, v in items) + "]"
-    return str(value)
-
-
 async def resolve_kimi_k3_tool_schemas(
     tools: List[Tool],
 ) -> Tuple[List[Optional[Dict[str, Any]]], Optional[str]]:
@@ -385,9 +372,11 @@ async def resolve_kimi_k3_tool_schemas(
                 'and must be "object"'
             )
         if root_type != "object":
+            if isinstance(root_type, list):  # Go %v, as measured: [object null]
+                root_type = "[" + " ".join(map(str, root_type)) + "]"
             return [], (
                 'Invalid request: tools.function.parameters.type must be "object", '
-                f"got {_go_value(root_type)}"
+                f"got {root_type}"
             )
     verdicts = await _process_walle_resolver().verdicts(schemas)
     for index, (parameters, rejection) in verdicts.items():

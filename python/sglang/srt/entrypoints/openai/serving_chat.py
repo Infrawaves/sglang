@@ -1927,11 +1927,8 @@ class OpenAIServingChat(OpenAIServingBase):
             if len(names) != len(set(names)):
                 return "Tool names must be unique across request and message tools."
 
-        # Validate tool definitions. This runs on the event loop of every entry
-        # point that validates chat requests (chat, Anthropic, tokenize).
-        # Under Kimi K3, Walle alone judges the original schema, as the
-        # official API does; this check would reject what Walle accepts and
-        # rewrite type aliases Walle rejects.
+        # Validate tool definitions on the event loop (chat, Anthropic, tokenize);
+        # Kimi K3 leaves the unmodified schema to Walle, as the official API does.
         if not self._resolves_kimi_k3_tool_schemas():
             started = monotonic_time()
             error_msg, python_fallbacks = self._validate_tool_schemas(effective_tools)
