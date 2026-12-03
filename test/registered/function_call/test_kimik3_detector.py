@@ -294,3 +294,141 @@ def test_arguments_are_emitted_before_argument_and_call_close():
     assert "second" in "".join(c.parameters for c in second.calls)
     assert detector.incomplete_tool_call_indices == {0}
     assert all(c.name is None for c in second.calls)
+
+
+def test_nested_object_and_array_arguments_stream_incrementally():
+    """Object and array arguments emit incremental chunks before closing."""
+    detector = KimiK3Detector()
+    prefix = (
+        TOOLS_OPEN
+        + '<|open|>call tool="CallMcpTool" index="1"<|sep|>'
+        + '<|open|>argument key="server" type="string"<|sep|>user-nocode-website<|close|>argument<|sep|>'
+        + '<|open|>argument key="arguments" type="object"<|sep|>'
+    )
+    chunks = [
+        prefix,
+        '{"chatId": "buffer-repro", ',
+        '"path": "index.html", ',
+        '"contents": "<!DOCTYPE html>\\n',
+        '<html lang=\\"en\\">\\n<body>',
+        '<h1>Hello</h1></body></html>"}',
+        "<|close|>argument<|sep|>",
+        '<|open|>argument key="items" type="array"<|sep|>',
+        '["alpha", ',
+        '"beta"]',
+        "<|close|>argument<|sep|>",
+        "<|close|>call<|sep|>",
+        TOOLS_CLOSE,
+    ]
+    step_params = []
+    all_calls = []
+    for chunk in chunks:
+        res = detector.parse_streaming_increment(chunk, [])
+        all_calls.extend(res.calls)
+        step_params.append("".join(c.parameters for c in res.calls))
+
+    assert "<!DOCTYPE html>" in step_params[3]
+    assert "<html" in step_params[4]
+    assert "<h1>Hello</h1>" in step_params[5]
+    assert step_params[6] == ""
+    assert '"alpha"' in step_params[8]
+    assert '"beta"' in step_params[9]
+    assert step_params[10] == ""
+
+    # Closing markers of streamed containers attach to the next emitted fragment's source_text.
+    assert any(
+        c.parameters == ', "items": '
+        and c.source_text.startswith("<|close|>argument<|sep|>")
+        for c in all_calls
+    )
+    assert any(
+        c.parameters == "}"
+        and c.source_text == "<|close|>argument<|sep|><|close|>call<|sep|>"
+        for c in all_calls
+    )
+
+    full = "".join(c.parameters for c in all_calls)
+    parsed = json.loads(full)
+    assert parsed == {
+        "server": "user-nocode-website",
+        "arguments": {
+            "chatId": "buffer-repro",
+            "path": "index.html",
+            "contents": '<!DOCTYPE html>\n<html lang="en">\n<body><h1>Hello</h1></body></html>',
+        },
+        "items": ["alpha", "beta"],
+    }
+    assert detector.incomplete_tool_call_indices == set()
+    assert detector.prev_tool_call_arr[0]["arguments"] == parsed
+
+
+@pytest.mark.parametrize("size", [1, 3, 7, 23, 4096])
+def test_streamed_object_and_array_edge_cases_match_non_streaming(size):
+    args = {
+        "empty_obj": ("object", "{}"),
+        "empty_arr": ("array", "[]"),
+        "ws_obj": ("object", ' \n { "nested": { "k": "v" } } '),
+        "arr_bool": ("array", "[true, false, null, -12, 3.5]"),
+        "bad_obj_open": ("object", "{not json"),
+        "bad_obj_plain": ("object", "plain text"),
+        "bad_arr_open": ("array", "[not json"),
+        "bad_arr_neg": ("array", "[-x]"),
+        "bad_arr_lit": ("array", "[trueish]"),
+    }
+    text = TOOLS_OPEN + _call_block("mcp", 1, args) + TOOLS_CLOSE
+    detector = KimiK3Detector()
+    _, calls = _stream(detector, _chunks(text, size), [_make_tool("mcp")])
+    expected = detector.detect_and_parse(text, []).calls
+    actual = "".join(c.parameters for c in calls)
+    assert json.loads(actual) == json.loads(expected[0].parameters)
+    assert actual == detector.streamed_args_for_tool[0]
+    assert detector.incomplete_tool_call_indices == set()
+
+
+@pytest.mark.parametrize(
+    "arg_type,raw_value,expect_incomplete",
+    [
+        ("object", '{"n":1e2}', False),
+        ("object", '{"a": bad}', True),
+        ("array", "[1e2,2]", False),
+        ("object", "{not json", False),
+    ],
+)
+def test_streamed_object_and_array_output_is_chunking_invariant(
+    arg_type, raw_value, expect_incomplete
+):
+    """Joined and split chunkings produce identical raw arguments and completion state."""
+    text = (
+        TOOLS_OPEN + _call_block("mcp", 1, {"v": (arg_type, raw_value)}) + TOOLS_CLOSE
+    )
+    tools = [_make_tool("mcp")]
+    joined_detector = KimiK3Detector()
+    _, joined_calls = _stream(joined_detector, [text], tools)
+    joined_args = "".join(c.parameters for c in joined_calls)
+
+    for size in (1, 3, 7, 23):
+        split_detector = KimiK3Detector()
+        _, split_calls = _stream(split_detector, _chunks(text, size), tools)
+        split_args = "".join(c.parameters for c in split_calls)
+        assert split_args == joined_args
+        assert split_detector.incomplete_tool_call_indices == (
+            joined_detector.incomplete_tool_call_indices
+        )
+        assert (0 in split_detector.incomplete_tool_call_indices) is expect_incomplete
+
+
+def test_streamed_invalid_mid_object_does_not_abort_subsequent_calls():
+    """Malformed JSON inside a streamed object leaves that call incomplete without dropping later calls."""
+    detector = KimiK3Detector()
+    text = (
+        TOOLS_OPEN
+        + _call_block("mcp", 1, {"bad": ("object", '{"a": bad}')})
+        + _call_block("mcp", 2, {"ok": ("object", '{"b": 2}')})
+        + TOOLS_CLOSE
+    )
+    _, calls = _stream(detector, _chunks(text, 5), [_make_tool("mcp")])
+    assert [c.name for c in calls if c.name] == ["mcp", "mcp"]
+    assert 0 in detector.incomplete_tool_call_indices
+    assert 1 not in detector.incomplete_tool_call_indices
+    second_args = "".join(c.parameters for c in calls if c.tool_index == 1)
+    assert json.loads(second_args) == {"ok": {"b": 2}}
