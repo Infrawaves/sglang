@@ -1148,6 +1148,8 @@ class AllowedToolsResponsesTestCase(CustomTestCase):
         )
         self.assertIsInstance(result, ResponsesResponse)
 
+    # With Walle on, a non-object root is a 400 before any grammar is built.
+    @envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False)
     def test_constraint_failure_uses_existing_fallback(self):
         for mode in ("auto", "required"):
             for stream in (False, True):

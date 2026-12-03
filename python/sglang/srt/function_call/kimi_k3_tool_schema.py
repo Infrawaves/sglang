@@ -361,6 +361,15 @@ async def resolve_kimi_k3_tool_schemas(
     }
     if not schemas:
         return canonical, None
+    # The official API's own check, made before Walle: {} is accepted.
+    if any(
+        isinstance(schema, dict) and schema and schema.get("type") != "object"
+        for schema in schemas.values()
+    ):
+        return [], (
+            "Invalid request: tools.function.parameters.type is required "
+            'and must be "object"'
+        )
     verdicts = await _process_walle_resolver().verdicts(schemas)
     for index, (parameters, rejection) in verdicts.items():
         if rejection is not None:

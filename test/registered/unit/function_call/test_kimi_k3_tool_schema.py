@@ -700,15 +700,9 @@ class TestRestorePropertyOrder(CustomTestCase):
 
     def test_schema_stripped_to_empty_object_by_walle_is_accepted(self):
         """A schema valid under walle lite whose unsupported metadata keywords
-        strip to {} must be accepted with canonical={}, not rejected with 400."""
+        strip to {} must be accepted with canonical={}, not rejected with 400.
+        Tool parameters cannot get here: they need a root type "object"."""
         schema = {"$schema": "http://json-schema.org/draft-07/schema#"}
-        tool = Tool(function=Function(name="f", strict=True, parameters=schema))
-        canonical, rejection = run_on_tool_schema_loop(
-            resolve_kimi_k3_tool_schemas(tools=[tool])
-        )
-        self.assertIsNone(rejection)
-        self.assertEqual(canonical, [{}])
-
         resp_canonical, resp_rejection = run_on_tool_schema_loop(
             resolve_kimi_k3_response_schema(schema=schema, strict=True)
         )

@@ -457,6 +457,88 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                     self.assertIn(f"At path 'properties.a': {rejection}>", message)
                     self.assertIsNone(self.internal_request)
 
+    def test_tool_parameters_root_must_be_an_object(self):
+        """The official API's own rule, measured: a non-empty parameters schema
+        needs root type "object"; missing, null and {} mean no arguments.
+        Anthropic is not covered: its request model fills in a missing root type."""
+
+        def city_or_zip(key, kind):
+            return {
+                "type": "object",
+                "properties": {key: {"type": kind}},
+                "required": [key],
+            }
+
+        rejection = 'Invalid request: tools.function.parameters.type is required and must be "object"'
+        cases = {
+            "missing": ({}, None),
+            "empty": ({"parameters": {}}, None),
+            "null": ({"parameters": None}, None),
+            "root_anyof": (
+                {
+                    "parameters": {
+                        "anyOf": [
+                            city_or_zip("city", "string"),
+                            city_or_zip("zip", "integer"),
+                        ]
+                    }
+                },
+                rejection,
+            ),
+            "properties_only": (
+                {"parameters": {"properties": {"city": {"type": "string"}}}},
+                rejection,
+            ),
+            "type_object": ({"parameters": {"type": "object"}}, None),
+        }
+        tokenize = OpenAIServingTokenize(self.serving.tokenizer_manager)
+        tokenize.chat_serving = self.serving
+        self.serving.tokenizer_manager.tokenizer.model_max_length = 4096
+        for case, (fields, expected) in cases.items():
+            function = {"name": "f", **fields}
+            body = {
+                "model": "x",
+                "messages": [{"role": "user", "content": "Call f."}],
+                "tools": [{"type": "function", "function": function}],
+            }
+            routes = {
+                "chat": lambda: _run(
+                    self.serving.handle_request(
+                        ChatCompletionRequest.model_validate(body), Mock(headers={})
+                    )
+                ),
+                "responses": lambda: _run(
+                    self.serving.create_responses(
+                        ResponsesRequest(
+                            model="x",
+                            input="Call f.",
+                            store=False,
+                            tools=[{"type": "function", **function}],
+                        )
+                    )
+                ),
+                "tokenize": lambda: _run(
+                    tokenize._handle_non_streaming_request(
+                        request := TokenizeRequest.model_validate(body), request, None
+                    )
+                ),
+            }
+            for route, call in routes.items():
+                with self.subTest(case=case, route=route):
+                    self.internal_request = None
+                    response = call()
+                    if expected is None:
+                        if route == "tokenize":
+                            self.assertIsInstance(response, TokenizeResponse)
+                        else:
+                            self.assertIsNotNone(self.internal_request)
+                        continue
+                    self.assertEqual(response.status_code, 400)
+                    body_json = json.loads(response.body)
+                    message = body_json.get("message") or body_json["error"]["message"]
+                    self.assertEqual(message, expected)
+                    self.assertIsNone(self.internal_request)
+
     def test_walle_lite_gate_regressions_over_real_walle(self):
         """Real Walle v0.1.19 validate_schema(lite) gate at Chat Completions:
         - Case 1 (bad_circular) in response_format.json_schema (strict=True/False) -> 400
@@ -592,7 +674,14 @@ class TestKimiK3ToolSchemaErrors(_ToolSchemaServingTest):
         pool.canonical.return_value = WalleReply(
             canonical="{}", warning="At path 'root': unsupported keywords: $schema"
         )
-        self._chat(_tool({"$schema": "http://json-schema.org/draft-07/schema#"}))
+        self._chat(
+            _tool(
+                {
+                    "type": "object",
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                }
+            )
+        )
         self._assert_grammar(accepts=(_call(),), rejects=())
 
     def test_cached_rejection_precedes_queue_timeout(self):
