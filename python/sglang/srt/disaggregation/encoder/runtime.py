@@ -689,6 +689,14 @@ class DPDispatcher:
         # pending_futures for reply routing, but must not inflate user-request
         # pending_counts or sglang:encoder_dp_pending_requests.
         self._broadcast_req_ids: Set[str] = set()
+        # Per-rank forward-progress tracking for non-blocking /health checks:
+        # _rank_busy_since[r] holds the monotonic timestamp since rank r has
+        # been continuously busy without completing a request (refreshed on every
+        # completed request, cleared when idle).
+        self._rank_busy_since: List[Optional[float]] = [None] * dp_size
+        # Ranks that suffered a request timeout must pass a real health_encode
+        # (or complete a subsequent encode) before busy-skipping resumes.
+        self._rank_needs_health_probe: Set[int] = set()
         self._dead_ranks: Set[int] = set()
         # req_id -> monotonic ts a mooncake mapping has waited for its /send.
         self._pending_send_at: Dict[str, float] = {}
@@ -718,12 +726,40 @@ class DPDispatcher:
                 multiprocess_mode="mostrecent",
             )
 
+    def _rank_user_pending_count(self, rank: int) -> int:
+        return sum(
+            1 for k in self.pending_futures[rank] if k not in self._broadcast_req_ids
+        )
+
     @property
     def pending_counts(self) -> List[int]:
-        return [
-            sum(1 for k in d if k not in self._broadcast_req_ids)
-            for d in self.pending_futures
-        ]
+        return [self._rank_user_pending_count(r) for r in range(self.dp_size)]
+
+    def select_health_probe_ranks(self) -> Tuple[List[int], List[int]]:
+        """Partition alive ranks into ``(ranks_to_probe, wedged_ranks)``.
+
+        Because DP workers run synchronous GPU ViT forwards / D2H copies on
+        their asyncio thread, sending ``health_encode`` to a rank actively
+        executing a 2–5s video encode queues behind the forward pass and stalls
+        ``/health``. Skip busy ranks that are making progress within the encode
+        hang budget; actively probe idle or timeout-flagged ranks; and report
+        ranks stalled past the hang budget without completions as wedged.
+        """
+        now = time.monotonic()
+        budget_s = _encoder_lock_hang_budget_s()
+        probe_ranks: List[int] = []
+        wedged_ranks: List[int] = []
+        for rank in self.alive_ranks:
+            if rank in self._rank_needs_health_probe:
+                probe_ranks.append(rank)
+                continue
+            if self._rank_user_pending_count(rank) > 0:
+                busy_since = self._rank_busy_since[rank]
+                if busy_since is not None and (now - busy_since) >= budget_s:
+                    wedged_ranks.append(rank)
+                continue
+            probe_ranks.append(rank)
+        return probe_ranks, wedged_ranks
 
     def _update_pending_gauge(self) -> None:
         """Push current pending counts and inflight patches to Prometheus gauges."""
@@ -780,6 +816,8 @@ class DPDispatcher:
         self._broadcast_req_ids.discard(req_id)
         self.req_id_to_rank.pop(req_id, None)
         self._release_inflight_patches(req_id)
+        if self._rank_user_pending_count(rank) == 0:
+            self._rank_busy_since[rank] = None
         self._update_pending_gauge()
 
     def release(self, req_id: str) -> bool:
@@ -803,6 +841,8 @@ class DPDispatcher:
         self._release_inflight_patches(req_id)
         self.req_id_to_rank.pop(req_id, None)
         self._pending_send_at.pop(req_id, None)
+        if self._rank_user_pending_count(rank) == 0:
+            self._rank_busy_since[rank] = None
         self._update_pending_gauge()
         if rank not in self._dead_ranks:
             self._release_abandoned_encode(rank, req_id)
@@ -884,6 +924,8 @@ class DPDispatcher:
             if mapped_rank == rank:
                 self.req_id_to_patches.pop(req_id, None)
         self.inflight_patches[rank] = 0
+        self._rank_busy_since[rank] = None
+        self._rank_needs_health_probe.discard(rank)
         self._update_pending_gauge()
 
     def _fail_all_pending(self, reason: str, error_type: str) -> None:
@@ -892,6 +934,8 @@ class DPDispatcher:
         self.req_id_to_rank.clear()
         self.req_id_to_patches.clear()
         self._broadcast_req_ids.clear()
+        self._rank_busy_since = [None] * self.dp_size
+        self._rank_needs_health_probe.clear()
         self.inflight_patches = [0] * self.dp_size
         self._pending_send_at.clear()
 
@@ -936,6 +980,8 @@ class DPDispatcher:
         future = asyncio.get_running_loop().create_future()
         self.pending_futures[rank][req_id] = future
         self.req_id_to_rank[req_id] = rank
+        if self._rank_busy_since[rank] is None:
+            self._rank_busy_since[rank] = time.monotonic()
         self._record_inflight_patches(rank, req_id, req_patches)
         eff_timeout = compute_encoder_timeout(
             max_timeout=server_module.ENCODER_REQ_TIMEOUT,
@@ -970,6 +1016,7 @@ class DPDispatcher:
             # the watchdog, so bound the wait explicitly.
             return await asyncio.wait_for(future, timeout=eff_timeout)
         except asyncio.TimeoutError:
+            self._rank_needs_health_probe.add(rank)
             if dispatched:
                 self._release_abandoned_encode(rank, req_id)
             self._drop_pending_and_mapping(rank, req_id)
@@ -1250,7 +1297,10 @@ class DPDispatcher:
             raise
 
     async def broadcast(
-        self, request: dict, timeout: Optional[float] = None
+        self,
+        request: dict,
+        timeout: Optional[float] = None,
+        ranks: Optional[List[int]] = None,
     ) -> List[dict]:
         # Skip dead ranks: a PUSH to a gone worker would just buffer and then
         # surface as a spurious per-rank timeout. All dead → 503 (same as
@@ -1264,13 +1314,29 @@ class DPDispatcher:
                 "All encoder DP workers are dead.",
                 code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
+        if ranks is not None:
+            alive_set = set(alive_ranks)
+            target_ranks = [r for r in ranks if r in alive_set]
+            if not target_ranks:
+                return []
+        else:
+            target_ranks = alive_ranks
         batch_id = self._broadcast_counter
         self._broadcast_counter += 1
         rank_keys: List[Tuple[int, str]] = []
         futures: List[asyncio.Future] = []
         dp_type = request.get("_dp_type", "unknown")
         try:
-            for rank in alive_ranks:
+            for rank in target_ranks:
+                # Re-check right before pushing: if a real user encode arrived
+                # on this rank during an earlier await in the loop, skip sending
+                # health_encode behind a potentially multi-second video forward.
+                if (
+                    dp_type == "health_encode"
+                    and rank not in self._rank_needs_health_probe
+                    and self._rank_user_pending_count(rank) > 0
+                ):
+                    continue
                 req_id = f"_broadcast_{batch_id}_{rank}"
                 future = asyncio.get_running_loop().create_future()
                 self._broadcast_req_ids.add(req_id)
@@ -1282,6 +1348,8 @@ class DPDispatcher:
                     self.dispatch_sockets[rank], wrap_as_pickle(request_copy)
                 )
                 futures.append(future)
+            if not futures:
+                return []
             # Concurrent wait → total bounded by eff_timeout, not
             # dp_size × eff_timeout.
             outcomes = await asyncio.gather(
@@ -1426,6 +1494,18 @@ class DPDispatcher:
             self._broadcast_req_ids.discard(key)
             if dp_type == "encode":
                 self._release_inflight_patches(req_id)
+                self._rank_needs_health_probe.discard(rank)
+                self._rank_busy_since[rank] = (
+                    time.monotonic()
+                    if self._rank_user_pending_count(rank) > 0
+                    else None
+                )
+            elif dp_type == "health_encode":
+                if not msg.get("_error"):
+                    self._rank_needs_health_probe.discard(rank)
+            elif dp_type in ("send", "register_destinations", "wait_metadata"):
+                if self._rank_user_pending_count(rank) == 0:
+                    self._rank_busy_since[rank] = None
             self._update_pending_gauge()
             # Each decoder TP rank sends against the same req_id, so dropping the
             # mapping on the first /send leaves the siblings unroutable. Refresh
