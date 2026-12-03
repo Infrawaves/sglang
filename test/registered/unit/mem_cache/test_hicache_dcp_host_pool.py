@@ -368,12 +368,141 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                     )
                 )
 
-    def test_runtime_attach_rejects_dcp_buffer_only(self):
-        for dcp_size in (2, 8):
+    def test_buffer_only_prefetch_gate_counts_logical_usage(self):
+        """Under DCP the buffer-mode load gate must compare logical usage with a
+        logical limit; mixing physical rows makes it fire at the first page."""
+        for dcp_size in (1, 2, 8):
             with self.subTest(dcp_size=dcp_size):
                 pool = _make_host_pool(0, dcp_size=dcp_size)
-                with self.assertRaisesRegex(NotImplementedError, "buffer_only"):
-                    self._attach_storage(pool, mode="buffer_only")
+                cc = self._attach_storage(pool, mode="buffer_only")
+                cc.host_write_staged_tokens_fn = None
+                page = pool.logical_page_size
+                limit_pages = -(-cc.prefetch_capacity_limit // page)
+                held = pool.alloc((limit_pages - 1) * page)
+                self.assertIsNotNone(held)
+                self.assertFalse(cc.prefetch_rate_limited())
+                self.assertIsNotNone(pool.alloc(page))
+                self.assertTrue(cc.prefetch_rate_limited())
+
+    def test_buffer_only_backup_oversize_uses_logical_capacity(self):
+        """A write bounce up to the logical pool must stage under DCP; sizing it
+        against physical rows dropped every backup wider than one rank's share."""
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+
+        for dcp_size in (1, 2, 8):
+            with self.subTest(dcp_size=dcp_size):
+                pool = _make_host_pool(0, dcp_size=dcp_size)
+                group = SimpleNamespace(
+                    anchor_entry=SimpleNamespace(host_pool=pool),
+                    entry_map={},
+                    size=pool.size,
+                    logical_size=pool.logical_size,
+                )
+                pipeline = BufferModePipeline.__new__(BufferModePipeline)
+                pipeline._cache = SimpleNamespace(
+                    cache_controller=SimpleNamespace(mem_pool_host=group)
+                )
+                self.assertFalse(pipeline._backup_oversize(pool.logical_size, []))
+                self.assertTrue(
+                    pipeline._backup_oversize(
+                        pool.logical_size + pool.logical_page_size, []
+                    )
+                )
+
+    def test_buffer_only_anchor_lock_cap_uses_logical_full_capacity(self):
+        """Under DCP, max_context_len is logical tokens while per-rank physical
+        rows are 1/dcp_size. Using physical size clamps anchor_lock_cap_tokens
+        to zero when physical_size <= max_context_len < logical_size."""
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+
+        physical_size = 1024
+        dcp_size = 8
+        logical_size = physical_size * dcp_size
+        # Between per-rank physical capacity (1024) and logical capacity (8192).
+        max_context_len = 2048
+        kv_cache = SimpleNamespace(
+            size=physical_size,
+            layer_router=SimpleNamespace(sub_pool=lambda kind: None),
+        )
+        allocator = SimpleNamespace(
+            size_full=logical_size,
+            get_kvcache=lambda: kv_cache,
+        )
+        cache = SimpleNamespace(token_to_kv_pool_allocator=allocator)
+        with envs.SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP.override(0.5):
+            pipeline = BufferModePipeline(
+                cache,
+                swa_component=None,
+                write_backlog_cap=2 * logical_size,
+                max_context_len=max_context_len,
+            )
+        self.assertEqual(
+            pipeline.anchor_lock_cap_tokens,
+            min(int(0.5 * logical_size), logical_size - max_context_len),
+        )
+        self.assertGreater(pipeline.anchor_lock_cap_tokens, 0)
+
+    def test_buffer_only_aux_pool_uses_logical_units_and_sidecar_is_free(self):
+        """Independently allocated DCP aux pools must check oversize and
+        staging budget in logical tokens; KV-derived sidecars share KV slots
+        and must not add a second host allocation."""
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+        from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+
+        dcp_size = 4
+        anchor = _make_host_pool(0, dcp_size=dcp_size)
+        aux_pool = _make_host_pool(0, dcp_size=dcp_size)
+        page = aux_pool.logical_page_size
+        aux_margin = aux_pool.logical_size // 10
+        usable_pages = (aux_pool.logical_size - aux_margin) // page
+        group = SimpleNamespace(
+            anchor_entry=SimpleNamespace(host_pool=anchor),
+            entry_map={
+                PoolName.KV: SimpleNamespace(host_pool=anchor),
+                PoolName.DRAFT: SimpleNamespace(host_pool=aux_pool),
+                PoolName.INDEXER: SimpleNamespace(host_pool=aux_pool),
+            },
+            size=anchor.size,
+            logical_size=anchor.logical_size,
+        )
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        pipeline._swa_component = None
+        pipeline._auxiliary_swa_component = None
+        pipeline._cache = SimpleNamespace(
+            cache_controller=SimpleNamespace(mem_pool_host=group)
+        )
+
+        # Fits within logical_size - 10% logical margin, exceeds physical size.
+        fits = [PoolTransfer(name=PoolName.DRAFT, keys=[f"k{i}" for i in range(usable_pages)])]
+        too_big = [PoolTransfer(name=PoolName.DRAFT, keys=[f"k{i}" for i in range(usable_pages + 1)])]
+        self.assertGreater(usable_pages * page, aux_pool.size)
+        self.assertFalse(pipeline._backup_oversize(0, fits))
+        self.assertTrue(pipeline._backup_oversize(0, too_big))
+        self.assertFalse(pipeline._aux_budget_blocked(0, fits))
+        self.assertTrue(pipeline._aux_budget_blocked(0, too_big))
+
+        # Consuming one logical page drops headroom below usable_pages.
+        self.assertIsNotNone(aux_pool.alloc(page))
+        self.assertTrue(pipeline._aux_budget_blocked(0, fits))
+        self.assertFalse(
+            pipeline._aux_budget_blocked(
+                0, [PoolTransfer(name=PoolName.DRAFT, keys=[f"k{i}" for i in range(usable_pages - 1)])]
+            )
+        )
+
+        # KV-derived sidecar rides KV slots and adds zero staging units.
+        kv_tokens = 2 * anchor.logical_page_size
+        sidecar = PoolTransfer(
+            name=PoolName.INDEXER,
+            keys=["h0", "h1"],
+            indices_from_pool=PoolName.KV,
+        )
+        self.assertEqual(pipeline._host_request_units(kv_tokens, [sidecar]), kv_tokens)
+        self.assertEqual(
+            pipeline._host_request_units(kv_tokens, []),
+            pipeline._host_request_units(kv_tokens, [sidecar]),
+        )
 
     def test_logical_and_physical_sizing(self):
         pool = _make_host_pool(dcp_rank=3)

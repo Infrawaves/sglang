@@ -54,9 +54,7 @@ def pipeline(selective):
     cache.components = {}
     cache.sidecar_pool_specs = []
     cache.storage_existence_cache = StorageExistenceCache()
-    cache.token_to_kv_pool_allocator.get_kvcache.return_value = SimpleNamespace(
-        size=128, layer_router=SimpleNamespace(sub_pool=lambda kind: None)
-    )
+    cache.token_to_kv_pool_allocator.size_full = 128
     cache.tree_core.snapshot_buffer_backup.return_value = snapshot()
     cache.tree_core.buffer_backup_pool_keys.return_value = {
         ComponentType.MAMBA: {PoolName.MAMBA: ["h2"]}
