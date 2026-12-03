@@ -1369,6 +1369,29 @@ class TestPrefillAdder(CustomTestCase):
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
         self.assertIn(req, adder.can_run_list)
 
+    def test_early_image_preparation_does_not_trust_a_failed_host_load(self):
+        from sglang.srt.multimodal.demand_preprocess import ImageDemandState
+
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        adder = self._create_delayer_adder(
+            available_tokens=100_000, delayer=None, page_size=1
+        )
+        req = self._create_host_hit_req(prefix_len=0, host_hit=24, tail=8)
+        req.mm_demand = ImageDemandState(ticket=1, offsets=[(3, 6), (26, 29)])
+        # The early 24-token hint requested only the tail image.
+        mid, indices = req.mm_demand.begin_request(24)
+        self.assertTrue(req.mm_demand.take_pending(1, mid, indices))
+        req.mm_demand.mark_ready(indices)
+        self.mock_tree_cache.init_load_back.return_value = (0, req.last_node)
+
+        verdict = adder.add_one_req(req, False, None)
+
+        self.assertIs(verdict, AddReqResult.WAIT_FOR_MM)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertEqual(req.mm_demand.blocked_prefix_len, 0)
+        self.assertEqual(req.mm_demand.begin_request(0), (1, [0]))
+
     def test_load_back_delivery_mismatch_reselects_the_prefill_shape(self):
         # Two incidents: a load that delivers nothing left the SWA gate sized
         # for the tail and the allocator OOMed; a cache-mode load that also

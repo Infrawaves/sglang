@@ -2795,6 +2795,16 @@ class UnifiedRadixCache(BasePrefixCache):
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
         return handle in self.ongoing_prefetch
 
+    def get_prefetch_prefix_hint(self, handle: CacheRequestHandle) -> Optional[int]:
+        info = self.ongoing_prefetch.get(handle)
+        if info is not None:
+            return info.operation.scheduler_prefix_hint
+        if self.buffer_pipeline is not None:
+            staged = self.buffer_pipeline.staged_prefetches.get(handle)
+            if staged is not None and staged.num_tokens > 0:
+                return staged.matched_len + staged.num_tokens
+        return 0
+
     def get_pending_storage_hit_end(self, handle: CacheRequestHandle) -> Optional[int]:
         # Read from the scheduler thread; the prefetch thread sets
         # storage_hit_count once, so a stale read only sees 0.
@@ -3698,6 +3708,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, hit_tokens - alloc_len, reason="host_capacity"
             )
             operation.storage_hit_count = alloc_len
+            operation.scheduler_prefix_hint = operation.storage_start + alloc_len
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
             operation.host_indices = host_indices
             self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
@@ -3736,6 +3747,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     if hit_tokens > 0:
                         self.discard_storage_prefetch_accounting(request)
                     continue
+                operation.scheduler_prefix_hint = operation.storage_start + hit_tokens
                 if hit_tokens > 0:
                     self._record_storage_prefetch_hit(request, hit_tokens)
                 if operation.is_terminated():

@@ -1012,14 +1012,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for lora_ref in get_lora().lora_paths:
                 self.lora_ref_cache[lora_ref.lora_name] = lora_ref
 
-    def init_disaggregation(self, *, start_pd_bootstrap_service: bool = True):
-        # PD Disaggregation
-        self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
-        self._check_mm_demand_disaggregation_mode()
+    def _sync_disaggregation_mode(self, mode: DisaggregationMode) -> None:
+        """Update the tokenizer's cached disaggregation mode and derived flags."""
+        self.disaggregation_mode = mode
+        self._mm_demand_supported = None
         self._drop_decode_mm_features = (
             self.disaggregation_mode == DisaggregationMode.DECODE
             and envs.SGLANG_DISAGG_DECODE_DROP_MM_FEATURES.get()
         )
+
+    def init_disaggregation(self, *, start_pd_bootstrap_service: bool = True):
+        # PD Disaggregation
+        self._sync_disaggregation_mode(
+            DisaggregationMode(get_disagg().disaggregation_mode)
+        )
+        self._check_mm_demand_disaggregation_mode()
         if self._drop_decode_mm_features:
             logger.info(
                 "PD decode: dropping multimodal feature tensors before dispatch "

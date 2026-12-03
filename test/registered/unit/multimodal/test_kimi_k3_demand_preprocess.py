@@ -283,6 +283,9 @@ def test_shrinking_prefix_requests_only_newly_exposed_images():
     assert not state.blocks(8)
     # Image 0 is still never decoded while the prefix covers it.
     assert state.status[0] == ImageDemandStatus.NOT_REQUESTED
+    assert state.has_unrequested()
+    assert state.begin_request(0) == (2, [0])
+    assert not state.has_unrequested()
 
 
 def test_stale_and_duplicate_replies_are_rejected():

@@ -2821,6 +2821,40 @@ class Scheduler(
             item.feature = None
         return None
 
+    def _prepare_demand_images(self, req: Req) -> None:
+        if (
+            req.mm_demand is None
+            or not req.mm_demand.has_unrequested()
+            or req.finished()
+            or req.to_finish is not None
+            or req.multimodal_inputs is None
+            or req.kv.holds_kv
+        ):
+            return
+        storage_prefix = self.tree_cache.get_prefetch_prefix_hint(
+            req.cache_request_handle
+        )
+        if storage_prefix is None:
+            return
+        # Early matching must not allocate a Mamba slot or queue load-back.
+        req.init_next_round_input(self.tree_cache, cow_mamba=False)
+        prefix_len = max(req.prefix_len + req.host_hit_length, storage_prefix)
+        self._request_demand_images(req, prefix_len)
+
+    def _prepare_queued_demand_images(self) -> None:
+        if not self._image_demand_reqs:
+            return
+        queues = (
+            self.disagg_prefill_bootstrap_queue.queue
+            if self.disagg_prefill_bootstrap_queue is not None
+            else (),
+            self.waiting_queue,
+            self.suspended_prefill_queue,
+        )
+        for queue in queues:
+            for req in queue:
+                self._prepare_demand_images(req)
+
     def _await_demand_images(self, req: Req, failed: List[Req]) -> None:
         """Ask for the images an admission attempt found missing."""
         demand = req.mm_demand
@@ -2828,6 +2862,10 @@ class Scheduler(
         if demand.failed(prefix_len):
             failed.append(req)
             return
+        self._request_demand_images(req, prefix_len)
+
+    def _request_demand_images(self, req: Req, prefix_len: int) -> None:
+        demand = req.mm_demand
         materialization = demand.begin_request(prefix_len)
         if materialization is None:
             return
@@ -3847,8 +3885,6 @@ class Scheduler(
             req.extend_image_inputs(image_inputs)
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
-            if recv_req.mm_demand_ticket is not None:
-                self._register_image_demand(req, recv_req.mm_demand_ticket)
             self._maybe_compute_mrope_positions(req)
 
             if len(req.origin_input_ids) >= self.max_req_input_len:
@@ -3875,6 +3911,11 @@ class Scheduler(
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)
             return
+
+        if recv_req.mm_inputs is not None and recv_req.mm_demand_ticket is not None:
+            # Register after length validation / auto-truncate so cut trailing
+            # images are excluded against the final origin_input_ids.
+            self._register_image_demand(req, recv_req.mm_demand_ticket)
 
         if recv_req.return_cache_input:
             # Freeze only after media expansion and any input truncation. This
@@ -4135,6 +4176,7 @@ class Scheduler(
                 req, self.model_config.num_key_value_heads
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
+            self._prepare_demand_images(req)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
             if not is_retracted:
@@ -4715,6 +4757,7 @@ class Scheduler(
         return res
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+        self._prepare_queued_demand_images()
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
             # Get max usage across all pools for prefill delay decision

@@ -93,6 +93,10 @@ class ImageDemandState:
             return True
         return False
 
+    def has_unrequested(self) -> bool:
+        """Whether any image has not yet been requested (still NOT_REQUESTED)."""
+        return any(s == ImageDemandStatus.NOT_REQUESTED for s in self.status)
+
     def begin_request(self, prefix_len: int) -> Optional[Tuple[int, List[int]]]:
         """Open one materialization round for needed, never-requested images.
 
