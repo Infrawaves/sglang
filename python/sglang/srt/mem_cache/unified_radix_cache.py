@@ -2542,18 +2542,68 @@ class UnifiedRadixCache(BasePrefixCache):
         if len(prefetch_key) < self.prefetch_threshold:
             return 0
 
+        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        for ct in self.tree_components:
+            if ct == BASE_COMPONENT_TYPE:
+                continue
+            prep = self.components[ct].prepare_prefetch(
+                last_host_node_id, prefetch_tokens=len(prefetch_key)
+            )
+            if prep.staging_tokens == 0:
+                continue
+            transfers = self.tree_core.build_hicache_transfers(
+                ct,
+                last_host_node_id,
+                CacheTransferPhase.PREFETCH,
+                token_ids=prefetch_key.token_ids,
+                prefetch_tokens=len(prefetch_key),
+                staging_tokens=prep.staging_tokens,
+                last_hash=last_hash,
+            )
+            if transfers:
+                comp_xfers[ct] = transfers
+        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
+        sidecar_xfers = self._build_sidecar_transfers(
+            CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
+        )
+        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+        aux_xfers.extend(sidecar_xfers)
+
         operation = PrefetchOperation(
             CacheRequestHandle("__storage_hit_query__", 0),
             prefetch_key,
             last_hash,
             prefix_keys,
+            pool_transfers=aux_xfers or None,
         )
         _, storage_hit_count = self.cache_controller._storage_hit_query(operation)
-        storage_hit_count_tensor = torch.tensor(storage_hit_count, dtype=torch.int)
-        self._all_reduce_attn_groups(
-            storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
-        )
-        storage_hit_count = storage_hit_count_tensor.item()
+        if self.cache_controller.storage_page_group > 1 or any(
+            transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
+            for transfer in aux_xfers
+        ):
+            # A trailing state (e.g. KDA/Mamba checkpoint) can exist at sparse
+            # page boundaries; reduce per-page restorable flags over the main
+            # thread's attn groups so ranks agree on a valid checkpoint.
+            num_pages = len(prefetch_key) // self.page_size
+            hits = [0] * (num_pages + 1)
+            hits[0] = 1
+            if storage_hit_count > 0:
+                pages = operation.pool_storage_result.restorable_prefix_pages
+                if pages is None:
+                    pages = range(1, storage_hit_count // self.page_size + 1)
+                for page in pages:
+                    if 0 < page <= storage_hit_count // self.page_size:
+                        hits[page] = 1
+            hits_tensor = torch.tensor(hits, dtype=torch.int)
+            self._all_reduce_attn_groups(hits_tensor, torch.distributed.ReduceOp.MIN)
+            agreed = [i for i, ok in enumerate(hits_tensor.tolist()) if ok and i > 0]
+            storage_hit_count = max(agreed, default=0) * self.page_size
+        else:
+            storage_hit_count_tensor = torch.tensor(storage_hit_count, dtype=torch.int)
+            self._all_reduce_attn_groups(
+                storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
+            )
+            storage_hit_count = storage_hit_count_tensor.item()
         storage_hit_count -= storage_hit_count % self.page_size
         return storage_hit_count
 

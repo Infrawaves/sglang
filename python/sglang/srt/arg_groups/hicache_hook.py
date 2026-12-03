@@ -228,9 +228,21 @@ def validate_kda_hicache_node_aggregate(server_args: Any):
             "(--enable-prefill-cp with --attn-cp-size == --tp-size)."
         )
     if cfg.disaggregation_mode == "decode":
-        # Decode may write per-rank KDA keys in the prefill layout; the node
-        # object keys would hide them from, or mix with, those readers.
-        raise ValueError(f"{flag} does not support PD decode.")
+        if cfg.disaggregation_decode_enable_offload_kvcache:
+            raise ValueError(
+                f"{flag} is incompatible with "
+                "--disaggregation-decode-enable-offload-kvcache."
+            )
+        if not cfg.disaggregation_decode_enable_radix_cache:
+            raise ValueError(
+                f"{flag} on PD decode requires "
+                "--disaggregation-decode-enable-radix-cache."
+            )
+        if cfg.disaggregation_decode_host_receive_threshold < 1:
+            raise ValueError(
+                f"{flag} is incompatible with "
+                "--disaggregation-decode-host-receive-threshold < 1."
+            )
     # Lazy: only node-aggregated launches pay for these imports.
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         HybridCacheController,

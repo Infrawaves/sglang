@@ -43,6 +43,13 @@ ranks 0 and 1 write two shards per page; ranks 2 and 3 read those same objects.
 Use matching model settings. KV format and host layout are not yet in the keys;
 use different `extra_backend_tag` values when these differ.
 
+When using `--enable-kda-hicache-node-aggregate` with PD disaggregation
+(Decode writing L3 via `--disaggregation-decode-enable-radix-cache` and
+`--hicache-write-policy write_through`, Prefill reading L3), enable the flag on
+both Prefill and Decode with matching TP size, ranks per host (`--nnodes`),
+and KDA state dtype/layer count. Use different `extra_backend_tag` values when
+these differ.
+
 ### GPU staging capacity
 
 For Linker deployments using a transport that stages GPU data through host memory
