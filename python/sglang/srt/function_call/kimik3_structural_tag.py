@@ -12,7 +12,6 @@ from xgrammar.structural_tag import (
     OptionalFormat,
     OrFormat,
     RegexFormat,
-    RepeatFormat,
     SequenceFormat,
     StarFormat,
     TagFormat,
@@ -386,6 +385,40 @@ def _restrict_schema_type(
     return _with_root_definitions(result, root_schema)
 
 
+def _length_bounded_close_free_string(
+    min_length: int,
+    max_length: Optional[int],
+) -> GrammarFormat:
+    # 2-state DFA over the first min_length codepoints: s{k} is normal,
+    # and t{k} follows "<" to forbid "|"; tail1 carries that guard across the seam.
+    lines = [f"root ::= s{min_length}"]
+    for k in range(min_length, 0, -1):
+        lines.append(f's{k} ::= [^<] s{k - 1} | "<" t{k - 1}')
+        if k < min_length:
+            lines.append(f't{k} ::= [^<|] s{k - 1} | "<" t{k - 1}')
+    if max_length == min_length:
+        lines.append('s0 ::= ""')
+        lines.append('t0 ::= ""')
+    else:
+        tail_dispatch = (
+            f'TagDispatch(loop_after_dispatch=false, excludes=("{_CLOSE_TOKEN}"))'
+        )
+        lines.append("s0 ::= tail0")
+        lines.append("t0 ::= tail1")
+        if max_length is None:
+            lines.append(f"tail0 ::= {tail_dispatch}")
+            lines.append('tail1 ::= "" | [^<|] tail0 | "<" tail1')
+        else:
+            rem = max_length - min_length
+            lines.append(f"tail0[max_chars={rem}] ::= {tail_dispatch}")
+            lines.append(f"tail0_raw ::= {tail_dispatch}")
+            lines.append(
+                f'tail1[max_chars={rem}] ::= "" | [^<|] tail0_raw | "<" tail1_inner'
+            )
+            lines.append('tail1_inner ::= "" | [^<|] tail0_raw | "<" tail1_inner')
+    return GrammarFormat(grammar="\n".join(lines))
+
+
 def _value_format(
     schema: Union[bool, Dict[str, Any]],
     json_type: str,
@@ -415,26 +448,31 @@ def _value_format(
         ):
             # XGrammar 0.2.7 qwen_xml strings admit <|close|>, allowing early stop;
             # remove once length bounds work with excludes (mlc-ai/xgrammar#989).
-            tail = AnyTextFormat(
-                excludes=[_CLOSE_TOKEN],
-                max_chars=None if max_length is None else max_length - min_length,
-            )
             if min_length == 0:
-                return tail
-            if max_length is None:
-                # Spell out trailing chars so XGrammar precomputes masks across minLength.
-                spelled_out = min(min_length, _MIN_LENGTH_SPELLED_OUT_CHARS)
-                prefix_format = GrammarFormat(
-                    grammar=f"root ::= [^<]{{{min_length - spelled_out}}}"
-                    + " [^<]" * spelled_out
+                return AnyTextFormat(excludes=[_CLOSE_TOKEN], max_chars=max_length)
+            if min_length <= _MIN_LENGTH_SPELLED_OUT_CHARS:
+                return _length_bounded_close_free_string(
+                    min_length=min_length, max_length=max_length
                 )
-            else:
-                prefix_format = RepeatFormat(
-                    min=min_length,
-                    max=min_length,
-                    content=RegexFormat(pattern=r"[^<]"),
-                )
-            return SequenceFormat(elements=[prefix_format, tail])
+            # Spell out trailing chars so XGrammar precomputes masks across minLength.
+            spelled_out = _MIN_LENGTH_SPELLED_OUT_CHARS
+            prefix_format = GrammarFormat(
+                grammar=f"root ::= [^<]{{{min_length - spelled_out}}}"
+                + " [^<]" * spelled_out
+            )
+            if max_length == min_length:
+                return prefix_format
+            return SequenceFormat(
+                elements=[
+                    prefix_format,
+                    AnyTextFormat(
+                        excludes=[_CLOSE_TOKEN],
+                        max_chars=(
+                            None if max_length is None else max_length - min_length
+                        ),
+                    ),
+                ]
+            )
     # XGrammar 0.2.1 miscompiles a one-sided negative integer lower bound:
     # {"type": "integer", "minimum": -N} accepts the incomplete value "-"
     # and rejects every valid negative integer. Splitting the range at zero

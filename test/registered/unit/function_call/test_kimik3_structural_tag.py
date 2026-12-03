@@ -1507,7 +1507,8 @@ def test_string_min_length_masks_close_until_reached(min_length, value_schema):
         ), length
         if length < min_length:
             assert matcher.accept_token(ord("a"))
-    # minLength counts characters, not UTF-8 bytes, and only "<" is held back.
+    # minLength counts characters, not UTF-8 bytes;
+    # prefix/seam only block "<|" (or "<" when minLength > 32).
     for char in ("é", "中", "\n"):
         for length, allowed in ((min_length - 1, False), (min_length, True)):
             prefix = char * length
@@ -1538,6 +1539,102 @@ def test_string_value_excludes_close_text_but_admits_angle_brackets(value_schema
     for close_text in (TOOLS_CLOSE, f"{_CLOSE_TOKEN}x"):
         assert not _accepts_string_value(value_schema, f"ab{close_text}")
     assert _accepts_string_value(value_schema, "ab < c <div> </parameter> <|>")
+    assert _accepts_string_value(value_schema, "<div>")
+    assert _accepts_string_value(value_schema, "<!DOCTYPE html>")
+    assert _accepts_string_value(value_schema, "a < b")
+
+
+def test_string_min_length_dfa_admits_lt_and_guards_seam():
+    """For minLength <= 32, '<' is allowed in the prefix and across the seam,
+    blocking only '<|' rather than later '|close|>' sequences."""
+    for schema in (
+        {"type": "string", "minLength": 1},
+        {"type": "string", "minLength": 1, "maxLength": 1},
+    ):
+        assert _accepts_string_value(schema, "<")
+        assert _accepts_string_value(schema, "中")
+        assert _accepts_string_value(schema, "é")
+        assert not _accepts_string_value(schema, _CLOSE_TOKEN)
+
+    for schema in (
+        {"type": "string", "minLength": 1},
+        {"type": "string", "minLength": 1, "maxLength": 10},
+    ):
+        assert _accepts_string_value(schema, "<x|close|>")
+        assert not _accepts_string_value(schema, "<|a")
+
+    bounded_seam = {"type": "string", "minLength": 1, "maxLength": 3}
+    assert _accepts_string_value(bounded_seam, "<ab")
+    assert _accepts_string_value(bounded_seam, "<<<")
+    assert not _accepts_string_value(bounded_seam, "<abc")
+    assert not _accepts_string_value(bounded_seam, "<<<<")
+    assert not _accepts_string_value(bounded_seam, "<|a")
+
+    exact_two = {"type": "string", "minLength": 2, "maxLength": 2}
+    assert _accepts_string_value(exact_two, "a<")
+    assert not _accepts_string_value(exact_two, "<|")
+    assert not _accepts_string_value(exact_two, "a")
+    assert not _accepts_string_value(exact_two, "abc")
+
+    for schema in (
+        {"type": "string", "minLength": 5},
+        {"type": "string", "minLength": 5, "maxLength": 20},
+    ):
+        assert _accepts_string_value(schema, "12345<|>")
+        assert _accepts_string_value(schema, "abcd<")
+        assert _accepts_string_value(schema, "abcd<x|close|>")
+        assert not _accepts_string_value(schema, "123<|>")
+        assert not _accepts_string_value(schema, "abcd<|close|>")
+        assert not _accepts_string_value(schema, "abc<<|close|>")
+        assert not _accepts_string_value(schema, "abcde<|close|>")
+
+    # minLength > 32 falls back to the [^<] prefix path.
+    over_threshold = {"type": "string", "minLength": 33}
+    assert not _accepts_string_value(over_threshold, "<" + "a" * 32)
+    assert _accepts_string_value(over_threshold, "a" * 33 + "<div>")
+
+    exact_over_threshold = {"type": "string", "minLength": 33, "maxLength": 33}
+    assert _accepts_string_value(exact_over_threshold, "a" * 33)
+    assert not _accepts_string_value(exact_over_threshold, "a" * 32)
+    assert not _accepts_string_value(exact_over_threshold, "a" * 34)
+    assert not _accepts_string_value(exact_over_threshold, "<" + "a" * 32)
+
+
+def test_multi_param_length_bounded_strings_compile_without_rule_collisions():
+    tool = Tool(
+        type="function",
+        function=Function(
+            name="emit",
+            strict=True,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string", "minLength": 2, "maxLength": 20},
+                    "b": {"type": "string", "minLength": 3},
+                    "c": {"type": "string", "minLength": 2, "maxLength": 2},
+                },
+                "required": ["a", "b", "c"],
+                "additionalProperties": False,
+            },
+        ),
+    )
+    grammar = _grammar([tool], tool_choice="required")
+    call = _call(
+        "emit",
+        1,
+        _argument("a", "string", "a<"),
+        _argument("b", "string", "<div>"),
+        _argument("c", "string", "x<"),
+    )
+    assert _accepts(grammar, _tools_section(call))
+    bad_call = _call(
+        "emit",
+        1,
+        _argument("a", "string", "a<|close|>"),
+        _argument("b", "string", "<div>"),
+        _argument("c", "string", "x<"),
+    )
+    assert not _accepts(grammar, _tools_section(bad_call))
 
 
 @pytest.mark.parametrize(
