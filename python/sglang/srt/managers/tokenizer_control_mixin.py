@@ -952,7 +952,11 @@ class TokenizerControlMixin:
             self.record_config_updates(
                 "tokenizer.pd_role_switch", disaggregation_mode=obj.new_role
             )
-            self.disaggregation_mode = DisaggregationMode(obj.new_role)
+            new_mode = DisaggregationMode(obj.new_role)
+            if hasattr(self, "_sync_disaggregation_mode"):
+                self._sync_disaggregation_mode(new_mode)
+            else:
+                self.disaggregation_mode = new_mode
             msg = "ok"
         elif all_success:
             msg = "ready"

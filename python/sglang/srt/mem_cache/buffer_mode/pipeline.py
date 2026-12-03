@@ -1379,6 +1379,7 @@ class BufferModePipeline:
             request, hit_tokens - span_tokens, reason="host_capacity"
         )
         operation.storage_hit_count = span_tokens
+        operation.scheduler_prefix_hint = operation.storage_start + span_tokens
         operation.hash_value = operation.hash_value[: alloc_len // cache.page_size]
         operation.host_indices = host_indices
         cache.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
