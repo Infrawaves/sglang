@@ -33,11 +33,13 @@ from sglang.srt.disaggregation.encoder.receiver import (
 from sglang.srt.disaggregation.encoder.runtime import (
     DPDispatcher,
     EncoderScheduler,
+    _dp_worker_health_encode,
+    _hold_encode_dispatch_lock,
     _retire_abandoned_encode,
     compute_encoder_timeout,
     estimate_request_patch_count,
 )
-from sglang.srt.disaggregation.encoder.server import EncoderCancelledError
+from sglang.srt.disaggregation.encoder.server import EncoderCancelledError, MMError
 from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.modality import Modality
@@ -716,5 +718,279 @@ def test_burst_queues_without_rejection_and_never_emits_429():
             assert sched.inflight_patches == 0
         finally:
             await sched.stop()
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# 5. Non-blocking /health under active video encode, GPU-wedge detection,
+#    DP /health singleflight + positive TTL cache, clean pending gauge, and
+#    EncoderBootstrapServer startup jitter
+# ---------------------------------------------------------------------------
+
+
+def test_health_encode_nonblocking_under_active_video_and_catches_wedged_lock():
+    """Active video encode holding encode_dispatch_lock must not stall /health,
+    while a lock held past the hang budget must fail health even when
+    has_pending_embeddings() is True."""
+
+    async def run():
+        video_started = asyncio.Event()
+        video_release = asyncio.Event()
+        dummy_calls: list[str] = []
+
+        async def fake_encode(mm_items, modality, req_id, num_parts, part_idx, hashes=None):
+            if req_id.startswith("vid-"):
+                video_started.set()
+                await video_release.wait()
+            else:
+                dummy_calls.append(req_id)
+            return (0, 0, 0, None, None)
+
+        enc = SimpleNamespace(
+            encode_dispatch_lock=asyncio.Lock(),
+            encode=fake_encode,
+            supports_modality=lambda mod: mod == Modality.IMAGE,
+            has_pending_embeddings=lambda: False,
+            release_request=AsyncMock(),
+        )
+        sched = EncoderScheduler(
+            encoder=enc,
+            send_sockets=[],
+            max_batch_size=1,
+            coalesce_same_turn=False,
+            request_timeout=30.0,
+        )
+        sched.start()
+        try:
+            # 1. Active video encode holds encode_dispatch_lock for a long duration.
+            vid_task = asyncio.create_task(
+                sched.submit(_req("vid-1", 60000, modality="VIDEO"))
+            )
+            await asyncio.wait_for(video_started.wait(), timeout=1.0)
+            assert enc.encode_dispatch_lock.locked()
+
+            t0 = time.monotonic()
+            res = await _dp_worker_health_encode(enc, sched=sched)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            assert res is None
+            assert elapsed_ms < 50.0, f"health probe blocked for {elapsed_ms:.1f}ms"
+            assert dummy_calls == []
+
+            # Non-DP /health path must also return 200 immediately without blocking.
+            with (
+                patch.object(http_server, "dp_dispatcher", None),
+                patch.object(http_server, "encoder", enc),
+                patch.object(http_server, "encoder_scheduler", sched),
+            ):
+                t0 = time.monotonic()
+                resp = await http_server.health_generate()
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+            assert resp.status_code == 200
+            assert elapsed_ms < 50.0
+
+            # 2. Simulate wedged GPU (lock held past budget, even with pending embeddings).
+            enc.has_pending_embeddings = lambda: True
+            enc._encode_lock_acquired_monotonic = time.monotonic() - 35.0
+            with pytest.raises(MMError) as exc_info:
+                await _dp_worker_health_encode(enc, sched=sched)
+            assert exc_info.value.code == HTTPStatus.SERVICE_UNAVAILABLE
+
+            with (
+                patch.object(http_server, "dp_dispatcher", None),
+                patch.object(http_server, "encoder", enc),
+                patch.object(http_server, "encoder_scheduler", sched),
+            ):
+                resp_wedged = await http_server.health_generate()
+            assert resp_wedged.status_code == 503
+
+            # Release active video and verify idle worker runs dummy encode once.
+            enc.has_pending_embeddings = lambda: False
+            video_release.set()
+            await vid_task
+            assert not enc.encode_dispatch_lock.locked()
+            assert getattr(enc, "_encode_lock_acquired_monotonic", None) is None
+
+            # Direct _hold_encode_dispatch_lock also stamps & clears hold timestamp.
+            async with _hold_encode_dispatch_lock(enc):
+                assert getattr(enc, "_encode_lock_acquired_monotonic", None) is not None
+                assert await _dp_worker_health_encode(enc, sched=sched) is None
+            assert getattr(enc, "_encode_lock_acquired_monotonic", None) is None
+
+            await _dp_worker_health_encode(enc, sched=sched)
+            assert len(dummy_calls) == 1
+            enc.release_request.assert_awaited_once_with(dummy_calls[0])
+        finally:
+            await sched.stop()
+
+    asyncio.run(run())
+
+
+def test_dp_health_singleflight_ttl_cache_and_instant_dead_rank_503():
+    """28 concurrent /health probes coalesce into 1 broadcast + positive TTL cache,
+    503 is never cached, and dead ranks immediately return 503 even within TTL."""
+
+    async def run():
+        http_server.reset_health_cache()
+        broadcast_calls = 0
+        broadcast_error = False
+        ranks_alive = True
+
+        class FakeDispatcher:
+            @property
+            def all_ranks_alive(self) -> bool:
+                return ranks_alive
+
+            async def broadcast(self, req: dict, timeout: float | None = None):
+                nonlocal broadcast_calls
+                broadcast_calls += 1
+                assert req == {"_dp_type": "health_encode"}
+                await asyncio.sleep(0.03)
+                if broadcast_error:
+                    return [{"_error": "wedged rank"}]
+                return [{"content": None}]
+
+        fake_dp = FakeDispatcher()
+        with patch.object(http_server, "dp_dispatcher", fake_dp):
+            # 1. 28 concurrent callers coalesce into exactly 1 broadcast.
+            resps = await asyncio.gather(
+                *(http_server.health_generate() for _ in range(28))
+            )
+            assert all(r.status_code == 200 for r in resps)
+            assert broadcast_calls == 1
+
+            # 2. Subsequent probes within TTL hit the positive cache (still 1 broadcast).
+            resps2 = await asyncio.gather(
+                *(http_server.health_generate() for _ in range(10))
+            )
+            assert all(r.status_code == 200 for r in resps2)
+            assert broadcast_calls == 1
+
+            # 3. Dead rank immediately fails with 503 even within TTL!
+            ranks_alive = False
+            resp_dead = await http_server.health_generate()
+            assert resp_dead.status_code == 503
+            assert broadcast_calls == 1
+
+            # 4. When ranks are alive again, prior 503 invalidated cache -> fresh probe.
+            #    An error from broadcast returns 503 and is NOT cached.
+            ranks_alive = True
+            broadcast_error = True
+            resp_err = await http_server.health_generate()
+            assert resp_err.status_code == 503
+            assert broadcast_calls == 2
+
+            # Next call probes again immediately (503 was not cached) and recovers.
+            broadcast_error = False
+            resp_ok = await http_server.health_generate()
+            assert resp_ok.status_code == 200
+            assert broadcast_calls == 3
+
+        http_server.reset_health_cache()
+
+    asyncio.run(run())
+
+
+def test_dp_dispatcher_broadcast_does_not_inflate_pending_counts_or_gauge():
+    """Internal control broadcasts (health_encode) must not inflate
+    pending_counts or sglang:encoder_dp_pending_requests."""
+
+    async def run():
+        dispatcher = _make_dispatcher(dp_size=4)
+        gauge_values: dict[str, int] = {}
+
+        class FakeLabelledGauge:
+            def __init__(self, rank: str):
+                self._rank = rank
+
+            def set(self, val: int):
+                gauge_values[self._rank] = val
+
+        class FakeGauge:
+            def labels(self, **kwargs):
+                return FakeLabelledGauge(kwargs["dp_rank"])
+
+        dispatcher.pending_gauge = FakeGauge()
+
+        with patch.object(encoder_runtime, "async_sock_send", AsyncMock()):
+            enc_task = asyncio.create_task(dispatcher.dispatch(_req("real-1", 4096)))
+            await asyncio.sleep(0)
+            assert dispatcher.pending_counts == [1, 0, 0, 0]
+
+            bcast_task = asyncio.create_task(
+                dispatcher.broadcast({"_dp_type": "health_encode"}, timeout=5.0)
+            )
+            await asyncio.sleep(0)
+            # 4 broadcast futures are in pending_futures, but pending_counts stays [1, 0, 0, 0].
+            assert len(dispatcher._broadcast_req_ids) == 4
+            assert dispatcher.pending_counts == [1, 0, 0, 0]
+            dispatcher._update_pending_gauge()
+            assert gauge_values == {"0": 1, "1": 0, "2": 0, "3": 0}
+
+            # Complete all broadcast futures + real encode via result envelopes.
+            for rank in range(4):
+                for key in list(dispatcher.pending_futures[rank]):
+                    fut = dispatcher.pending_futures[rank].pop(key)
+                    dispatcher._broadcast_req_ids.discard(key)
+                    if key == "real-1":
+                        dispatcher._release_inflight_patches(key)
+                    fut.set_result({"req_id": key, "_dp_type": "health_encode", "content": None})
+            await bcast_task
+            await enc_task
+            dispatcher._update_pending_gauge()
+            assert dispatcher._broadcast_req_ids == set()
+            assert dispatcher.pending_counts == [0, 0, 0, 0]
+            assert gauge_values == {"0": 0, "1": 0, "2": 0, "3": 0}
+
+    asyncio.run(run())
+
+
+def test_bootstrap_health_check_loop_startup_jitter_and_default_timeout(monkeypatch):
+    """Verify 5.0s default probe timeout, initial startup jitter, and eviction/revival."""
+    monkeypatch.delenv("SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT", raising=False)
+    assert envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT.get() == pytest.approx(5.0)
+
+    async def run():
+        bs = object.__new__(EncoderBootstrapServer)
+        bs._urls = ["http://e1:8000"]
+        bs._lock = threading.Lock()
+        bs._health_check_interval = 10.0
+        bs._health_check_timeout = 5.0
+        bs._evicted_ttl = 600.0
+        bs._health_fail_threshold = 3
+        bs._health_fail_counts = {}
+        bs._evicted_urls = {}
+        bs._req_fail_timestamps = {}
+
+        sleep_calls: list[float] = []
+        probe_outcomes = iter([False, False, False, True])
+
+        async def fake_sleep(delay: float):
+            sleep_calls.append(delay)
+            if len(sleep_calls) > 4:
+                raise asyncio.CancelledError()
+
+        async def fake_probe(_session, _url: str) -> bool:
+            return next(probe_outcomes)
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.random.uniform",
+                return_value=3.7,
+            ),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.asyncio.sleep",
+                side_effect=fake_sleep,
+            ),
+            patch.object(bs, "_probe", side_effect=fake_probe),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await bs._health_check_loop()
+
+        # First sleep is the startup jitter; subsequent sleeps are the full interval.
+        assert sleep_calls[:4] == [3.7, 10.0, 10.0, 10.0]
+        # 3 failures evicted http://e1:8000, and the 4th probe revived it cleanly.
+        assert bs.list_urls() == ["http://e1:8000"]
+        assert bs._evicted_urls == {}
 
     asyncio.run(run())
