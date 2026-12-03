@@ -25,6 +25,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 import msgspec
+import orjson
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,15 @@ class PrefillPullAgent:
         self._assignments: dict[str, asyncio.Task] = {}
         self._assignment_reservations: dict[str, str] = {}
         self._assignment_routers: dict[str, str] = {}
+        self._started_assignments: set[str] = set()
+        # Admitted offers not yet answered by reserve_and_bind: assignment_id ->
+        # input_tokens. Subtracted from the shared peek so sibling claim loops
+        # across routers do not advertise the same unbound headroom.
+        self._pending_bind_tokens: dict[str, int] = {}
+        # Incremented whenever reserve_and_bind finishes; any peek started before
+        # a bind completed is treated as stale so sibling loops do not combine a
+        # pre-bind grant with a post-bind pending set.
+        self._bind_generation = 0
         # Set (and replaced) when an assignment ends, waking every claim loop
         # that waits for room instead of leaving it asleep for retry_interval.
         self._capacity_freed = asyncio.Event()
@@ -136,6 +146,7 @@ class PrefillPullAgent:
         # `_peek_answered_at`: one scheduler round trip (a TP collective) per
         # no_capacity_retry_interval however many loops ask.
         self._peek_task: asyncio.Future | None = None
+        self._peek_generation = -1
         self._peek_answered_at = 0.0
         self._warned_at: dict[tuple[str, str], float] = {}
         self._draining = False
@@ -214,13 +225,20 @@ class PrefillPullAgent:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         # A task cancelled before its coroutine first runs has no finally block
-        # to revoke the grant. Keep shutdown cleanup with the task's owner too.
+        # to revoke the grant. Tasks that entered _run_assignment already ran
+        # their own revoke() in finally, so only release unstarted ones here.
         await asyncio.gather(
             *(
-                self._close_assignment(router, assignment_id, reservation_id)
+                self._close_assignment(
+                    router,
+                    assignment_id,
+                    reservation_id,
+                    release=assignment_id not in self._started_assignments,
+                )
                 for assignment_id, router, reservation_id, _ in assignments
             )
         )
+        self._started_assignments.clear()
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -341,6 +359,16 @@ class PrefillPullAgent:
                     if isinstance(exc, PullHTTPError) and 400 <= exc.status < 500
                     else self.config.retry_interval
                 )
+            except Exception as exc:
+                unreachable_since = None
+                self._warn(
+                    router,
+                    "heartbeat",
+                    "heartbeat error: %r",
+                    exc,
+                    exc_info=True,
+                )
+                delay = self.config.retry_interval
             await asyncio.sleep(delay)
 
     async def _refresh_loop(self):
@@ -354,9 +382,15 @@ class PrefillPullAgent:
                 logger.exception("Prefill pull router refresh failed")
 
     async def _close_assignment(
-        self, router: str, assignment_id: str, reservation_id: str
+        self,
+        router: str,
+        assignment_id: str,
+        reservation_id: str,
+        *,
+        release: bool = True,
     ):
-        await self._release(reservation_id)
+        if release:
+            await self._release(reservation_id)
         # Reject also cancels committed assignments; the router must not keep
         # waiting for an outcome from an agent that has shut down. A committed
         # assignment remains non-replayable even if this notification is lost.
@@ -380,12 +414,12 @@ class PrefillPullAgent:
     async def _control(
         self, router: str, action: str, body: dict[str, Any], *, hold_ms: int = 0
     ) -> dict[str, Any]:
-        headers = {}
+        headers = {"Content-Type": "application/json"}
         if self.config.router_api_key:
             headers["Authorization"] = f"Bearer {self.config.router_api_key}"
         async with self._session.post(
             router + "/internal/pull/" + action,
-            json=body,
+            data=orjson.dumps(body),
             headers=headers,
             # A long poll legitimately holds the response for hold_ms.
             timeout=aiohttp.ClientTimeout(
@@ -396,7 +430,7 @@ class PrefillPullAgent:
             if response.status != 200:
                 raise PullHTTPError(action, response.status)
             try:
-                result = json.loads(payload)
+                result = orjson.loads(payload)
             except ValueError as exc:
                 raise PullProtocolError(f"Pull {action} returned invalid JSON") from exc
             if not isinstance(result, dict):
@@ -427,6 +461,7 @@ class PrefillPullAgent:
 
     async def _acquire_loop(self, router: str):
         unreachable_since = None
+        retry_delay = 0.0
         while not (self._draining or self._stopping):
             # Reserved only once an offer arrives (see _run_assignment): a
             # router with no work must not hold a request slot through its
@@ -469,8 +504,11 @@ class PrefillPullAgent:
                     continue
                 unreachable_since = None
                 if offer.get("status") == "empty":
-                    await self._after_empty(offer, started=started)
+                    retry_delay = await self._after_empty(
+                        offer, started=started, retry_delay=retry_delay
+                    )
                     continue
+                retry_delay = 0.0
                 await self._admit_offer(router, reservation_id, offer)
             except asyncio.CancelledError:
                 raise
@@ -487,12 +525,26 @@ class PrefillPullAgent:
                 )
                 await asyncio.sleep(self.config.retry_interval)
 
-    async def _after_empty(self, offer: dict[str, Any], *, started: float):
+    async def _after_empty(
+        self, offer: dict[str, Any], *, started: float, retry_delay: float
+    ) -> float:
+        """Wait after an empty answer; return the delay for the next retry."""
         if offer.get("held"):
             # The router holds this worker for a starved request it cannot
             # fit yet: only fresher room helps, so peek again soon.
             await self._wait_for_capacity(self.config.no_capacity_retry_interval)
-            return
+            return 0.0
+        if offer.get("retry"):
+            # A claim undone before publish: after a client left, claim again
+            # soon; a decode at its admission limit undoes every claim, so
+            # consecutive retries double up to retry_interval.
+            delay = (
+                min(retry_delay * 2, self.config.retry_interval)
+                if retry_delay
+                else self.config.no_capacity_retry_interval
+            )
+            await asyncio.sleep(delay)
+            return delay
         waited = asyncio.get_running_loop().time() - started
         # A poll that waited out wait_ms already paced itself; sleeping after
         # it left requests arriving meanwhile unclaimed. One answered early
@@ -503,20 +555,30 @@ class PrefillPullAgent:
             or waited * 1000 < self.config.poll_wait_ms / 2
         ):
             await asyncio.sleep(self.config.retry_interval)
+        return 0.0
+
+    def _effective_max_tokens(self, grant: dict[str, Any]) -> int:
+        if not grant.get("success"):
+            return 0
+        pending_tokens = sum(self._pending_bind_tokens.values())
+        return max(0, grant["data"]["max_tokens"] - pending_tokens)
 
     async def _next_poll(self) -> dict[str, Any] | float:
         """The next acquire request, or how long to wait for room."""
         if not self._can_claim() or len(self._assignments) >= self.config.max_inflight:
             return self.config.retry_interval
         grant = await self._peek()
-        if not self._can_claim() or not grant.get("success"):
+        if not self._can_claim():
+            return self.config.no_capacity_retry_interval
+        max_tokens = self._effective_max_tokens(grant)
+        if max_tokens <= 0:
             return self.config.no_capacity_retry_interval
         return {
             "worker_url": self.config.worker_url,
             "worker_epoch": self.worker_epoch,
             "dp_rank": 0,
             "poll_id": uuid.uuid4().hex,
-            "max_tokens": grant["data"]["max_tokens"],
+            "max_tokens": max_tokens,
             "max_requests": 1,
             # Lets the router hold one uncommitted offer per claim loop.
             "max_offered": self.config.claim_concurrency,
@@ -526,24 +588,33 @@ class PrefillPullAgent:
     async def _peek(self) -> dict[str, Any]:
         # Peek holds nothing, so claim loops can share one answer.
         loop = asyncio.get_running_loop()
-        task = self._peek_task
-        fresh = task is not None and (
-            not task.done()
-            or (
-                not task.cancelled()
-                and task.exception() is None
-                and loop.time() - self._peek_answered_at
-                < self.config.no_capacity_retry_interval
+        while True:
+            generation = self._bind_generation
+            task = self._peek_task
+            fresh = (
+                task is not None
+                and self._peek_generation == generation
+                and (
+                    not task.done()
+                    or (
+                        not task.cancelled()
+                        and task.exception() is None
+                        and loop.time() - self._peek_answered_at
+                        < self.config.no_capacity_retry_interval
+                    )
+                )
             )
-        )
-        if not fresh:
-            task = asyncio.ensure_future(
-                self._budget_call(action="peek", reservation_id=uuid.uuid4().hex)
-            )
-            task.add_done_callback(self._peek_answered)
-            self._peek_task = task
-        # Shielded: one loop's cancellation must not fail the others' peek.
-        return await asyncio.shield(task)
+            if not fresh:
+                task = asyncio.ensure_future(
+                    self._budget_call(action="peek", reservation_id=uuid.uuid4().hex)
+                )
+                task.add_done_callback(self._peek_answered)
+                self._peek_task = task
+                self._peek_generation = generation
+            # Shielded: one loop's cancellation must not fail the others' peek.
+            grant = await asyncio.shield(task)
+            if self._bind_generation == generation:
+                return grant
 
     def _peek_answered(self, task: asyncio.Future):
         self._peek_answered_at = asyncio.get_running_loop().time()
@@ -590,10 +661,17 @@ class PrefillPullAgent:
             ):
                 await self._control(router, "reject", self._identity(assignment_id))
             return
+        tokens = offer.get("input_tokens")
+        pending_tokens = (
+            tokens
+            if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0
+            else 0
+        )
         task = asyncio.create_task(self._run_assignment(router, reservation_id, offer))
         self._assignments[assignment_id] = task
         self._assignment_reservations[assignment_id] = reservation_id
         self._assignment_routers[assignment_id] = router
+        self._pending_bind_tokens[assignment_id] = pending_tokens
         task.add_done_callback(
             lambda task, key=assignment_id: self._assignment_done(key, task)
         )
@@ -633,8 +711,9 @@ class PrefillPullAgent:
                 raise
             except Exception:
                 continue
-            if grant.get("success") and grant["data"]["max_tokens"] > max_tokens:
-                return grant["data"]["max_tokens"]
+            effective = self._effective_max_tokens(grant)
+            if effective > max_tokens:
+                return effective
 
     async def _acquire_once(self, router: str, poll: dict[str, Any]) -> dict[str, Any]:
         # Retry the same poll, so a lost offer cannot create another
@@ -654,6 +733,8 @@ class PrefillPullAgent:
         self._assignments.pop(assignment_id, None)
         self._assignment_reservations.pop(assignment_id, None)
         self._assignment_routers.pop(assignment_id, None)
+        self._started_assignments.discard(assignment_id)
+        self._pending_bind_tokens.pop(assignment_id, None)
         self._capacity_freed.set()
         self._capacity_freed = asyncio.Event()
         # The woken loops need a fresh answer, not the one from before.
@@ -679,6 +760,7 @@ class PrefillPullAgent:
         self, router: str, reservation_id: str, offer: dict[str, Any]
     ):
         assignment_id = offer["assignment_id"]
+        self._started_assignments.add(assignment_id)
         identity = self._identity(assignment_id)
         request_id = offer.get("request_id")
         execution = None
@@ -686,7 +768,7 @@ class PrefillPullAgent:
         committed = False
         # Each release is a scheduler IPC and, with TP > 1, a group collective:
         # send it once, before any local abort, and never for a failed reserve.
-        released = False
+        released = True
 
         async def revoke():
             nonlocal released
@@ -697,18 +779,25 @@ class PrefillPullAgent:
         try:
             body = self._execution_body(offer, reservation_id)
             if not self._can_claim():
-                released = True
                 await self._control(router, "reject", identity)
                 return
             # The peek before polling held nothing; another claim may have
             # taken the slot since, in which case the offer goes back.
-            bound = await self._budget_call(
-                action="reserve_and_bind",
-                reservation_id=reservation_id,
-                assignment_id=assignment_id,
-                tokens=offer["input_tokens"],
-                request_id=request_id,
-            )
+            released = False
+            try:
+                bound = await self._budget_call(
+                    action="reserve_and_bind",
+                    reservation_id=reservation_id,
+                    assignment_id=assignment_id,
+                    tokens=offer["input_tokens"],
+                    request_id=request_id,
+                )
+            finally:
+                self._pending_bind_tokens.pop(assignment_id, None)
+                self._bind_generation += 1
+                # The scheduler ledger now reflects this bind (or rejected it);
+                # drop the cached peek so subsequent polls see fresh headroom.
+                self._peek_answered_at = float("-inf")
             if not bound.get("success"):
                 released = True
                 await self._control(router, "reject", identity)
@@ -811,11 +900,12 @@ class PrefillPullAgent:
             for key, value in offered_headers.items()
             if key.lower() in ("traceparent", "tracestate", "baggage")
         }
+        headers["Content-Type"] = "application/json"
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         async with self._session.post(
             self.config.local_url.rstrip("/") + "/generate",
-            json=body,
+            data=orjson.dumps(body),
             headers=headers,
             ssl=self.config.local_ssl,
         ) as response:

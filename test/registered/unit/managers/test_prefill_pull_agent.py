@@ -882,6 +882,98 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.assertEqual(self.outcomes[0]["status_code"], 502)
         self.assertLessEqual(len(self.outcomes[0]["body"].encode("utf-8")), 64)
 
+    async def test_retry_empty_does_not_sleep_retry_interval(self):
+        """An undone claim before publish returned plain empty and stalled the
+        loop for retry_interval instead of polling again after a brief backoff."""
+        self.empty_polls = 3
+        self.empty_reply = {"status": "empty", "retry": True}
+        await self._start(retry_interval=5, no_capacity_retry_interval=0.01)
+        await asyncio.wait_for(self.outcome_finished.wait(), 2)
+
+    async def test_consecutive_retry_empties_back_off_to_retry_interval(self):
+        """A decode at its admission limit undoes every claim; answering each
+        retry after no_capacity_retry_interval re-claimed the same request
+        about every 50 ms instead of every retry_interval."""
+        self.empty_polls = 1000
+        self.empty_reply = {"status": "empty", "retry": True}
+        await self._start(retry_interval=0.2, no_capacity_retry_interval=0.01)
+        await asyncio.sleep(0.6)
+        # Doubling from 0.01 s reaches 0.2 s by the sixth retry: about 7 polls,
+        # where a fixed 0.01 s backoff made dozens.
+        self.assertLessEqual(len(self.poll_ids), 10)
+
+    async def test_pending_bind_tokens_subtracted_from_cached_peek_and_invalidated_after_bind(
+        self,
+    ):
+        """Offers admitted before reserve_and_bind were invisible to sibling
+        polls sharing the cached peek, so concurrent loops advertised the same
+        unbound headroom and raced on bind."""
+        bind_entered = asyncio.Event()
+        bind_release = asyncio.Event()
+        original_budget = self._budget
+
+        async def gated_budget(*, action, reservation_id, **kwargs):
+            if action == "reserve_and_bind":
+                bind_entered.set()
+                await bind_release.wait()
+            return await original_budget(
+                action=action, reservation_id=reservation_id, **kwargs
+            )
+
+        self.peek_max_tokens = 100
+        self.agent = PrefillPullAgent(
+            PrefillPullAgentConfig(
+                router_urls=(self.url,),
+                worker_url="http://registered-prefill:30000",
+                local_url=self.url,
+                max_inflight=2,
+                claim_concurrency=1,
+                api_key="local-key",
+                router_api_key="router-key",
+                retry_interval=0.01,
+                no_capacity_retry_interval=5.0,
+                status_interval=0.01,
+                control_timeout=1,
+            ),
+            budget=gated_budget,
+            abort=self._abort,
+            ready=lambda: True,
+        )
+        await self.agent.start()
+        # Prime the shared peek cache, then admit an offer that blocks in bind.
+        first_poll = await self.agent._next_poll()
+        self.assertEqual(first_poll["max_tokens"], 100)
+        peeks_before = self.peek_calls
+        await self.agent._admit_offer(
+            self.url,
+            "res-1",
+            {
+                "status": "offer",
+                "assignment_id": "pending-1",
+                "request_id": "rid-1",
+                "path": "/generate",
+                "input_tokens": 40,
+                "body": {"input_ids": [1] * 40, "bootstrap_room": 123},
+                "expires_in_ms": 30000,
+            },
+        )
+        await asyncio.wait_for(bind_entered.wait(), 2)
+        # While bind is in flight, a sibling poll reuses the cached peek minus 40.
+        sibling_poll = await self.agent._next_poll()
+        self.assertEqual(self.peek_calls, peeks_before)
+        self.assertEqual(sibling_poll["max_tokens"], 60)
+
+        # After bind completes, the cached peek is invalidated so the next poll
+        # queries the scheduler again instead of serving the pre-bind cache.
+        self.peek_max_tokens = 55
+        bind_release.set()
+        async with asyncio.timeout(2):
+            while "pending-1" in self.agent._pending_bind_tokens:
+                await asyncio.sleep(0.005)
+        after_bind_poll = await self.agent._next_poll()
+        self.assertGreater(self.peek_calls, peeks_before)
+        self.assertEqual(after_bind_poll["max_tokens"], 55)
+
 
 if __name__ == "__main__":
     unittest.main()

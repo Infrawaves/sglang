@@ -405,7 +405,7 @@ impl Assignment {
     pub async fn response(&self) -> Result<Response<Body>, ApiError> {
         loop {
             let changed = self.changed.notified();
-            {
+            let orphaned_until = {
                 let mut state = self.state();
                 if let Some((status, body)) = state.outcome.take() {
                     return Ok(Response::builder()
@@ -417,8 +417,13 @@ impl Assignment {
                 if state.phase.terminal() {
                     return Err(ApiError::PrefillFailed { status: None });
                 }
+                state.orphaned_until
+            };
+            if let Some(until) = orphaned_until {
+                let _ = tokio::time::timeout_at(until.into(), changed).await;
+            } else {
+                changed.await;
             }
-            changed.await;
         }
     }
 }
@@ -434,12 +439,17 @@ enum Unclaimed {
 }
 
 /// What one acquire long poll ended with.
+#[derive(Debug)]
 pub enum Polled {
-    Offer(Offer),
+    Offer(Box<Offer>),
     Empty,
     /// Held back for a starved request: the worker should ask its scheduler
     /// for fresher room and poll again soon, not wait out a long poll.
     Held,
+    /// A claimed request was undone before an offer could be published (for
+    /// example, decode unavailable or client disconnect): the worker should
+    /// retry after a short backoff instead of sleeping the full retry interval.
+    Retry,
 }
 
 /// What `--pull-max-requests/bytes/tokens` bound: requests not yet committed.
@@ -1073,7 +1083,12 @@ impl PullQueue {
             let claimed = self.try_claim(input, breaker, now, record_contact)?;
             record_contact = false;
             match claimed {
-                Ok(a) => return Ok(a.offer().await.map_or(Polled::Empty, Polled::Offer)),
+                Ok(a) => {
+                    return Ok(a
+                        .offer()
+                        .await
+                        .map_or(Polled::Retry, |o| Polled::Offer(Box::new(o))))
+                }
                 Err(Unclaimed::BreakerUnavailable) => return Ok(Polled::Empty),
                 // Only fresher room can serve this worker now, and it learns
                 // of that by asking its scheduler, not by waiting here.
@@ -1081,7 +1096,7 @@ impl PullQueue {
                 Err(Unclaimed::Nothing) => {}
             }
             // A request left for another worker's cache, or a starved one's
-            // hold, ends with time; no queue notification signals either.
+            // hold, starts or ends with time; no queue notification signals either.
             let wake = self
                 .next_wake(input, now)
                 .map_or(deadline, |at| at.min(deadline));
@@ -1092,7 +1107,10 @@ impl PullQueue {
                 // deadline should not force an additional empty poll/backoff.
                 return Ok(
                     match self.try_claim(input, breaker, Instant::now(), false)? {
-                        Ok(a) => a.offer().await.map_or(Polled::Empty, Polled::Offer),
+                        Ok(a) => a
+                            .offer()
+                            .await
+                            .map_or(Polled::Retry, |o| Polled::Offer(Box::new(o))),
                         Err(Unclaimed::Held) => Polled::Held,
                         Err(Unclaimed::Nothing | Unclaimed::BreakerUnavailable) => Polled::Empty,
                     },
@@ -1104,11 +1122,12 @@ impl PullQueue {
     /// When `select` may next answer differently for this worker without a
     /// queue notification: a request it skips for another worker's longer
     /// prefix hit stops waiting for that worker, or a starved request's hold
-    /// on it ends. Only future instants count; a past one made the long poll
-    /// time out immediately and rescan the queue in a busy loop.
+    /// starts or ends. Only future instants count; a past one made the long
+    /// poll time out immediately and rescan the queue in a busy loop.
     fn next_wake(&self, input: &Acquire, now: Instant) -> Option<Instant> {
         let affinity_wait = Duration::from_millis(self.limits.affinity_max_wait_ms);
-        let hold_end = Duration::from_millis(self.limits.starvation_ms).saturating_mul(2);
+        let starvation = Duration::from_millis(self.limits.starvation_ms);
+        let hold_end = starvation.saturating_mul(2);
         let worker = input.worker_url.as_str();
         let state = self.state.lock().unwrap();
         let largest_grant = state.largest_grant.get(worker).copied().unwrap_or(0);
@@ -1119,7 +1138,15 @@ impl PullQueue {
             .filter(|p| p.current.is_none() && p.eligible.contains(worker))
             .filter_map(|p| {
                 if p.tokens > input.max_tokens {
-                    return (p.tokens <= largest_grant).then(|| p.enqueued + hold_end);
+                    if p.tokens > largest_grant {
+                        return None;
+                    }
+                    let hold_start = p.enqueued + starvation;
+                    return Some(if hold_start > now {
+                        hold_start
+                    } else {
+                        p.enqueued + hold_end
+                    });
                 }
                 let mine = p.matched.get(worker).copied().unwrap_or(0);
                 p.matched
@@ -2239,5 +2266,26 @@ mod tests {
             .unwrap();
         assert_eq!(second_claims.try_recv().unwrap().id, b.id);
         assert_eq!(queue.state.lock().unwrap().fifo.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn undone_claim_before_publish_returns_retry_instead_of_empty() {
+        // When dispatch undoes a claim (e.g. decode unavailable) before
+        // publishing an offer, returning plain Empty made the agent sleep its
+        // full retry_interval.
+        let queue = PullQueue::new(PullConfig::default());
+        let (_lease, mut claims) = queue
+            .enqueue(HashSet::from(["p".into()]), HashMap::new(), 10, 10)
+            .unwrap();
+        let mut input = acquire("p", "e", "1", 20);
+        input.wait_ms = 10_000;
+        let breaker = CircuitBreaker::disabled();
+        let poll = queue.acquire(&input, &breaker);
+        let undo = async {
+            let assignment = claims.recv().await.unwrap();
+            assignment.reject();
+        };
+        let (polled, ()) = tokio::join!(poll, undo);
+        assert!(matches!(polled.unwrap(), Polled::Retry));
     }
 }

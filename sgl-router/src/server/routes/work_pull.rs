@@ -86,6 +86,7 @@ pub async fn acquire(
             Polled::Offer(offer) => serde_json::to_value(offer).unwrap(),
             Polled::Empty => json!({"status":"empty"}),
             Polled::Held => json!({"status":"empty","held":true}),
+            Polled::Retry => json!({"status":"empty","retry":true}),
         },
     ))
 }
