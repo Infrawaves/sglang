@@ -29,6 +29,7 @@ from sglang.srt.disaggregation.encoder.runtime import (
     DPDispatcher,
     EncoderRuntime,
     EncoderScheduler,
+    check_encoder_busy_or_wedged,
     execute_encode_pipeline,
     launch_dp_runtime,
     launch_local_runtime,
@@ -66,6 +67,10 @@ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 logger = logging.getLogger(__name__)
 
 HEALTH_CHECK_TIMEOUT = 30
+# Positive-only TTL for coalesced DP /health probes (never masks dead ranks or
+# 503 failures). Prevents N concurrent P-node probes from fanning out N*dp_size
+# ZMQ broadcasts per second.
+_HEALTH_CACHE_TTL_S = 1.5
 
 # Minimal 32x32 black PNG for health check dummy encode
 MINIMUM_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAbUlEQVRYhe3VsQ2AMAxE0Y/lIgNQULD/OqyCMgCihCKSG4yRuKuiNH6JLsoEbMACOGBcua9HOR7Y6w6swBwMy0qLTpkeI77qdEBpBFAHBBDAGH8WrwJKI4AAegUCfAKgEgpQDvh3CR3oQCuav58qlAw73kKCSgAAAABJRU5ErkJggg=="
@@ -81,6 +86,22 @@ local_runtime: Optional[EncoderRuntime] = None
 # DP mode (--dp-size > 1): the protocol-neutral runtime owns worker processes
 # and ZMQ; HTTP only keeps the dispatcher handle used by route handlers.
 dp_dispatcher: Optional["DPDispatcher"] = None
+
+# Singleflight + short positive TTL cache for DP /health probes.
+_health_cache_ok_until: float = 0.0
+_health_cache_dispatcher: Optional["DPDispatcher"] = None
+_health_inflight_task: Optional[asyncio.Task] = None
+_health_inflight_dispatcher: Optional["DPDispatcher"] = None
+
+
+def reset_health_cache() -> None:
+    """Clear cached /health state (used on dispatcher swap and in unit tests)."""
+    global _health_cache_ok_until, _health_cache_dispatcher
+    global _health_inflight_task, _health_inflight_dispatcher
+    _health_cache_ok_until = 0.0
+    _health_cache_dispatcher = None
+    _health_inflight_task = None
+    _health_inflight_dispatcher = None
 
 
 def is_health_check_request(rid: Optional[str]) -> bool:
@@ -281,6 +302,8 @@ async def _drain_health_encode(
             cleanup_failed = True
             logger.exception("Encoder health cleanup failed for req_id=%s", req_id)
         finally:
+            health_encoder._encode_lock_acquired_monotonic = None
+            health_encoder._encode_lock_first_seen_locked_monotonic = None
             health_encoder.encode_dispatch_lock.release()
     return None if cleanup_failed else result
 
@@ -604,6 +627,37 @@ async def handle_scheduler_receive_url_request(request: dict):
     return ORJSONResponse(content=None)
 
 
+async def _probe_dp_health(dispatcher: DPDispatcher) -> bool:
+    """Run one shared DP health broadcast and cache positive outcomes briefly."""
+    global _health_cache_ok_until, _health_cache_dispatcher
+    global _health_inflight_task, _health_inflight_dispatcher
+    try:
+        results = await dispatcher.broadcast(
+            {"_dp_type": "health_encode"},
+            timeout=HEALTH_CHECK_TIMEOUT,
+        )
+        ok = dispatcher.all_ranks_alive and not any(r.get("_error") for r in results)
+        if ok:
+            _health_cache_dispatcher = dispatcher
+            _health_cache_ok_until = time.monotonic() + _HEALTH_CACHE_TTL_S
+        elif _health_cache_dispatcher is dispatcher:
+            _health_cache_ok_until = 0.0
+        return ok
+    except MMError:
+        if _health_cache_dispatcher is dispatcher:
+            _health_cache_ok_until = 0.0
+        return False
+    except Exception:
+        logger.exception("Encoder DP health probe failed unexpectedly")
+        if _health_cache_dispatcher is dispatcher:
+            _health_cache_ok_until = 0.0
+        return False
+    finally:
+        if _health_inflight_dispatcher is dispatcher:
+            _health_inflight_task = None
+            _health_inflight_dispatcher = None
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate():
@@ -612,25 +666,51 @@ async def health_generate():
     Performs a dummy encode to verify the encoder is functional.
     Returns 200 if the encoder is healthy, 503 otherwise.
     """
+    global _health_cache_ok_until
+    global _health_inflight_task, _health_inflight_dispatcher
     if dp_dispatcher is not None:
-        # Strict: any dead (exited) rank fails health → orchestrator restarts.
+        # Strict: any dead (exited) rank fails health immediately — never masked
+        # by the positive TTL cache.
         if not dp_dispatcher.all_ranks_alive:
+            if _health_cache_dispatcher is dp_dispatcher:
+                _health_cache_ok_until = 0.0
             return Response(status_code=503)
+        if (
+            _health_cache_dispatcher is dp_dispatcher
+            and time.monotonic() < _health_cache_ok_until
+        ):
+            return Response(status_code=200)
         # Process-liveness (proc.sentinel) can't see a worker that's alive but
-        # wedged (hung GPU / NCCL deadlock / stalled ZMQ). Probe every rank with
-        # a tiny dummy encode; each worker runs it only when idle and otherwise
-        # reports healthy at once, keeping the probe off the GPU under load.
-        try:
-            results = await dp_dispatcher.broadcast(
-                {"_dp_type": "health_encode"},
-                timeout=HEALTH_CHECK_TIMEOUT,
-            )
-        except MMError:
-            return Response(status_code=503)
-        if any(r.get("_error") for r in results):
+        # wedged (hung GPU / NCCL deadlock / stalled ZMQ). Coalesce concurrent
+        # probes via singleflight into one broadcast across all ranks.
+        loop = asyncio.get_running_loop()
+        task = _health_inflight_task
+        if (
+            task is None
+            or task.done()
+            or _health_inflight_dispatcher is not dp_dispatcher
+            or task.get_loop() is not loop
+        ):
+            task = asyncio.create_task(_probe_dp_health(dp_dispatcher))
+            _health_inflight_task = task
+            _health_inflight_dispatcher = dp_dispatcher
+        ok = await asyncio.shield(task)
+        if not ok or not dp_dispatcher.all_ranks_alive:
+            if _health_cache_dispatcher is dp_dispatcher:
+                _health_cache_ok_until = 0.0
             return Response(status_code=503)
         return Response(status_code=200)
     if encoder is None:
+        return Response(status_code=503)
+
+    # Non-blocking busy/hang check before touching encode_dispatch_lock so
+    # active video/image encodes never stall /health while wedged GPUs still
+    # fail with 503.
+    try:
+        if check_encoder_busy_or_wedged(encoder, sched=encoder_scheduler):
+            return Response(status_code=200)
+    except MMError as e:
+        logger.error(f"Encoder health check failed: {e}")
         return Response(status_code=503)
 
     # Pick the first available modality for the dummy encode
@@ -661,6 +741,8 @@ async def health_generate():
         # collective dispatch, then recheck whether traffic made the probe
         # unnecessary while it waited for the lock.
         await encoder.encode_dispatch_lock.acquire()
+        encoder._encode_lock_acquired_monotonic = time.monotonic()
+        encoder._encode_lock_first_seen_locked_monotonic = None
         owns_dispatch_lock = True
         if encoder.has_pending_embeddings():
             return Response(status_code=200)
@@ -705,6 +787,8 @@ async def health_generate():
         return Response(status_code=503)
     finally:
         if owns_dispatch_lock:
+            encoder._encode_lock_acquired_monotonic = None
+            encoder._encode_lock_first_seen_locked_monotonic = None
             encoder.encode_dispatch_lock.release()
 
 

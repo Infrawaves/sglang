@@ -125,6 +125,81 @@ def compute_encoder_timeout(
     return max(0.05, timeout)
 
 
+def _encoder_lock_hang_budget_s() -> float:
+    """Maximum time ``encode_dispatch_lock`` may be held before health marks it wedged."""
+    return max(30.0, float(envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.get()))
+
+
+@contextlib.asynccontextmanager
+async def _hold_encode_dispatch_lock(enc: MMEncoder):
+    """Acquire ``enc.encode_dispatch_lock`` while recording monotonic hold start."""
+    await enc.encode_dispatch_lock.acquire()
+    enc._encode_lock_acquired_monotonic = time.monotonic()
+    enc._encode_lock_first_seen_locked_monotonic = None
+    try:
+        yield
+    finally:
+        enc._encode_lock_acquired_monotonic = None
+        enc._encode_lock_first_seen_locked_monotonic = None
+        enc.encode_dispatch_lock.release()
+
+
+def check_encoder_busy_or_wedged(
+    enc: MMEncoder,
+    sched: Optional["EncoderScheduler"] = None,
+) -> bool:
+    """Non-blocking busy/hang probe for ``/health`` and ``_dp_worker_health_encode``.
+
+    Returns ``True`` when the encoder is actively serving traffic within its
+    normal encode budget (caller should report healthy immediately without
+    blocking on ``encode_dispatch_lock`` or touching the GPU), ``False`` when
+    idle (caller should run a tiny dummy encode), or raises :class:`MMError`
+    when ``encode_dispatch_lock`` has been held past the hang budget (wedged
+    GPU / deadlock) or the scheduler worker task has exited.
+    """
+    now = time.monotonic()
+    budget_s = _encoder_lock_hang_budget_s()
+    if enc.encode_dispatch_lock.locked():
+        acquired_at = getattr(enc, "_encode_lock_acquired_monotonic", None)
+        if acquired_at is not None:
+            held_s = now - acquired_at
+        else:
+            first_seen = getattr(enc, "_encode_lock_first_seen_locked_monotonic", None)
+            if first_seen is None:
+                enc._encode_lock_first_seen_locked_monotonic = now
+                held_s = 0.0
+            else:
+                held_s = now - first_seen
+        if held_s >= budget_s:
+            raise MMError(
+                f"encoder dispatch lock wedged for {held_s:.1f}s "
+                f"(budget={budget_s:.1f}s)",
+                code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+        return True
+
+    if getattr(enc, "_encode_lock_first_seen_locked_monotonic", None) is not None:
+        enc._encode_lock_first_seen_locked_monotonic = None
+
+    if sched is not None:
+        worker_task = getattr(sched, "_worker_task", None)
+        if worker_task is not None and worker_task.done():
+            raise MMError(
+                "encoder scheduler worker exited",
+                code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+
+    if enc.has_pending_embeddings():
+        return True
+
+    if sched is not None and (
+        sched.inflight_patches > 0 or not sched.pending_queue.empty()
+    ):
+        return True
+
+    return False
+
+
 # VIDEO is scheduled through EncoderScheduler too (for GPU lock serialization,
 # fixed per-item timeout, and early queued cancellation), but never
 # fused across requests because per-video preprocess kwargs vary.
@@ -444,7 +519,7 @@ class EncoderScheduler:
             # the collective broadcast and rank-0 execution under the same
             # lock, while allowing concurrent HTTP handlers to enqueue before
             # waiting on their individual futures.
-            async with self.encoder.encode_dispatch_lock:
+            async with _hold_encode_dispatch_lock(self.encoder):
                 # Re-check after awaiting the lock in case a queued request was
                 # cancelled/timed out while waiting for the lock.
                 live_group = [p for p in group if not p.future.done()]
@@ -539,7 +614,7 @@ class EncoderScheduler:
                     server_module.encoder_metrics_collector.observe_queue_wait(
                         max(0.0, start - p.submit_time), modality=modality_str
                     )
-                async with self.encoder.encode_dispatch_lock:
+                async with _hold_encode_dispatch_lock(self.encoder):
                     if p.future.done():
                         continue
                     self._mark_dispatched(p)
@@ -610,6 +685,10 @@ class DPDispatcher:
         self._rr_offset = 0
         self._broadcast_counter = 0
         self._metadata_counter = 0
+        # Internal control broadcasts (health_encode, start/stop_profile) share
+        # pending_futures for reply routing, but must not inflate user-request
+        # pending_counts or sglang:encoder_dp_pending_requests.
+        self._broadcast_req_ids: Set[str] = set()
         self._dead_ranks: Set[int] = set()
         # req_id -> monotonic ts a mooncake mapping has waited for its /send.
         self._pending_send_at: Dict[str, float] = {}
@@ -641,7 +720,10 @@ class DPDispatcher:
 
     @property
     def pending_counts(self) -> List[int]:
-        return [len(d) for d in self.pending_futures]
+        return [
+            sum(1 for k in d if k not in self._broadcast_req_ids)
+            for d in self.pending_futures
+        ]
 
     def _update_pending_gauge(self) -> None:
         """Push current pending counts and inflight patches to Prometheus gauges."""
@@ -695,6 +777,7 @@ class DPDispatcher:
     def _drop_pending_and_mapping(self, rank: int, req_id: str) -> None:
         # dispatch / broadcast failure: no follow-up /send expected.
         self.pending_futures[rank].pop(req_id, None)
+        self._broadcast_req_ids.discard(req_id)
         self.req_id_to_rank.pop(req_id, None)
         self._release_inflight_patches(req_id)
         self._update_pending_gauge()
@@ -796,6 +879,7 @@ class DPDispatcher:
                     }
                 )
             pending.pop(key, None)
+            self._broadcast_req_ids.discard(key)
         for req_id, (mapped_rank, _) in list(self.req_id_to_patches.items()):
             if mapped_rank == rank:
                 self.req_id_to_patches.pop(req_id, None)
@@ -807,6 +891,7 @@ class DPDispatcher:
             self._fail_pending_for_rank(rank, reason, error_type)
         self.req_id_to_rank.clear()
         self.req_id_to_patches.clear()
+        self._broadcast_req_ids.clear()
         self.inflight_patches = [0] * self.dp_size
         self._pending_send_at.clear()
 
@@ -1188,6 +1273,7 @@ class DPDispatcher:
             for rank in alive_ranks:
                 req_id = f"_broadcast_{batch_id}_{rank}"
                 future = asyncio.get_running_loop().create_future()
+                self._broadcast_req_ids.add(req_id)
                 self.pending_futures[rank][req_id] = future
                 self.req_id_to_rank[req_id] = rank
                 rank_keys.append((rank, req_id))
@@ -1337,6 +1423,7 @@ class DPDispatcher:
                 )
                 continue
             future = self.pending_futures[rank].pop(key)
+            self._broadcast_req_ids.discard(key)
             if dp_type == "encode":
                 self._release_inflight_patches(req_id)
             self._update_pending_gauge()
@@ -1608,12 +1695,12 @@ async def execute_encode_pipeline(
             # directly; scheduled requests take this lock inside EncoderScheduler.
             # Locking direct dispatch together with the rank0 await keeps its
             # NCCL launch order matching the ZMQ dispatch order rank>0 sees.
-            async with enc.encode_dispatch_lock:
+            async with _hold_encode_dispatch_lock(enc):
                 for socket in send_sockets:
                     sock_send(socket, wrap_as_pickle(request))
                 result = await _run_dispatched_encode(enc, request, modality)
         else:
-            async with enc.encode_dispatch_lock:
+            async with _hold_encode_dispatch_lock(enc):
                 result = await enc.encode(
                     mm_items=request["mm_items"],
                     modality=modality,
@@ -1709,16 +1796,25 @@ async def execute_encode_pipeline(
     return content
 
 
-async def _dp_worker_health_encode(enc: MMEncoder) -> None:
+async def _dp_worker_health_encode(
+    enc: MMEncoder,
+    sched: Optional[EncoderScheduler] = None,
+) -> None:
     """Functional health probe run on a DP worker.
 
     Process-liveness (proc.sentinel) can't see a worker that's alive but
     wedged — hung GPU, NCCL deadlock, stalled ZMQ, or a blocked event loop.
-    When idle, run a tiny dummy encode to exercise the VIT forward and surface
-    those stalls. No prefill destination: the embedding is discarded, mirroring
-    the non-DP /health path. Raises on encode failure so the worker envelope
-    carries ``_error`` back to the dispatcher.
+    When actively serving traffic within the encode hang budget, return
+    healthy immediately without blocking on ``encode_dispatch_lock`` (so a
+    2.5s video forward never stalls ``/health``). If the lock has been held
+    past the hang budget, fail health immediately so the orchestrator can
+    restart the wedged worker. When idle, run a tiny dummy encode to exercise
+    the ViT forward. Raises on failure so the worker envelope carries
+    ``_error`` back to the dispatcher.
     """
+    if check_encoder_busy_or_wedged(enc, sched=sched):
+        return None
+
     if enc.supports_modality(Modality.IMAGE):
         mm_items = [f"data:image/png;base64,{MINIMUM_PNG_PICTURE_BASE64}"]
         modality = Modality.IMAGE
@@ -1732,8 +1828,8 @@ async def _dp_worker_health_encode(enc: MMEncoder) -> None:
     # uuid keeps rids unique across workers; a bare time.time() can collide.
     req_id = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
     try:
-        async with enc.encode_dispatch_lock:
-            # Traffic may have started while the probe waited for the lock.
+        async with _hold_encode_dispatch_lock(enc):
+            # Traffic may have started before the lock was acquired.
             if enc.has_pending_embeddings():
                 return None
             _, _, _, error_msg, error_code = await enc.encode(
@@ -1786,7 +1882,7 @@ async def _dp_worker_handle_request(
         if dp_type in ("start_profile", "stop_profile"):
             content = await _dp_worker_handle_profile(enc, dp_rank, dp_type, request)
         elif dp_type == "health_encode":
-            content = await _dp_worker_health_encode(enc)
+            content = await _dp_worker_health_encode(enc, sched=sched)
         elif dp_type == "register_destinations":
             await enc.register_embedding_destinations(
                 request["req_id"],

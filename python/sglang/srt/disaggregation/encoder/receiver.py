@@ -155,8 +155,8 @@ class EncoderBootstrapServer:
             else envs.SGLANG_ENCODER_BOOTSTRAP_EVICTED_TTL.get()
         )
         # Evict only after this many consecutive probe failures (a busy
-        # encoder can miss a single 2s probe under load), and keep probing
-        # evicted URLs so they re-register automatically once healthy.
+        # encoder can miss a single short-timeout probe under load), and keep
+        # probing evicted URLs so they re-register automatically once healthy.
         # Values are eviction timestamps; URLs older than ``_evicted_ttl``
         # (when > 0) are permanently dropped.
         self._health_fail_threshold = 3
@@ -336,9 +336,18 @@ class EncoderBootstrapServer:
         """
 
         timeout = ClientTimeout(total=self._health_check_timeout)
+        # Stagger initial probes across P nodes so startup doesn't trigger a
+        # synchronized thundering herd of /health checks on the same millisecond.
+        first_delay = random.uniform(0.0, self._health_check_interval)
+        first_iteration = True
         while True:
             try:
-                await asyncio.sleep(self._health_check_interval)
+                if first_iteration:
+                    first_iteration = False
+                    if first_delay > 0:
+                        await asyncio.sleep(first_delay)
+                else:
+                    await asyncio.sleep(self._health_check_interval)
                 now = time.time()
                 with self._lock:
                     expired = []
