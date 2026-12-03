@@ -1,4 +1,3 @@
-import functools
 import logging
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
@@ -37,12 +36,6 @@ from sglang.srt.function_call.kimik3_format import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-@functools.lru_cache(None)
-def _warn_once(msg: str) -> None:
-    logger.warning(msg)
-
 
 _MAX_CHARS_WARNING = (
     "Kimi-K3 strict string maxLength uses XGrammar max_chars budget, which may "
@@ -412,7 +405,7 @@ def _length_bounded_close_free_string(
     max_length: Optional[int],
 ) -> GrammarFormat:
     # 2-state DFA over the first min_length codepoints: s{k} is normal,
-    # and t{k} follows "<" to forbid "|"; tail1 carries that guard across the seam.
+    # and t{k} follows "<" to forbid "|"; t0 carries that guard across the seam.
     lines = [f"root ::= s{min_length}"]
     for k in range(min_length, 0, -1):
         lines.append(f's{k} ::= [^<] s{k - 1} | "<" t{k - 1}')
@@ -425,17 +418,15 @@ def _length_bounded_close_free_string(
         tail_dispatch = (
             f'TagDispatch(loop_after_dispatch=false, excludes=("{_CLOSE_TOKEN}"))'
         )
-        lines.append("s0 ::= tail0")
-        lines.append("t0 ::= tail1")
         if max_length is None:
-            lines.append(f"tail0 ::= {tail_dispatch}")
-            lines.append('tail1 ::= "" | [^<|] tail0 | "<" tail1')
+            lines.append(f"s0 ::= {tail_dispatch}")
+            lines.append('t0 ::= "" | [^<|] s0 | "<" t0')
         else:
             rem = max_length - min_length
-            lines.append(f"tail0[max_chars={rem}] ::= {tail_dispatch}")
+            lines.append(f"s0[max_chars={rem}] ::= {tail_dispatch}")
             lines.append(f"tail0_raw ::= {tail_dispatch}")
             lines.append(
-                f'tail1[max_chars={rem}] ::= "" | [^<|] tail0_raw | "<" tail1_inner'
+                f't0[max_chars={rem}] ::= "" | [^<|] tail0_raw | "<" tail1_inner'
             )
             lines.append('tail1_inner ::= "" | [^<|] tail0_raw | "<" tail1_inner')
     return GrammarFormat(grammar="\n".join(lines))
@@ -471,14 +462,14 @@ def _value_format(
             # XGrammar 0.2.7 qwen_xml strings admit <|close|>, allowing early stop;
             # remove once length bounds work with excludes (mlc-ai/xgrammar#989).
             if max_length is not None and (min_length == 0 or max_length > min_length):
-                _warn_once(_MAX_CHARS_WARNING)
+                logger.warning_once(_MAX_CHARS_WARNING)
             if min_length == 0:
                 return AnyTextFormat(excludes=[_CLOSE_TOKEN], max_chars=max_length)
             if min_length <= _MAX_CLOSE_FREE_DFA_MIN_LENGTH:
                 return _length_bounded_close_free_string(
                     min_length=min_length, max_length=max_length
                 )
-            _warn_once(_MIN_LENGTH_FALLBACK_WARNING)
+            logger.warning_once(_MIN_LENGTH_FALLBACK_WARNING)
             # Spell out trailing chars so XGrammar precomputes masks across minLength.
             spelled_out = min(min_length, _MIN_LENGTH_SPELLED_OUT_CHARS)
             remainder = min_length - spelled_out

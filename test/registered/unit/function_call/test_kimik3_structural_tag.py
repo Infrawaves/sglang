@@ -36,7 +36,6 @@ from sglang.srt.function_call.kimik3_format import (
 from sglang.srt.function_call.kimik3_structural_tag import (
     _MAX_CHARS_WARNING,
     _MIN_LENGTH_FALLBACK_WARNING,
-    _warn_once,
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_json_response_structural_tag,
     get_kimik3_structural_tag,
@@ -1686,7 +1685,7 @@ def test_string_non_int_and_inverted_length_bounds_fall_back_to_json_schema():
 
 
 def test_string_length_workaround_warnings_logged_once(caplog):
-    _warn_once.cache_clear()
+    logging.Logger.warning_once.cache_clear()
     try:
         with caplog.at_level(
             logging.WARNING,
@@ -1721,7 +1720,7 @@ def test_string_length_workaround_warnings_logged_once(caplog):
                 _MIN_LENGTH_FALLBACK_WARNING,
             ]
     finally:
-        _warn_once.cache_clear()
+        logging.Logger.warning_once.cache_clear()
 
 
 if __name__ == "__main__":
