@@ -700,15 +700,9 @@ class TestRestorePropertyOrder(CustomTestCase):
 
     def test_schema_stripped_to_empty_object_by_walle_is_accepted(self):
         """A schema valid under walle lite whose unsupported metadata keywords
-        strip to {} must be accepted with canonical={}, not rejected with 400."""
+        strip to {} must be accepted with canonical={}, not rejected with 400.
+        Tool parameters cannot get here: they need a root type "object"."""
         schema = {"$schema": "http://json-schema.org/draft-07/schema#"}
-        tool = Tool(function=Function(name="f", strict=True, parameters=schema))
-        canonical, rejection = run_on_tool_schema_loop(
-            resolve_kimi_k3_tool_schemas(tools=[tool])
-        )
-        self.assertIsNone(rejection)
-        self.assertEqual(canonical, [{}])
-
         resp_canonical, resp_rejection = run_on_tool_schema_loop(
             resolve_kimi_k3_response_schema(schema=schema, strict=True)
         )
@@ -782,7 +776,8 @@ class TestResolveToolAndResponseSchemas(CustomTestCase):
                 )
                 self.assertEqual(canonical, [])
                 self.assertIn(
-                    "tool 'f': Invalid tool parameters schema: infinite recursion",
+                    "Invalid request: tools.function.parameters is not a valid "
+                    "moonshot flavored json schema, details: <infinite recursion>",
                     error,
                 )
         self.assertGreaterEqual(pool.calls, 2)
@@ -842,7 +837,8 @@ class TestResolveToolAndResponseSchemas(CustomTestCase):
                 )
                 self.assertIsNone(canonical)
                 self.assertIn(
-                    "response_format.json_schema: Invalid JSON schema: infinite recursion",
+                    "Invalid request: response_format.json_schema is not a valid "
+                    "moonshot flavored json schema, details: <infinite recursion>",
                     error,
                 )
         # Same valid and bad schemas hit the SHA-256 LRU cache after first ask.

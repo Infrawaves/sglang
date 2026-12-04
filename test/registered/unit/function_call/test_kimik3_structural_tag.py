@@ -1318,7 +1318,7 @@ def test_strict_schema_without_finite_instance_is_rejected(schema):
     """walle rejects these; XGrammar compiles them and a forced call can only run
     to max_tokens."""
     _, rejection = _resolve(schema)
-    assert "parameters schema" in rejection
+    assert "tools.function.parameters is not a valid" in rejection
 
 
 @pytest.mark.parametrize(

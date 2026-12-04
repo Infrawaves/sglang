@@ -1929,19 +1929,20 @@ class OpenAIServingChat(OpenAIServingBase):
             if len(names) != len(set(names)):
                 return "Tool names must be unique across request and message tools."
 
-        # Validate tool definitions. This runs on the event loop of every entry
-        # point that validates chat requests (chat, Anthropic, tokenize).
-        started = monotonic_time()
-        error_msg, python_fallbacks = self._validate_tool_schemas(effective_tools)
-        warn_if_slow_preprocessing(
-            "tool schema validation on the event loop",
-            monotonic_time() - started,
-            request,
-            tools=len(effective_tools),
-            python_fallbacks=python_fallbacks,
-        )
-        if error_msg:
-            return error_msg
+        # Validate tool definitions on the event loop (chat, Anthropic, tokenize);
+        # Kimi K3 leaves the unmodified schema to Walle, as the official API does.
+        if not self._resolves_kimi_k3_tool_schemas():
+            started = monotonic_time()
+            error_msg, python_fallbacks = self._validate_tool_schemas(effective_tools)
+            warn_if_slow_preprocessing(
+                "tool schema validation on the event loop",
+                monotonic_time() - started,
+                request,
+                tools=len(effective_tools),
+                python_fallbacks=python_fallbacks,
+            )
+            if error_msg:
+                return error_msg
 
         max_output_tokens = request.max_completion_tokens or request.max_tokens
         server_context_length = get_model().context_length
