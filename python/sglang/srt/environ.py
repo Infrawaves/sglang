@@ -1734,6 +1734,11 @@ class Envs:
     # materializing the full-vocab log-softmax. Escape hatch only; the two
     # paths are mathematically identical.
     SGLANG_ENABLE_FAST_INPUT_LOGPROBS = EnvBool(True)
+    # Compute speculative-decoding verify logprobs via a single-pass fused
+    # logsumexp/top-k Triton kernel instead of materializing full-vocab
+    # log-softmax. Opt-in (default False); deterministic inference always uses
+    # the eager log-softmax path.
+    SGLANG_ENABLE_FAST_SPEC_LOGPROBS = EnvBool(False)
 
     # ===================================================================
     # Deterministic inference and all-reduce
