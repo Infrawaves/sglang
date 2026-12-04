@@ -285,6 +285,9 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 layer_mapper=lambda layer_id: layer_id,
             )
         controller = HybridCacheController.__new__(HybridCacheController)
+        controller.mla_host_read_only = False
+        controller.node_leader_broadcast = None
+        controller.transfer_layer_id_max = 2
         controller.mem_pool_host = SimpleNamespace(
             anchor_entry=entries[PoolName.KV], entry_map=entries
         )
@@ -720,18 +723,30 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             pool.get_hicache_transfer_buffers = mock.Mock(
                 side_effect=AssertionError("runtime owner query")
             )
-        host = MHATokenToKVPoolHost(
-            infos[0],
-            2,
-            0,
-            16,
-            "page_first_direct",
-            pin_memory=False,
-            device_capacity_tokens=32,
-            start_layer=0,
-            end_layer=2,
-            draft_buffer_infos=infos[1:],
-        )
+        with (
+            mock.patch(
+                "sglang.srt.mem_cache.pool_host.base.host_memory_budget_bytes",
+                return_value=1 << 30,
+            ),
+            mock.patch(
+                "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
+                side_effect=lambda dims, dtype=torch.float16: torch.zeros(
+                    dims, dtype=dtype, device="cpu"
+                ),
+            ),
+        ):
+            host = MHATokenToKVPoolHost(
+                infos[0],
+                2,
+                0,
+                16,
+                "page_first_direct",
+                pin_memory=False,
+                device_capacity_tokens=32,
+                start_layer=0,
+                end_layer=2,
+                draft_buffer_infos=infos[1:],
+            )
         self.addCleanup(host.destroy)
         expected = []
         for i, info in enumerate(infos):
@@ -779,18 +794,32 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             with self.subTest(read_only=read_only):
                 host = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
                 host.host_buffer_read_only = read_only
+                host._layer_shard_enabled = False
                 host.layout = "page_first"
                 host.page_num = 4
                 host.page_size = 2
                 host.layer_num = 2
                 host.kv_cache_dim = 8
                 host.dtype = torch.uint8
+                host._transfer_device = "cpu"
                 host.device_pool = SimpleNamespace(device="cpu")
                 with (
                     mock.patch(f"{MLA_POOL_HOST_MODULE}._is_cuda", True),
                     mock.patch(f"{MLA_POOL_HOST_MODULE}._is_npu", False),
                     mock.patch(f"{MLA_POOL_HOST_MODULE}._is_xpu", False),
                     mock.patch(f"{MLA_POOL_HOST_MODULE}._is_mps", False),
+                    mock.patch.object(
+                        MLATokenToKVPoolHost,
+                        "device_rows_packed",
+                        new_callable=mock.PropertyMock,
+                        return_value=True,
+                    ),
+                    mock.patch(
+                        f"{MLA_POOL_HOST_MODULE}.current_platform",
+                        SimpleNamespace(
+                            capabilities=SimpleNamespace(hicache_device_kernels=True)
+                        ),
+                    ),
                     mock.patch(
                         f"{MLA_POOL_HOST_MODULE}.can_use_write_back_jit_kernel",
                         return_value=True,

@@ -1,6 +1,8 @@
 """CPU regressions for PP ticket ordering, admission, and buffer ownership."""
 
+import hashlib
 import pickle
+import sys
 import tempfile
 import threading
 import unittest
@@ -59,6 +61,8 @@ class TestPPPrefetchTicket(unittest.TestCase):
             model_name=None,
         )
         c.storage_page_group = 1
+        c.enable_diagnostic_metrics = False
+        c.mla_host_read_only = False
         c.pp_group, c.pp_prefetch_command_group = "pp", "command"
         c.pp_prefetch_command_thread = None
         c.prefetch_hits_sync_groups = c.prefetch_completion_sync_groups = ["pp", "tp"]
@@ -108,8 +112,18 @@ class TestPPPrefetchTicket(unittest.TestCase):
         cache.buffer_pipeline = Mock(spec=BufferModePipeline)
         cache._handle_prefetch_result = Mock()
 
+    def _hash_pages(self, key, last_hash=None, page_size=None):
+        if sys.platform == "linux":
+            return get_storage_hash_str(key, last_hash, page_size=page_size)
+        ps = page_size or self.c.page_size
+        tokens = key.token_ids if hasattr(key, "token_ids") else key
+        return [
+            hashlib.sha256(f"{last_hash}:{i}:{ps}:{len(tokens)}".encode()).hexdigest()
+            for i in range(len(tokens) // ps)
+        ]
+
     def query_hits(self, operation, hit=8):
-        hashes = get_storage_hash_str(
+        hashes = self._hash_pages(
             operation.token_ids, operation.last_hash, page_size=self.c.page_size
         )
         operation.all_hash_values = hashes
@@ -267,12 +281,18 @@ class TestPPPrefetchTicket(unittest.TestCase):
         key = RadixKey(
             array("q", range(9)), "adapter", is_bigram=True, cache_salt="tenant"
         )
-        hashes = get_storage_hash_str(key, "ab" * 32, page_size=4)
+        hashes = self._hash_pages(key, "ab" * 32, page_size=4)
         local_votes = []
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(
                 envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR, "get", return_value=None
+            ),
+            patch(
+                f"{HybridCacheController.__module__}.get_storage_hash_str",
+                side_effect=lambda k, prior=None, page_size=None: self._hash_pages(
+                    k, prior, page_size=page_size
+                ),
             ),
         ):
             backends = []
@@ -354,7 +374,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
         c = self.c
         c.page_size = c.prefetch_threshold = 256
         key = RadixKey(array("q", range(8193)), is_bigram=True)
-        hashes = get_storage_hash_str(key, page_size=256)
+        hashes = self._hash_pages(key, page_size=256)
         c.storage_backend_type = "file"
         c._storage_hit_query = Mock(
             wraps=HybridCacheController._storage_hit_query.__get__(c)
@@ -363,6 +383,12 @@ class TestPPPrefetchTicket(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(
                 envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR, "get", return_value=None
+            ),
+            patch(
+                f"{HybridCacheController.__module__}.get_storage_hash_str",
+                side_effect=lambda k, prior=None, page_size=None: self._hash_pages(
+                    k, prior, page_size=page_size
+                ),
             ),
         ):
             backends = []
@@ -473,7 +499,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
         )
 
         def query(operation):
-            hashes = get_storage_hash_str(
+            hashes = self._hash_pages(
                 operation.token_ids, operation.last_hash, page_size=4
             )
             operation.all_hash_values = hashes
@@ -648,7 +674,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
         operation = c.prefetch_buffer.get_nowait()
         self.assertEqual(operation.handle, handle)
         self.assertEqual(
-            operation.hash_value, get_storage_hash_str(ticket.prefetch_key, page_size=4)
+            operation.hash_value, self._hash_pages(ticket.prefetch_key, page_size=4)
         )
         self.assertTrue(operation.token_ids.is_bigram)
         self.assertEqual(len(operation.token_ids), 8)

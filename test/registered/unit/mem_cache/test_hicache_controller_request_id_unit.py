@@ -31,6 +31,9 @@ def _hybrid_ctrl(page_size=2):
     ctrl = HybridCacheController.__new__(HybridCacheController)
     ctrl.page_size = page_size
     ctrl.storage_backend = MagicMock()
+    ctrl.mem_pool_host = SimpleNamespace(entry_map={})
+    ctrl.kda_node_aggregate = None
+    ctrl.storage_page_group = 1
     return ctrl
 
 
@@ -133,6 +136,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             token_ids=[1, 2, 3],
             last_hash=None,
             prefix_keys=["p0"],
+            start_page=0,
             request_id="r-1",
             pool_transfers=None,
             pool_storage_result=MagicMock(),
@@ -168,6 +172,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             token_ids=[1, 2, 3],
             last_hash=None,
             prefix_keys=["p0"],
+            start_page=0,
             request_id="r-1",
             pool_transfers=transfers,
             pool_storage_result=MagicMock(),
@@ -198,6 +203,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             token_ids=[1, 2],
             last_hash=None,
             prefix_keys=None,
+            start_page=0,
             request_id="r-1",
             pool_transfers=None,
             pool_storage_result=MagicMock(),
@@ -232,6 +238,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             token_ids=[1, 2],
             last_hash=None,
             prefix_keys=None,
+            start_page=0,
             request_id="r-1",
             pool_transfers=None,
             pool_storage_result=MagicMock(),
@@ -303,21 +310,21 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             prefix_keys=None,
             sidecar_hash_values=None,
             sidecar_hit_pages=0,
+            skip_reason=None,
+            start_page=0,
+            storage_plans={},
         )
         with mock.patch.object(
             hybrid_cc_module, "get_thread_caller_info", return_value=None
         ):
-            ctrl._page_transfer_sidecar(op, kv_completed_pages=2)
+            pool_hits = ctrl._page_transfer_sidecar(op, kv_completed_pages=2)
 
         sidecar_extra = ctrl.storage_backend.batch_get_v2.call_args.kwargs["extra_info"]
         self.assertEqual(sidecar_extra.extra_info, {"request_id": "r-1"})
         self.assertIsNone(sidecar_extra.prefix_keys)
         ctrl._sync_trailing_keys.assert_called_once()
         ctrl._resolve_sidecar_nonkv_derived_pool_transfers.assert_called_once_with(op)
-        ack = ctrl.prefetch_sync_queue.put.call_args[0][0]
-        self.assertIsInstance(ack, PrefetchAck)
-        self.assertEqual(ack.rid, "r-1")
-        self.assertEqual(ack.pool_hits, {"swa": 2})
+        self.assertEqual(pool_hits, {"swa": 2})
 
     def test_page_backup_carries_caller_attribution_not_request_id(self):
         ctrl = _hybrid_ctrl(page_size=2)

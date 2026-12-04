@@ -234,6 +234,7 @@ class TestNodeLeaderBroadcast(CustomTestCase):
                         name=PoolName.KV,
                         host_pool=SimpleNamespace(host_buffer_read_only=not is_src),
                         device_pool=ctx.broadcaster.device_pool,
+                        layer_mapper=lambda layer_id: layer_id,
                         device_translate=mapper,
                         is_primary_index_anchor=True,
                     )
@@ -967,7 +968,7 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
         )
         mamba = PoolEntry(
             name=PoolName.MAMBA,
-            host_pool=object(),
+            host_pool=SimpleNamespace(host_buffer_read_only=False),
             device_pool=object(),
             layer_mapper=lambda layer_id: layer_id,
         )
@@ -1124,7 +1125,10 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
                 controller = self._controller(mla_host_read_only=read_only)
                 controller.host_memory_mode = "cache"
                 controller.pp_group = controller.pp_prefetch_command_group = None
-                controller.storage_backend = SimpleNamespace(batch_get_v1=batch_get)
+                controller.storage_backend = SimpleNamespace(
+                    batch_get_v1=batch_get,
+                    on_host_pools_registered=mock.Mock(),
+                )
                 with mock.patch.object(
                     HiCacheController, "attach_storage_backend", base_attach
                 ):

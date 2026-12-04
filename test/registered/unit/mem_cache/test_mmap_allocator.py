@@ -40,6 +40,10 @@ class TestMmapAllocator(unittest.TestCase):
             self.skipTest("mincore unavailable")
         self.assertTrue(all(v & 1 for v in vec), "mapping was not fully pre-faulted")
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "MAP_POPULATE / MADV_POPULATE_WRITE prefaulting requires Linux",
+    )
     def test_mmap_prefaulted_leaves_no_lazy_page(self):
         """Both populate paths must return a mapping with every page resident.
 
@@ -71,6 +75,10 @@ class TestMmapAllocator(unittest.TestCase):
             finally:
                 mm.close()
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "MADV_DONTFORK / private parallel prefaulting requires Linux",
+    )
     def test_private_parallel_prefaulted_is_resident_and_zeroed(self):
         """Fully resident and zeroed, including a ragged non-THP-aligned tail."""
         alloc_bytes = 9 * 2 * 1024 * 1024 + 3 * mmap.PAGESIZE
@@ -84,6 +92,10 @@ class TestMmapAllocator(unittest.TestCase):
                 finally:
                     mm.close()
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "MADV_DONTFORK requires Linux",
+    )
     def test_private_parallel_mapping_is_not_inherited_by_fork(self):
         """MADV_DONTFORK: a forked child touching the buffer must SIGSEGV."""
         alloc_bytes = 4 * mmap.PAGESIZE
@@ -100,6 +112,10 @@ class TestMmapAllocator(unittest.TestCase):
         finally:
             mm.close()
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "MADV_DONTFORK and MAP_POPULATE require Linux",
+    )
     def test_alloc_mmap_parallel_flag(self):
         from sglang.srt.environ import envs
 
@@ -123,6 +139,10 @@ class TestMmapAllocator(unittest.TestCase):
                 tensor = alloc_mmap(dims, torch.uint8)
             self.assertEqual(tensor.shape, dims)
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "MAP_POPULATE / MADV_POPULATE_WRITE prefaulting requires Linux",
+    )
     def test_alloc_mmap_parallel_flag_off_by_default(self):
         """Default off: the shared prefaulted mapping is used unchanged."""
         with unittest.mock.patch(
@@ -132,6 +152,10 @@ class TestMmapAllocator(unittest.TestCase):
             tensor = alloc_mmap((2, 1024), torch.uint8)
         self.assertEqual(tensor.shape, (2, 1024))
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "os.memfd_create / /dev/shm requires Linux",
+    )
     def test_alloc_shm_hugepage_warning(self):
         from sglang.srt.environ import envs
 

@@ -15,6 +15,12 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
+if sys.platform != "linux":
+    pytest.skip(
+        "Rust TreeCore extension currently supports Linux only",
+        allow_module_level=True,
+    )
+
 from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
