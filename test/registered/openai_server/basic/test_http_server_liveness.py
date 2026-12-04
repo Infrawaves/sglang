@@ -11,6 +11,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.entrypoints import http_server  # noqa: E402
 from sglang.srt.entrypoints.http_server import app  # noqa: E402
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
@@ -30,6 +31,7 @@ class _BlockingChatServing(OpenAIServingBase):
         tokenizer_manager.server_args = SimpleNamespace(
             tokenizer_metrics_allowed_custom_labels=None,
         )
+        tokenizer_manager.is_healthy = lambda: True
         super().__init__(tokenizer_manager)
         self.conversion_started = conversion_started
         self.release_conversion = release_conversion
@@ -72,7 +74,11 @@ class TestHTTPServerLiveness(CustomTestCase):
 
         had_previous_serving = hasattr(app.state, "openai_serving_chat")
         previous_serving = getattr(app.state, "openai_serving_chat", None)
+        previous_global_state = http_server.get_global_state()
         app.state.openai_serving_chat = serving
+        http_server.set_global_state(
+            SimpleNamespace(tokenizer_manager=serving.tokenizer_manager)
+        )
 
         async def call_chat_and_ping():
             transport = httpx.ASGITransport(app=app)
@@ -105,6 +111,7 @@ class TestHTTPServerLiveness(CustomTestCase):
             )
             if executor is not None:
                 executor.shutdown(wait=True)
+            http_server.set_global_state(previous_global_state)
             if had_previous_serving:
                 app.state.openai_serving_chat = previous_serving
             else:

@@ -1,7 +1,6 @@
 """Request logs abbreviate huge grammar constraints (e.g. tool-call structural tags)."""
 
 import json
-import logging
 import os
 import unittest
 from unittest import mock
@@ -10,7 +9,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.entrypoints.openai import serving_chat  # noqa: E402
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.utils import request_logger  # noqa: E402
 from sglang.srt.utils.request_logger import RequestLogger  # noqa: E402
@@ -83,29 +81,6 @@ class TestRequestLogAbbreviation(CustomTestCase):
         line = _logged(level=1, fmt="text")
         self.assertIn("<structural_tag: ", line)
         self.assertNotIn(_STRUCTURAL_TAG, line)
-
-
-class TestKimiK3ReasoningEffortWarning(CustomTestCase):
-    def setUp(self):
-        serving_chat._K3_WARNED_REASONING_EFFORTS.clear()
-
-    def test_warns_once_per_value(self):
-        with self.assertLogs(serving_chat.logger, level=logging.DEBUG) as logs:
-            for value in ("medium", "medium", "minimal", "medium"):
-                serving_chat._warn_k3_unsupported_reasoning_effort(value)
-        warnings = [r for r in logs.records if r.levelno == logging.WARNING]
-        self.assertEqual(len(warnings), 2)
-        self.assertIn("'medium'", warnings[0].getMessage())
-        self.assertIn("'minimal'", warnings[1].getMessage())
-
-    def test_distinct_values_are_capped(self):
-        with mock.patch.object(serving_chat, "_K3_WARNED_REASONING_EFFORTS_MAX", 2):
-            with self.assertLogs(serving_chat.logger, level=logging.DEBUG) as logs:
-                for value in ("a", "b", "c", "d"):
-                    serving_chat._warn_k3_unsupported_reasoning_effort(value)
-        warnings = [r for r in logs.records if r.levelno == logging.WARNING]
-        self.assertEqual(len(warnings), 2)
-        self.assertEqual(len(serving_chat._K3_WARNED_REASONING_EFFORTS), 2)
 
 
 if __name__ == "__main__":

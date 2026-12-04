@@ -1277,9 +1277,22 @@ class AllowedToolsResponsesTestCase(CustomTestCase):
                     response = result.model_dump()
                 self.assertEqual(response["status"], "incomplete")
                 self.assertIsNone(response["error"])
-                self.assertFalse(
-                    any(item["type"] == "function_call" for item in response["output"])
-                )
+                if stream:
+                    # Streaming emits the function_call header as soon as the
+                    # call tag opens; non-streaming withholds unclosed calls.
+                    self.assertTrue(
+                        any(
+                            item["type"] == "function_call"
+                            for item in response["output"]
+                        )
+                    )
+                else:
+                    self.assertFalse(
+                        any(
+                            item["type"] == "function_call"
+                            for item in response["output"]
+                        )
+                    )
 
 
 class KimiK3AdditionalToolsTestCase(CustomTestCase):
@@ -2511,6 +2524,23 @@ class OutputItemsTestCase(CustomTestCase):
         self.assertIsInstance(output_items[0], ResponseOutputMessage)
 
 
+def _has_tml_renderers_v0() -> bool:
+    try:
+        from sglang.srt.parser.inkling_renderer import load_tml_renderers
+
+        load_tml_renderers()
+        return True
+    except ImportError:
+        return False
+
+
+_HAS_TML_RENDERERS_V0 = _has_tml_renderers_v0()
+
+
+@unittest.skipUnless(
+    _HAS_TML_RENDERERS_V0,
+    "compatible tml-renderers (v0 API) is not installed",
+)
 class InklingOutputItemsTestCase(CustomTestCase):
     """Inkling output items come from sampled token IDs in both response modes."""
 
@@ -2723,6 +2753,10 @@ class ChatEncodingAdapterDispatchTestCase(CustomTestCase):
             with self.assertRaises(ImportError):
                 chat_encoding_adapters.build_chat_encoding_adapter(ctx("inkling"))
 
+    @unittest.skipUnless(
+        _HAS_TML_RENDERERS_V0,
+        "compatible tml-renderers (v0 API) is not installed",
+    )
     def test_inkling_parser_cannot_be_mixed_with_another_parser(self):
         from sglang.srt.entrypoints.openai.serving_inkling import (
             InklingChatEncodingAdapter,
@@ -2749,6 +2783,10 @@ class ChatEncodingAdapterDispatchTestCase(CustomTestCase):
                     chat_hooks=self._hooks(),
                 )
 
+    @unittest.skipUnless(
+        _HAS_TML_RENDERERS_V0,
+        "compatible tml-renderers (v0 API) is not installed",
+    )
     def test_inkling_adapter_rejects_a_served_tokenizer_with_other_ids(self):
         """The served tokenizer detokenizes and matches stops, while prompts and
         outputs go through tml-renderers; a vocabulary that differs must fail boot."""
@@ -2780,6 +2818,10 @@ class ChatEncodingAdapterDispatchTestCase(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "ordinary text"):
             build(tokenizer=served(ordinary=lambda text: tml.encode_ordinary(text)[1:]))
 
+    @unittest.skipUnless(
+        _HAS_TML_RENDERERS_V0,
+        "compatible tml-renderers (v0 API) is not installed",
+    )
     def test_responses_adapter_hooks_belong_to_the_handler(self):
         """The Responses handler reuses the adapter from its base init; its
         chat hooks must belong to that handler, not to another instance."""

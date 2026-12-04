@@ -67,6 +67,7 @@ class _MockTokenizerManager:
         )
         self.tokenizer = Mock()
         self._stream_chunks = stream_chunks
+        self.process_request_preprocessor = None
 
     async def run_in_request_preprocessor(self, func, *args, **kwargs):
         # The real manager runs this on its preprocessing thread.
@@ -283,6 +284,7 @@ class _MockChunkTokenizerManager:
         self._results = results_per_request
         self.active_dispatches = 0
         self.max_active_dispatches = 0
+        self.process_request_preprocessor = None
 
     async def run_in_request_preprocessor(self, func, *args, **kwargs):
         # The real manager runs this on its preprocessing thread.
