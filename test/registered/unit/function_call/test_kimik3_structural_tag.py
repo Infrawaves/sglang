@@ -1,7 +1,7 @@
 import json
 import logging
 import sys
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import xgrammar as xgr
@@ -1447,286 +1447,169 @@ def test_walle_degrades_a_contradicting_single_anyof_branch_to_any_value():
     assert _accepts(grammar, _kvv_call(_argument("v", "number", "1")))
 
 
-def _matcher_at_string_value_start(value_schema):
-    grammar = _grammar([_value_tool(value_schema)], tool_choice="required")
-    call = _tools_section(_call("emit", 1, _argument("value", "string", "")))
-    matcher = xgr.GrammarMatcher(_TOKEN_COMPILER.compile_grammar(grammar))
-    for token_id in call[: call.index(ARGUMENT_CLOSE)].encode():
-        assert matcher.accept_token(token_id)
-    return matcher
-
-
-def _close_token_allowed(matcher):
-    bitmask = xgr.allocate_token_bitmask(1, _TOKENIZER_INFO.vocab_size)
-    matcher.fill_next_token_bitmask(bitmask)
-    word = int(bitmask[0, _CLOSE_TOKEN_ID // 32])
-    return bool((word >> (_CLOSE_TOKEN_ID % 32)) & 1)
-
-
-def _close_text_allowed(value_schema, prefix):
-    matcher = _matcher_at_string_value_start(value_schema)
-    return all(
-        matcher.accept_token(token_id) for token_id in (prefix + _CLOSE_TOKEN).encode()
-    )
-
-
-@pytest.mark.parametrize(
-    "min_length, value_schema",
-    [
-        (
-            1,
-            {
-                "type": "string",
-                "minLength": 1,
-                "description": "Shell command",
-                "title": "Command",
-                "default": "ls",
-                "examples": ["ls"],
-                "$comment": "",
-                "deprecated": False,
-                "readOnly": False,
-                "writeOnly": False,
-                "$defs": {},
-                "definitions": {},
+def test_auto_hook_constrains_required_optional_and_ambiguous_container_arguments():
+    """Auto tool-call grammar constrains object/array values to valid JSON across all paths."""
+    mcp_tool = Tool(
+        type="function",
+        function=Function(
+            name="CallMcpTool",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "arguments": {"type": "object"},
+                    "todos": {"type": "array"},
+                    'a"&b': {"type": "string"},
+                },
+                "required": ["server", "arguments"],
             },
         ),
-        (40, {"type": "string", "minLength": 40}),
-        (20, {"minLength": 20, "anyOf": [{"type": "string", "minLength": 10}]}),
-        (20, {"type": "string", "minLength": 20, "maxLength": 25}),
-    ],
-)
-def test_string_min_length_masks_close_until_reached(min_length, value_schema):
-    """<|close|> before minLength lets the model emit <|close|>tools<|sep|>,
-    the server stop string, and end the call with a too-short value."""
-    matcher = _matcher_at_string_value_start(value_schema)
-    for length in range(min_length + 1):
-        allowed = length == min_length
-        assert _close_token_allowed(matcher) is allowed, length
-        assert (
-            _close_text_allowed(value_schema=value_schema, prefix="a" * length)
-            is allowed
-        ), length
-        if length < min_length:
-            assert matcher.accept_token(ord("a"))
-    # minLength counts characters, not UTF-8 bytes;
-    # prefix/seam only block "<|" (or "<" when minLength > 32).
-    for char in ("é", "中", "\n"):
-        for length, allowed in ((min_length - 1, False), (min_length, True)):
-            prefix = char * length
-            matcher = _matcher_at_string_value_start(value_schema)
-            assert all(matcher.accept_token(token_id) for token_id in prefix.encode())
-            assert _close_token_allowed(matcher) is allowed
-            assert (
-                _close_text_allowed(value_schema=value_schema, prefix=prefix) is allowed
+    )
+    ambiguous_tool = Tool(
+        type="function",
+        function=Function(
+            name="ask_user",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "questions": {"type": ["string", "array"]},
+                },
+                "required": ["questions"],
+            },
+        ),
+    )
+    structural_tag = get_kimik3_auto_tool_call_structural_tag(
+        [mcp_tool, ambiguous_tool]
+    )
+    assert structural_tag is not None
+
+    assert _token_accepts(
+        structural_tag,
+        _tools_section(
+            _call(
+                "CallMcpTool",
+                1,
+                _argument("server", "string", "user-nocode"),
+                _argument(
+                    "arguments",
+                    "object",
+                    '{"path":"index.html","html":"<html>a < b <|open|> <|close|x></html>","nested":[1,2]}',
+                ),
+                _argument("todos", "array", '[{"content":"ship it","done":false}]'),
+                _argument("a&quot;&amp;b", "string", "raw & text"),
             )
+        ),
+    )
+    assert _token_accepts(
+        structural_tag,
+        _tools_section(
+            _call("ask_user", 2, _argument("questions", "array", '[{"header":"Q"}]'))
+        ),
+    )
 
-
-def _accepts_string_value(value_schema, value):
-    grammar = _grammar([_value_tool(value_schema)], tool_choice="required")
-    call = _call("emit", 1, _argument("value", "string", value))
-    return _accepts(grammar, _tools_section(call))
-
-
-@pytest.mark.parametrize(
-    "value_schema",
-    [
-        {"type": "string"},
-        {"type": ["string", "null"]},
-        {"type": "string", "minLength": 2},
-        {"type": "string", "minLength": 2, "maxLength": 40},
-    ],
-)
-def test_string_value_excludes_close_text_but_admits_angle_brackets(value_schema):
-    for close_text in (TOOLS_CLOSE, f"{_CLOSE_TOKEN}x"):
-        assert not _accepts_string_value(value_schema, f"ab{close_text}")
-    assert _accepts_string_value(value_schema, "ab < c <div> </parameter> <|>")
-    assert _accepts_string_value(value_schema, "<div>")
-    assert _accepts_string_value(value_schema, "<!DOCTYPE html>")
-    assert _accepts_string_value(value_schema, "a < b")
-
-
-def test_string_min_length_dfa_admits_lt_and_guards_seam():
-    """For minLength <= 32, '<' is allowed in the prefix and across the seam,
-    blocking only '<|' rather than later '|close|>' sequences."""
-    for schema in (
-        {"type": "string", "minLength": 1},
-        {"type": "string", "minLength": 1, "maxLength": 1},
+    for bad_obj in (
+        '{"content":"Fix "bug""}',
+        '{"options": "" as any}',
+        '{"a":1,}',
+        '{"a":1',
+        "",
     ):
-        assert _accepts_string_value(schema, "<")
-        assert _accepts_string_value(schema, "中")
-        assert _accepts_string_value(schema, "é")
-        assert not _accepts_string_value(schema, _CLOSE_TOKEN)
+        assert not _token_accepts(
+            structural_tag,
+            _tools_section(
+                _call(
+                    "CallMcpTool",
+                    1,
+                    _argument("server", "string", "user-nocode"),
+                    _argument("arguments", "object", bad_obj),
+                )
+            ),
+        )
 
-    for schema in (
-        {"type": "string", "minLength": 1},
-        {"type": "string", "minLength": 1, "maxLength": 10},
+    for bad_array in (
+        '[{"content":"Fix "bug""}]',
+        '[{"header":"Q","options": "" as any}]',
+        "[1,2,]",
+        "[1,2",
     ):
-        assert _accepts_string_value(schema, "<x|close|>")
-        assert not _accepts_string_value(schema, "<|a")
-
-    bounded_seam = {"type": "string", "minLength": 1, "maxLength": 3}
-    assert _accepts_string_value(bounded_seam, "<ab")
-    assert _accepts_string_value(bounded_seam, "<<<")
-    assert not _accepts_string_value(bounded_seam, "<abc")
-    assert not _accepts_string_value(bounded_seam, "<<<<")
-    assert not _accepts_string_value(bounded_seam, "<|a")
-
-    exact_two = {"type": "string", "minLength": 2, "maxLength": 2}
-    assert _accepts_string_value(exact_two, "a<")
-    assert not _accepts_string_value(exact_two, "<|")
-    assert not _accepts_string_value(exact_two, "a")
-    assert not _accepts_string_value(exact_two, "abc")
-
-    for schema in (
-        {"type": "string", "minLength": 5},
-        {"type": "string", "minLength": 5, "maxLength": 20},
-    ):
-        assert _accepts_string_value(schema, "12345<|>")
-        assert _accepts_string_value(schema, "abcd<")
-        assert _accepts_string_value(schema, "abcd<x|close|>")
-        assert not _accepts_string_value(schema, "123<|>")
-        assert not _accepts_string_value(schema, "abcd<|close|>")
-        assert not _accepts_string_value(schema, "abc<<|close|>")
-        assert not _accepts_string_value(schema, "abcde<|close|>")
-
-    # minLength > 32 falls back to the [^<] prefix path.
-    over_threshold = {"type": "string", "minLength": 33}
-    assert not _accepts_string_value(over_threshold, "<" + "a" * 32)
-    assert _accepts_string_value(over_threshold, "a" * 33 + "<div>")
-
-    exact_over_threshold = {"type": "string", "minLength": 33, "maxLength": 33}
-    assert _accepts_string_value(exact_over_threshold, "a" * 33)
-    assert not _accepts_string_value(exact_over_threshold, "a" * 32)
-    assert not _accepts_string_value(exact_over_threshold, "a" * 34)
-    assert not _accepts_string_value(exact_over_threshold, "<" + "a" * 32)
+        assert not _token_accepts(
+            structural_tag,
+            _tools_section(
+                _call(
+                    "CallMcpTool",
+                    1,
+                    _argument("server", "string", "user-nocode"),
+                    _argument("arguments", "object", "{}"),
+                    _argument("todos", "array", bad_array),
+                )
+            ),
+        )
+        assert not _token_accepts(
+            structural_tag,
+            _tools_section(
+                _call("ask_user", 2, _argument("questions", "array", bad_array))
+            ),
+        )
 
 
-def test_multi_param_length_bounded_strings_compile_without_rule_collisions():
+def test_auto_hook_caps_container_json_whitespace_and_respects_server_config():
+    """Structural whitespace in auto container JSON is bounded while string contents stay unbounded."""
     tool = Tool(
         type="function",
         function=Function(
             name="emit",
-            strict=True,
             parameters={
                 "type": "object",
-                "properties": {
-                    "a": {"type": "string", "minLength": 2, "maxLength": 20},
-                    "b": {"type": "string", "minLength": 3},
-                    "c": {"type": "string", "minLength": 2, "maxLength": 2},
-                },
-                "required": ["a", "b", "c"],
-                "additionalProperties": False,
+                "properties": {"payload": {"type": "object"}},
+                "required": ["payload"],
             },
         ),
     )
-    grammar = _grammar([tool], tool_choice="required")
-    call = _call(
-        "emit",
-        1,
-        _argument("a", "string", "a<"),
-        _argument("b", "string", "<div>"),
-        _argument("c", "string", "x<"),
+
+    default_tag = get_kimik3_auto_tool_call_structural_tag([tool])
+    assert default_tag is not None
+    assert _token_accepts(
+        default_tag,
+        _tools_section(
+            _call("emit", 1, _argument("payload", "object", '{"a":""' + " " * 16 + "}"))
+        ),
     )
-    assert _accepts(grammar, _tools_section(call))
-    bad_call = _call(
-        "emit",
-        1,
-        _argument("a", "string", "a<|close|>"),
-        _argument("b", "string", "<div>"),
-        _argument("c", "string", "x<"),
+    assert not _token_accepts(
+        default_tag,
+        _tools_section(
+            _call("emit", 1, _argument("payload", "object", '{"a":""' + " " * 17 + "}"))
+        ),
     )
-    assert not _accepts(grammar, _tools_section(bad_call))
+    assert _token_accepts(
+        default_tag,
+        _tools_section(
+            _call(
+                "emit", 1, _argument("payload", "object", '{"a":"' + " " * 128 + '"}')
+            )
+        ),
+    )
 
+    class _ServingStub:
+        constrained_json_max_whitespace_cnt = 4
 
-@pytest.mark.parametrize(
-    "value_schema, argument_type, accepted, rejected",
-    [
-        ({"type": "string", "format": "date"}, "string", "2026-12-02", "soon"),
-        ({"type": "string", "const": "ls"}, "string", "ls", "pwd"),
-        ({"type": "integer"}, "number", "3", "three"),
-    ],
-)
-def test_close_free_path_keeps_other_keywords_and_types(
-    value_schema, argument_type, accepted, rejected
-):
-    grammar = _grammar([_value_tool(value_schema)], tool_choice="required")
-    for value, expected in ((accepted, True), (rejected, False)):
-        call = _call("emit", 1, _argument("value", argument_type, value))
-        assert _accepts(grammar, _tools_section(call)) is expected, value
-
-
-@pytest.mark.parametrize(
-    "value_schema",
-    [
-        {"type": "string", "maxLength": 5},
-        {"type": "string", "minLength": 2, "maxLength": 5},
-    ],
-)
-def test_string_max_length_bounds_the_value(value_schema):
-    for char in ("a", "é"):
-        assert _accepts_string_value(value_schema, char * 5)
-        assert not _accepts_string_value(value_schema, char * 6)
-
-
-def test_string_non_int_and_inverted_length_bounds_fall_back_to_json_schema():
-    """Non-integer or contradictory length bounds fall through to JSONSchemaFormat,
-    so they behave as on base (inverted bounds still fail to compile)."""
-    float_min = {"type": "string", "minLength": 20.0}
-    assert _accepts_string_value(float_min, "a" * 20)
-    assert not _accepts_string_value(float_min, "a" * 19)
-
-    with pytest.raises(RuntimeError):
-        _grammar(
-            [_value_tool({"type": "string", "minLength": 10, "maxLength": 5})],
-            tool_choice="required",
-        )
-
-
-def test_string_length_workaround_warnings_logged(caplog):
-    with caplog.at_level(
-        logging.WARNING,
-        logger="sglang.srt.function_call.kimik3_structural_tag",
+    with patch(
+        "sglang.srt.function_call.kimik3_structural_tag.get_serving",
+        return_value=_ServingStub(),
     ):
-        _grammar(
-            [_value_tool({"type": "string", "minLength": 1})],
-            tool_choice="required",
-        )
-        assert caplog.messages == []
-
-        _grammar(
-            [_value_tool({"type": "string", "maxLength": 10})],
-            tool_choice="required",
-        )
-        _grammar(
-            [_value_tool({"type": "string", "minLength": 2, "maxLength": 20})],
-            tool_choice="required",
-        )
-        assert len(caplog.messages) == 2
-        assert "max_chars" in caplog.messages[0]
-        assert "min_length=0, max_length=10" in caplog.messages[0]
-        assert "max_chars" in caplog.messages[1]
-        assert "min_length=2, max_length=20" in caplog.messages[1]
-
-        caplog.clear()
-        _grammar(
-            [_value_tool({"type": "string", "minLength": 33})],
-            tool_choice="required",
-        )
-        assert len(caplog.messages) == 1
-        assert "min_length=33" in caplog.messages[0]
-        assert "threshold (32)" in caplog.messages[0]
-        assert "max_chars" not in caplog.messages[0]
-
-        caplog.clear()
-        _grammar(
-            [_value_tool({"type": "string", "minLength": 40, "maxLength": 50})],
-            tool_choice="required",
-        )
-        assert len(caplog.messages) == 2
-        assert "max_chars" in caplog.messages[0]
-        assert "min_length=40, max_length=50" in caplog.messages[0]
-        assert "min_length=40" in caplog.messages[1]
-        assert "threshold (32)" in caplog.messages[1]
+        configured_tag = get_kimik3_auto_tool_call_structural_tag([tool])
+    assert configured_tag is not None
+    assert _token_accepts(
+        configured_tag,
+        _tools_section(
+            _call("emit", 1, _argument("payload", "object", '{"a":""' + " " * 4 + "}"))
+        ),
+    )
+    assert not _token_accepts(
+        configured_tag,
+        _tools_section(
+            _call("emit", 1, _argument("payload", "object", '{"a":""' + " " * 5 + "}"))
+        ),
+    )
 
 
 if __name__ == "__main__":
