@@ -143,3 +143,9 @@ def test_event_values_keep_each_coalesced_sub_event_offset():
         place_event_values([a], [[0, 2]], 0)
     with pytest.raises(ValueError):
         place_event_values([a, b], [[0, 1]], 0)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

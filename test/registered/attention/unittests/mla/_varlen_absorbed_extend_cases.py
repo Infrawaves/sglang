@@ -19,10 +19,18 @@ import torch
 
 from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
     MLAAttentionCase,
     run_mla_attention_case,
     run_mla_attention_case_captured,
+)
+
+
+register_cuda_ci(
+    est_time=0,
+    suite="base-b-test-1-gpu-large",
+    disabled="helper module - shared test cases for trtllm MLA",
 )
 
 

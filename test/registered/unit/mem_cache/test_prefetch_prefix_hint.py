@@ -126,3 +126,11 @@ def test_buffer_queue_prefetch_shortens_the_preparation_hint():
     )
 
     assert cache.get_prefetch_prefix_hint(handle) == 16
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

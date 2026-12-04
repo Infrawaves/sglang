@@ -381,3 +381,9 @@ def test_failure_blocks_only_admissions_that_need_the_image():
     assert not state.failed(30) and not state.blocks(30)
     # The first error is the one the client sees.
     assert (state.error_msg, state.status_code) == ("Could not decode image: bad", 400)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

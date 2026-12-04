@@ -206,3 +206,9 @@ def test_k3_expansion_rejects_placeholder_mismatch():
             [(1, 1), (2, 2)],
             _RecordingTokenizer(),
         )
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

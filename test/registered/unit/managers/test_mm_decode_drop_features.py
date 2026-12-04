@@ -270,3 +270,9 @@ def test_decode_tokenize_uses_metadata_only_and_falls_back_when_declined():
             tm.mm_processor.process_mm_data_async.assert_not_awaited()
         tm._register_mm_demand.assert_not_called()
         assert tm.rid_to_state["r"].mm_demand is None
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))
