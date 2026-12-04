@@ -74,6 +74,40 @@ class OutputSink(Enum):
     RUST = auto()  # Rust frontend decodes with its own request state
 
 
+def _should_stream_req(
+    req: Req,
+    default_stream_interval: int,
+    default_force_stream_interval: int,
+) -> bool:
+    if req.finished():
+        return True
+    if req.stream:
+        stream_interval = req.sampling_params.stream_interval or default_stream_interval
+
+        # Send every step at the default interval of 1. Otherwise send
+        # the first token at once, then whenever at least
+        # stream_interval tokens are unsent: a step can append several
+        # tokens (speculative decoding, dLLM), so it can pass a multiple
+        # of the interval without landing on it.
+        num_unsent = len(req.output_ids) - req.send_token_offset
+        should_output = (
+            stream_interval == 1
+            or num_unsent >= stream_interval
+            or (req.send_token_offset == 0 and num_unsent > 0)
+        )
+
+        if should_output:
+            # check_match_stop_str_prefix if  tail_str's suffix match stop_str prefix
+            should_output &= not req.check_match_stop_str_prefix()
+            should_output &= not req.is_matching_stop_token_sequence()
+        return should_output
+    # A sequence stop excludes its tokens, so none may be sent yet.
+    return (
+        len(req.output_ids) % default_force_stream_interval == 0
+        and not req.is_matching_stop_token_sequence()
+    )
+
+
 def _scheduler_decode_latency(time_stats: SchedulerReqTimeStats) -> Optional[float]:
     """A finished non-streaming request's decode latency as Python's
     TokenizerManager measures it: from the scheduler's prefill-finished stamp
@@ -271,20 +305,50 @@ class SchedulerOutputStreamer:
     ):
         if (
             self.rust_server is None
+            and not self.has_additional_customized_info
             and isinstance(self.send_to_detokenizer, SenderWrapper)
             and self.send_to_detokenizer.socket is None
         ):
+            default_stream_interval = get_serving().stream_interval
             for req in reqs:
                 if req is skip_req:
                     continue
                 if req.finished() and req.finished_output:
                     continue
-                if req.finished() and (req.beam_group is None or req.is_beam_leader):
-                    req.finished_output = True
-                    if req.finished_len is None:
-                        req.finished_len = len(req.output_ids)
-                if req.return_sampling_mask:
-                    req.sampling_mask_rows.take()
+                if req.beam_group is None or (req.is_beam_leader and req.finished()):
+                    if req.finished():
+                        req.finished_output = True
+                        if req.finished_len is None:
+                            req.finished_len = len(req.output_ids)
+                    if (
+                        req.input_embeds is not None
+                        or req.return_sampling_mask
+                        or req.cache_input_metadata is not None
+                    ) and _should_stream_req(
+                        req,
+                        default_stream_interval,
+                        DEFAULT_FORCE_STREAM_INTERVAL,
+                    ):
+                        output_len = req.output_len_through_stop
+                        if req.input_embeds is not None:
+                            req.send_token_offset = output_len
+                        if req.return_sampling_mask:
+                            req.sampling_mask_rows.take()
+                        if (
+                            req.cache_input_metadata is not None
+                            and not req.cache_input_metadata_sent
+                            and output_len > 0
+                        ):
+                            finish_reason = (
+                                req.finished_reason.to_json()
+                                if req.finished_reason
+                                else None
+                            )
+                            if finish_reason is None or finish_reason.get(
+                                "type"
+                            ) not in ("abort", "error"):
+                                req.cache_input_metadata_sent = True
+                                req.cache_input_metadata = None
                 self._maybe_log_time_stats(req=req)
             return
 
@@ -605,37 +669,11 @@ class _GenerationStreamAccumulator:
             req.finished_output = True
             if req.finished_len is None:
                 req.finished_len = len(req.output_ids)
-            should_output = True
-        else:
-            if req.stream:
-                stream_interval = (
-                    req.sampling_params.stream_interval or self.default_stream_interval
-                )
-
-                # Send every step at the default interval of 1. Otherwise send
-                # the first token at once, then whenever at least
-                # stream_interval tokens are unsent: a step can append several
-                # tokens (speculative decoding, dLLM), so it can pass a multiple
-                # of the interval without landing on it.
-                num_unsent = len(req.output_ids) - req.send_token_offset
-                should_output = (
-                    stream_interval == 1
-                    or num_unsent >= stream_interval
-                    or (req.send_token_offset == 0 and num_unsent > 0)
-                )
-
-                if should_output:
-                    # check_match_stop_str_prefix if  tail_str's suffix match stop_str prefix
-                    should_output &= not req.check_match_stop_str_prefix()
-                    should_output &= not req.is_matching_stop_token_sequence()
-            else:
-                # A sequence stop excludes its tokens, so none may be sent yet.
-                should_output = (
-                    len(req.output_ids) % self.default_force_stream_interval == 0
-                    and not req.is_matching_stop_token_sequence()
-                )
-
-        if not should_output:
+        elif not _should_stream_req(
+            req,
+            self.default_stream_interval,
+            self.default_force_stream_interval,
+        ):
             return
 
         send_token_offset = req.send_token_offset

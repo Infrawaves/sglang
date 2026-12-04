@@ -79,6 +79,7 @@ class _FakeReq:
     def finished(self):
         return False
 
+    output_len_through_stop = Req.output_len_through_stop
     take_request_stats_due = Req.take_request_stats_due
     take_detokenize_header_due = Req.take_detokenize_header_due
 

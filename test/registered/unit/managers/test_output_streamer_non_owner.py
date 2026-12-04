@@ -26,12 +26,20 @@ def _make_req(
     finished: bool = False,
     finished_len: int | None = None,
     return_sampling_mask: bool = False,
+    input_embeds=None,
     beam_group=None,
     is_beam_leader: bool = False,
 ) -> Req:
     sampling_params = SamplingParams()
     sampling_params.normalize(None)
-    req = Req(rid, "", array("q", [1, 2]), sampling_params, stream=stream)
+    req = Req(
+        rid,
+        "",
+        array("q", [1, 2]),
+        sampling_params,
+        input_embeds=input_embeds,
+        stream=stream,
+    )
     req.output_ids = array("q", output_ids)
     req.finished_len = finished_len
     req.return_sampling_mask = return_sampling_mask
@@ -104,6 +112,9 @@ class TestReqOutputLenThroughStop(CustomTestCase):
 
         req.finished_len = 9
         self.assertEqual(req.output_len_through_stop, 4)
+
+        req.finished_len = -1
+        self.assertEqual(req.output_len_through_stop, 0)
 
 
 class TestOutputStreamerNonOwnerFastPath(CustomTestCase):
@@ -204,6 +215,105 @@ class TestOutputStreamerNonOwnerFastPath(CustomTestCase):
         streamer._stream_output_generation([req], return_logprob=False)
 
         req.log_time_stats.assert_called_once_with()
+
+    def test_non_owner_input_embeds_send_token_offset_parity(self):
+        payloads = []
+        owner_streamer = _make_streamer(
+            SimpleNamespace(send_output=payloads.append), rust_server=None
+        )
+        non_owner_streamer = _make_streamer(SenderWrapper(None), rust_server=None)
+
+        owner_req = _make_req("embed_req", [10], stream=True, input_embeds=[[0.1, 0.2]])
+        non_owner_req = _make_req(
+            "embed_req", [10], stream=True, input_embeds=[[0.1, 0.2]]
+        )
+
+        # (a) Held back by stop-string prefix: neither rank advances send_token_offset.
+        owner_req.check_match_stop_str_prefix = lambda: True
+        non_owner_req.check_match_stop_str_prefix = lambda: True
+        owner_streamer._stream_output_generation([owner_req], return_logprob=False)
+        non_owner_streamer._stream_output_generation(
+            [non_owner_req], return_logprob=False
+        )
+        self.assertEqual(owner_req.send_token_offset, 0)
+        self.assertEqual(non_owner_req.send_token_offset, 0)
+        self.assertTrue(owner_req.resumable_by_reprefill)
+        self.assertTrue(non_owner_req.resumable_by_reprefill)
+
+        # (b) Admitted streamed output: both advance send_token_offset and become non-resumable.
+        owner_req.check_match_stop_str_prefix = lambda: False
+        non_owner_req.check_match_stop_str_prefix = lambda: False
+        owner_streamer._stream_output_generation([owner_req], return_logprob=False)
+        non_owner_streamer._stream_output_generation(
+            [non_owner_req], return_logprob=False
+        )
+        self.assertEqual(owner_req.send_token_offset, 1)
+        self.assertEqual(non_owner_req.send_token_offset, 1)
+        self.assertFalse(owner_req.resumable_by_reprefill)
+        self.assertFalse(non_owner_req.resumable_by_reprefill)
+
+    def test_non_owner_sampling_mask_drain_matches_owner_cadence(self):
+        payloads = []
+        owner_streamer = _make_streamer(
+            SimpleNamespace(send_output=payloads.append), rust_server=None
+        )
+        non_owner_streamer = _make_streamer(SenderWrapper(None), rust_server=None)
+
+        owner_req = _make_req("mask_req", [10], stream=False, return_sampling_mask=True)
+        non_owner_req = _make_req(
+            "mask_req", [10], stream=False, return_sampling_mask=True
+        )
+        owner_req.sampling_mask_rows = Mock()
+        non_owner_req.sampling_mask_rows = Mock()
+
+        # Non-streaming, not finished, len(output_ids)=1 % force_stream_interval != 0 -> suppressed.
+        owner_streamer._stream_output_generation([owner_req], return_logprob=False)
+        non_owner_streamer._stream_output_generation(
+            [non_owner_req], return_logprob=False
+        )
+        owner_req.sampling_mask_rows.take.assert_not_called()
+        non_owner_req.sampling_mask_rows.take.assert_not_called()
+
+        # Once finished (admitted), both ranks drain sampling_mask_rows.
+        owner_req.finished_reason = SimpleNamespace(to_json=lambda: {"type": "stop"})
+        non_owner_req.finished_reason = SimpleNamespace(
+            to_json=lambda: {"type": "stop"}
+        )
+        owner_streamer._stream_output_generation([owner_req], return_logprob=False)
+        non_owner_streamer._stream_output_generation(
+            [non_owner_req], return_logprob=False
+        )
+        owner_req.sampling_mask_rows.take.assert_called_once_with()
+        non_owner_req.sampling_mask_rows.take.assert_called_once_with()
+
+    def test_non_owner_subclass_with_additional_customized_info_still_runs_hook(self):
+        seen_rids = []
+
+        class _CustomStreamer(SchedulerOutputStreamer):
+            has_additional_customized_info = True
+
+            def build_additional_customized_info(self, reqs):
+                seen_rids.extend(req.rid for req in reqs)
+                return {"extra": [[1] for _ in reqs]}
+
+        streamer = _CustomStreamer(
+            send_to_detokenizer=SenderWrapper(None),
+            tree_cache=None,
+            server_args=SimpleNamespace(
+                enable_hierarchical_cache=False, enable_lmcache=False
+            ),
+            is_generation=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            disaggregation_mode=DisaggregationMode.NULL,
+            skip_tokenizer_init=False,
+            enable_hicache_storage=lambda: False,
+            rust_server=None,
+        )
+        req = _make_req("custom_req", [10], stream=True, finished=False)
+
+        streamer._stream_output_generation([req], return_logprob=False)
+
+        self.assertEqual(seen_rids, ["custom_req"])
 
 
 class TestOutputStreamerOwnerOutputLenThroughStop(CustomTestCase):
