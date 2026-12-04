@@ -467,7 +467,7 @@ class TestWorkerDpTierGate(CustomTestCase):
 
 def _info(*, num_tokens: int, tier: int, budget_enc: int) -> dp_attn.MLPSyncBatchInfo:
     return dp_attn.MLPSyncBatchInfo(
-        dp_size=1,
+        num_dp_ranks=1,
         tp_size=1,
         cp_size=1,
         num_tokens=num_tokens,
@@ -487,18 +487,18 @@ def _all_gather(rows, *, dp_size: int, attn_tp: int) -> dp_attn.MLPSyncBatchInfo
     """Run MLPSyncBatchInfo.all_gather with every rank's row pre-filled."""
     stacked = torch.stack([row._get_local_tensor(device="cpu") for row in rows])
 
-    def fake_all_gather_single(output, local, group=None):
+    def fake_exchange_sync_rows(output, local, group=None):
         output.copy_(stacked.flatten())
 
     info = rows[0]
-    info.dp_size, info.tp_size, info.cp_size = dp_size, attn_tp, 1
+    info.num_dp_ranks, info.tp_size, info.cp_size = dp_size, attn_tp, 1
     parallel = SimpleNamespace(
         tp_group=SimpleNamespace(
             active_ranks_cpu=torch.ones(dp_size * attn_tp, dtype=torch.int64)
         )
     )
     with (
-        patch.object(dp_attn, "all_gather_single", fake_all_gather_single),
+        patch.object(dp_attn, "exchange_sync_rows", fake_exchange_sync_rows),
         patch.object(dp_attn, "get_parallel", return_value=parallel),
     ):
         info.all_gather(device="cpu", group=None)

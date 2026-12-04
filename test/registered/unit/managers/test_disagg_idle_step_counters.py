@@ -588,7 +588,14 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.dllm_config = None
         scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         scheduler._poll_timeout_aborts = Mock(return_value=[])
-        scheduler.scheduler_stage_metrics = None
+        from contextlib import nullcontext
+
+        scheduler.scheduler_stage_metrics = SimpleNamespace(
+            record=lambda *_a, **_kw: nullcontext(),
+            enter=lambda *_a, **_kw: None,
+            exit=lambda *_a, **_kw: None,
+            _trace_stage=None,
+        )
         scheduler.metrics_reporter = SimpleNamespace(record_scheduler_active=Mock())
         scheduler.invariant_checker = Mock()
         scheduler.scripted_scheduler_hook = SimpleNamespace(

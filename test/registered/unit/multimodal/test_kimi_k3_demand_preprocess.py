@@ -237,7 +237,7 @@ def test_metadata_only_matches_full_path_even_without_preprocess_cache(processor
     # PD decode worker launched with --mm-preprocess-cache-size-mb 0; the
     # metadata-only output must still match the cached full path (including
     # cache_accounting_artifact_key) used on prefill.
-    processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
+    processor.mm_preprocess_cache = SimpleNamespace(enabled=False, clear=lambda: None)
     processor.processor_fingerprint = None
 
     # Demand path still requires the preprocess cache for later materialization.

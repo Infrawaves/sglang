@@ -116,10 +116,21 @@ class TestMlpSyncHybridTargetVerify(CustomTestCase):
         self.assertEqual(batch.batch_size, 0)
         self.assertEqual(batch.input_ids.numel(), 0)
         self.assertEqual(batch.global_dp_buffer_len, 8)
+        from contextlib import nullcontext
+
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+
         runner = EagerRunner.__new__(EagerRunner)
+        runner.model_context = nullcontext
         runner.model_runner = MagicMock(device_timer=None)
         runner.model_runner._pp_kwargs.return_value = {}
-        runner.execute(batch)
+        with forward_context(
+            ForwardContext(attn_backend=runner.model_runner.attn_backend)
+        ):
+            runner.execute(batch)
         runner.model_runner.attn_backend.init_forward_metadata.assert_not_called()
         runner.model_runner.model.forward.assert_called_once_with(
             batch.input_ids, batch.positions, batch

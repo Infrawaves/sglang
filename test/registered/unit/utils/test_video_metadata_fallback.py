@@ -204,6 +204,7 @@ class TestVideoMetadataFallback(unittest.TestCase):
     def test_healthy_torchcodec_unchanged(self):
         native = mock.Mock()
         native.metadata.average_fps = 30
+        native.get_frames_at.return_value.data.is_cuda = False
         native.get_frames_at.return_value.data.numpy.return_value = np.zeros(
             (1, 24, 32, 3), dtype=np.uint8
         )
@@ -253,6 +254,7 @@ class TestVideoMetadataFallback(unittest.TestCase):
         native.get_batch.return_value.asnumpy.return_value = pixels
         native.__getitem__.return_value.asnumpy.return_value = pixels[0]
         decord = types.ModuleType("decord")
+        decord.DECORDError = type("DECORDError", (Exception,), {})
         decord.VideoReader = mock.Mock(return_value=native)
         decord.cpu = mock.Mock(return_value="cpu")
         with mock.patch.dict(sys.modules, {"decord": decord}):
@@ -337,7 +339,10 @@ class TestVideoMetadataFallback(unittest.TestCase):
             semaphore.release()
 
     def test_cooperative_deadline(self):
-        with mock.patch.object(fallback.time, "monotonic", side_effect=[0, 0, 0, 20]):
+        ticks = iter([0, 0, 0, 20])
+        with mock.patch.object(
+            fallback.time, "monotonic", side_effect=lambda: next(ticks, 20)
+        ):
             with self.assertRaisesRegex(ValueError, "time budget"):
                 fallback.SequentialVideoDecoder(self.bad_timestamps)
 
