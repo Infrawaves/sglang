@@ -964,7 +964,7 @@ class Req(ReqDllmMixin):
     def output_len_through_stop(self) -> int:
         """Length of output_ids_through_stop without slicing output_ids."""
         if self.finished_len is not None:
-            return max(0, min(self.finished_len, len(self.output_ids)))
+            return slice(None, self.finished_len).indices(len(self.output_ids))[1]
         return len(self.output_ids)
 
     @property

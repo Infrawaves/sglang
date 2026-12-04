@@ -100,21 +100,26 @@ def _make_streamer(send_to_detokenizer, *, rust_server=None) -> SchedulerOutputS
 class TestReqOutputLenThroughStop(CustomTestCase):
     def test_output_len_through_stop_edge_cases(self):
         req = _make_req("r0", [10, 11, 12, 13])
+        for finished_len, expected in [
+            (None, 4),
+            (0, 0),
+            (2, 2),
+            (4, 4),
+            (10, 4),
+            (-1, 3),
+            (-10, 0),
+        ]:
+            req.finished_len = finished_len
+            self.assertEqual(
+                req.output_len_through_stop, len(req.output_ids_through_stop)
+            )
+            self.assertEqual(req.output_len_through_stop, expected)
 
-        req.finished_len = None
-        self.assertEqual(req.output_len_through_stop, 4)
-
-        req.finished_len = 2
-        self.assertEqual(req.output_len_through_stop, 2)
-
-        req.finished_len = 4
-        self.assertEqual(req.output_len_through_stop, 4)
-
-        req.finished_len = 9
-        self.assertEqual(req.output_len_through_stop, 4)
-
-        req.finished_len = -1
-        self.assertEqual(req.output_len_through_stop, 0)
+        req_single = _make_req("r1", [10], finished_len=-1)
+        self.assertEqual(
+            req_single.output_len_through_stop, len(req_single.output_ids_through_stop)
+        )
+        self.assertEqual(req_single.output_len_through_stop, 0)
 
 
 class TestOutputStreamerNonOwnerFastPath(CustomTestCase):
