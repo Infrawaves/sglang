@@ -508,6 +508,7 @@ class TestCacheGtWiring(unittest.IsolatedAsyncioTestCase):
         # With no wait, attaching to any output before the decision counts late.
         state = self._track("gt_non_stream", stream=False, wait_seconds=0)
         stream = self.tm._wait_one_response(state.obj)
+        self.addAsyncCleanup(stream.aclose)
         pending = asyncio.create_task(anext(stream))
         # The Scheduler's forced output every SGLANG_FORCE_STREAM_INTERVAL tokens.
         await self._publish(state, 50, _NOT_FINISHED)

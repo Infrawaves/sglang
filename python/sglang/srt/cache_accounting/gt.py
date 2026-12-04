@@ -8,8 +8,9 @@ first output reaches the tokenizer only after SGLANG_FORCE_STREAM_INTERVAL
 tokens (default 50) or at finish, so its decision and its writes come that much
 later than a streaming request's: blocks others write in between count as hits
 (and as concurrent). Results are observations
-only: they never change billing, usage, or response bodies, and are exposed
-through the internal ``X-Sgl-Cache-Gt`` header and Prometheus metrics.
+only: they never change billing or usage, and are exposed through the
+internal ``X-Sgl-Cache-Gt`` header of OpenAI-compatible responses,
+``meta_info`` of native ``/generate`` responses, and Prometheus metrics.
 
 Blocks are chained exactly like ``page_cache.build_page_cache_plan`` (same text
 and media encodings), with a separate domain and without a user identity. The

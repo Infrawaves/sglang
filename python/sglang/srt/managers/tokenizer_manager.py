@@ -1367,10 +1367,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _track_cache_gt(self, obj: GenerateReqInput) -> None:
         """Register a request with the theoretical ledger before dispatch."""
         accountant = getattr(self, "_cache_gt", None)
+        if accountant is None:
+            return
         state = self.rid_to_state.get(obj.rid)
         # Health checks (log_metrics=False) are not traffic. Startup warmups
         # are counted: a few short prompts per DP rank.
-        if accountant is None or state is None or not obj.log_metrics:
+        if state is None or not obj.log_metrics:
             return
         try:
             state.cache_gt = accountant.track(
@@ -1392,9 +1394,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
     ) -> None:
         """Hash a tracked text prompt from its dispatched input, off the loop."""
+        if getattr(self, "_cache_gt", None) is None:
+            return
         state = self.rid_to_state.get(obj.rid)
         cache_gt = getattr(state, "cache_gt", None)
-        if cache_gt is None or getattr(self, "_cache_gt", None) is None:
+        if cache_gt is None:
             return
         try:
             self._cache_gt.prepare_text(cache_gt, tokenized_obj.input_ids)
