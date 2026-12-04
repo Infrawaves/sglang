@@ -25,6 +25,7 @@ from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
     deepgemm_paged_mqa_logits_native,
 )
 from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     _scatter_candidates_kernel,
     dcp_all_visible,
@@ -481,13 +482,16 @@ class TestDSADCPTopK(CustomTestCase):
     count, bitwise equal score multiset, and equal sets apart from keys tied at
     the k-th score."""
 
-    def _check_row(self, msg, slots, inv_slot, scores, visible, strict):
+    def _check_row(self, msg, slots, inv_slot, scores, visible, strict, ordered=False):
         """`scores`: DCP1 fp32 scores of the row's global positions 0..visible-1."""
         k = min(visible, TOPK)
         valid = slots[slots >= 0].long()
         self.assertEqual(valid.numel(), k, msg)
         got = inv_slot[valid]
         self.assertTrue(bool((got >= 0).all()) and got.unique().numel() == k, msg)
+        if ordered:
+            self.assertTrue(bool((slots[:k] >= 0).all()), f"{msg}: -1 before a slot")
+            self.assertTrue(bool((got[1:] > got[:-1]).all()), f"{msg}: not ascending")
         order = torch.sort(-scores, stable=True).indices[:k]  # stable reference
         if strict:
             self.assertTrue(torch.equal(got.sort().values, order.sort().values), msg)
@@ -527,7 +531,7 @@ class TestDSADCPTopK(CustomTestCase):
             inv_slot[r2t[b, :n].long()] = torch.arange(n, device="cuda")
         return lens, ref_r2t, ref_pool, r2t, pools, inv_slot
 
-    def _run_decode(self, dcp_size: int) -> None:
+    def _run_decode(self, dcp_size: int, ordered: bool = False) -> None:
         gen = torch.Generator().manual_seed(dcp_size)
         specs = [s for s, _ in DECODE]
         lens_list, ref_r2t, ref_pool, r2t, pools, inv_slot = self._layouts(
@@ -580,7 +584,8 @@ class TestDSADCPTopK(CustomTestCase):
                         all_gather=all_gather,
                     )
 
-            _, outs = _merge_all_ranks(dcp_size, run_rank)
+            with envs.SGLANG_ENABLE_DSA_CANONICAL_TOPK.override(ordered):
+                _, outs = _merge_all_ranks(dcp_size, run_rank)
         for rank, out in enumerate(outs):
             for b, (spec, strict) in enumerate(DECODE):
                 n = lens_list[b]
@@ -591,6 +596,7 @@ class TestDSADCPTopK(CustomTestCase):
                     ref_logits[b, :n],
                     n,
                     strict,
+                    ordered,
                 )
 
     def test_dcp8_decode(self):
@@ -598,6 +604,11 @@ class TestDSADCPTopK(CustomTestCase):
 
     def test_dcp2_decode(self):
         self._run_decode(2)
+
+    def test_dcp8_decode_canonical(self):
+        """SGLANG_ENABLE_DSA_CANONICAL_TOPK on the all-gather merge: slots in
+        ascending global position before the -1 padding."""
+        self._run_decode(8, ordered=True)
 
 
 # Target verify: every request of length L (its draft tokens included) is

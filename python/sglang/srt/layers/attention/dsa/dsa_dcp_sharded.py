@@ -39,6 +39,7 @@ from sglang.kernels.ops.attention.dsa.dcp_topk_merge import (
     dcp_topk_merge,
     dcp_topk_merge_buffer_numel,
 )
+from sglang.kernels.ops.attention.dsa.topk_order import order_topk_indices
 from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_candidates_v2,
     topk_transform_packed_v2,
@@ -48,6 +49,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
     is_one_nvlink_clique,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
+from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.runtime_context import get_parallel, get_platform
@@ -186,10 +188,20 @@ class DcpTopKMerge:
     stream, never concurrently, with the same rows in the same order on every
     rank."""
 
-    def __init__(self, group, max_rows: int, topk: int, buffer: torch.Tensor, handle):
+    def __init__(
+        self,
+        group,
+        max_rows: int,
+        topk: int,
+        buffer: torch.Tensor,
+        handle,
+        *,
+        ordered: bool,
+    ):
         device = group.device
         self.dcp_rank = group.rank_in_group
         self.max_rows = max_rows
+        self.ordered = ordered
         self.buffer = buffer
         self.multicast_ptr = handle.multicast_ptr
         self.peer_ptrs = torch.tensor(
@@ -204,10 +216,11 @@ class DcpTopKMerge:
 
     @classmethod
     def create(
-        cls, group, max_rows: int, topk: int, dcp_rank: int
+        cls, group, max_rows: int, topk: int, dcp_rank: int, *, ordered: bool = False
     ) -> Optional["DcpTopKMerge"]:
         """Collective over ``group``. None unless it has 8 ranks (16 with the
-        megakernel), top-k is 2048, and its GPUs share NVLink multicast."""
+        megakernel), top-k is 2048, and its GPUs share NVLink multicast.
+        ``ordered`` writes each row's slots in ascending global position."""
         import torch.distributed._symmetric_memory as symm_mem
 
         # the certificate counts rank q's keys as positions p % world == q
@@ -240,7 +253,7 @@ class DcpTopKMerge:
         if handle.multicast_ptr == 0:
             print_info_once("DSA DCP top-k merge off: no multicast")
             return None
-        return cls(group, max_rows, topk, buffer, handle)
+        return cls(group, max_rows, topk, buffer, handle, ordered=ordered)
 
     def usable(self, rows: int) -> bool:
         return rows <= self.max_rows
@@ -267,6 +280,7 @@ class DcpTopKMerge:
             dcp_rank=self.dcp_rank,
             span=span,
             cand_k=_DCP_MERGE_CAND_K,
+            ordered=self.ordered,
         )
 
 
@@ -285,7 +299,13 @@ def init_dcp_topk_merge(max_rows: int, topk: int) -> None:
     group = parallel.dcp_group
     # the kernel's rank must be the one the local candidates encode positions with
     assert group.world_size == parallel.attn_dcp_size
-    _TOPK_MERGE = DcpTopKMerge.create(group, max_rows, topk, parallel.attn_dcp_rank)
+    _TOPK_MERGE = DcpTopKMerge.create(
+        group,
+        max_rows,
+        topk,
+        parallel.attn_dcp_rank,
+        ordered=envs.SGLANG_ENABLE_DSA_CANONICAL_TOPK.get(),
+    )
 
 
 def _zeros_i32(n: int, device: torch.device) -> torch.Tensor:
@@ -508,6 +528,12 @@ def dcp_global_topk(
         TOPK=topk,
         BLOCK=block,
     )
+    if envs.SGLANG_ENABLE_DSA_CANONICAL_TOPK.get():
+        # global positions first, ordered, then the page-table transform
+        topk_transform_paged_v2(
+            dense, global_lens, None, out, span, plan, deterministic=True
+        )
+        return order_topk_indices(out, page_table=page_table, page_size=span)
     topk_transform_paged_v2(
         dense, global_lens, page_table, out, span, plan, deterministic=True
     )
