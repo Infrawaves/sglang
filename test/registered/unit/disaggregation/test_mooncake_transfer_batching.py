@@ -1,6 +1,7 @@
 import concurrent.futures
 import ctypes
 import unittest
+from collections import defaultdict
 from queue import SimpleQueue
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -577,6 +578,7 @@ class TestMooncakeEarlySend(CustomTestCase):
         chunk = TransferKVChunk(
             1, [0], slice(0, 1), False, None, None, wait_event=event
         )
+        chunk.lease_held = True
         queue = SimpleQueue()
         queue.put(chunk)
         queue.put(None)
@@ -613,6 +615,8 @@ class TestMooncakeEarlySend(CustomTestCase):
             kv_args=SimpleNamespace(kv_data_ptrs=[1]),
             is_mla_backend=True,
             send_kvcache=MagicMock(return_value=0),
+            _staging_outstanding=defaultdict(int),
+            req_to_decode_prefix_len={},
             _maybe_ack_drained_abort=MagicMock(),
             validate_aux_buffers=MagicMock(),
             bootstrap_port=8998,
@@ -622,8 +626,8 @@ class TestMooncakeEarlySend(CustomTestCase):
         manager._transfer_lifetime = TransferLifetimeTracker()
         manager._transfer_lifetime.open(1)
         manager._transfer_lifetime.try_acquire(1)
-        manager._complete_transfer_chunk = lambda chunk: (
-            MooncakeKVManager._complete_transfer_chunk(manager, chunk)
+        manager._release_transfer_lease = lambda chunk: (
+            MooncakeKVManager._release_transfer_lease(manager, chunk)
         )
         return manager, queue
 

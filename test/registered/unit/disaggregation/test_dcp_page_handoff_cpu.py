@@ -23,10 +23,11 @@ from sglang.srt.disaggregation.mooncake.conn import (
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TreeSlot
+from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.mem_cache.common import release_kv_cache
-from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool, ReqToTokenPool
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -89,6 +90,9 @@ class TestDcpPageHandoffCpu(CustomTestCase):
         self.assertIsNotNone(req_to_token.alloc([req]))
         req_to_token.write((req.kv.req_pool_idx, slice(0, 19)), source_slots)
         req.kv.kv_committed_len = req.kv.kv_allocated_len = 19
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
         # A disabled cache: the registry's replacement for ChunkCache (#43201).
         tree_cache = UnifiedRadixCache(
             CacheInitParams(
@@ -96,12 +100,11 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 req_to_token_pool=req_to_token,
                 token_to_kv_pool_allocator=allocator,
                 page_size=6,
-                tree_components=(ComponentType.FULL,),
+                tree_slots=(
+                    TreeSlot(component=ComponentType.FULL.name, family=TREE_TOKEN),
+                ),
             )
         )
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
         return req, tree_cache, source_slots_all
 
     def _send_page_chunks(self, manager, destination, source):
@@ -260,6 +263,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 manager.dcp_kv_layout = "token"
                 manager.enable_trace = False
                 manager.enable_staging = False
+                manager.customized_info_enabled = False
                 manager.enable_custom_mem_pool = False
                 manager.max_transfer_batch_indices = 0
                 manager.enable_deferred_decode_kv_release = True
@@ -268,6 +272,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 manager.pp_size = 1
                 manager.pp_rank = 0
                 manager.attn_tp_size = 1
+                manager.state_tp_size = 1
                 manager.attn_tp_rank = 0
                 manager.attn_cp_size = 1
                 manager.attn_cp_rank = 0

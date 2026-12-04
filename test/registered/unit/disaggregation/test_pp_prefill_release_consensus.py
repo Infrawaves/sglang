@@ -55,6 +55,8 @@ def _req(rid, sender, *, gpu_pending=False):
 
 
 class _Scheduler(SchedulerPPMixin, SchedulerDisaggregationPrefillMixin):
+    scheduler_stage_metrics = None
+
     def __init__(self, reqs, *, first=True):
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         self.disagg_prefill_transfer_queue.join(reqs)

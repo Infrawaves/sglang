@@ -176,7 +176,8 @@ class TestMixedSWAKVBlockScales(CustomTestCase):
                     setattr(target, name, pool)
 
                 kv_args = KVArgs()
-                setup_state_kv_args(kv_args, _static_storage(target))
+                with get_context().override_server_args(speculative_algorithm=None):
+                    setup_state_kv_args(kv_args, _static_storage(target))
 
                 expected_types = [StateType.SWA]
                 expected_infos = [swa_infos]
@@ -231,6 +232,10 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.state_layout_rejections = {}
                     manager.state_strides_validated = set()
                     manager.failure_records = {}
+                    manager._deferred_ack_targets = {}
+                    manager._deferred_ack_poisoned_rooms = set()
+                    manager._transfer_lifetime = TransferLifetimeTracker()
+                    manager._abort_drain_lock = threading.RLock()
                     manager._staging_outstanding = defaultdict(int)
                     manager.request_status = {
                         42: KVPoll.Transferring,
@@ -272,6 +277,8 @@ class TestDisaggregationWire(unittest.TestCase):
                                 dst_aux_item_lens=None,
                             )
                         )
+                        manager._transfer_lifetime.open(room)
+                        manager._transfer_lifetime.try_acquire(room)
                         queue.put(
                             TransferKVChunk(
                                 room=room,
@@ -485,9 +492,9 @@ class TestDisaggregationWire(unittest.TestCase):
                 # No replicated single-entry draft layout: the MHA-like case.
                 manager.kv_args = SimpleNamespace(
                     state_types=[],
-                    num_draft_entries=0,
-                    kv_layer_ids=[],
-                    kv_item_lens=[],
+                    num_draft_entries=1,
+                    kv_layer_ids=[0, 99],
+                    kv_item_lens=[64, 16],
                 )
                 manager.is_mla_backend = True
                 manager.is_hybrid_mla_backend = False
@@ -601,6 +608,11 @@ class TestDisaggregationWire(unittest.TestCase):
         reason = f"{StateType.SWA} item length mismatch for positional entry 0"
         manager.state_layout_rejections = {"decode:42": reason}
         manager.state_strides_validated = set()
+        manager._deferred_ack_targets = {}
+        manager._deferred_ack_poisoned_rooms = set()
+        manager._transfer_lifetime = TransferLifetimeTracker()
+        manager._abort_drain_lock = threading.RLock()
+        manager._staging_outstanding = defaultdict(int)
         req = TransferInfo(
             room=42,
             endpoint="127.0.0.1",
@@ -616,6 +628,8 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.decode_kv_args_table = {}
         manager._send_multipart_locked = Mock()
         manager._transfer_data = Mock(return_value=0)
+        manager._transfer_lifetime.open(42)
+        manager._transfer_lifetime.try_acquire(42)
         queue = FastQueue()
         queue.put(
             TransferKVChunk(
@@ -896,10 +910,18 @@ class TestDisaggregationWire(unittest.TestCase):
             )
             for room in (21, 22)
         }
+        manager._deferred_ack_targets = {}
+        manager._deferred_ack_poisoned_rooms = set()
+        manager._transfer_lifetime = TransferLifetimeTracker()
+        manager._abort_drain_lock = threading.RLock()
+        manager._staging_outstanding = defaultdict(int)
         manager._prefill_unique_rank = Mock(return_value=0)
         manager._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
         manager.send_kv_status_message = Mock()
         manager.send_aux = Mock(return_value=0)
+        for room in (21, 22):
+            manager._transfer_lifetime.open(room)
+            manager._transfer_lifetime.try_acquire(room)
         chunks = [
             TransferKVChunk(
                 room=room,
@@ -1161,7 +1183,8 @@ class TestQwen4StateWire(unittest.TestCase):
         pool = self._qsa_pool(24)
 
         kv_args = SimpleNamespace()
-        setup_state_kv_args(kv_args, _static_storage(pool))
+        with get_context().override_server_args(speculative_algorithm=None):
+            setup_state_kv_args(kv_args, _static_storage(pool))
 
         self.assertEqual(
             kv_args.state_types,
@@ -1180,12 +1203,13 @@ class TestQwen4StateWire(unittest.TestCase):
         draft_pool = self._qsa_pool(0)
 
         kv_args = SimpleNamespace()
-        setup_state_kv_args(
-            kv_args,
-            _static_storage(target_pool, draft_pool, 48),
-            draft_token_to_kv_pool=draft_pool,
-            total_kv_layers=48,
-        )
+        with get_context().override_server_args(speculative_algorithm=None):
+            setup_state_kv_args(
+                kv_args,
+                _static_storage(target_pool, draft_pool, 48),
+                draft_token_to_kv_pool=draft_pool,
+                total_kv_layers=48,
+            )
 
         self.assertEqual(
             kv_args.state_types,
@@ -1220,7 +1244,8 @@ class TestQwen4StateWire(unittest.TestCase):
         pool.qsa_compressed_k_buffer_pool = []
 
         kv_args = SimpleNamespace()
-        setup_state_kv_args(kv_args, _static_storage(pool))
+        with get_context().override_server_args(speculative_algorithm=None):
+            setup_state_kv_args(kv_args, _static_storage(pool))
 
         # Keep the component slots aligned across PP stages, but expose no QSA
         # buffers or layer ids from a stage that cannot produce their contents.
@@ -1831,6 +1856,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
         handler._room_to_decode_req = {room: decode_req}
         handler._room_to_receiver = {room: receiver}
         handler._writer_counts = {room: {}}
+        handler._lifecycle_lock = threading.Lock()
         handler._staging_lifecycle = threading.Condition()
         token = object()
         handler._room_tokens = {room: token}
@@ -2405,6 +2431,9 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             None, sampling_mask=[7, 8, 9], sampling_logprobs=[-1.0, -2.0, -3.0]
         )
         req.rid = "invalid-metadata"
+        req.finish_outside_step = Mock(
+            side_effect=lambda reason: setattr(req, "finished_reason", reason)
+        )
         req.disagg_kv_sender = Mock()
         scheduler = SchedulerDisaggregationPrefillMixin()
         scheduler.kv_checksum_computer = Mock()
@@ -2946,7 +2975,8 @@ class TestDSV4DraftStateRegistration(unittest.TestCase):
         kv_args = KVArgs()
 
         target = _make_dsv4_target(unified=False, mapping=mapping)
-        setup_state_kv_args(kv_args, _static_storage(target, draft), draft)
+        with get_context().override_server_args(speculative_algorithm=None):
+            setup_state_kv_args(kv_args, _static_storage(target, draft), draft)
 
         # The draft's SWA valid-from follows its SWA as one item per request slot.
         self.assertEqual(
@@ -2964,8 +2994,8 @@ class TestDSV4DraftStateRegistration(unittest.TestCase):
                 else:
                     expected_infos = draft.get_state_buf_infos()
                 kv_args = KVArgs()
-
-                setup_state_kv_args(kv_args, _static_storage(target, draft), draft)
+                with get_context().override_server_args(speculative_algorithm=None):
+                    setup_state_kv_args(kv_args, _static_storage(target, draft), draft)
 
                 self.assertEqual(kv_args.state_types, expected_types)
                 self.assertEqual(kv_args.state_data_ptrs[:-1], target_ptrs)
@@ -2985,7 +3015,8 @@ class TestDSV4DraftStateRegistration(unittest.TestCase):
         self.assertEqual(expected_infos[2], [16, 128])
 
         kv_args = KVArgs()
-        setup_state_kv_args(kv_args, _static_storage(target, draft), draft)
+        with get_context().override_server_args(speculative_algorithm=None):
+            setup_state_kv_args(kv_args, _static_storage(target, draft), draft)
         self.assertEqual(kv_args.state_types[-1], StateType.SWA_RING)
         self.assertEqual(kv_args.state_data_ptrs[-1], expected_infos[0])
         self.assertEqual(kv_args.state_item_lens[-1], expected_infos[2])

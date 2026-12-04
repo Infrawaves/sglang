@@ -71,8 +71,15 @@ def _manager(manager_class=CommonKVManager):
     manager._staging_outstanding = {}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
+    manager._deferred_abort_ack_tracker = {}
+    manager._deferred_abort_generation = 0
     manager.enable_staging = False
     manager.customized_info_enabled = False
+    manager.decode_bootstrap_timeout = 300
+    manager.defer_decode_allocation = False
+    manager.requires_transfer_drain = False
+    manager.connection_lock = threading.Lock()
+    manager._init_decode_handshake_state()
     return manager
 
 
@@ -128,6 +135,7 @@ class TestReceiverConnectionPool(CustomTestCase):
 
     def _decode_manager(self, **overrides):
         mgr = make_decode_kv_manager(self, **overrides)
+        mgr.heartbeat_failures = {}
         mgr.prefill_info_table[ADDR] = prefill_info_stub()
         return mgr
 
@@ -328,9 +336,7 @@ class TestReceiverConnectionPool(CustomTestCase):
 
         receiver.ensure_abort_notified(force_arm=True)
         receiver.retry_abort()
-        receiver._send_abort_notification(
-            receiver.bootstrap_infos, _abort_frames(receiver, 7)
-        )
+        receiver._send_abort_notification()
 
         self.assertFalse(receiver.abort_notified)
         receiver.kv_mgr.register_deferred_abort_room.assert_not_called()
@@ -1101,6 +1107,7 @@ class TestReceiverControlMessages(CustomTestCase):
         manager.rank_port = 5000
         manager.attn_tp_size = 2
         manager.dcp_size, manager.dcp_rank = 1, 0
+        manager.dcp_kv_layout = "token"
         manager.kv_args = SimpleNamespace(
             kv_data_ptrs=[0x1000],
             kv_data_lens=[256],
@@ -1177,6 +1184,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"",
                 struct.pack("Q", 16),
                 b"1",
+                b"token",
             ],
             "nixl": [
                 b"NixlMsgGuard",
@@ -1238,7 +1246,7 @@ class TestReceiverControlMessages(CustomTestCase):
                         expected_frames.index(aux) + 1,
                         struct.pack("Q", 64) if enabled else b"",
                     )
-                self.assertTrue(receiver._register_kv_args())
+                self.assertTrue(receiver._register_kv_args(receiver.bootstrap_infos))
                 self.assertEqual(
                     sent, [(port, expected_frames) for port in (6000, 6001, 6002)]
                 )

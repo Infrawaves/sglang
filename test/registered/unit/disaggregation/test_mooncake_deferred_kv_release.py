@@ -95,8 +95,11 @@ class TestMooncakeAbortNotification(
         manager.bootstrap_port = 8998
         manager._staging_outstanding = defaultdict(int)
         manager.check_status = MagicMock(side_effect=RuntimeError("worker error"))
+        chunk = _chunk()
+        chunk.staging_counted = False
+        manager._transfer_lifetime.open(chunk.room)
         queue = MagicMock()
-        queue.get.return_value = _chunk()
+        queue.get.return_value = chunk
 
         with self.assertRaisesRegex(RuntimeError, "Transfer thread failed"):
             manager.transfer_worker(queue, MagicMock())
@@ -128,6 +131,7 @@ class TestMooncakeAbortNotification(
             session = f"decode-session-{i}"
             manager.decode_kv_args_table[session] = MagicMock(
                 requires_dcp_relayout=False,
+                registration_epoch=0,
                 dst_aux_ptrs=[0] * 8,
                 dst_aux_item_lens=None,
             )
@@ -157,6 +161,9 @@ class TestMooncakeAbortNotification(
         )
 
     def _run_worker(self, manager, chunk: TransferKVChunk) -> None:
+        manager._transfer_lifetime.open(chunk.room)
+        if manager._transfer_lifetime.try_acquire(chunk.room):
+            chunk.lease_held = True
         queue = MagicMock()
         queue.get.side_effect = [chunk, None]
         manager.transfer_worker(queue, MagicMock())
@@ -202,6 +209,7 @@ class TestMooncakeAbortNotification(
                 self.assertNotIn(ROOM, manager._deferred_ack_targets)
 
                 # A new lifecycle of the same bootstrap_room acks again.
+                manager._transfer_lifetime = TransferLifetimeTracker()
                 manager.request_status.pop(ROOM, None)
                 CommonKVManager.update_status(manager, ROOM, KVPoll.Bootstrapping)
                 self._dispatch_abort(manager)

@@ -131,7 +131,9 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.connection_pool = {}
         mgr.prefill_info_table = {}
         mgr.enable_deferred_decode_kv_release = False
+        mgr.decode_bootstrap_timeout = 300
         mgr.waiting_timeout = 5
+        mgr.connection_lock = threading.Lock()
         mgr._init_decode_handshake_state()
         self.addCleanup(mgr._bootstrap_executor.shutdown, wait=True)
         self.addCleanup(mgr._parallel_info_executor.shutdown, wait=True)
@@ -372,6 +374,7 @@ class TestAllocationIntegration(CustomTestCase):
             time_stats=MagicMock(),
         )
         scheduler = SimpleNamespace(
+            enable_chunked_prefill_round_robin=False,
             tree_cache=Mock(supports_mamba=Mock(return_value=False)),
             clear_pending_chunk_send=Mock(),
             prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
@@ -452,6 +455,7 @@ class TestAllocationIntegration(CustomTestCase):
         req.advance_cache_request_handle = Mock()
         req.time_stats = MagicMock()
         scheduler = SimpleNamespace(
+            enable_chunked_prefill_round_robin=False,
             tree_cache=Mock(supports_mamba=Mock(return_value=False)),
             clear_pending_chunk_send=Mock(),
             prefill_launched_reqs=Mock(),
@@ -490,6 +494,7 @@ class TestAllocationIntegration(CustomTestCase):
                             inflight_steps=inflight_steps,
                         )
                         scheduler = SimpleNamespace(
+                            enable_chunked_prefill_round_robin=False,
                             chunked_req=req,
                             tree_cache=Mock(),
                             check_bootstrap=Mock(return_value=False),
@@ -546,6 +551,8 @@ class TestAllocationIntegration(CustomTestCase):
             copy_done=None,
         )
         scheduler = SimpleNamespace(
+            enable_chunked_prefill_round_robin=False,
+            disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=Mock()),
             chunked_req=None,
             batch_result_processor=SimpleNamespace(
                 snapshot_auxiliary_output_starts=Mock(return_value=[]),
@@ -736,6 +743,7 @@ class TestAllocationIntegration(CustomTestCase):
             cleanup_observed.append(room)
 
         mgr.req_to_decode_prefix_len = SimpleNamespace(pop=during_cleanup)
+        mgr._transfer_lifetime.try_acquire(1)
         chunk = TransferKVChunk(
             room=1,
             index_slice=slice(0, 0),
