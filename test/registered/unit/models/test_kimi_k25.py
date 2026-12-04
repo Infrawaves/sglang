@@ -1250,6 +1250,7 @@ def _bare_k3_processor():
     processor._log_preprocess_backend = False
     processor._video_gpu_frame_budget = None
     processor._video_gpu_queue_depth_limit = None
+    processor._preprocess_release_threshold_bytes = 0
     return processor
 
 
@@ -1422,7 +1423,9 @@ def test_kimi_k3_normal_cache_path_connects_real_producer_to_model_consumer():
             url="data:image/png;base64,"
             + base64.b64encode(encoded_image.getvalue()).decode()
         )
-        request = SimpleNamespace(video_data=None, mm_content_hashes=None)
+        request = SimpleNamespace(
+            video_data=None, audio_data=None, mm_content_hashes=None
+        )
 
         class _Tower(nn.Module):
             device = torch.device("cpu")
@@ -1623,12 +1626,14 @@ def test_kimi_k3_rejects_changed_feature_hash_for_same_artifact():
 
     processor._run_preprocess_and_build_artifact_batch = prepare
     try:
-        with pytest.raises(RuntimeError, match="feature hash changed"):
-            asyncio.run(processor.prepare_media_artifacts([image]))
+        artifacts = asyncio.run(processor.prepare_media_artifacts([image]))
     finally:
         processor.io_executor.shutdown()
 
-    assert key not in processor.mm_preprocess_cache
+    assert len(artifacts) == 1
+    assert artifacts[0].feature_hash == new.feature_hash
+    assert processor.mm_preprocess_cache.get(key) is not None
+    assert processor.mm_preprocess_cache.stats()["drifts"] == 1
 
 
 def test_kimi_k3_artifact_and_data_item_share_hash_resolution():
@@ -1992,14 +1997,18 @@ def test_kimi_k3_rejects_silently_dropped_images():
     processor = _bare_k3_processor()
     processor.mm_tokens = Mock()
     processor.mm_preprocess_cache = MultimodalPreprocessCache(0)
-    processor.load_mm_data = AsyncMock(return_value=SimpleNamespace(images=[object()]))
+    processor.load_mm_data = AsyncMock(
+        return_value=SimpleNamespace(images=[object()], videos=None)
+    )
 
     with pytest.raises(ValueError, match=r"expected 2 image\(s\).*loaded 1 image\(s\)"):
         asyncio.run(
             processor.process_mm_data_async(
                 image_data=["image-1", "image-2"],
                 input_text="<|media_pad|><|media_pad|>",
-                request_obj=SimpleNamespace(video_data=None, mm_content_hashes=None),
+                request_obj=SimpleNamespace(
+                    video_data=None, audio_data=None, mm_content_hashes=None
+                ),
             )
         )
 
@@ -2013,7 +2022,7 @@ def test_kimi_k3_uses_token_ids_to_preserve_media_boundaries():
     processor.use_cuda_ipc = True
     processor.fast_load_mm_data = AsyncMock(
         return_value=SimpleNamespace(
-            images=[object(), object()], input_ids=[1, 99, 2, 99, 3]
+            images=[object(), object()], videos=None, input_ids=[1, 99, 2, 99, 3]
         )
     )
     processor.load_mm_data = AsyncMock()
@@ -2025,7 +2034,9 @@ def test_kimi_k3_uses_token_ids_to_preserve_media_boundaries():
         processor.process_mm_data_async(
             image_data=["image-1", "image-2"],
             input_text=[1, 99, 2, 99, 3],
-            request_obj=SimpleNamespace(video_data=None, mm_content_hashes=None),
+            request_obj=SimpleNamespace(
+                video_data=None, audio_data=None, mm_content_hashes=None
+            ),
         )
     )
 
@@ -2074,7 +2085,10 @@ def test_kimi_k3_loads_mixed_media_and_preserves_source_order():
             image_data=["image-1"],
             input_text=[1, 99, 2, 99, 3],
             request_obj=SimpleNamespace(
-                video_data=["video-1"], modalities=["video", "image"]
+                rid="req-mixed-media",
+                video_data=["video-1"],
+                audio_data=None,
+                modalities=["video", "image"],
             ),
         )
     )
@@ -2099,7 +2113,7 @@ def test_kimi_k3_rejects_tokenized_placeholder_mismatch():
             processor.process_mm_data_async(
                 image_data=["image-1", "image-2"],
                 input_text=torch.tensor([[1, 99, 2]]),
-                request_obj=SimpleNamespace(video_data=None),
+                request_obj=SimpleNamespace(video_data=None, audio_data=None),
             )
         )
 

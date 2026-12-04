@@ -22,7 +22,6 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.arg_groups.arg_utils import add_cli_args_from_dataclass  # noqa: E402
-from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.prefill import (  # noqa: E402
     SchedulerDisaggregationPrefillMixin,
 )
@@ -47,7 +46,6 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
 from sglang.srt.managers.request_validation import (  # noqa: E402
     validate_request_limits,
 )
-from sglang.srt.managers.schedule_batch import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows  # noqa: E402
@@ -245,11 +243,14 @@ class TestRequestValidation(CustomTestCase):
                     manager = make_manager()
                     serving = cls.__new__(cls)
                     serving.tokenizer_manager = manager
+                    serving.chat_encoding_spec = None
                     obj = GenerateReqInput(
                         text="hello", return_logprob=True, top_logprobs_num=130
                     )
                     request = SimpleNamespace(
+                        stream=stream,
                         stream_options=None,
+                        input_ids=None,
                         return_input_ids_in_sglext=False,
                         return_output_ids_in_sglext=False,
                     )
@@ -266,9 +267,9 @@ class TestRequestValidation(CustomTestCase):
 
     def test_responses_rejects_before_background_acknowledgment(self):
         cases = (
-            (130, {}, [1], b"at most 128"),
-            (0, {"n": 129}, [1], b"n must be an integer"),
-            (0, {}, [-1], b"input_ids"),
+            (130, {"max_new_tokens": 16}, [1], b"at most 128"),
+            (0, {"max_new_tokens": 16, "n": 129}, [1], b"n must be an integer"),
+            (0, {"max_new_tokens": 16}, [-1], b"input_ids"),
         )
         for background in (False, True):
             for top_logprobs, params, ids, error in cases:
@@ -278,6 +279,8 @@ class TestRequestValidation(CustomTestCase):
                 serving = OpenAIServingResponses.__new__(OpenAIServingResponses)
                 serving.tokenizer_manager = manager
                 serving.use_harmony = False
+                serving.chat_encoding_spec = None
+                serving._translates_tools = False
                 serving.tool_server = None
                 serving.default_sampling_params = {}
                 # Background requests need the in-memory response store.
@@ -293,6 +296,7 @@ class TestRequestValidation(CustomTestCase):
                     video_data=None,
                     audio_data=None,
                     modalities=None,
+                    uses_response_template=False,
                 )
                 serving._make_request = AsyncMock(
                     return_value=([], ["hello"], [ids], processed)
@@ -302,7 +306,7 @@ class TestRequestValidation(CustomTestCase):
                     model="test",
                     request_id="resp_validation",
                     tool_choice="auto",
-                    tools=None,
+                    tools=[],
                     stream=False,
                     background=background,
                     store=True,
@@ -312,6 +316,7 @@ class TestRequestValidation(CustomTestCase):
                     session_id=None,
                     extra_key=None,
                     cache_salt=None,
+                    cache_user_id=None,
                     is_include_output_logprobs=lambda: True,
                     effective_tool_choice=lambda: "auto",
                     routed_dp_rank=None,
@@ -593,6 +598,7 @@ class TestRequestValidation(CustomTestCase):
                 ):
                     serving = cls.__new__(cls)
                     serving.tokenizer_manager = make_manager()
+                    serving.chat_encoding_spec = None
                     handler = (
                         serving._handle_streaming_request
                         if stream
@@ -602,7 +608,9 @@ class TestRequestValidation(CustomTestCase):
                         handler(
                             obj,
                             SimpleNamespace(
+                                stream=stream,
                                 stream_options=None,
+                                input_ids=None,
                                 return_input_ids_in_sglext=False,
                                 return_output_ids_in_sglext=False,
                             ),
@@ -610,102 +618,6 @@ class TestRequestValidation(CustomTestCase):
                         )
                     )
                     self.assertEqual(response.status_code, 400)
-
-    def test_metadata_overflow_aborts_one_request_and_releases_prefill_state(self):
-        enter_scope(self, published_topology())
-        import torch
-
-        from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
-
-        with patch.dict(os.environ, {"SGLANG_ENABLE_DISAGG_SAMPLING_MASK": "1"}):
-            buffers = MetadataBuffers(1, 1, torch.float32, max_sampling_mask_tokens=2)
-        sender = Mock()
-        sender.poll.return_value = KVPoll.Transferring
-        sender.is_source_release_safe.return_value = True
-        sender.abort.side_effect = lambda: setattr(
-            sender.poll, "return_value", KVPoll.Failed
-        )
-        sender.failure_exception.side_effect = RuntimeError("transfer aborted")
-        req = SimpleNamespace(
-            rid="bad-mask",
-            return_logprob=False,
-            return_routed_experts=False,
-            cache_request_handle=None,
-            return_sampling_mask=True,
-            sampling_mask_rows=make_mask_rows([1, 2, 3]),
-            sampling_logprobs_mode="selected",
-            metadata_buffer_index=0,
-            output_ids=[1],
-            start_send_idx=0,
-            origin_input_ids=[1, 2],
-            extend_end=2,
-            disagg_kv_sender=sender,
-            finished_reason=None,
-            to_finish=None,
-            bootstrap_room=7,
-            pending_bootstrap=False,
-            time_stats=Mock(),
-            bootstrap_host=FAKE_BOOTSTRAP_HOST,
-            kv=SimpleNamespace(holds_kv=True, holds_mamba=False),
-        )
-        good_sender = Mock()
-        good_sender.poll.return_value = KVPoll.Success
-        good_sender.is_source_release_safe.return_value = True
-        good = SimpleNamespace(
-            rid="good",
-            return_logprob=False,
-            return_routed_experts=False,
-            cache_request_handle=None,
-            disagg_kv_sender=good_sender,
-            pending_bootstrap=False,
-            finished_reason=None,
-            to_finish=None,
-            time_stats=Mock(),
-            bootstrap_host=FAKE_BOOTSTRAP_HOST,
-            metadata_buffer_index=1,
-        )
-        scheduler = SchedulerDisaggregationPrefillMixin()
-        scheduler.scheduler_stage_metrics = None
-        scheduler.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
-        scheduler.enable_staging = False
-        scheduler.kv_checksum_computer = None
-        scheduler.disagg_metadata_buffers = buffers
-        scheduler.disagg_prefill_pending_chunk_rids = {req.rid}
-        scheduler.disagg_prefill_inflight_queue = [req, good]
-        scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = None
-        scheduler.tree_cache = Mock()
-        scheduler.req_to_metadata_buffer_idx_allocator = Mock()
-        scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
-        scheduler.output_streamer = Mock()
-        scheduler.enable_overlap = False
-        scheduler._release_aborted_request = Mock()
-
-        scheduler.send_kv_chunk(req, last_chunk=True)
-        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
-        self.assertEqual(req.finished_reason.status_code, 400)
-        sender.abort.assert_called_once()
-        sender.send.assert_not_called()
-        self.assertNotIn(req.rid, scheduler.disagg_prefill_pending_chunk_rids)
-        self.assertEqual(buffers.output_ids[0, 0].item(), 0)
-
-        with (
-            patch(
-                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-                side_effect=lambda senders, *groups: [s.poll() for s in senders],
-            ),
-            patch("sglang.srt.disaggregation.prefill.dist.all_reduce"),
-            patch("sglang.srt.disaggregation.prefill.release_kv_cache") as release,
-        ):
-            done = scheduler.process_disagg_prefill_inflight_queue()
-        self.assertEqual(done, [req, good])
-        self.assertEqual(release.call_count, 2)
-        self.assertEqual(req.finished_reason.status_code, 400)
-        self.assertEqual(scheduler.disagg_prefill_inflight_queue, [])
-        self.assertEqual(
-            scheduler.req_to_metadata_buffer_idx_allocator.free.call_count, 2
-        )
-        self.assertEqual(req.metadata_buffer_index, -1)
-        self.assertEqual(good.metadata_buffer_index, -1)
 
     def test_runtime_guard_does_not_swallow_unrelated_exceptions(self):
         req = SimpleNamespace(

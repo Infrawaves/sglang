@@ -18,6 +18,7 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 import os
 import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -701,6 +702,7 @@ class TestDcpStorage(unittest.TestCase):
                 for rank, backend in enumerate(backends):
                     cc = HybridCacheController.__new__(HybridCacheController)
                     cc.storage_config = _dcp_config(rank, dcp=dcp)
+                    cc.mem_pool_host = SimpleNamespace(entry_map={})
                     self.assertTrue(cc.should_backup(transfer))
                     self.assertEqual(cc.backup_skip, rank >= dcp)
                     # Old MLA state keys must miss, even when KV exists.
@@ -725,6 +727,10 @@ class TestDcpStorage(unittest.TestCase):
                         state, torch.tensor([[0, 0], [rank, 20]], dtype=torch.uint8)
                     )
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "HiCache native hash is only supported on little-endian Linux",
+    )
     def test_sparse_checkpoint_intersection_and_cancelled_rank(self):
         tokens = list(range(1024))
         keys = get_storage_hash_str(tokens, None, page_size=128)

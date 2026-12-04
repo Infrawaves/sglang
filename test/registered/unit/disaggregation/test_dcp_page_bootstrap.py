@@ -108,7 +108,11 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         server.pp_size = 1
         server.page_size = 16
         server.kv_cache_dtype = "auto"
+        server.kv_layout = None
+        server.dsv41_spec_layout = None
         server.supports_dcp_page = None
+        server.enable_kv_cache_sharding = None
+        server.stores_to_linker = None
         server.follow_bootstrap_room = True
         server.enable_dsa_cache_layer_split = False
         server.prefill_http_port = None
@@ -159,6 +163,8 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             "kv_cache_dtype": "auto",
             "follow_bootstrap_room": True,
             "enable_dsa_cache_layer_split": False,
+            "enable_kv_cache_sharding": False,
+            "stores_to_linker": False,
             "prefill_http_port": None,
             "decode_allocation_policy": "early",
             "target_tp_rank": None,
@@ -296,45 +302,48 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         self.addCleanup(override.restore)
         for layout in ("token", "page"):
             with self.subTest(layout=layout):
-                manager = make_decode_kv_manager(
-                    self,
-                    kv_args=SimpleNamespace(
-                        kv_data_ptrs=[4096],
-                        aux_data_ptrs=[],
-                        state_data_ptrs=[],
-                        state_item_lens=[],
-                        state_dim_per_tensor=[],
-                        state_layer_ids=[],
-                        kv_layer_ids=[0],
-                        engine_rank=0,
-                        kv_item_lens=[64],
-                        page_size=16,
-                    ),
-                    attn_tp_size=2,
-                    dcp_size=2,
-                    dcp_rank=0,
-                    dcp_kv_layout=layout,
-                    is_mla_backend=True,
-                    enable_staging=False,
-                    defer_decode_allocation=False,
-                    request_status={},
-                    local_ip="127.0.0.1",
-                    rank_port=30001,
-                    get_session_id=lambda: "session",
-                    prefill_info_table={
-                        bootstrap_addr: SimpleNamespace(
-                            pp_size=1,
-                            attn_cp_size=1,
-                            target_tp_rank=0,
-                            target_tp_ranks=[0],
-                            target_cp_ranks=[0],
-                            target_pp_ranks=[0],
-                            required_dst_info_num=1,
-                            required_prefill_response_num=1,
-                            decode_allocation_policy="early",
-                        )
-                    },
+                base_mgr = make_decode_kv_manager(self)
+                manager = object.__new__(MooncakeKVManager)
+                manager.__dict__.update(base_mgr.__dict__)
+                manager.kv_args = SimpleNamespace(
+                    kv_data_ptrs=[4096],
+                    aux_data_ptrs=[],
+                    state_data_ptrs=[],
+                    state_item_lens=[],
+                    state_dim_per_tensor=[],
+                    state_layer_ids=[],
+                    kv_layer_ids=[0],
+                    engine_rank=0,
+                    kv_item_lens=[64],
+                    page_size=16,
+                    draft_rows_dcp_collapsed=False,
                 )
+                manager.attn_tp_size = 2
+                manager.dcp_size = 2
+                manager.dcp_rank = 0
+                manager.dcp_kv_layout = layout
+                manager.is_mla_backend = True
+                manager.enable_staging = False
+                manager.defer_decode_allocation = False
+                manager.customized_info_enabled = False
+                manager.decode_bootstrap_timeout = 300
+                manager.request_status = {}
+                manager.local_ip = "127.0.0.1"
+                manager.rank_port = 30001
+                manager.get_session_id = lambda: "session"
+                manager.prefill_info_table = {
+                    bootstrap_addr: SimpleNamespace(
+                        pp_size=1,
+                        attn_cp_size=1,
+                        target_tp_rank=0,
+                        target_tp_ranks=[0],
+                        target_cp_ranks=[0],
+                        target_pp_ranks=[0],
+                        required_dst_info_num=1,
+                        required_prefill_response_num=1,
+                        decode_allocation_policy="early",
+                    )
+                }
                 socket = MagicMock()
                 with (
                     patch.object(
@@ -365,21 +374,19 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
                 ]
                 self.assertEqual(
                     [len(message) for message in messages],
-                    [21, 10, 10],
+                    [23, 10, 10],
                 )
                 registration = KVArgsRegisterInfo.from_zmq(messages[0])
                 self.assertEqual(registration.dcp_kv_layout, layout)
                 self.assertEqual(registration.dst_kv_item_lens, [64])
-                self.assertEqual(messages[0][19], struct.pack("Q", 64))
-                self.assertEqual(messages[0][20], layout.encode("ascii"))
-                self.assertEqual(
-                    KVArgsRegisterInfo.from_zmq(
-                        messages[0][:19] + [layout.encode("ascii")]
-                    ).dcp_kv_layout,
-                    layout,
-                )
+                self.assertEqual(messages[0][20], struct.pack("Q", 64))
+                self.assertEqual(messages[0][21], b"0")
+                self.assertEqual(messages[0][22], layout.encode("ascii"))
 
     def test_prefill_registers_decode_layout_and_validates_geometry(self):
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
         manager = object.__new__(MooncakeKVManager)
         manager.dcp_kv_layout = "token"
         manager.disaggregation_mode = DisaggregationMode.PREFILL
@@ -387,7 +394,11 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         manager._worker_threads = []
         manager._stopped = False
         manager.kv_args = SimpleNamespace(
-            page_size=4, num_draft_entries=0, kv_item_lens=[8]
+            page_size=4,
+            num_draft_entries=0,
+            kv_item_lens=[8],
+            aux_data_ptrs=[],
+            aux_item_lens=[],
         )
         manager.dcp_size = 1
         manager.is_mla_backend = True
@@ -411,6 +422,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             struct.pack("Q", 4096),
             b"",
             b"",
+            b"",
             b"0",
             b"2",
             b"12",
@@ -423,6 +435,8 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             b"2",
             b"0",
             b"",
+            b"",
+            b"0",
             b"page",
         ]
 
@@ -432,7 +446,13 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         manager.failure_lock = threading.Lock()
         manager._transfer_lifetime = TransferLifetimeTracker()
         manager._abort_drain_lock = threading.RLock()
-        manager._drain_ack_targets = {}
+        manager._deferred_ack_targets = {}
+        manager._deferred_ack_poisoned_rooms = set()
+        manager._staging_outstanding = {}
+        manager.customized_info_enabled = False
+        manager.state_layout_rejections = {}
+        manager.state_strides_validated = set()
+        manager.failed_session_probes = {}
         manager._prefill_unique_rank = lambda: 0
         manager._kv_replica_factor = 1
 
@@ -450,7 +470,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
 
         healthy = message.copy()
         healthy[3] = b"healthy"
-        healthy[9] = b"8"
+        healthy[10] = b"8"
         retry = healthy.copy()
         retry[3] = b"session"
         with self.assertLogs("sglang.srt.disaggregation.mooncake.conn", "ERROR"):
@@ -461,7 +481,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
                 room(4, b"session"),
                 message,
                 room(1, b"session"),
-                [b"ABORT", b"1", b"127.0.0.1", b"30001", b"token"],
+                [b"ABORT", b"1", b"127.0.0.1", b"30001", b"1"],
                 healthy,
                 room(2, b"healthy"),
                 retry,
@@ -492,10 +512,10 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             [call.args[1] for call in manager._send_multipart_locked.call_args_list],
             [
                 [b"1", str(int(KVPoll.Failed)).encode(), b"0"],
-                [b"ABORT_ACK", b"1", b"0", b"token"],
+                [b"ABORT_ACK", b"1"],
             ],
         )
-        message[9] = b"8"
+        message[10] = b"8"
         self.assertEqual(
             manager.decode_kv_args_table["session"].dcp_kv_layout,
             "page",
@@ -504,7 +524,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         self.assertNotIn("session", manager.failed_sessions)
         self.assertNotIn("session", manager.session_failures)
 
-        token_message = message[:19]
+        token_message = message[:22]
         token_message[3] = b"token-session"
         _run_control_message(manager, manager.start_prefill_thread, token_message)
         manager._init_dcp_pack_buffers_once.assert_called_once_with(

@@ -255,6 +255,7 @@ def _host_pack_buffer(size_bytes, *args, **kwargs):
         buffer=buffer,
         get_ptr=lambda: buffer.ctypes.data,
         get_size=lambda: size_bytes,
+        fits=lambda nbytes: nbytes <= size_bytes,
     )
 
 
@@ -388,6 +389,8 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
             kv_layer_ids=list(self.layer_ids),
             num_draft_entries=self.num_draft,
             state_types=[],
+            aux_data_ptrs=[],
+            aux_item_lens=[],
         )
         manager.server_args = SimpleNamespace(enable_pd_role_switch=False)
         manager.is_mla_backend = False
@@ -410,7 +413,13 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         manager._worker_threads = []
         manager._transfer_lifetime = TransferLifetimeTracker()
         manager._abort_drain_lock = threading.RLock()
-        manager._drain_ack_targets = {}
+        manager._deferred_ack_targets = {}
+        manager._deferred_ack_poisoned_rooms = set()
+        manager._staging_outstanding = defaultdict(int)
+        manager.customized_info_enabled = False
+        manager.state_layout_rejections = {}
+        manager.state_strides_validated = set()
+        manager.failed_session_probes = {}
         manager._dcp_pack_buffers = None
         manager._dcp_pack_max_tokens = None
         manager._draft_peer_gather = gather
@@ -454,6 +463,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
                 f"{len(decode_buffers)}Q", *(b.ctypes.data for b in decode_buffers)
             ),
             b"",
+            b"",
             pack_int_lists([], "Q"),
             str(decode_rank).encode(),
             str(decode_tp).encode(),
@@ -468,6 +478,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
             str(decode_rank % self.dcp_size).encode(),
             b"",
             struct.pack(f"{len(dst_item_lens)}Q", *dst_item_lens),
+            b"0",
             b"page",
         ]
         messages = iter([message])
@@ -479,6 +490,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
             return message
 
         with (
+            get_context().override_server_args(device="cuda"),
             patch.object(manager, "_make_worker_recv", return_value=recv),
             patch(
                 "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
@@ -496,8 +508,50 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
 
     def _pack_buffer(self, size_bytes, *args, **kwargs):
         buffer = _host_pack_buffer(size_bytes)
+        buffer._sources = self._cluster.sources
         self._cluster.sources.append(buffer.buffer)
         return buffer
+
+    @staticmethod
+    def _try_pack_dcp_src(
+        pack_buffer,
+        kv_data_ptrs,
+        src_token_indices,
+        token_item_lens,
+        pack_offset_bytes=0,
+        pack_capacity_bytes=None,
+        src_token_item_lens=None,
+    ):
+        if pack_offset_bytes < 0:
+            raise ValueError(
+                f"pack_offset_bytes must be non-negative, got {pack_offset_bytes}"
+            )
+        n = int(src_token_indices.size)
+        if n == 0:
+            return [], np.empty((0,), dtype=np.int64)
+        required = n * sum(int(item_len) for item_len in token_item_lens)
+        required_end = pack_offset_bytes + required
+        if (
+            pack_capacity_bytes is not None and required > pack_capacity_bytes
+        ) or not pack_buffer.fits(required_end):
+            return None
+        packed_ptrs = []
+        offset = 0
+        base = pack_buffer.get_ptr() + pack_offset_bytes
+        src_lens = src_token_item_lens or token_item_lens
+        for ptr, dst_len, src_len in zip(kv_data_ptrs, token_item_lens, src_lens):
+            src_len = int(src_len)
+            dst_len = int(dst_len)
+            for row_idx, src_row in enumerate(src_token_indices):
+                dst_start = pack_offset_bytes + offset + row_idx * dst_len
+                pack_buffer.buffer[dst_start : dst_start + dst_len] = (
+                    CopyTransport._region(
+                        pack_buffer._sources, ptr + int(src_row) * src_len, dst_len
+                    )
+                )
+            packed_ptrs.append(base + offset)
+            offset += n * dst_len
+        return packed_ptrs, np.arange(n, dtype=np.int64)
 
     def _enqueue(self, manager, decode_rank, early_send_event=None):
         """Enqueue the two chunks; ``early_send_event`` marks the first as an
@@ -533,13 +587,23 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         while not manager.transfer_queues[0].empty():
             chunks.append(manager.transfer_queues[0].get())
         work = SimpleNamespace(get=MagicMock(side_effect=chunks + [SystemExit]))
-        with self.assertRaises(SystemExit):
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                side_effect=self._try_pack_dcp_src,
+            ),
+            self.assertRaises(SystemExit),
+        ):
             manager.transfer_worker(work, executor=None)
 
     def _register_all(self, cluster, decode_tp):
         with (
             envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
             get_context().override_server_args(chunked_prefill_size=5),
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.max_prefill_buffer_tokens",
+                return_value=5,
+            ),
         ):
             for p, manager in enumerate(cluster.managers):
                 self._register(

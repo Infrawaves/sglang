@@ -568,16 +568,20 @@ class TestRaggedVerifyLayoutPerTier(CustomTestCase):
             os.environ, {"SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE": "0"}
         ):
             captured = {
-                variant: runner._capture_ragged_verify_layout(24)
+                variant: runner._capture_ragged_verify_layout(8, 24)
                 for variant in ("candidate_unfiltered", "candidate_filtered")
             }
+        runner._captured_ragged_layouts = {
+            (8, 24, variant): layout for variant, layout in captured.items()
+        }
 
         live = RaggedVerifyLayout.from_verify_lens_device(
             verify_lens=torch.tensor([6, 1, 6, 3, 6], dtype=torch.int32),
             graph_num_tokens=24,
         )
         expected = live.padded_to_bucket(padded_bs=8, cap=6)
-        runner._stage_ragged_verify_layout(live, 24)
+        for variant in captured:
+            runner._stage_ragged_verify_layout(live, (8, 24, variant))
         for variant, layout in captured.items():
             with self.subTest(variant=variant):
                 torch.testing.assert_close(
@@ -780,7 +784,9 @@ class TestReplayAttnMetadataWiring(CustomTestCase):
 
         with mock.patch.object(mod, "build_replay_fb_view", build_view):
             runner._init_replay_attn_metadata(
-                SimpleNamespace(forward_mode=mod.ForwardMode.TARGET_VERIFY),
+                SimpleNamespace(
+                    forward_mode=mod.ForwardMode.TARGET_VERIFY, spec_info=None
+                ),
                 raw_bs=raw_bs,
                 bs=bs,
                 num_tokens=12,

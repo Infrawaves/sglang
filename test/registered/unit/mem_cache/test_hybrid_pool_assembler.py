@@ -75,12 +75,52 @@ from sglang.test.unified_allocator_fixtures import build_test_unified_pools
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
+def setUpModule():
+    # macOS dev machines can have < 10 GiB free RAM (HICACHE_HOST_MEMORY_RESERVE_BYTES)
+    # and _mmap_prefaulted's MAP_POPULATE fails with ENOMEM on macOS.
+    _patches = [
+        patch(
+            "sglang.srt.mem_cache.pool_host.base.host_memory_budget_bytes",
+            return_value=1 << 30,
+        ),
+        patch(
+            "sglang.srt.mem_cache.pool_host.mha.host_memory_budget_bytes",
+            return_value=1 << 30,
+        ),
+        patch(
+            "sglang.srt.mem_cache.pool_host.mamba.host_memory_budget_bytes",
+            return_value=1 << 30,
+        ),
+        patch(
+            "sglang.srt.mem_cache.pool_host.dsa.host_memory_budget_bytes",
+            return_value=1 << 30,
+        ),
+        patch(
+            "sglang.srt.mem_cache.kv.memory.host_backing.host_memory_budget_bytes",
+            return_value=1 << 30,
+        ),
+        patch(
+            "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
+            side_effect=lambda dims, dtype=torch.bfloat16: torch.zeros(
+                dims, dtype=dtype, device="cpu"
+            ),
+        ),
+    ]
+    for p in _patches:
+        p.start()
+        unittest.addModuleCleanup(p.stop)
+
+
 class TestNodeLeaderPoolAssembly(CustomTestCase):
     def _build(self, *, mode, follower, host_size=0):
         events, budgets = [], []
         tp_cache_group = object()
         shared_allocator = object() if mode is not None else None
-        broadcast = object() if mode is not None else None
+        broadcast = (
+            SimpleNamespace(broadcaster=SimpleNamespace(idx_bufs=None))
+            if mode is not None
+            else None
+        )
         context = (
             None
             if mode is None
@@ -98,8 +138,9 @@ class TestNodeLeaderPoolAssembly(CustomTestCase):
             attn_cp_cache_group=None,
             pp_cache_group=None,
             mtp_draft_device_pools=(),
+            mtp_draft_mamba_pools=(),
             req_to_token_pool=SimpleNamespace(mamba_allocator=MagicMock()),
-            token_to_kv_pool_allocator=None,
+            token_to_kv_pool_allocator=SimpleNamespace(state_slots=MagicMock()),
         )
         memory = SimpleNamespace(
             hicache_size=host_size,
@@ -118,18 +159,28 @@ class TestNodeLeaderPoolAssembly(CustomTestCase):
             finally:
                 budgets.pop()
 
-        def host_pool(pool, ratio, host_size, page_size=64, layout="page_first", **kw):
-            events.append("kv" if pool is kv_pool else "mamba")
+        from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation
+
+        def host_pool(
+            buffer_info,
+            ratio,
+            host_size,
+            page_size=64,
+            layout="page_first",
+            **kw,
+        ):
+            is_kv = buffer_info is not mamba_buffer_info
+            events.append("kv" if is_kv else "mamba")
             return SimpleNamespace(
                 layout=layout,
                 page_size=page_size,
                 device="cpu",
                 size=64,
                 logical_size=64,
-                can_use_write_back_jit=pool is not kv_pool,
+                can_use_write_back_jit=not is_kv,
                 ratio=ratio,
                 host_size=host_size,
-                is_dummy=kw.get("is_dummy", False),
+                is_dummy=isinstance(buffer_info, MLAHostAllocation),
                 host_buffer_read_only=kw.get("host_buffer_read_only", False),
                 allocator=kw.get("host_allocator"),
                 budget=budgets[-1] if budgets else None,
@@ -139,8 +190,38 @@ class TestNodeLeaderPoolAssembly(CustomTestCase):
             self.assertIs(group, tp_cache_group)
             events.append("barrier")
 
-        kv_pool = SimpleNamespace(layer_num=1, get_kv_size_bytes=lambda: 6)
-        mamba_pool = SimpleNamespace(get_kv_size_bytes=lambda: (1, 1))
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+        kv_pool = MLATokenToKVPool(
+            size=64,
+            page_size=64,
+            dtype=torch.bfloat16,
+            kv_lora_rank=4,
+            qk_rope_head_dim=2,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        kv_pool.get_kv_size_bytes = lambda: 6
+        kv_buffer_info = kv_pool.get_device_pool_infos()[0].buffer_info
+        mamba_buffer_info = MambaStateBufferInfo(
+            temporal=torch.zeros((1, 8, 2), dtype=torch.bfloat16),
+            conv=(torch.zeros((1, 8, 2), dtype=torch.bfloat16),),
+        )
+        mamba_pool = SimpleNamespace(
+            size=8,
+            host_capacity_bytes=None,
+            host_capacity_tokens=None,
+            get_kv_size_bytes=lambda: (1, 1),
+            get_device_pool_infos=lambda: (
+                DevicePoolInfo(
+                    pool_name=PoolName.MAMBA,
+                    indices_from_pool=PoolName.MAMBA,
+                    layer_ids=(0,),
+                    buffer_info=mamba_buffer_info,
+                ),
+            ),
+        )
         node_module = "sglang.srt.mem_cache.mla_host_node_leader"
         with (
             patch.object(
@@ -163,13 +244,11 @@ class TestNodeLeaderPoolAssembly(CustomTestCase):
             patch.object(
                 hybrid_pool_assembler,
                 "MLATokenToKVPoolHost",
-                autospec=True,
                 side_effect=host_pool,
             ),
             patch.object(
                 hybrid_pool_assembler,
                 "MambaPoolHost",
-                autospec=True,
                 side_effect=host_pool,
             ),
             patch.object(hybrid_pool_assembler.dist, "barrier", side_effect=barrier),
@@ -230,7 +309,7 @@ class TestMlaHiCachePerNodeStackAdmission(CustomTestCase):
             if not isinstance(s, hybrid_pool_assembler._MambaStrategy)
         )
         params = SimpleNamespace(
-            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=object)
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=object, storage=None)
         )
         with (
             patch.object(
@@ -576,6 +655,11 @@ class TestMambaInfoRouting(CustomTestCase):
                             patch.object(
                                 hybrid_pool_assembler, "HybridCacheController"
                             ),
+                            patch.object(
+                                hybrid_pool_assembler,
+                                "maybe_create_node_leader_context",
+                                return_value=None,
+                            ),
                         ):
                             common = dict(
                                 params=params,
@@ -834,7 +918,15 @@ class TestDraftSidecarPoolDispatch(CustomTestCase):
                     patch.object(
                         hybrid_pool_assembler,
                         "get_memory",
-                        return_value=SimpleNamespace(hicache_mem_layout="page_first"),
+                        return_value=SimpleNamespace(
+                            hicache_mem_layout="page_first",
+                            hicache_draft_node_merge=False,
+                        ),
+                    ),
+                    patch.object(
+                        hybrid_pool_assembler,
+                        "get_parallel",
+                        return_value=SimpleNamespace(dcp_enabled=False),
                     ),
                     patch.object(
                         hybrid_pool_assembler,
@@ -1447,6 +1539,11 @@ class TestHybridMambaDeclaredIndexer(CustomTestCase):
                     hicache_host_memory_mode="cache",
                 ),
             ),
+            patch.object(
+                hybrid_pool_assembler,
+                "maybe_create_node_leader_context",
+                return_value=None,
+            ),
         ):
             group, _, config = hybrid_pool_assembler.build_hybrid_mamba_stack(
                 params=params,
@@ -1887,6 +1984,8 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         cc = HybridCacheController.__new__(HybridCacheController)
         cc.storage_backend = FailingStorage()
         cc.prefetch_sync_queue = Queue()
+        cc.kda_node_aggregate = None
+        cc.storage_page_group = 1
         operation = PrefetchOperation(
             CacheRequestHandle("r", 0),
             [1],
@@ -1895,11 +1994,8 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         operation.hash_value = ["h0"]
         operation.prefix_keys = ["prefix"]
         with self.assertLogs(level="ERROR"):
-            cc._page_transfer_sidecar(operation, kv_completed_pages=1)
-        ack = cc.prefetch_sync_queue.get_nowait()
-        self.assertIs(ack.operation, operation)
-        self.assertEqual(ack.pool_hits, {})
-        self.assertTrue(cc.prefetch_sync_queue.empty())
+            pool_hits = cc._page_transfer_sidecar(operation, kv_completed_pages=1)
+        self.assertEqual(pool_hits, {})
         self.assertEqual(seen_prefixes, [["prefix", "h0"]])
 
     def test_shorter_prefetch_reserves_full_and_swa_without_mutating_probe_keys(self):
@@ -2039,6 +2135,7 @@ def _unified_memory(backend):
         hicache_ratio=1.0,
         hicache_mem_layout="layer_first",
         hicache_host_memory_mode="auto",
+        hicache_draft_node_merge=False,
     )
 
 

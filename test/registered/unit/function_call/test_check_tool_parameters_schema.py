@@ -1,95 +1,15 @@
-"""Tool-schema compatibility tests without importing the serving/GPU stack."""
+"""Tool-schema compatibility tests for check_tool_parameters_schema."""
 
-import ast
-import importlib.util
 import sys
-import types
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from jsonschema import Draft202012Validator, SchemaError
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
+from sglang.srt.function_call import utils as validation
+from sglang.test.ci.ci_register import register_cpu_ci
 
-
-def _load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-register_cpu_ci = _load_module(
-    "schema_test_ci_register",
-    REPO_ROOT / "python/sglang/test/ci/ci_register.py",
-).register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
-
-
-def _load_validation_from_utils():
-    """Load the production validator definitions without optional SGLang deps."""
-    path = REPO_ROOT / "python/sglang/srt/function_call/utils.py"
-    tree = ast.parse(path.read_text(), filename=str(path))
-    selected = []
-    found = set()
-    names = {
-        "_JSON_SCALAR_TYPES",
-        "_MAX_RUST_SCHEMA_DEPTH",
-        "_TOOL_SCHEMA_VALIDATOR",
-        "_RUST_FALLBACK_WARNING_LOCK",
-        "_rust_fallback_warning_logged",
-        "_is_rust_compatible_json",
-        "_warn_rust_fallback",
-        "check_tool_parameters_schema",
-        "logger",
-    }
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            if any(
-                alias.name in {"logging", "math", "threading", "jsonschema_rs"}
-                for alias in node.names
-            ):
-                selected.append(node)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module in {"typing", "jsonschema", "jsonschema_specifications"}:
-                selected.append(node)
-        elif isinstance(node, ast.Try):
-            # jsonschema_rs is optional in production. Keep its guarded
-            # import/initialization so the extracted module follows the same
-            # fallback path as the application when the binding is absent.
-            if any(
-                isinstance(child, ast.Import)
-                and any(alias.name == "jsonschema_rs" for alias in child.names)
-                for child in node.body
-            ):
-                selected.append(node)
-                found.add("_TOOL_SCHEMA_VALIDATOR")
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            matched = {
-                target.id
-                for target in targets
-                if isinstance(target, ast.Name) and target.id in names
-            }
-            if matched:
-                selected.append(node)
-                found.update(matched)
-        elif isinstance(node, ast.FunctionDef) and node.name in names:
-            selected.append(node)
-            found.add(node.name)
-    missing = names - found
-    if missing:
-        raise AssertionError(f"Production validator definitions not found: {missing}")
-    module = types.ModuleType("tool_schema_validation_under_test")
-    exec(
-        compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"),
-        module.__dict__,
-    )
-    return module
-
-
-validation = _load_validation_from_utils()
 
 
 def _schema(**properties):

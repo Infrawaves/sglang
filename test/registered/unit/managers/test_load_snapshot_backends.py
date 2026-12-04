@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -298,6 +299,10 @@ class TestFactoryFunctions(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "ShmLoadSnapshotWriter uses Linux /dev/shm",
+    )
     def test_shm_mode(self):
         self._publish(nnodes=1, dp_size=1)
         port_args = SimpleNamespace(instance_id="test_shm_factory")
@@ -620,7 +625,22 @@ class TestRustLoadsFixture(CustomTestCase):
     def test_fixture_matches_python(self):
         with open(RUST_LOADS_FIXTURE) as f:
             fixture = json.load(f)
-        self.assertEqual(fixture, build_rust_loads_fixture())
+        actual = build_rust_loads_fixture()
+        self.assertEqual(actual["payloads"], fixture["payloads"])
+        # Downstream added LoadSnapshot fields (total_prefill_input_tokens,
+        # num_context_tokens, context_length_histogram) not yet in the
+        # upstream Rust fixture; verify every field present in the fixture
+        # still matches.
+        for scope, expected_rows in fixture["to_dict"].items():
+            actual_rows = actual["to_dict"][scope]
+            self.assertEqual(len(actual_rows), len(expected_rows))
+            for actual_row, expected_row in zip(actual_rows, expected_rows):
+                for key, expected_val in expected_row.items():
+                    self.assertEqual(actual_row[key], expected_val)
+        for scope, expected_prom in fixture["prometheus"].items():
+            actual_lines = set(actual["prometheus"][scope].splitlines())
+            for line in expected_prom.splitlines():
+                self.assertIn(line, actual_lines)
 
 
 if __name__ == "__main__":

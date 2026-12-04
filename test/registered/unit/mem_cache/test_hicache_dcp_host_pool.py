@@ -34,6 +34,35 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+
+def setUpModule():
+    # macOS dev machines can have < 10 GiB free RAM (HICACHE_HOST_MEMORY_RESERVE_BYTES)
+    # and _mmap_prefaulted's MAP_POPULATE fails with ENOMEM on macOS.
+    _patches = [
+        mock.patch(
+            "sglang.srt.mem_cache.pool_host.base.host_memory_budget_bytes",
+            return_value=1 << 30,
+        ),
+        mock.patch(
+            "sglang.srt.mem_cache.pool_host.mamba.host_memory_budget_bytes",
+            return_value=1 << 30,
+        ),
+        mock.patch(
+            "sglang.srt.mem_cache.pool_host.dsa.host_memory_budget_bytes",
+            return_value=1 << 30,
+        ),
+        mock.patch(
+            "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
+            side_effect=lambda dims, dtype=torch.bfloat16: torch.zeros(
+                dims, dtype=dtype, device="cpu"
+            ),
+        ),
+    ]
+    for p in _patches:
+        p.start()
+        unittest.addModuleCleanup(p.stop)
+
+
 DCP_SIZE = 8
 PHYSICAL_PAGE = 64
 WIDENED_PAGE = PHYSICAL_PAGE * DCP_SIZE
@@ -306,6 +335,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                                 cc.enable_storage = False
                                 cc.host_memory_mode = "cache"
                                 cc.pp_group = cc.pp_prefetch_command_group = None
+                                cc.mla_host_read_only = False
                                 cc.storage_stop_event = threading.Event()
                                 cc._stop_storage_threads = mock.Mock()
                                 cc._start_storage_threads = mock.Mock()

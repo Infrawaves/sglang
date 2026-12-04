@@ -113,6 +113,8 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.req_to_metadata_buffer_idx_allocator = Mock()
         self.enable_hicache_storage = True
         self.chunked_req = None
+        self.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        self.enable_chunked_prefill_round_robin = False
         self.enable_overlap = False
         self.scheduler_stage_metrics = None
         self.attn_cp_cpu_group = None
@@ -262,7 +264,9 @@ def test_aborted_final_result_releases_hybrid_cache(
     scheduler.tree_cache.finish.assert_called_once_with(
         req.cache_request_handle, CacheRequestOutcome.ABORT
     )
-    scheduler.output_streamer.stream_output.assert_called_once_with([req], False, None)
+    assert scheduler.output_streamer.stream_output.call_args_list[-1] == call(
+        [req], False, None
+    )
     scheduler.send_kv_chunk.assert_not_called()
     assert req.output_ids == []
     assert req.finished()
@@ -384,7 +388,7 @@ def test_aborted_result_releases_mamba_allocated_before_kv():
     scheduler = _Scheduler()
     scheduler.enable_hicache_storage = False
     scheduler.tree_cache.supports_mamba.return_value = True
-    scheduler.tree_cache.req_to_token_pool.mamba_allocator.free = Mock()
+    scheduler.request_retirer = Mock()
     req = _Req(allocated=False)
     req.kv.mamba_pool_idx = torch.tensor([3])
     req.to_finish = FINISH_ABORT()
@@ -392,11 +396,12 @@ def test_aborted_result_releases_mamba_allocated_before_kv():
 
     scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
 
-    scheduler.tree_cache.req_to_token_pool.mamba_allocator.free.assert_not_called()
+    scheduler.request_retirer.release.assert_not_called()
     _drain(scheduler, req)
-    scheduler.tree_cache.req_to_token_pool.mamba_allocator.free.assert_called_once()
-    assert req.kv.mamba_pool_idx is None
-    scheduler.output_streamer.stream_output.assert_called_once_with([req], False, None)
+    scheduler.request_retirer.release.assert_called_once_with(req, checkpoint=False)
+    assert scheduler.output_streamer.stream_output.call_args_list[-1] == call(
+        [req], False, None
+    )
 
 
 @patch(RETIRER_RELEASE, side_effect=_free_req)
@@ -616,9 +621,9 @@ def test_result_marks_forward_synced_after_copy_done(release_kv_cache, enable_ov
         next_token_ids=torch.tensor([11]), copy_done=copy_done
     )
 
-    scheduler.process_batch_result_disagg_prefill(
-        _batch(_Req(inflight_middle_chunks=0)), result
-    )
+    req = _Req()
+    req.inflight_middle_chunks = 0
+    scheduler.process_batch_result_disagg_prefill(_batch(req), result)
 
     expected = [call.kv_manager.mark_prefill_forward_synced()]
     if enable_overlap:

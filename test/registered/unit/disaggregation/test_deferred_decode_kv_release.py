@@ -280,6 +280,7 @@ class TestCommonAbortAckDispatch(CustomTestCase):
         receiver._room_generation = object()
         receiver._setup_cancelled = False
         receiver._setup_parts = None
+        mgr.connection_lock = threading.Lock()
         mgr.room_generations = {room: receiver._room_generation}
         mgr.local_ip = "10.0.0.1"
         mgr.rank_port = 5000
@@ -731,6 +732,8 @@ class TestResolveDeferredReleases(CustomTestCase):
         room, idx = 300, 3
         q = _make_queue(timeout=30.0, enable_metrics=True)
         dreq = _make_decode_req(room, idx, mgr, n_prefill_ranks=1)
+        dreq._abort_retry_deadline = 0.0
+        dreq._abort_retry_interval = 1.0
         # Force an already-expired deadline (no ack will ever arrive).
         q._deferred_releases.join([(dreq, 10.0, float("-inf"), idx, 1)])
 
@@ -1080,6 +1083,7 @@ def _make_failed_req(mgr, room, idx, abort_notified, notifiable=True):
         ),
         kv_receiver=receiver,
         metadata_buffer_index=idx,
+        hicache_restore_lock=None,
         hicache_restore_status=None,
         host_staged=False,
         awaiting_publish=False,

@@ -930,3 +930,9 @@ def test_decode_metadata_only_eligible_allows_pure_image_only(req_kwargs, expect
 
     with envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(False):
         assert manager._decode_mm_metadata_only_eligible(request) is expected
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

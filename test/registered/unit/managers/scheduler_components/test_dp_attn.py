@@ -163,6 +163,8 @@ class TestDPBalanceStats(CustomTestCase):
             reqs=list(reqs),
             # Spec batches carry no CPU seq_lens at schedule time.
             seq_lens_cpu=None,
+            replace_embeds=None,
+            encoder_lens_cpu=None,
             dp_balance_stats=None,
         )
         gathered_mode = forward_mode or ForwardMode.IDLE

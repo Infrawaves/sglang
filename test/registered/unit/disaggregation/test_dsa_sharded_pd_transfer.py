@@ -26,7 +26,7 @@ def _manager(rank, size, sources, destinations):
     mgr = MooncakeKVManager.__new__(MooncakeKVManager)
     mgr.attn_cp_rank, mgr.attn_cp_size = rank, size
     mgr.kv_shard_rank, mgr.kv_shard_size = rank, size
-    mgr.attn_tp_size = mgr.pp_size = 1
+    mgr.attn_tp_size = mgr.state_tp_size = mgr.pp_size = 1
     mgr.is_mla_backend = True
     mgr.is_hybrid_mla_backend = False
     mgr.enable_custom_mem_pool = False
@@ -59,6 +59,7 @@ def _manager(rank, size, sources, destinations):
         dst_state_dim_per_tensor=[[]],
         dst_state_layer_ids=[[]],
         dst_attn_tp_size=1,
+        requires_dcp_relayout=False,
     )
     return mgr, peer
 

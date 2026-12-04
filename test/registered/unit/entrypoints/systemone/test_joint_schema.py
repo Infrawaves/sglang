@@ -129,6 +129,7 @@ class HeadManager:
         self.request_logger = SimpleNamespace(log_requests=False)
         self.served_model_name = "served-model"
         self.requests = []
+        self.process_request_preprocessor = None
 
     def config_value(self, name):
         return None

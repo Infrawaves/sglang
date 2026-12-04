@@ -71,6 +71,40 @@ H2D = ("controller", "load")
 FULL, SWA = ComponentType.FULL, ComponentType.SWA
 
 
+class _CpuEvent:
+    def __init__(self, enable_timing: bool = False):
+        pass
+
+    def record(self, stream=None) -> None:
+        pass
+
+    def wait(self, stream=None) -> None:
+        pass
+
+    def query(self) -> bool:
+        return True
+
+    def synchronize(self) -> None:
+        pass
+
+    def elapsed_time(self, end_event) -> float:
+        return 0.0
+
+
+class _CpuStream:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def wait_event(self, event) -> None:
+        pass
+
+    def wait_stream(self, stream) -> None:
+        pass
+
+    def synchronize(self) -> None:
+        pass
+
+
 def _python_inspector(params, components):
     from sglang.test.kits.unified_radix_cache.unified_tree_core_inspector import (
         UnifiedTreeCoreInspector,
@@ -429,8 +463,42 @@ class _UnifiedHiCacheCase(_ConfigCase):
             _TREE_CORE_REGISTRY, {"python": _python_inspector, "rust": _rust_inspector}
         ):
             cache = UnifiedRadixCache(params=params)
-        # CPU host tensors need no page-locking.
-        with mock.patch.object(host_memory, "_cuda_host_register"):
+        # CPU host tensors need no page-locking; on macOS dev machines free RAM
+        # can fall below the 10 GiB reserve, so provide a sufficient host budget.
+        cpu_device_module = SimpleNamespace(
+            __name__="cpu_stub",
+            Stream=_CpuStream,
+            Event=_CpuEvent,
+            stream=lambda *args, **kwargs: contextlib.nullcontext(),
+            current_stream=lambda *args, **kwargs: _CpuStream(),
+        )
+        l2_patch = mock.patch(
+            "sglang.srt.mem_cache.l2_transfer.device_module", cpu_device_module
+        )
+        cc_patch = mock.patch(
+            "sglang.srt.managers.cache_controller.device_module", cpu_device_module
+        )
+        l2_patch.__enter__()
+        cc_patch.__enter__()
+        self.addCleanup(cc_patch.__exit__, None, None, None)
+        self.addCleanup(l2_patch.__exit__, None, None, None)
+        with (
+            mock.patch.object(host_memory, "_cuda_host_register"),
+            mock.patch(
+                "sglang.srt.mem_cache.pool_host.base.host_memory_budget_bytes",
+                return_value=1 << 30,
+            ),
+            mock.patch(
+                "sglang.srt.mem_cache.kv.memory.host_backing.host_memory_budget_bytes",
+                return_value=1 << 30,
+            ),
+            mock.patch(
+                "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
+                side_effect=lambda dims, dtype=torch.bfloat16: torch.zeros(
+                    dims, dtype=dtype, device="cpu"
+                ),
+            ),
+        ):
             cache.init_hicache(server_args, params)
         atexit.unregister(cache.shutdown)
         self.addCleanup(cache.release_host_resources)

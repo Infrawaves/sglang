@@ -9,6 +9,7 @@ import numpy as np
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVSender
+from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
@@ -29,6 +30,7 @@ def make_sender(manager_type, room=42, *, sender_type=CommonKVSender):
     manager.attn_cp_rank = 0
     manager.enable_staging = False
     manager._staging_outstanding = {}
+    manager._transfer_lifetime = TransferLifetimeTracker()
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
     manager._num_shards = 1
@@ -85,16 +87,25 @@ class TestCommonSenderLifecycle(unittest.TestCase):
         cls.mori_manager = MoriKVManager
 
     def test_two_chunks_keep_backend_queue_contracts(self):
-        for manager_type in (MooncakeKVManager, self.mori_manager, NixlKVManager):
+        for manager_type, sender_type in (
+            (MooncakeKVManager, MooncakeKVSender),
+            (self.mori_manager, CommonKVSender),
+            (NixlKVManager, CommonKVSender),
+        ):
             with self.subTest(backend=manager_type.__name__):
-                sender, manager, chunks = make_sender(manager_type)
-                sender.init(4, aux_index=9)
-                sender.send(np.array([10, 11], dtype=np.int32), num_kv_tokens=128)
-                sender.send(
-                    np.array([12, 13], dtype=np.int32),
-                    state_indices=[[3, 4], None],
-                    num_kv_tokens=100,
-                )
+                with get_context().override_server_args(
+                    dp_size=1, enable_trace=False, enable_kv_cache_sharding=False
+                ):
+                    sender, manager, chunks = make_sender(
+                        manager_type, sender_type=sender_type
+                    )
+                    sender.init(4, aux_index=9)
+                    sender.send(np.array([10, 11], dtype=np.int32), num_kv_tokens=128)
+                    sender.send(
+                        np.array([12, 13], dtype=np.int32),
+                        state_indices=[[3, 4], None],
+                        num_kv_tokens=100,
+                    )
                 first, last = chunks.get_nowait(), chunks.get_nowait()
                 np.testing.assert_array_equal(first.prefill_kv_indices, [10, 11])
                 self.assertEqual(first.index_slice, slice(0, 2))

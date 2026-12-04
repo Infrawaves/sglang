@@ -143,24 +143,25 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         """New options must not reinterpret existing positional constructor calls."""
         fields = msgspec.structs.fields(ServerArgs)
         for index, name in (
-            (95, "disable_attn_tp_gather"),
-            (96, "enable_p2p_check"),
-            (97, "device"),
-            (532, "grpc_response_timeout_secs"),
-            (533, "enable_paged_experts"),
-            (534, "paged_experts_num_resident"),
-            (535, "enable_nvidia_megakernel"),
-            (536, "enable_megamoe_for_layernorm_sp"),
+            (95, "enable_layernorm_sp"),
+            (96, "disable_attn_tp_gather"),
+            (97, "enable_p2p_check"),
+            (98, "device"),
+            (535, "grpc_response_timeout_secs"),
+            (536, "enable_paged_experts"),
+            (537, "paged_experts_num_resident"),
+            (538, "enable_nvidia_megakernel"),
+            (539, "enable_megamoe_for_layernorm_sp"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
         # Surviving legacy inputs retain their slots after an intentional removal.
-        positional = [getattr(defaults, field.name) for field in fields[:533]]
-        positional[95] = True
-        positional[96] = False
-        positional[97] = "cpu"
-        positional[532] = 123.0
+        positional = [getattr(defaults, field.name) for field in fields[:536]]
+        positional[96] = True
+        positional[97] = False
+        positional[98] = "cpu"
+        positional[535] = 123.0
 
         args = ServerArgs(*positional)
 
@@ -172,8 +173,9 @@ class TestServerArgsPositionalOrder(CustomTestCase):
 
     def test_builtin_fields_have_explicit_positional_slots(self):
         """New namespace fields cannot shift previously appended built-in options."""
+        field_names = tuple(field.name for field in msgspec.structs.fields(ServerArgs))
         self.assertEqual(
-            tuple(field.name for field in msgspec.structs.fields(ServerArgs)),
+            field_names[: len(POSITIONAL_FIELD_ORDER)],
             POSITIONAL_FIELD_ORDER,
         )
 

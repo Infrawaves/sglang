@@ -74,6 +74,7 @@ class TestDcpCachedPrefixSend(CustomTestCase):
         mgr._staging_outstanding = {}
         mgr.is_dummy_cp_rank = False
         mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.state_item_lens_sums = [0, 0]
         mgr.decode_kv_args_table = {
             peer: SimpleNamespace(requires_dcp_relayout=relayout)
             for peer, relayout in (("dcp", True), ("tp", False))

@@ -11,11 +11,17 @@ from array import array
 from itertools import product
 from types import SimpleNamespace
 
+from unittest.mock import patch
+
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.function_call.kimik3_format import RESPONSE_OPEN
-from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+from sglang.srt.managers.detokenizer_manager import (
+    DetokenizerManager,
+    DetokenizeStateTable,
+)
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.output_streamer import (
+    OutputSink,
     _GenerationStreamAccumulator,
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -215,6 +221,12 @@ class TestReasoningStop(CustomTestCase):
 
     def test_kimi_stop_keeps_thinking_and_answer_prefix(self):
         """Stop trimming must preserve thinking and stop at the first content match."""
+        with patch(
+            "sglang.srt.managers.detokenizer_manager.maybe_perturb_batch_token_id_out"
+        ):
+            self._run_kimi_stop_keeps_thinking_and_answer_prefix()
+
+    def _run_kimi_stop_keeps_thinking_and_answer_prefix(self):
         for stream, no_stop_trim, decoder, (answer_tokens, answer_prefix) in product(
             (False, True),
             (False, True),
@@ -239,9 +251,10 @@ class TestReasoningStop(CustomTestCase):
                 detokenizer = DetokenizerManager.__new__(DetokenizerManager)
                 detokenizer.tokenizer = req.tokenizer
                 detokenizer.vocab_size = req.vocab_size
-                detokenizer.decode_status = {}
+                detokenizer.detokenize_state_table = DetokenizeStateTable(capacity=16)
                 detokenizer.disable_tokenizer_batch_decode = decoder == "single"
                 detokenizer.is_tool_call_parser_gpt_oss = False
+                detokenizer.output_updates = None
                 emitted = []
                 for token in (9, 1, 2, 3, 4, 6, *answer_tokens):
                     self.assertFalse(req.finished())
@@ -255,9 +268,10 @@ class TestReasoningStop(CustomTestCase):
                         disaggregation_mode=DisaggregationMode.NULL,
                         default_stream_interval=1,
                         default_force_stream_interval=1000,
-                        get_cached_tokens_details=lambda req: None,
+                        build_request_stats=lambda req: None,
                         is_request_level_customized_info_key=lambda key: False,
                         current_weight_version=None,
+                        output_sink=OutputSink.DETOKENIZER,
                     )
                     accumulator.accept(req=req)
                     payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)

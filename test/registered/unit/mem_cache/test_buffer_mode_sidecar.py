@@ -1,5 +1,6 @@
 """Unit coverage for sidecar pools in HiCache buffer-only mode."""
 
+import sys
 import unittest
 from array import array
 from pathlib import Path
@@ -47,6 +48,10 @@ register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 
 class TestBufferModeSidecar(unittest.TestCase):
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "HiCache native hash is only supported on little-endian Linux",
+    )
     def test_cancelled_query_distinguishes_skipped_query_from_miss(self):
         for peer_kv_pages in (-1, 0):
             with self.subTest(peer_kv_pages=peer_kv_pages):
@@ -100,6 +105,10 @@ class TestBufferModeSidecar(unittest.TestCase):
             ),
         )
 
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "HiCache native hash is only supported on little-endian Linux",
+    )
     def test_file_query_missing_rank_preserves_swa_repair(self):
         snapshot = self._backup_snapshot()
         token_ids = list(snapshot.key.token_ids)

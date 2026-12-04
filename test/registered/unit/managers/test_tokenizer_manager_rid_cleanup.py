@@ -519,6 +519,7 @@ class TestAbortOutputPayload(CustomTestCase):
                 state = _make_req_state(rid)
                 state.obj.stream = is_stream
                 state.output_ids = [5, 6, 7]
+                state.last_output_offset = 2 if (is_stream and incremental) else 0
                 tm.rid_to_state[rid] = state
 
                 tm._handle_abort_req(_make_abort_req(rid))
@@ -1058,6 +1059,7 @@ def _make_generate_obj(rid, is_single):
     obj.external_trace_header = None
     obj.bootstrap_room = None
     obj.max_thinking_tokens = None
+    obj.cache_ttl_seconds = None
     obj.normalize_batch_and_arguments = Mock()
     if not is_single:
         obj.__getitem__.side_effect = lambda i: Mock()

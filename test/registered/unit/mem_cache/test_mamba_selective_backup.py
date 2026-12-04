@@ -1,5 +1,6 @@
 """Sparse Mamba writes keep KV coverage and restore only complete checkpoints."""
 
+import sys
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -168,9 +169,16 @@ class TestMambaSelectiveBackup(unittest.TestCase):
     def test_endpoint_retry_reads_hit_count_from_each_tree_core_backend(self):
         # The retry runs on the tree core the server selected; the Rust core has
         # no Python node objects, so the hit count must come through the interface.
-        for backend in ("python", "rust"):
+        backends = ("python", "rust") if sys.platform == "linux" else ("python",)
+        for backend in backends:
             for threshold, expected in ((2, [7]), (3, [])):
-                with self.subTest(backend=backend, threshold=threshold):
+                with (
+                    self.subTest(backend=backend, threshold=threshold),
+                    patch(
+                        "sglang.srt.mem_cache.unified_cache.unified_tree_core.get_memory",
+                        return_value=SimpleNamespace(hicache_storage_page_size=0),
+                    ),
+                ):
                     core = real_tree_core(backend)
                     key = RadixKey(array("q", range(4)))
                     first = pump_insert(core, key)

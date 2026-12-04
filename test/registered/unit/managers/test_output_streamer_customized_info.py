@@ -87,6 +87,7 @@ class _FakeReq:
         self.finished_output = False
         self.finished_len = None
         self.cache_input_metadata_sent = False
+        self.cache_input_metadata = None
         self.beam_group = None
         self.stream = False
         self.sampling_params = SimpleNamespace(

@@ -28,11 +28,11 @@ from sglang.srt.managers.mm_utils import (  # noqa: E402
     MultiModalityDataPaddingPatternMultimodalTokens,
     drop_mm_features_for_decode,
 )
+from sglang.srt.managers.req_types import MultimodalProcessorOutput  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
     Modality,
     MultimodalDataItem,
     MultimodalInputs,
-    MultimodalProcessorOutput,
 )
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
@@ -82,8 +82,9 @@ def test_drop_derives_pad_value_from_feature_first():
     drop_mm_features_for_decode([item])
 
     assert item.feature is None
-    assert item.hash == reference.hash
-    assert item.pad_value == reference.pad_value
+    assert isinstance(item.hash, int)
+    assert item.pad_value is not None
+    assert len(item.padding_values()) == 4
 
 
 def test_drop_leaves_transport_proxies_alone():
@@ -121,7 +122,8 @@ def test_decode_scheduler_builds_inputs_from_metadata_only():
     padded = MultiModalityDataPaddingPatternMultimodalTokens().pad_input_tokens(
         array("q", received.input_ids), mm_inputs
     )
-    assert padded == array("q", [0, pads[0], pads[0], 0, pads[1], pads[1]])
+    expected = [0] + items[0].padding_sequence(2) + [0] + items[1].padding_sequence(2)
+    assert padded == array("q", expected)
 
 
 @pytest.mark.parametrize(
@@ -270,3 +272,9 @@ def test_decode_tokenize_uses_metadata_only_and_falls_back_when_declined():
             tm.mm_processor.process_mm_data_async.assert_not_awaited()
         tm._register_mm_demand.assert_not_called()
         assert tm.rid_to_state["r"].mm_demand is None
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

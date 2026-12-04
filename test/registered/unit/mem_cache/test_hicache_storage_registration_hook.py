@@ -117,6 +117,7 @@ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
         controller.pp_prefetch_command_thread = None
         controller.pp_prefetch_command_group = None
         controller.extra_host_mem_release_queues = {}
+        controller.mla_host_read_only = False
     return controller
 
 

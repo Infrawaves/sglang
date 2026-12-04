@@ -16,6 +16,10 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -24,9 +28,11 @@ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 def _queue():
     q = DecodeTransferQueue.__new__(DecodeTransferQueue)
-    q.queue = []
+    q.queue = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
     q.gloo_group = dist.group.WORLD
-    q._deferred_releases = []
+    q._deferred_releases = IndexedReqList(
+        ListKind.PD_RELEASING, req_of=lambda x: x[0].req
+    )
     q._failed_deferred_releases = []
     q.deferred_kv_release_timeout = 30.0
     q.enable_host_receive = False
@@ -75,6 +81,8 @@ def _hold(q, room, metadata_idx, *, acked=True):
         metadata_buffer_index=metadata_idx,
         hicache_restore_lock=None,
         hicache_load_consumer_index=-1,
+        awaiting_publish=False,
+        pending_metadata=None,
     )
     q._defer_release(req)
     return req, mgr
@@ -154,32 +162,29 @@ def _consensus_worker(rank, rendezvous, out):
         q = _queue()
         q.scheduler.enable_decode_hicache = True
         q.metadata_buffers = SimpleNamespace(bootstrap_room=torch.tensor([[108]]))
-        q.queue = [
-            SimpleNamespace(
-                req=SimpleNamespace(
-                    rid="req-108", bootstrap_host="127.0.0.1", bootstrap_room=108
-                ),
-                metadata_buffer_index=0,
-                hicache_restore_status=(
-                    HiCacheRestoreResult.FAILED
-                    if rank == 1
-                    else HiCacheRestoreResult.READY
-                ),
-                kv_receiver=SimpleNamespace(
-                    poll=lambda: KVPoll.Success, require_staging=True
-                ),
-            )
-        ]
+        req108 = SimpleNamespace(
+            req=SimpleNamespace(
+                rid="req-108", bootstrap_host="127.0.0.1", bootstrap_room=108
+            ),
+            metadata_buffer_index=0,
+            hicache_restore_status=(
+                HiCacheRestoreResult.FAILED if rank == 1 else HiCacheRestoreResult.READY
+            ),
+            kv_receiver=SimpleNamespace(
+                poll=lambda: KVPoll.Success, require_staging=True
+            ),
+        )
+        q.queue.join([req108])
         result["hicache_failure_poll"] = q._poll_with_metadata_gate()
         q.staging_handler = SimpleNamespace(
             is_done=lambda req: True, is_failed=lambda req: False
         )
         result["staging_hicache_failure_poll"] = q._poll_with_staging()
-        q.queue[0].hicache_restore_status = (
+        req108.hicache_restore_status = (
             HiCacheRestoreResult.PENDING if rank == 1 else HiCacheRestoreResult.READY
         )
         result["staging_hicache_pending_poll"] = q._poll_with_staging()
-        q.queue[0].hicache_restore_status = HiCacheRestoreResult.READY
+        req108.hicache_restore_status = HiCacheRestoreResult.READY
         q.metadata_buffers.bootstrap_room[0] = 999 if rank == 0 else 108
         result["metadata_corruption_poll"] = q._poll_with_metadata_gate()
         result["staging_metadata_corruption_poll"] = q._poll_with_staging()

@@ -54,6 +54,7 @@ def _manager():
     mgr.enable_deferred_decode_kv_release = True
     mgr.enable_trace = False
     mgr.enable_staging = False
+    mgr.customized_info_enabled = False
     mgr._staging_ctx = SimpleNamespace(prefetch_requested=set(), prefetched_rooms=set())
     mgr.is_dummy_cp_rank = False
     mgr.attn_tp_rank = 0
@@ -166,6 +167,8 @@ def _staging_worker_case(*, local_fit=True, dst_size=1024, oversized=False):
             dst_kv_ptrs=[500, 600],
             dst_kv_layer_ids=[0, 0],
             dst_kv_item_len=16,
+            dst_aux_ptrs=[],
+            dst_aux_item_lens=None,
             staging_base_ptr=800,
             staging_total_size=dst_size,
             staging=None,
@@ -255,6 +258,7 @@ class TestMooncakeTransferLifetime(CustomTestCase):
                 dst_kv_layer_ids=[0],
                 dst_kv_item_len=16,
                 dst_aux_ptrs=[300],
+                dst_aux_item_lens=None,
                 staging_base_ptr=400,
                 staging_total_size=4096,
             )

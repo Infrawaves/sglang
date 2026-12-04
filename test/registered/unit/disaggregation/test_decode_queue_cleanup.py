@@ -78,6 +78,10 @@ class FakeReceiver:
 
 
 class TestDeferredReleaseRecovery(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        _run_as_single_rank(self)
+
     def _queue(self, *, sent=True, already_notified=False):
         manager = CommonKVManager.__new__(CommonKVManager)
         manager.requires_transfer_drain = True
@@ -97,6 +101,8 @@ class TestDeferredReleaseRecovery(CustomTestCase):
             kv_receiver=receiver,
             metadata_buffer_index=3,
             hicache_restore_lock=None,
+            awaiting_publish=False,
+            pending_metadata=None,
         )
         queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
         queue.enable_host_receive = False
@@ -104,7 +110,10 @@ class TestDeferredReleaseRecovery(CustomTestCase):
             metrics_reporter=SimpleNamespace(enable_metrics=False)
         )
         queue._release_tp_size = 1
-        queue._deferred_releases = []
+        queue.gloo_group = None
+        queue._deferred_releases = IndexedReqList(
+            ListKind.PD_RELEASING, req_of=lambda x: x[0].req
+        )
         queue._failed_deferred_releases = []
         queue._deferred_release_error = None
         queue.deferred_kv_release_timeout = 30
@@ -307,10 +316,14 @@ class TestDecodeQueueCleanup(CustomTestCase):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue._max_ensure_retries = 1
         queue._ensure_retry_interval = 0
+        queue._ensure_retry_interval_max = 4.0
         queue._ensure_retry_count = {"127.0.0.1:11500": 0}
         queue._ensure_last_attempt_time = {}
         queue.kv_manager = MagicMock()
-        queue.kv_manager.try_ensure_parallel_info.return_value = False
+        queue.kv_manager.has_parallel_info.return_value = False
+        queue.kv_manager.try_ensure_parallel_info.return_value = (
+            ParallelInfoState.FAILED
+        )
 
         cleared_req = SimpleNamespace(
             req=SimpleNamespace(rid="cleared"), kv_receiver=None
@@ -329,47 +342,31 @@ class TestDecodeQueueCleanup(CustomTestCase):
         future.set_result({"7": 1})
         executor.submit.return_value = future
 
-        def decode_req(room):
-            return SimpleNamespace(
-                req=SimpleNamespace(
-                    bootstrap_host="127.0.0.1",
-                    bootstrap_port=11500,
-                    bootstrap_room=room,
-                ),
-                kv_receiver=MagicMock(),
-            )
-
-        first = decode_req(7)
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.pending_reqs = [first]
-        queue._prefill_dp_rank_queries = {}
-        queue.kv_manager = SimpleNamespace(
-            prefill_info_table={addr: object()},
-            _ensure_prefill_recompute_executor=lambda: executor,
+        first = self._pending_decode_req(7)
+        tail = self._pending_decode_req(8)
+        queue = self._dp_rank_queue(
+            [first], [self._answered({"7": 1}), self._answered({"8": 2})]
         )
-        queue._resolve_prefill_dp_rank = MagicMock(return_value=None)
-        queue._ensure_prefill_info = lambda groups: (groups, [])
 
         queue.prefetch_prefill_dp_rank_queries()
-        tail = decode_req(8)
         queue.pending_reqs.append(tail)
-        with patch(
-            "sglang.srt.disaggregation.decode.CommonKVReceiver.query_prefill_dp_ranks",
-            return_value={"8": 2},
-        ) as query:
-            queue._resolve_pending_reqs()
+        queue._resolve_pending_reqs()
+        queue._resolve_pending_reqs()
 
-        _, called_addr, called_rooms = executor.submit.call_args.args
-        self.assertEqual((called_addr, called_rooms), (addr, [7]))
-        query.assert_called_once_with(addr, [8])
+        self.assertEqual(
+            queue.kv_manager.submit_dp_rank_query.call_args_list,
+            [
+                unittest.mock.call(bootstrap_addr=addr, bootstrap_rooms=[7]),
+                unittest.mock.call(bootstrap_addr=addr, bootstrap_rooms=[8]),
+            ],
+        )
         first.kv_receiver.init.assert_called_once_with(1)
         tail.kv_receiver.init.assert_called_once_with(2)
         self.assertEqual(queue.pending_reqs, [])
 
-    @patch("sglang.srt.disaggregation.decode.release_kv_cache")
     @patch("sglang.srt.disaggregation.decode.prepare_abort")
     def test_mooncake_failures_hold_destinations_even_without_optional_flag(
-        self, mock_prepare_abort, mock_release_kv_cache
+        self, mock_prepare_abort
     ):
         # A restore failure folds into the poll only once transport is terminal
         # (#43562), so Failed is the case that reaches this branch.
@@ -392,7 +389,7 @@ class TestDecodeQueueCleanup(CustomTestCase):
                     receiver.abort_notified = True
 
                 receiver.ensure_abort_notified = ensure_abort_notified
-                req = SimpleNamespace(
+                req = FakeReq(
                     rid="failed-transfer", bootstrap_room=7, return_logprob=False
                 )
                 dreq = SimpleNamespace(
@@ -400,15 +397,19 @@ class TestDecodeQueueCleanup(CustomTestCase):
                     kv_receiver=receiver,
                     metadata_buffer_index=3,
                     hicache_restore_status=restore_status,
+                    awaiting_publish=False,
+                    pending_metadata=None,
                 )
                 q = DecodeTransferQueue.__new__(DecodeTransferQueue)
-                q.queue = [dreq]
+                q.queue = decode_queue(ListKind.PD_RECEIVING, [dreq])
                 q.enable_staging = False
                 q.enable_host_receive = False
                 q.enable_deferred_kv_release = False
                 q.deferred_kv_release_timeout = 30
                 q.gloo_group = MagicMock()
-                q._deferred_releases = []
+                q._deferred_releases = IndexedReqList(
+                    ListKind.PD_RELEASING, req_of=lambda x: x[0].req
+                )
                 q.tp_rank = 0
                 q._poll_with_metadata_gate = MagicMock(return_value=[poll])
                 q._clean_hicache_prefetch_resources = MagicMock()
@@ -419,37 +420,52 @@ class TestDecodeQueueCleanup(CustomTestCase):
                 q.scheduler.metrics_reporter.enable_metrics = False
 
                 self.assertEqual(q.pop_transferred(), [])
-                self.assertEqual(q.queue, [])
-                self.assertEqual(len(q._deferred_releases), 1)
-                self.assertEqual(q._deferred_releases[0][3:], (3, 2))
+                self.assertEqual(list(q.queue.items()), [])
+                deferred = list(q._deferred_releases.items())
+                self.assertEqual(len(deferred), 1)
+                self.assertEqual(deferred[0][3:], (3, 2))
                 self.assertIs(dreq.kv_receiver, receiver)
                 self.assertFalse(receiver.clear_called)
                 q._clean_hicache_prefetch_resources.assert_not_called()
                 q.scheduler.hisparse_coordinator.request_finished.assert_not_called()
                 q.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
-                mock_release_kv_cache.assert_not_called()
+                q.scheduler.request_retirer.release.assert_not_called()
                 receiver.abort.assert_called_once()
 
     def test_retracted_decode_requests_keep_scheduler_non_idle(self):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.is_empty.return_value = True
+        scheduler.chunked_reqs = []
         scheduler.chunked_req = None
         scheduler._engine_paused = False
         scheduler.dllm_manager = MagicMock()
         scheduler.dllm_manager.any_staging_reqs.return_value = False
+        scheduler.dllm_config = None
         scheduler.last_batch = None
         scheduler.cur_batch_for_debug = None
         scheduler.enable_overlap = False
+        scheduler.enable_chunked_prefill_round_robin = False
         scheduler.running_mbs = []
+        scheduler.running_reqs = []
+        scheduler.prefill_launched_reqs = []
         scheduler.waiting_queue = []
         scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
         scheduler.disaggregation_mode = DisaggregationMode.DECODE
+        scheduler.disagg_prefill_bootstrap_queue = None
+        scheduler.disagg_prefill_transfer_queue = None
+        scheduler.hisparse_coordinator = None
+        scheduler.uocr_runtime = None
+        scheduler.deferred_responses = None
+        scheduler.request_receiver = SimpleNamespace(has_pending=lambda: False)
+        retracted = [object()]
         scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
-            queue=[], retracted_queue=[object()]
+            retracted_queue=retracted,
+            request_lists=lambda: {ListKind.PD_RETRACTED: retracted},
         )
         scheduler.disagg_decode_transfer_queue = SimpleNamespace(
-            queue=[], has_pending_deferred_releases=lambda: False
+            request_lists=lambda: {},
+            has_pending_deferred_releases=lambda: False,
         )
         scheduler.decode_offload_manager = None
         scheduler.enable_hisparse = False
@@ -467,6 +483,49 @@ class TestDecodeQueueCleanup(CustomTestCase):
         # Quarantined buffers have no GPU forward to carry a health response;
         # permit a fresh health request while still blocking cache flush/offload.
         self.assertTrue(scheduler.is_fully_idle(for_health_check=True))
+
+    @staticmethod
+    def _pending_decode_req(room):
+        return SimpleNamespace(
+            req=SimpleNamespace(
+                bootstrap_host="127.0.0.1",
+                bootstrap_port=11500,
+                bootstrap_room=room,
+                finished_reason=None,
+            ),
+            kv_receiver=MagicMock(),
+        )
+
+    @staticmethod
+    def _dp_rank_queue(pending_reqs, lookups):
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.pending_reqs = list(pending_reqs)
+        queue._prefill_dp_rank_queries = {}
+        queue._resolve_prefill_dp_rank = MagicMock(return_value=None)
+        queue._ensure_prefill_info = lambda groups: (groups, [])
+        queue.kv_manager = MagicMock()
+        queue.kv_manager.has_parallel_info.return_value = True
+        queue.kv_manager.parallel_info_epoch.return_value = 0
+        queue.kv_manager.submit_dp_rank_query.side_effect = lookups
+        return queue
+
+    @staticmethod
+    def _answered(room_to_rank):
+        future = Future()
+        future.set_result(room_to_rank)
+        return future
+
+    def _ensure_info_queue(self, addr, state, cached=False):
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 1.0
+        queue._ensure_retry_interval_max = 4.0
+        queue._ensure_retry_count = {}
+        queue._ensure_last_attempt_time = {}
+        queue.kv_manager = MagicMock()
+        queue.kv_manager.try_ensure_parallel_info.return_value = state
+        queue.kv_manager.has_parallel_info.return_value = cached
+        return queue
 
     def test_unresolved_dp_rank_query_defers_instead_of_blocking(self):
         req = self._pending_decode_req(7)
@@ -735,6 +794,10 @@ class _GateReceiver:
     def __init__(self, poll):
         self._poll = poll
         self.require_staging = False
+        self.kv_mgr = SimpleNamespace(
+            requires_transfer_drain=False,
+            enable_deferred_decode_kv_release=False,
+        )
 
     def poll(self):
         return self._poll
@@ -754,6 +817,7 @@ def _gated_decode_req(poll, restore_status):
         kv_receiver=_GateReceiver(poll),
         metadata_buffer_index=3,
         hicache_restore_status=restore_status,
+        awaiting_publish=False,
         pending_metadata=None,
     )
 
@@ -1264,6 +1328,7 @@ class TestParallelInfoFetchEpoch(CustomTestCase):
 
     def _manager(self, payload=None, fetch=None):
         mgr = make_decode_kv_manager(self)
+        mgr.heartbeat_failures = {}
         mgr._resolve_rank_mapping = MagicMock()
         if fetch is None:
             row = payload if payload is not None else self._payload()

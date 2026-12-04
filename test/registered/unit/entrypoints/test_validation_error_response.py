@@ -11,6 +11,7 @@ field that failed.
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
@@ -27,6 +28,14 @@ GATEWAY_ERROR_BODY_CAP = 2048
 MARKER = "QQQQQQQQQQQQQQQQ"
 
 
+def _fake_app():
+    return SimpleNamespace(
+        state=SimpleNamespace(
+            openai_serving_chat=SimpleNamespace(chat_encoding_spec=None)
+        )
+    )
+
+
 def _handle(path, errors):
     scope = {
         "type": "http",
@@ -35,6 +44,7 @@ def _handle(path, errors):
         "root_path": "",
         "query_string": b"",
         "headers": [],
+        "app": _fake_app(),
     }
     response = asyncio.run(
         http_server.validation_exception_handler(
@@ -58,7 +68,20 @@ class TestValidationErrorResponse(CustomTestCase):
                 }
             ],
         }
-        response = TestClient(http_server.app).post("/v1/chat/completions", json=body)
+        had_prev = hasattr(http_server.app.state, "openai_serving_chat")
+        prev_chat = getattr(http_server.app.state, "openai_serving_chat", None)
+        http_server.app.state.openai_serving_chat = SimpleNamespace(
+            chat_encoding_spec=None
+        )
+        try:
+            response = TestClient(http_server.app).post(
+                "/v1/chat/completions", json=body
+            )
+        finally:
+            if had_prev:
+                http_server.app.state.openai_serving_chat = prev_chat
+            else:
+                delattr(http_server.app.state, "openai_serving_chat")
 
         self.assertEqual(response.status_code, 400)
         self.assertLess(len(response.content), GATEWAY_ERROR_BODY_CAP)

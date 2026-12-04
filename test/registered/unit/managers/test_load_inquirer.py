@@ -151,7 +151,10 @@ class TestSchedulerLoadInquirer(CustomTestCase):
             patch(
                 f"{module}.get_lora", return_value=SimpleNamespace(enable_lora=False)
             ),
-            patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
+            patch(
+                f"{module}.get_parallel",
+                return_value=SimpleNamespace(dp_rank=0, load_balance_method=None),
+            ),
         ):
             loads = inquirer.get_loads()
 
@@ -238,7 +241,8 @@ class TestSchedulerLoadInquirer(CustomTestCase):
             metrics_reporter=SimpleNamespace(recent_cache_hit_rate=0.75),
             waiting_queue=[req],
             chunked_req=None,
-            request_lists=None,
+            request_lists=lambda: {ListKind.PD_BOOTSTRAP: []},
+            iter_round_robin_requests=lambda: (),
         )
 
         Scheduler.init_load_inquirer(scheduler)
@@ -338,13 +342,18 @@ class TestContextLengthLoad(CustomTestCase):
             get_recent_cache_hit_rate=lambda: 0.0,
             get_stats=lambda: stats,
             get_chunked_req=lambda: None,
-            get_disagg_prefill_bootstrap_queue=lambda: SimpleNamespace(queue=bootstrap),
-            get_disagg_prefill_inflight_queue=lambda: [],
+            get_request_lists=lambda: {
+                ListKind.WAITING: waiting,
+                ListKind.PD_BOOTSTRAP: bootstrap,
+                ListKind.PD_SENDING: [],
+                ListKind.PD_PREALLOC: prealloc,
+                ListKind.PD_RETRACTED: retracted,
+                ListKind.PD_RECEIVING: transfer,
+            },
             get_disagg_decode_prealloc_queue=lambda: SimpleNamespace(
-                queue=prealloc,
+                queue=SimpleNamespace(items=lambda: prealloc),
                 retracted_queue=retracted,
             ),
-            get_disagg_decode_transfer_queue=lambda: SimpleNamespace(queue=transfer),
             get_spec_total_num_accept_tokens=lambda: 0,
             get_spec_total_num_forward_ct=lambda: 0,
             get_total_prefill_uncached_tokens=lambda: 0,

@@ -1003,8 +1003,10 @@ class TestThinkingParam(unittest.TestCase):
         self.assertIs(request.chat_template_kwargs["thinking"], True)
 
     def test_unknown_type_rejected(self):
+        from sglang.srt.entrypoints.openai.protocol import ThinkingParam
+
         with self.assertRaises(ValidationError):
-            self._request(thinking={"type": "sometimes"})
+            ThinkingParam.model_validate({"type": "sometimes"})
 
 
 class TestAllowedTools(CustomTestCase):

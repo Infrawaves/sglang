@@ -43,9 +43,13 @@ class TestDcpPageMlaWriterContracts(CustomTestCase):
     def test_fused_fp8_wrapper_passes_page_or_token_layout_to_kernel(self):
         backend = object.__new__(TRTLLMMLABackend)
         backend.page_size = 64
-        backend.kv_index_translator = SimpleNamespace(is_translating=False)
+        backend.runner_ids = SimpleNamespace(is_translating=False)
         backend.token_to_kv_pool = SimpleNamespace(
-            get_key_buffer=lambda _layer: torch.zeros((4, 1, 576))
+            layer_router=SimpleNamespace(
+                read=lambda _layer_id: SimpleNamespace(
+                    key=lambda: torch.zeros((4, 1, 576))
+                )
+            )
         )
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=1, v_head_dim=512, head_dim=576
@@ -105,7 +109,11 @@ class TestDcpPageMlaWriterContracts(CustomTestCase):
             patch.object(fused_module, "set_mla_kv_concat_q_fp8_module", module_cache),
             patch.object(fused_module, "load_jit") as load,
             patch.object(fused_module, "is_arch_support_pdl", return_value=False),
-            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch.object(
+                fused_module,
+                "current_arch",
+                return_value=SimpleNamespace(is_sm_at_least=lambda _major: True),
+            ),
         ):
             for count, (world_size, page_size) in enumerate(
                 ((1, 0), (2, 0), (3, 64), (8, 64), (3, 3)), start=1
@@ -170,6 +178,7 @@ class TestDcpPageMlaWriterContracts(CustomTestCase):
             device="cpu",
             max_running_requests=4,
             is_draft_worker=False,
+            sliding_window_size=None,
         )
         with (
             patch.object(
@@ -189,6 +198,7 @@ class TestDcpPageMlaWriterContracts(CustomTestCase):
             patch.object(
                 trt_module, "can_use_set_mla_kv_concat_q_fp8", return_value=True
             ) as warmup,
+            patch.object(trt_module, "_jit_fixup_module"),
         ):
             for layout, page_size in (("token", 0), ("page", 64)):
                 backend = object.__new__(TRTLLMMLABackend)
@@ -229,7 +239,7 @@ class TestDcpPageMetadataContracts(CustomTestCase):
         backend.num_draft_tokens = 2
         backend._kv_shard_pool = None
         backend._fill_dcp_block_kv_indices = MagicMock()
-        backend.kv_index_translator = SimpleNamespace(
+        backend.runner_ids = SimpleNamespace(
             is_translating=True, fill_read_table=MagicMock(), copy_page_table=MagicMock()
         )
         cases = (
@@ -342,6 +352,11 @@ class TestDcpPageMetadataContracts(CustomTestCase):
         backend.page_size = 2
         backend.max_context_len = 16
         backend._fill_dcp_block_kv_indices = MagicMock()
+        backend.runner_ids = SimpleNamespace(
+            is_translating=False,
+            fill_read_table=MagicMock(),
+            copy_page_table=MagicMock(),
+        )
         backend.decode_cuda_graph_kv_indices = torch.full(
             (3, backend._calc_padded_blocks(16)), -1, dtype=torch.int32
         )
@@ -367,7 +382,9 @@ class TestDcpPageMetadataContracts(CustomTestCase):
                         backend._init_cuda_graph_metadata(
                             batch_size, batch_size, ForwardMode.DECODE, lengths, "cpu"
                         )
-                    metadata = backend.decode_cuda_graph_metadata[batch_size]
+                    metadata = backend.decode_cuda_graph_metadata[
+                        backend._graph_metadata_key(batch_size, ForwardMode.DECODE)
+                    ]
                     block_storage = metadata.block_kv_indices.data_ptr()
                     lens_storage = metadata.seq_lens_k.data_ptr()
                     global_lens_storage = metadata.global_seq_lens_k.data_ptr()
@@ -657,7 +674,11 @@ class TestCuteDslDcpWrapperContracts(CustomTestCase):
             max_seq_len_k=3,
         )
         backend.token_to_kv_pool = SimpleNamespace(
-            get_key_buffer=lambda _layer_id: torch.zeros((4, 576), dtype=torch.bfloat16)
+            layer_router=SimpleNamespace(
+                read=lambda _layer_id: SimpleNamespace(
+                    key=lambda: torch.zeros((4, 576), dtype=torch.bfloat16)
+                )
+            )
         )
         backend.kv_lora_rank = 512
         layer = SimpleNamespace(

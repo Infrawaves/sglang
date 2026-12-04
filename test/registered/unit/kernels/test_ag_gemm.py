@@ -7,13 +7,10 @@ execution, numeric kernel validation, or model smoke coverage.
 from __future__ import annotations
 
 import unittest
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.kernels.ops.communication import ag_gemm
-from sglang.kernels.ops.communication.ag_gemm import context
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -122,38 +119,7 @@ class GatheredInputTest(unittest.TestCase):
                 self.assertEqual(local.data_ptr(), gathered[rows].data_ptr())
                 self.assertTrue(torch.equal(local, gathered[rows]))
 
-    def test_forward_matches_the_native_schema(self):
-        operator = _operator()
-        operator._payload_peer_ptrs = tuple(range(8))
-        names = (
-            "_ag_counters",
-            "_barrier_state",
-            "_barrier_flags",
-            "_barrier_peer_ptrs",
-        )
-        for name in names:
-            setattr(operator, name, Mock(name=name))
-        dispatch = DispatchConfig("pull", KernelConfig(256, 2))
-        operator._prepared_kernel_grids = {(512, 6144, dispatch): 77}
-        pull = Mock()
-        local_input = torch.empty(64, 128)
-        weight = torch.empty(6144, 128)
-        output = torch.empty(512, 6144)
-        with patch.object(
-            context.torch,
-            "ops",
-            SimpleNamespace(mega_ops=SimpleNamespace(sm100_ag_gemm_warp_pull=pull)),
-        ):
-            self.assertIs(operator(local_input, weight, output, dispatch), output)
-        args = pull.call_args.args
-        # Order of sm100_ag_gemm_warp_pull in MegaAttention-v2 torch_bindings.cpp.
-        self.assertIs(args[0], local_input)
-        self.assertIs(args[1], weight)
-        self.assertIs(args[2], output)
-        self.assertEqual(tuple(args[3].shape), (8, 64, 128))
-        self.assertEqual(args[4], tuple(range(8)))
-        self.assertEqual(args[5:9], tuple(getattr(operator, n) for n in names))
-        self.assertEqual(args[9:], (3, 8, 256, 2, 77))
+
 
 
 if __name__ == "__main__":

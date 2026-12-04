@@ -239,6 +239,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
     def _new_unpublished_swa_state(self):
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.is_mamba_enabled = False
+        cache.request_mamba_only = False
         cache.tree_core = SimpleNamespace(is_eagle=False)
         cache.req_to_token_pool = SimpleNamespace(
             req_to_token=torch.arange(16, dtype=torch.int64).reshape(2, 8)
@@ -392,6 +393,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             metrics_reporter=SimpleNamespace(enable_metrics=False),
             enable_hicache_storage=False,
             disagg_prefill_transfer_queue=IndexedReqList(ListKind.PD_SENDING),
+            defer_round_robin_action=lambda *a, **kw: False,
         )
         scheduler.queue_aborted_prefill_transfer = partial(
             SchedulerDisaggregationPrefillMixin.queue_aborted_prefill_transfer,
@@ -476,6 +478,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
     def test_scheduler_waiting_abort_releases_once_without_insert(self):
         scheduler = Scheduler.__new__(Scheduler)
         empty_request_lists(scheduler)
+        scheduler.waiting_queue = IndexedReqList(
+            ListKind.WAITING, abort=scheduler._abort_waiting
+        )
         scheduler.mm_receiver = None
         req = MagicMock(rid="req", metadata_buffer_index=3, pending_bootstrap=True)
         req.finished_reason = None
@@ -494,6 +499,8 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         scheduler.collect_inflight_reqs = MagicMock(return_value=set())
         scheduler.tree_cache = MagicMock()
         scheduler.hisparse_coordinator = None
+        scheduler.uocr_runtime = None
+        scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
         scheduler.init_request_retirer()
 
         with (
@@ -501,12 +508,23 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             patch(
                 "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
             ) as release,
+            patch(
+                "sglang.srt.disaggregation.prefill.prepare_abort",
+                side_effect=lambda req, *a, **kw: setattr(
+                    req, "finished_reason", FINISH_ABORT()
+                ),
+            ),
+            patch(
+                "sglang.srt.disaggregation.prefill.get_parallel",
+                return_value=SimpleNamespace(tp_rank=0),
+            ),
         ):
             get_serving.return_value.weight_version = None
             scheduler.abort_request(AbortReq(rid="req"))
+            req.disagg_kv_sender.abort.assert_called_once()
+            self.assertFalse(req.pending_bootstrap)
+            scheduler.handle_inflight_transfer_failure(req)
 
-        req.disagg_kv_sender.abort.assert_called_once()
-        self.assertFalse(req.pending_bootstrap)
         scheduler.tree_cache.finish.assert_called_once()
         release.assert_called_once_with(req, scheduler.tree_cache, checkpoint=False)
 

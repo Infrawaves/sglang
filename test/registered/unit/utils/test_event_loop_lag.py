@@ -75,3 +75,11 @@ def test_stopped_loop_is_not_a_stall(caplog):
         loop.close()
 
     assert not caplog.records
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

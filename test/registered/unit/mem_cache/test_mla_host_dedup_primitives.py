@@ -211,7 +211,19 @@ class TestMLAHostDedupPrimitives(unittest.TestCase):
                         pin_memory=False,
                         dcp_size=dcp_size,
                     )
-                    host = MLATokenToKVPoolHost(
+                    with (
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.base.host_memory_budget_bytes",
+                            return_value=1 << 30,
+                        ),
+                        mock.patch(
+                            "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
+                            side_effect=lambda dims, dtype=torch.float16: torch.zeros(
+                                dims, dtype=dtype, device="cpu"
+                            ),
+                        ),
+                    ):
+                        host = MLATokenToKVPoolHost(
                         pool.get_device_pool_infos()[0].buffer_info,
                         device_capacity_tokens=(
                             pool.size
@@ -226,9 +238,9 @@ class TestMLAHostDedupPrimitives(unittest.TestCase):
                             if pool.layer_shard_enabled
                             else pool.layer_num
                         ),
-                        layer_shard_enabled=pool.layer_shard_enabled,
-                        **kwargs,
-                    )
+                            layer_shard_enabled=pool.layer_shard_enabled,
+                            **kwargs,
+                        )
                     dummy = MLATokenToKVPoolHost(
                         MLAHostAllocation(
                             dtype=pool.store_dtype,
@@ -434,15 +446,17 @@ class _MappingAllocator(HostTensorAllocator):
 
 class TestSharedMLAHostInitialization(CustomTestCase):
     def _device_pool(self):
-        return _device_pool_stub(
+        return MLATokenToKVPool(
+            size=8,
+            page_size=2,
             layer_num=2,
-            store_dtype=torch.float16,
+            dtype=torch.float16,
             kv_lora_rank=4,
             qk_rope_head_dim=2,
-            size=8,
             start_layer=0,
             end_layer=2,
             device="cpu",
+            enable_memory_saver=False,
         )
 
     def test_dummy_initializes_the_same_bytes_without_retaining_or_pinning(self):
@@ -467,28 +481,44 @@ class TestSharedMLAHostInitialization(CustomTestCase):
                     side_effect=lambda size, _: size,
                 ),
                 mock.patch(
-                    f"{module}.mla.sync_fixed_hicache_size",
-                    side_effect=lambda size, _: size,
+                    f"{module}.base.host_memory_budget_bytes",
+                    return_value=1 << 30,
                 ),
             ):
                 real = MLATokenToKVPoolHost(
-                    self._device_pool(),
+                    self._device_pool().get_device_pool_infos()[0].buffer_info,
                     2,
                     host_size,
                     2,
                     layout,
+                    device_capacity_tokens=8,
+                    start_layer=0,
+                    end_layer=2,
+                    target_layer_num=2,
                     host_allocator=real_allocator,
                     host_buffer_read_only=True,
                 )
                 self.assertEqual(pin.call_count, 1)
                 pin.reset_mock()
+                pool = self._device_pool()
                 dummy = MLATokenToKVPoolHost(
-                    self._device_pool(),
+                    MLAHostAllocation(
+                        dtype=pool.store_dtype,
+                        kv_lora_rank=pool.kv_lora_rank,
+                        qk_rope_head_dim=pool.qk_rope_head_dim,
+                        kv_cache_dim=(pool.kv_lora_rank + pool.qk_rope_head_dim),
+                        size_per_token=(pool.kv_lora_rank + pool.qk_rope_head_dim)
+                        * pool.store_dtype.itemsize
+                        * pool.layer_num,
+                    ),
                     2,
                     host_size,
                     2,
                     layout,
-                    is_dummy=True,
+                    device_capacity_tokens=8,
+                    start_layer=0,
+                    end_layer=2,
+                    target_layer_num=2,
                     host_allocator=dummy_allocator,
                     host_buffer_read_only=True,
                 )

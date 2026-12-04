@@ -54,7 +54,12 @@ def _reference_pad(input_ids, mm_inputs):
             continue
         for i, item in enumerate(items):
             for offset in items[i].offsets:
-                input_ids_tensor[offset[0] : offset[1] + 1] = item.pad_value
+                end = min(offset[1] + 1, len(input_ids))
+                if offset[0] < end:
+                    input_ids_tensor[offset[0] : end] = torch.as_tensor(
+                        item.padding_sequence(end - offset[0]),
+                        dtype=input_ids_tensor.dtype,
+                    )
     return input_ids_tensor.tolist()
 
 
@@ -206,3 +211,9 @@ def test_k3_expansion_rejects_placeholder_mismatch():
             [(1, 1), (2, 2)],
             _RecordingTokenizer(),
         )
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))
