@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import hashlib
 import itertools
 import json
 import logging
@@ -73,7 +74,12 @@ from sglang.srt.cache_accounting import (
     RedisPageCacheStore,
     build_page_cache_plan,
 )
-from sglang.srt.cache_accounting.metrics import CacheAccountingMetrics
+from sglang.srt.cache_accounting.gt import (
+    CacheGtAccountant,
+    GtRequest,
+    RedisGtStore,
+)
+from sglang.srt.cache_accounting.metrics import CacheAccountingMetrics, CacheGtMetrics
 from sglang.srt.cache_accounting.multimodal import prepare_media_digests
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
@@ -364,6 +370,8 @@ class ReqState:
     cache_usage: Optional[CacheUsage] = None
     cache_finished_event: Optional[asyncio.Event] = None
     cache_renewal_task: Optional[asyncio.Task] = None
+    # Shared theoretical 2-hour cache ledger; observation only.
+    cache_gt: Optional[GtRequest] = None
     last_completion_tokens: int = 1
     # The latest stats the scheduler sent; see RequestOutputStats for when.
     request_stats: Optional[RequestOutputStats] = None
@@ -710,6 +718,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init running status
         self.init_running_status()
         self._init_cache_accounting()
+        self._init_cache_gt()
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -1212,6 +1221,34 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "cluster" if getattr(cfg, "cache_redis_cluster", False) else "standalone",
         )
 
+    def _init_cache_gt(self) -> None:
+        cfg = get_serving()
+        role = get_disagg().disaggregation_mode
+        self._cache_gt = None
+        if not getattr(cfg, "cache_gt_redis_url", None) or role == "prefill":
+            return
+        role = "standalone" if role == "null" else role
+        self._cache_gt = CacheGtAccountant(
+            RedisGtStore(
+                cfg.cache_gt_redis_url,
+                timeout_seconds=cfg.cache_gt_timeout,
+                username=os.environ.get("SGLANG_CACHE_GT_REDIS_USERNAME"),
+                password=os.environ.get("SGLANG_CACHE_GT_REDIS_PASSWORD"),
+            ),
+            wait_seconds=cfg.cache_gt_header_wait_ms / 1000,
+            close_wait_seconds=cfg.cache_gt_timeout,
+            metrics=CacheGtMetrics(role=role) if self.enable_metrics else None,
+        )
+        # Every worker of one cluster must report the same namespace digest.
+        logger.info(
+            "Cache GT startup enabled=True role=%s block_size=%d window_s=7200 "
+            "header_wait_ms=%d namespace_digest=%s",
+            role,
+            CACHE_BLOCK_SIZE,
+            cfg.cache_gt_header_wait_ms,
+            hashlib.sha256(self._cache_namespace().encode()).hexdigest()[:8],
+        )
+
     def _validate_cache_request(self, obj: GenerateReqInput) -> None:
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             obj.cache_ttl_seconds = None
@@ -1230,27 +1267,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # access Redis, including shapes unsupported by the Redis plan.
             obj.cache_user_id = None
             return
-        params = obj.sampling_params or {}
-        if isinstance(params, dict):
-            params = {
-                **(getattr(self, "preferred_sampling_params", None) or {}),
-                **params,
-            }
-        if (
-            not isinstance(params, dict)
-            or params.get("n", 1) != 1
-            or (params.get("beam_width") or 1) != 1
-            or params.get("use_beam_search", False)
-            or params.get("max_new_tokens") == 0
-            or isinstance(obj.text, list)
-            or (obj.input_ids and isinstance(obj.input_ids[0], list))
-            or obj.input_embeds is not None
-            or obj.session_params is not None
-            or obj.positional_embed_overrides is not None
-            or obj.lora_path is not None
-            or obj.lora_id is not None
-            or not self.is_generation
-        ):
+        if not self._cache_request_shape_supported(obj):
             if not obj.cache_required:
                 # Optional accounting: serve the request without cache usage
                 # instead of rejecting shapes the accountant cannot price.
@@ -1267,6 +1284,47 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "generation without sessions, adapters, embeddings, or beam search"
             )
 
+    def _cache_request_shape_supported(self, obj: GenerateReqInput) -> bool:
+        """A single generation without sessions, adapters, embeddings, or beams."""
+        params = obj.sampling_params or {}
+        if isinstance(params, dict):
+            params = {
+                **(getattr(self, "preferred_sampling_params", None) or {}),
+                **params,
+            }
+        return not (
+            not isinstance(params, dict)
+            or params.get("n", 1) != 1
+            or (params.get("beam_width") or 1) != 1
+            or params.get("use_beam_search", False)
+            or params.get("max_new_tokens") == 0
+            or isinstance(obj.text, list)
+            or (obj.input_ids and isinstance(obj.input_ids[0], list))
+            or obj.input_embeds is not None
+            or obj.session_params is not None
+            or obj.positional_embed_overrides is not None
+            or obj.lora_path is not None
+            or obj.lora_id is not None
+            or not self.is_generation
+        )
+
+    def _cache_namespace(self) -> str:
+        """Deployment, model, weights, tokenizer, and templates of prompt KV."""
+        cfg = get_serving()
+        return json.dumps(
+            {
+                "deployment": cfg.cache_namespace,
+                "model": self.model_path,
+                "weights": self.config_value("weight_version"),
+                "tokenizer": cfg.tokenizer_path,
+                "tokenizer_template": getattr(self.tokenizer, "chat_template", None),
+                "chat_template": cfg.chat_template,
+                "hf_chat_template_name": cfg.hf_chat_template_name,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
     async def _prepare_cache_plan(
         self, obj: GenerateReqInput, input_ids: Optional[List[int]]
     ) -> None:
@@ -1280,22 +1338,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 obj.rid
             ].cache_physical_ttl_seconds = obj.cache_ttl_seconds
             return
-        cfg = get_serving()
         # Accounting uses 256-token blocks independently of GPU KV page size.
         # Keep all namespace inputs fixed before Scheduler dispatch.
-        namespace = json.dumps(
-            {
-                "deployment": cfg.cache_namespace,
-                "model": self.model_path,
-                "weights": self.config_value("weight_version"),
-                "tokenizer": cfg.tokenizer_path,
-                "tokenizer_template": getattr(self.tokenizer, "chat_template", None),
-                "chat_template": cfg.chat_template,
-                "hf_chat_template_name": cfg.hf_chat_template_name,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        namespace = self._cache_namespace()
         if obj.contains_mm_input():
             self.rid_to_state[obj.rid].cache_plan_context = (
                 obj.cache_user_id,
@@ -1318,6 +1363,51 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             mode=obj.cache_mode,
         )
         state.cache_plan = plan
+
+    def _track_cache_gt(self, obj: GenerateReqInput) -> None:
+        """Register a request with the theoretical ledger before dispatch."""
+        accountant = getattr(self, "_cache_gt", None)
+        if accountant is None:
+            return
+        state = self.rid_to_state.get(obj.rid)
+        # Health checks (log_metrics=False) are not traffic. Startup warmups
+        # are counted: a few short prompts per DP rank.
+        if state is None or not obj.log_metrics:
+            return
+        try:
+            state.cache_gt = accountant.track(
+                arrival=obj.received_time,
+                supported=self._cache_request_shape_supported(obj),
+                multimodal=obj.contains_mm_input(),
+                namespace=self._cache_namespace(),
+            )
+        except Exception as exc:  # observation only; never fail the request
+            logger.warning(
+                "Cache GT tracking failed rid=%s error_type=%s",
+                obj.rid,
+                type(exc).__name__,
+            )
+
+    def _prepare_cache_gt_keys(
+        self,
+        obj: GenerateReqInput,
+        tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+    ) -> None:
+        """Hash a tracked text prompt from its dispatched input, off the loop."""
+        if getattr(self, "_cache_gt", None) is None:
+            return
+        state = self.rid_to_state.get(obj.rid)
+        cache_gt = getattr(state, "cache_gt", None)
+        if cache_gt is None:
+            return
+        try:
+            self._cache_gt.prepare_text(cache_gt, tokenized_obj.input_ids)
+        except Exception as exc:
+            logger.warning(
+                "Cache GT hashing failed rid=%s error_type=%s",
+                obj.rid,
+                type(exc).__name__,
+            )
 
     def _start_cache_accounting(
         self,
@@ -1575,30 +1665,45 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         out["meta_info"]["cache_usage"] = state.cache_usage.to_dict()
 
     async def close_cache_accounting(self) -> None:
-        if self._cache_store is not None:
-            self._cache_accounting_closing = True
-            if self._cache_tasks:
-                # In-flight confirmations may still register a final renewal.
-                await asyncio.gather(*tuple(self._cache_tasks), return_exceptions=True)
-            renewals = getattr(self, "_cache_renewal_tasks", {})
-            renewal_tasks = tuple(renewals)
-            # Let a terminal response finish its bounded Redis renewal. Cancelling
-            # it would also interrupt a response awaiting that task via shield.
-            # Signal active maintainers too, so forced shutdown never waits for
-            # another engine output.
-            for finished_event in tuple(renewals.values()):
-                finished_event.set()
-            if renewal_tasks:
-                await asyncio.gather(*renewal_tasks, return_exceptions=True)
-            await self._cache_store.aclose()
+        try:
+            if self._cache_store is not None:
+                self._cache_accounting_closing = True
+                if self._cache_tasks:
+                    # In-flight confirmations may still register a final renewal.
+                    await asyncio.gather(
+                        *tuple(self._cache_tasks), return_exceptions=True
+                    )
+                renewals = getattr(self, "_cache_renewal_tasks", {})
+                renewal_tasks = tuple(renewals)
+                # Let a terminal response finish its bounded Redis renewal.
+                # Cancelling it would also interrupt a response awaiting that
+                # task via shield. Signal active maintainers too, so forced
+                # shutdown never waits for another engine output.
+                for finished_event in tuple(renewals.values()):
+                    finished_event.set()
+                if renewal_tasks:
+                    await asyncio.gather(*renewal_tasks, return_exceptions=True)
+                await self._cache_store.aclose()
+        finally:
+            # The observation goes last, even if the billing ledger failed to
+            # close; it never raises and waits at most --cache-gt-timeout for
+            # its decisions in flight.
+            if getattr(self, "_cache_gt", None) is not None:
+                await self._cache_gt.aclose()
 
     async def _prepare_cache_media_digests(self, obj, mm_inputs) -> None:
-        if (
-            not isinstance(obj, GenerateReqInput)
-            or obj.cache_ttl_seconds is None
-            or obj.cache_user_id is None
-            or mm_inputs is None
-        ):
+        if not isinstance(obj, GenerateReqInput) or mm_inputs is None:
+            return
+        needs_ledger = (
+            obj.cache_ttl_seconds is not None and obj.cache_user_id is not None
+        )
+        # Only requests the theoretical ledger will decide (see _track_cache_gt).
+        needs_gt = (
+            getattr(self, "_cache_gt", None) is not None
+            and obj.log_metrics
+            and self._cache_request_shape_supported(obj)
+        )
+        if not needs_ledger and not needs_gt:
             return
         try:
             # Hash real processor payloads before transport/release, off the
@@ -1606,7 +1711,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.to_thread(prepare_media_digests, mm_inputs)
         except Exception as exc:
             logger.warning(
-                "Cache accounting multimodal identity unavailable rid=%s error_type=%s",
+                "%s multimodal identity unavailable rid=%s error_type=%s",
+                "Cache accounting" if needs_ledger else "Cache GT",
                 obj.rid,
                 type(exc).__name__,
             )
@@ -2135,11 +2241,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._validate_one_request(obj, input_ids)
         if isinstance(obj, GenerateReqInput):
             await self._prepare_cache_plan(obj, input_ids)
+            self._track_cache_gt(obj)
         tokenized_obj = self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
         if mm_demand is not None:
             self._register_mm_demand(tokenized_obj, mm_demand)
+        if isinstance(obj, GenerateReqInput):
+            self._prepare_cache_gt_keys(obj, tokenized_obj)
         return tokenized_obj
 
     @staticmethod
@@ -2456,10 +2565,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bootstrap_room = self.fake_bootstrap_room_counter
                 self.fake_bootstrap_room_counter += 1
 
+            req_state = self.rid_to_state[obj.rid]
+            cache_gt = getattr(req_state, "cache_gt", None)
             tokenized_obj = self.tokenized_generate_req_type(
                 input_text=input_text,
                 return_cache_input=(
-                    self.rid_to_state[obj.rid].cache_plan_context is not None
+                    req_state.cache_plan_context is not None
+                    or (cache_gt is not None and cache_gt.needs_input_metadata)
                 ),
                 input_ids=input_ids_arr,
                 mm_inputs=mm_inputs,
@@ -2590,6 +2702,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_one_request(obj[i], input_ids_list[i])
             if isinstance(req, GenerateReqInput):
                 await self._prepare_cache_plan(req, input_ids_list[i])
+                self._track_cache_gt(req)
             token_type_ids = (
                 token_type_ids_list[i] if token_type_ids_list is not None else None
             )
@@ -2598,6 +2711,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     req, req.text, input_ids_list[i], None, None, token_type_ids
                 )
             )
+            if isinstance(req, GenerateReqInput):
+                self._prepare_cache_gt_keys(req, tokenized_objs[-1])
         logger.debug(f"Completed batch processing for {batch_size} requests")
         return tokenized_objs
 
@@ -3437,6 +3552,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                     detail="Cache accounting is temporarily unavailable",
                 ) from exc
+            cache_gt = getattr(state, "cache_gt", None)
+            if cache_gt is not None and getattr(self, "_cache_gt", None):
+                try:
+                    await self._cache_gt.attach(cache_gt, out.get("meta_info"))
+                except Exception as exc:  # cancellation still propagates
+                    logger.warning(
+                        "Cache GT attach failed rid=%s error_type=%s",
+                        obj.rid,
+                        type(exc).__name__,
+                    )
 
             # Flattened so the downstream finished/logging/metrics logic is shared.
             if out.get("beam_results"):
@@ -4087,18 +4212,37 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
 
             if not isinstance(recv_obj, BatchEmbeddingOutput):
+                cache_input_metadata = (
+                    recv_obj.cache_input_metadata[i]
+                    if recv_obj.cache_input_metadata is not None
+                    else None
+                )
                 self._start_cache_accounting(
                     state,
                     request_stats.prompt_tokens,
                     recv_obj.completion_tokens[i],
                     recv_obj.finished_reasons[i],
                     cached_tokens=request_stats.cached_tokens,
-                    cache_input_metadata=(
-                        recv_obj.cache_input_metadata[i]
-                        if recv_obj.cache_input_metadata is not None
-                        else None
-                    ),
+                    cache_input_metadata=cache_input_metadata,
                 )
+                cache_gt = getattr(state, "cache_gt", None)
+                if cache_gt is not None and getattr(self, "_cache_gt", None):
+                    # Reads the same one-time snapshot as the ledger, read-only.
+                    try:
+                        self._cache_gt.start(
+                            cache_gt,
+                            prompt_tokens=request_stats.prompt_tokens,
+                            completion_tokens=recv_obj.completion_tokens[i],
+                            finish_reason=recv_obj.finished_reasons[i],
+                            input_metadata=cache_input_metadata,
+                            rid=state.obj.rid,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Cache GT start failed rid=%s error_type=%s",
+                            state.obj.rid,
+                            type(exc).__name__,
+                        )
                 meta_info.update(
                     {
                         "reasoning_tokens": recv_obj.reasoning_tokens[i],
