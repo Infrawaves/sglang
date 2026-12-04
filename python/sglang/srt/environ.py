@@ -1734,6 +1734,11 @@ class Envs:
     # materializing the full-vocab log-softmax. Escape hatch only; the two
     # paths are mathematically identical.
     SGLANG_ENABLE_FAST_INPUT_LOGPROBS = EnvBool(True)
+    # Compute speculative-decoding verify logprobs via a single-pass fused
+    # logsumexp/top-k Triton kernel instead of materializing full-vocab
+    # log-softmax. Opt-in (default False); deterministic inference always uses
+    # the eager log-softmax path.
+    SGLANG_ENABLE_FAST_SPEC_LOGPROBS = EnvBool(False)
 
     # ===================================================================
     # Deterministic inference and all-reduce
@@ -2074,6 +2079,14 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Kimi TikTokenTokenizer: find its whitespace / non-whitespace run cuts
+    # with NumPy instead of a per-character loop (same slices, same ids).
+    SGLANG_KIMI_TOKENIZER_FAST_SCAN = EnvBool(True)
+    # Kimi TikTokenTokenizer: threads that encode the pieces of one long chat
+    # prompt concurrently; 1 disables it. The pool is per process, so a node
+    # runs up to threads x tokenizer_worker_num x request preprocessor
+    # processes encode threads.
+    SGLANG_KIMI_TOKENIZER_ENCODE_THREADS = EnvInt(1)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2705,6 +2718,22 @@ class Envs:
     # one line per request, matching the always-on video logs; turn it off to
     # silence it entirely.
     SGLANG_K3_IMAGE_PREPROCESS_LOG = EnvBool(True)
+    # Demand image preprocessing for Kimi-K3 static images. The tokenizer
+    # sends only metadata (input_ids, offsets, grid, identity) and keeps the raw
+    # bytes; the scheduler asks it to preprocess an image only when the image
+    # is not fully covered by the request's device + host + L3 prefix hit.
+    # Images entirely inside a cached prefix are never decoded or encoded.
+    # Only supports PD prefill: startup fails without PD disaggregation, and
+    # PD decode ignores it with a warning.
+    # Requires --mm-feature-transport cuda_vmm with features kept on device,
+    # TP-only scheduling (no DP attention, no PP) and the preprocess cache;
+    # any other request keeps the full tokenizer path.
+    SGLANG_K3_IMAGE_DEMAND_PREPROCESS = EnvBool(False)
+    # Non-positive values keep one vision launch per owning rank.
+    SGLANG_K3_VISION_MAX_FRAMES_PER_BATCH = EnvInt(0)
+    # Per-source pixel limit above which Kimi GPU bicubic resize falls back to
+    # CPU to avoid OOM on a GPU shared with weights/KV cache. Set <= 0 to disable.
+    SGLANG_K3_MAX_GPU_RESIZE_PIXELS = EnvInt(512 * 1024 * 1024 // (4 * (1 + 4)))
     # MiB of idle preprocessing cache the Kimi-K3 tokenizer may keep on its GPU,
     # which it shares with TP rank 0; above this, all of it goes back to the driver.
     SGLANG_K3_PREPROCESS_RELEASE_THRESHOLD_MB = EnvInt(512)
