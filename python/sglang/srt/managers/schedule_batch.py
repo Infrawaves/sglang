@@ -961,6 +961,13 @@ class Req(ReqDllmMixin):
         return self.output_ids
 
     @property
+    def output_len_through_stop(self) -> int:
+        """Length of output_ids_through_stop without slicing output_ids."""
+        if self.finished_len is not None:
+            return min(self.finished_len, len(self.output_ids))
+        return len(self.output_ids)
+
+    @property
     def auxiliary_swa_host_hit_length(self) -> int:
         plan = self.staged_prefetch_plan
         return (
@@ -1010,7 +1017,7 @@ class Req(ReqDllmMixin):
         # past the stop; the client never sees those tokens, so nothing matches.
         return min(
             self.kv.kv_committed_len,
-            len(self.origin_input_ids) + len(self.output_ids_through_stop),
+            len(self.origin_input_ids) + self.output_len_through_stop,
         )
 
     def update_spec_correct_drafts_histogram(self, num_correct_drafts: int):
