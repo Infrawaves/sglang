@@ -30,11 +30,13 @@ class MultimodalProcessorExecutor:
         self._worker_state = _WorkerState()
         self._clone_lock = threading.Lock()
 
+    def submit(
+        self, function: Callable[..., T], *args: Any, **kwargs: Any
+    ) -> concurrent.futures.Future[T]:
+        return self._executor.submit(self._run, function, args, kwargs)
+
     async def run(self, function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            self._executor, self._run, function, args, kwargs
-        )
+        return await asyncio.wrap_future(self.submit(function, *args, **kwargs))
 
     def _run(
         self,

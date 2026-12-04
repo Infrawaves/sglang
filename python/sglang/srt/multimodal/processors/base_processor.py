@@ -41,7 +41,10 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     MmItemMemoryPool,
     get_mm_feature_pool_size_per_worker,
 )
-from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
+from sglang.srt.multimodal.transport.memory_pool import (
+    InactivePoolLeaseError,
+    get_mm_feature_consumer_count,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
@@ -258,10 +261,10 @@ class BaseMultimodalProcessor(ABC):
     # Artifact-based processors may keep their prompt/M-RoPE fast path even
     # when artifact retention is disabled.
     uses_media_artifacts_without_cache = False
-    # Processors opt out only when their preprocessing is not thread-safe. The
-    # worker pool gives each thread its own `copy.deepcopy` of the HF processor
-    # and injects it, and the single function it runs --
-    # `process_and_combine_mm_data` -- resolves that clone instead of
+    # Processors opt out only when their preprocessing is not thread-safe; this
+    # also gates single-worker off-loop execution. The worker pool gives each
+    # thread its own `copy.deepcopy` of the HF processor and injects it, and
+    # `process_and_combine_mm_data` resolves that clone instead of
     # `self._processor`, so isolation does not depend on the subclass.
     supports_mm_processor_concurrency = True
     # Placeholder tokens that the loader matches per modality; a processor without
@@ -396,16 +399,18 @@ class BaseMultimodalProcessor(ABC):
                 )
             except Exception:
                 logger.warning(
-                    "Unable to clone the multimodal processor for concurrent "
-                    "workers; falling back to synchronous processing.",
+                    "Unable to clone the multimodal processor for off-loop "
+                    "worker execution; falling back to synchronous processing.",
                     exc_info=True,
                 )
                 self.mm_processor_worker_num = 1
         if self.mm_processor_executor is not None:
+            worker_word = "thread" if self.mm_processor_worker_num == 1 else "threads"
             logger.info(
-                "Multimodal processor concurrency enabled with %d isolated "
-                "worker threads (%s).",
+                "Multimodal processor off-loop execution enabled with %d "
+                "isolated worker %s (%s).",
                 self.mm_processor_worker_num,
+                worker_word,
                 "auto" if requested_mm_processor_worker_num == 0 else "explicit",
             )
         self._cpu_executor_lock = threading.Lock()
@@ -455,6 +460,7 @@ class BaseMultimodalProcessor(ABC):
             "input_features",
         ]
 
+        self.cudaipc_mmfeature_pool: Optional[MmItemMemoryPool] = None
         if self.use_cuda_ipc and not skip_mm_pool:
             # SGLANG_MM_FEATURE_CACHE_MB is the total pool budget across all
             # tokenizer workers. Each worker gets an equal share so that adding
@@ -2112,6 +2118,25 @@ class BaseMultimodalProcessor(ABC):
             raise
         return mm_items
 
+    def _cancel_mm_items_cuda_ipc(self, mm_items: List[MultimodalDataItem]) -> None:
+        """Release CUDA IPC pool leases for items that will never be dispatched."""
+        pool = self.cudaipc_mmfeature_pool
+        if pool is None:
+            return
+        for item in mm_items:
+            for tensor in (item.feature, item.precomputed_embeddings):
+                if isinstance(tensor, CudaIpcTensorTransportProxy):
+                    try:
+                        pool.cancel_proxy(tensor)
+                    except InactivePoolLeaseError:
+                        continue
+                    except Exception:
+                        logger.warning(
+                            "Failed to cancel undispatched CUDA IPC proxy "
+                            "after multimodal preprocessing cancellation.",
+                            exc_info=True,
+                        )
+
     async def process_and_combine_mm_data_async(
         self,
         base_output: BaseMultiModalProcessorOutput,
@@ -2122,9 +2147,22 @@ class BaseMultimodalProcessor(ABC):
         if self.mm_processor_executor is None:
             return self.process_and_combine_mm_data(base_output, mm_tokens, **kwargs)
 
-        return await self.mm_processor_executor.run(
+        work_future = self.mm_processor_executor.submit(
             self.process_and_combine_mm_data,
             base_output,
             mm_tokens,
             **kwargs,
         )
+        try:
+            return await asyncio.wrap_future(work_future)
+        except asyncio.CancelledError:
+            # If the worker is already running, cancelling the asyncio wrapper
+            # does not stop it; release any CUDA IPC leases it finishes with.
+            def _release_cancelled_result(done_future: concurrent.futures.Future):
+                if done_future.cancelled() or done_future.exception() is not None:
+                    return
+                mm_items, _, _ = done_future.result()
+                self._cancel_mm_items_cuda_ipc(mm_items)
+
+            work_future.add_done_callback(_release_cancelled_result)
+            raise
