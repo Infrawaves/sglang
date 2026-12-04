@@ -69,6 +69,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         mm_processor_worker_num=0,
         mm_io_worker_num=0,
         image_processor=None,
+        **processor_kwargs,
     ):
         """Create a BaseMultimodalProcessor via the real __init__ with mocked deps."""
         from sglang.srt.multimodal.processors.base_processor import (
@@ -117,6 +118,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 server_args=server_args,
                 _processor=mock_hf_processor,
                 transport_mode=None,
+                **processor_kwargs,
             )
         if proc.mm_processor_executor is not None:
             self.addCleanup(proc.mm_processor_executor.shutdown)
@@ -163,13 +165,18 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         finally:
             proc.mm_processor_executor.shutdown()
 
-    def test_explicit_single_worker_disables_executor(self):
+    def test_explicit_single_worker_still_runs_off_the_event_loop(self):
         from sglang.srt.multimodal.processors.base_processor import (
             BaseMultimodalProcessor,
         )
 
         with patch.object(BaseMultimodalProcessor, "auto_mm_processor_worker_num", 4):
             proc = self._make_processor({}, mm_processor_worker_num=1)
+        self.assertEqual(proc.mm_processor_worker_num, 1)
+        self.assertIsNotNone(proc.mm_processor_executor)
+
+    def test_skip_mm_pool_keeps_processing_inline(self):
+        proc = self._make_processor({}, skip_mm_pool=True)
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
 
@@ -203,7 +210,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 {}, image_processor=MagicMock(spec=BaseImageProcessor)
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
-        self.assertIsNone(proc.mm_processor_executor)
+        self.assertIsNotNone(proc.mm_processor_executor)
 
     def test_non_accelerator_fast_processor_gets_two_workers(self):
         from transformers import BaseImageProcessor

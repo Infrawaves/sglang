@@ -386,7 +386,7 @@ class BaseMultimodalProcessor(ABC):
             )
             self.mm_processor_worker_num = 1
         self.mm_processor_executor = None
-        if self.mm_processor_worker_num > 1:
+        if not skip_mm_pool and self.supports_mm_processor_concurrency:
             try:
                 # A callable, not the object: subclasses finish customizing
                 # `_processor` after this returns, and the workers must clone it
