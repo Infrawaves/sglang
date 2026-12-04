@@ -330,8 +330,7 @@ class SchedulerOutputStreamer:
                         DEFAULT_FORCE_STREAM_INTERVAL,
                     ):
                         output_len = req.output_len_through_stop
-                        if req.input_embeds is not None:
-                            req.send_token_offset = output_len
+                        req.send_token_offset = output_len
                         if req.return_sampling_mask:
                             req.sampling_mask_rows.take()
                         if (
