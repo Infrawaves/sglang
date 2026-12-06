@@ -2409,6 +2409,11 @@ class Envs:
     SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION = EnvBool(True)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
+    # Opt-in: the v2 indexer top-k takes the smallest positions among scores
+    # tied at the k-th place and writes positions in ascending order, -1 last,
+    # so its output depends on the scores only. Covers the ragged and packed
+    # prefill entries and the DCP decode merge, not the paged entry without DCP.
+    SGLANG_ENABLE_DSA_CANONICAL_TOPK = EnvBool(False)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
