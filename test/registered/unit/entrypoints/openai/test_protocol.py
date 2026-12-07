@@ -173,6 +173,35 @@ class TestChatCompletionRequest(unittest.TestCase):
         )
         self.assertEqual(request.messages[0].content[0].image_url.detail, "auto")
 
+    def test_image_detail_accepts_openai_levels_and_rejects_others(self):
+        """OpenAI's detail levels include "original", which used to get a 400;
+        values outside the levels must still be rejected."""
+
+        def request_with(detail):
+            return ChatCompletionRequest(
+                model="test-model",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "data:,", "detail": detail},
+                            }
+                        ],
+                    }
+                ],
+            )
+
+        for detail in ("auto", "low", "high", "original"):
+            with self.subTest(detail=detail):
+                request = request_with(detail)
+                self.assertEqual(
+                    request.messages[0].content[0].image_url.detail, detail
+                )
+        with self.assertRaises(ValidationError):
+            request_with("foo")
+
     def test_image_url_may_be_a_bare_string(self):
         """A bare-string image_url parses like {"url": ...} in user and tool messages."""
         url = "https://example.com/a.png"
