@@ -2582,6 +2582,10 @@ class Envs:
     # dense GEMMs, the side-stream [f_a | b] TGV, and attention side streams up
     # to 288 rows (kimi_k3._k31_gb300_tuning). 0 restores the generic picks.
     SGLANG_K31_DECODE_GEMM_TACTICS = EnvBool(True)
+    # Override the max graphed decode/verify row count for K3 attention side-
+    # stream GEMMs (MLA g_proj, KDA [f_a | b] -> f_b). 0 keeps the built-in
+    # default (288 on GB300 K3.1, 128 on other Blackwell/B200, 64 on Hopper).
+    SGLANG_K3_SIDE_STREAM_MAX_TOKENS = EnvInt(0)
     # Stream the TP-sharded shared-expert weights instead of the activations:
     # peers' shards are copied (copy engine, CUDA IPC, no NCCL) into a
     # full-width staging buffer and the shared MLP runs on local rows as in

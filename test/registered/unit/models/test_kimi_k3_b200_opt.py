@@ -246,5 +246,39 @@ class TestKimiK3SharedExpertsFullSideOverlap(CustomTestCase):
         self.assertGreater(rs_idx, experts_idx)
 
 
+class TestKimiK3SideStreamMaxTokens(CustomTestCase):
+    def test_default_and_env_override(self):
+        cfg = SimpleNamespace()
+        with (
+            patch.object(
+                kimi_k3, "get_platform", return_value=SimpleNamespace(is_blackwell=True)
+            ),
+            patch.object(kimi_k3, "_k31_gb300_tuning", return_value=False),
+        ):
+            with envs.SGLANG_K3_SIDE_STREAM_MAX_TOKENS.override(0):
+                self.assertEqual(kimi_k3._k3_side_stream_max_tokens(cfg), 128)
+            with envs.SGLANG_K3_SIDE_STREAM_MAX_TOKENS.override(512):
+                self.assertEqual(kimi_k3._k3_side_stream_max_tokens(cfg), 512)
+
+        with (
+            patch.object(
+                kimi_k3, "get_platform", return_value=SimpleNamespace(is_blackwell=True)
+            ),
+            patch.object(kimi_k3, "_k31_gb300_tuning", return_value=True),
+            envs.SGLANG_K3_SIDE_STREAM_MAX_TOKENS.override(0),
+        ):
+            self.assertEqual(kimi_k3._k3_side_stream_max_tokens(cfg), 288)
+
+        with (
+            patch.object(
+                kimi_k3,
+                "get_platform",
+                return_value=SimpleNamespace(is_blackwell=False),
+            ),
+            envs.SGLANG_K3_SIDE_STREAM_MAX_TOKENS.override(0),
+        ):
+            self.assertEqual(kimi_k3._k3_side_stream_max_tokens(cfg), 64)
+
+
 if __name__ == "__main__":
     unittest.main()

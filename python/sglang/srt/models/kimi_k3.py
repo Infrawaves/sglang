@@ -237,6 +237,9 @@ def _k3_side_stream_max_tokens(config) -> int:
     attention core fills the SMs and the overlap only adds sync overhead; on
     K3.1 GB300 the TGV picks above keep the gate and [f_a | b] cheap enough to
     hide up to 288 verify rows."""
+    override = envs.SGLANG_K3_SIDE_STREAM_MAX_TOKENS.get()
+    if override > 0:
+        return override
     if not get_platform().is_blackwell:
         return 64
     return 288 if _k31_gb300_tuning(config) else 128
