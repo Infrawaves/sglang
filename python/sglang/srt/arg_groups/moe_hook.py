@@ -25,6 +25,7 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.configs.moe_model_registry import (
+    model_deepep_v2_decode_scatter_ranks,
     model_deepep_v2_prefill_dispatch_tokens,
     model_supports_deepep_v2,
 )
@@ -761,13 +762,17 @@ def validate_deepep_v2_dispatch_token_budget(server_args: Any) -> None:
             )
 
     graph_bs, tokens_per_req = _decode_graph_dispatch_tokens_per_rank(server_args)
-    graph_tokens = graph_bs * tokens_per_req
+    scatter_ranks = model_deepep_v2_decode_scatter_ranks(
+        model_config_of(server_args).hf_config, view
+    )
+    graph_tokens = -(-(graph_bs * tokens_per_req) // scatter_ranks)
     if graph_tokens > capacity:
         raise ValueError(
             "DeepEP v2 per-rank decode CUDA graph exceeds "
             "SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "
             f"required={graph_tokens}, capacity={capacity} "
-            f"(requests={graph_bs}, tokens/request={tokens_per_req}). Raise "
+            f"(requests={graph_bs}, tokens/request={tokens_per_req}, "
+            f"scatter_ranks={scatter_ranks}). Raise "
             "the environment value or lower --cuda-graph-max-bs-decode."
         )
 

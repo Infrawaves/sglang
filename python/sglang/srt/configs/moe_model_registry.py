@@ -15,6 +15,9 @@ import msgspec
 class _DeepEPv2ModelPolicy(msgspec.Struct, frozen=True):
     silu_mul_keep_fp32: bool = False
     prefill_dispatch_tokens: Callable[[Any, int], int] | None = None
+    # True when MoE layers scatter decode/verify rows across the attention-TP
+    # group (tp_size // attn_dp_size) before EP dispatch (e.g. Kimi-K3 SP-MoE).
+    decode_scatter_across_attn_tp: bool = False
 
 
 _DEEPEP_V2_MODELS: dict[str, _DeepEPv2ModelPolicy] = {
@@ -25,6 +28,12 @@ _DEEPEP_V2_MODELS: dict[str, _DeepEPv2ModelPolicy] = {
     "GlmMoeDsaForCausalLM": _DeepEPv2ModelPolicy(),
     "MiMoV2ForCausalLM": _DeepEPv2ModelPolicy(),
     "MiMoV2FlashForCausalLM": _DeepEPv2ModelPolicy(),
+    "KimiK3ForConditionalGeneration": _DeepEPv2ModelPolicy(
+        decode_scatter_across_attn_tp=True
+    ),
+    "KimiK3LinearForCausalLM": _DeepEPv2ModelPolicy(
+        decode_scatter_across_attn_tp=True
+    ),
 }
 
 
@@ -33,6 +42,7 @@ def register_deepep_v2_model(
     *,
     silu_mul_keep_fp32: bool = False,
     prefill_dispatch_tokens: Callable[[Any, int], int] | None = None,
+    decode_scatter_across_attn_tp: bool = False,
 ) -> None:
     """Register a model architecture with validated DeepEP v2 semantics.
 
@@ -46,6 +56,7 @@ def register_deepep_v2_model(
     policy = _DeepEPv2ModelPolicy(
         silu_mul_keep_fp32=silu_mul_keep_fp32,
         prefill_dispatch_tokens=prefill_dispatch_tokens,
+        decode_scatter_across_attn_tp=decode_scatter_across_attn_tp,
     )
     if architecture in _DEEPEP_V2_MODELS and _DEEPEP_V2_MODELS[architecture] != policy:
         raise ValueError(f"Conflicting DeepEP v2 model policy for {architecture}")
@@ -82,3 +93,13 @@ def model_deepep_v2_prefill_dispatch_tokens(
     if policy is None or policy.prefill_dispatch_tokens is None:
         return default_tokens
     return policy.prefill_dispatch_tokens(cfg, ceiling)
+
+
+def model_deepep_v2_decode_scatter_ranks(hf_config: Any, cfg: Any) -> int:
+    """Number of attention-TP ranks across which decode/verify tokens are
+    scattered prior to DeepEP v2 dispatch (1 unless the model uses SP-MoE)."""
+
+    policy = _policy_of(hf_config)
+    if policy is None or not policy.decode_scatter_across_attn_tp:
+        return 1
+    return max(1, cfg.tp_size // cfg.attn_dp_size)

@@ -1649,6 +1649,10 @@ class Envs:
     SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # 0 lets ElasticBuffer select its theoretical communication SM/QP counts.
     SGLANG_DEEPEP_V2_NUM_SMS = EnvInt(0)
+    # Forward prefer_overlap_with_compute to DeepEP v2 ElasticBuffer so
+    # communication SMs yield to concurrent side-stream compute (e.g. K3 shared
+    # experts running on alt_stream).
+    SGLANG_DEEPEP_V2_PREFER_OVERLAP_WITH_COMPUTE = EnvBool(False)
     SGLANG_DEEPEP_V2_ENABLE_PREFILL_EXPAND = EnvBool(None)
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
