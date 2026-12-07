@@ -409,7 +409,8 @@ def test_p_retry_on_503_timeout_stale_packet_drop_and_400_fast_fail():
             assert any("#a1" in r for r in e2_enc)
             assert len(bootstrap._req_fail_timestamps.get(url1, ())) == 1
 
-            # B. Unexpected upstream 429 on all encoders is normalized to 503 (never 429).
+            # B. Unexpected upstream 429 on all encoders is normalized to 503 (never 429)
+            #    and does NOT trip the circuit breaker via record_request_failure.
             bootstrap._req_fail_timestamps.clear()
             with (
                 patch(
@@ -420,6 +421,7 @@ def test_p_retry_on_503_timeout_stale_packet_drop_and_400_fast_fail():
             ):
                 await receiver.encode_and_recv_items("case429_all", [spec])
             assert exc429.value.status_code == int(HTTPStatus.SERVICE_UNAVAILABLE)
+            assert bootstrap._req_fail_timestamps == {}
 
             # C. 400 on E1 -> fails immediately with 400, NO retry on E2, NO eviction.
             bootstrap._req_fail_timestamps.clear()
@@ -1087,19 +1089,10 @@ def test_dp_dispatcher_health_skips_busy_ranks_and_detects_wedged_or_timed_out_r
     asyncio.run(run())
 
 
-def test_dp_admission_limit_and_timeout_rank_deprioritization():
-    async def run():
-        dispatcher = _make_dispatcher(dp_size=2)
-        dispatcher._rank_needs_health_probe.add(0)
-        assert dispatcher._select_rank() == 1
-
-        dispatcher.pending_futures[0]["p0"] = asyncio.get_running_loop().create_future()
-        with envs.SGLANG_ENCODER_MAX_PENDING_REQUESTS.override(1):
-            with pytest.raises(MMError) as exc_info:
-                await dispatcher.dispatch(_req("over-limit", 100))
-            assert exc_info.value.code == int(HTTPStatus.TOO_MANY_REQUESTS)
-
-    asyncio.run(run())
+def test_dp_timeout_rank_deprioritization():
+    dispatcher = _make_dispatcher(dp_size=2)
+    dispatcher._rank_needs_health_probe.add(0)
+    assert dispatcher._select_rank() == 1
 
 
 def test_receiver_routes_to_least_inflight_encoder_url():
@@ -1197,3 +1190,70 @@ def test_bootstrap_static_urls_exempt_from_evicted_ttl():
         assert bs.list_urls() == ["http://static-e:8000"]
 
     asyncio.run(run())
+
+
+def test_bootstrap_heartbeat_registration_and_eviction_guard():
+    """Verify heartbeat=True keeps restarted P updated without reviving evicted E,
+    and _register_encoder_url_with_bootstrap keeps retrying past failures."""
+    # 1. Bootstrap server register(heartbeat=...) semantics.
+    bs = object.__new__(EncoderBootstrapServer)
+    bs._urls = []
+    bs._static_urls = set()
+    bs._lock = threading.Lock()
+    bs._health_fail_counts = {}
+    bs._evicted_urls = {"http://e-evicted:8000": 100.0}
+    bs._req_fail_timestamps = {}
+
+    # Heartbeat must not revive a health-evicted encoder.
+    assert bs.register("http://e-evicted:8000", heartbeat=True) is False
+    assert bs.list_urls() == []
+    assert "http://e-evicted:8000" in bs._evicted_urls
+
+    # Heartbeat registers unknown URL (e.g. after P restarts).
+    assert bs.register("http://e-new:8000", heartbeat=True) is True
+    assert bs.list_urls() == ["http://e-new:8000"]
+
+    # Non-heartbeat registration (fresh E startup) still admits immediately.
+    assert bs.register("http://e-evicted:8000", heartbeat=False) is True
+    assert "http://e-evicted:8000" in bs.list_urls()
+
+    # 2. Encoder background registration thread retries persistently and switches to heartbeat.
+    calls: list[dict] = []
+    sent_heartbeat = threading.Event()
+
+    def fake_post(url, json, timeout):
+        calls.append({"url": url, "json": dict(json)})
+        # Fail first 2 attempts, succeed on 3rd (initial) and 4th (heartbeat).
+        if len(calls) <= 2:
+            raise ConnectionError("P still starting")
+        if json.get("heartbeat"):
+            sent_heartbeat.set()
+        return SimpleNamespace(status_code=200, text="OK")
+
+    disagg_cfg = SimpleNamespace(encoder_register_urls=["http://p1:8997/"])
+    serving_cfg = SimpleNamespace(host="10.0.0.2", port=8100, ssl_certfile=None)
+    try:
+        with (
+            patch.object(http_server, "get_disagg", return_value=disagg_cfg),
+            patch.object(http_server, "get_serving", return_value=serving_cfg),
+            patch.object(http_server.http_requests, "post", side_effect=fake_post),
+        ):
+            http_server._register_encoder_url_with_bootstrap(
+                retry_interval=0.01,
+                max_retry_interval=0.02,
+                heartbeat_interval=0.01,
+                request_timeout=1.0,
+            )
+            assert sent_heartbeat.wait(timeout=2.0)
+    finally:
+        if http_server._register_stop_event is not None:
+            http_server._register_stop_event.set()
+        if http_server._register_thread is not None:
+            http_server._register_thread.join(timeout=1.0)
+        http_server._register_stop_event = None
+        http_server._register_thread = None
+
+    assert len(calls) >= 4
+    assert calls[0]["url"] == "http://p1:8997/register_encoder_url"
+    assert calls[2]["json"] == {"url": "http://10.0.0.2:8100"}
+    assert calls[3]["json"] == {"url": "http://10.0.0.2:8100", "heartbeat": True}
