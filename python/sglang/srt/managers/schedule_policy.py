@@ -1362,6 +1362,9 @@ class PrefillAdder:
         if not fits:
             return AddReqResult.NO_TOKEN
 
+        if req.mm_demand is not None and req.mm_demand.blocks(req.prefix_len):
+            return AddReqResult.WAIT_FOR_MM
+
         if not self._round_robin_can_admit(req):
             return AddReqResult.NO_TOKEN
 

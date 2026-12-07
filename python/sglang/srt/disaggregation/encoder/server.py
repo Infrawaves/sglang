@@ -2002,7 +2002,18 @@ class MMEncoder:
                 buffer = embedding_tensor.__buffer__()
 
         transfer_start = time.perf_counter()
-        if self.transfer_backend == "zmq_to_scheduler" and url is not None:
+        # Reuse persistent async PUSH sockets for both zmq_to_scheduler and
+        # zmq_to_tokenizer so a single dead P peer cannot stall a shared sync
+        # thread pool via per-request socket linger.
+        if (
+            self.transfer_backend in ("zmq_to_scheduler", "zmq_to_tokenizer")
+            and url is not None
+        ):
+            peer_send_timeout = (
+                min(self.send_timeout, envs.SGLANG_ENCODER_TOKENIZER_SEND_TIMEOUT.get())
+                if self.transfer_backend == "zmq_to_tokenizer"
+                else self.send_timeout
+            )
             lock = self.scheduler_send_locks.get(endpoint)
             if lock is None:
                 lock = asyncio.Lock()
@@ -2014,7 +2025,7 @@ class MMEncoder:
                     sock = self.context.socket(zmq.PUSH)
                     config_socket(sock, zmq.PUSH)
                     sock.setsockopt(zmq.IMMEDIATE, 1)
-                    sock.setsockopt(zmq.SNDTIMEO, int(self.send_timeout * 1000))
+                    sock.setsockopt(zmq.SNDTIMEO, int(peer_send_timeout * 1000))
                     sock.connect(endpoint)
                     self.scheduler_send_sockets[endpoint] = sock
                 try:
@@ -2038,7 +2049,7 @@ class MMEncoder:
             try:
                 await await_task_completion_on_cancel(
                     asyncio.get_running_loop().run_in_executor(
-                        None, tracker.wait, self.send_timeout
+                        None, tracker.wait, peer_send_timeout
                     ),
                     f"ZMQ transfer for req_id={mm_data.req_id}",
                 )
@@ -2055,13 +2066,8 @@ class MMEncoder:
                 )
             return
 
-        # Per-request sockets remain for zmq_to_tokenizer and legacy direct
-        # scheduler sends. Scheduler URL sends use persistent sockets above.
-        peer_send_timeout = (
-            min(self.send_timeout, envs.SGLANG_ENCODER_TOKENIZER_SEND_TIMEOUT.get())
-            if self.transfer_backend == "zmq_to_tokenizer"
-            else self.send_timeout
-        )
+        # Legacy direct scheduler sends without URL keep per-request sockets.
+        peer_send_timeout = self.send_timeout
 
         def send_with_socket():
             sock = self.sync_context.socket(zmq.PUSH)

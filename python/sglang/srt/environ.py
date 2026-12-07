@@ -2118,6 +2118,10 @@ class Envs:
     # 0 disables (per-request register/deregister). 4096 = 4GB default per TP
     SGLANG_EMBEDDING_POOL_SIZE_MB = EnvInt(4096)
     SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT = EnvInt(64)
+    # Server-side admission limits on E (<= 0 disables). When exceeded, E
+    # returns HTTP 429 so P fails over to another healthy E instance.
+    SGLANG_ENCODER_MAX_PENDING_REQUESTS = EnvInt(256)
+    SGLANG_ENCODER_MAX_INFLIGHT_PATCHES = EnvInt(0)
     # Encoder plain inflight-patch LB, fixed per-item timeout, retry, and
     # request-level failure circuit breaker.
     # Fixed per-item / video-slice encode timeout (seconds); bounded on P by

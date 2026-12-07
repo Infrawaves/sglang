@@ -137,6 +137,9 @@ class EncoderBootstrapServer:
             self._urls: List[str] = urls
         else:
             self._urls = []
+        # Static URLs (e.g. from --encoder-urls) are never permanently dropped
+        # by _evicted_ttl so fixed-address encoders always revive on recovery.
+        self._static_urls: set[str] = set(self._urls)
         self._lock = threading.Lock()
         self._server: Optional[uvicorn.Server] = None  # set in _run_server
         self._health_check_interval = (
@@ -253,6 +256,8 @@ class EncoderBootstrapServer:
                 self._urls.remove(url)
             self._evicted_urls.pop(url, None)
             self._health_fail_counts.pop(url, None)
+            if hasattr(self, "_static_urls"):
+                self._static_urls.discard(url)
             if hasattr(self, "_req_fail_timestamps"):
                 self._req_fail_timestamps.pop(url, None)
             if removed:
@@ -352,10 +357,11 @@ class EncoderBootstrapServer:
                 with self._lock:
                     expired = []
                     if self._evicted_ttl > 0:
+                        static_urls = getattr(self, "_static_urls", ())
                         expired = [
                             url
                             for url, ts in self._evicted_urls.items()
-                            if now - ts >= self._evicted_ttl
+                            if url not in static_urls and now - ts >= self._evicted_ttl
                         ]
                         for url in expired:
                             self._evicted_urls.pop(url, None)
@@ -3226,7 +3232,13 @@ class MMReceiverHTTP(MMReceiverBase):
 
             untried = [u for u in healthy_urls if u not in tried_failed]
             if untried:
-                url = random.choice(untried)
+                inflight = getattr(self, "_inflight_patches_by_url", None)
+                if inflight is None:
+                    inflight = {}
+                    self._inflight_patches_by_url = inflight
+                min_load = min(inflight.get(u, 0) for u in untried)
+                best = [u for u in untried if inflight.get(u, 0) == min_load]
+                url = random.choice(best)
             elif (
                 len(healthy_urls) == 1
                 and failures <= max_retries
@@ -3247,6 +3259,8 @@ class MMReceiverHTTP(MMReceiverBase):
 
             part_req_id = f"{req_id}:{spec.item_index}#a{attempt}"
             attempt += 1
+            patch_weight = max(1, int(getattr(spec, "patch_count", 0) or 0))
+            inflight[url] = inflight.get(url, 0) + patch_weight
             try:
                 result = await self._dispatch_and_wait_item(
                     url,
@@ -3299,6 +3313,12 @@ class MMReceiverHTTP(MMReceiverBase):
                 )
                 if failures > max_retries:
                     raise err
+            finally:
+                rem = inflight.get(url, 0) - patch_weight
+                if rem > 0:
+                    inflight[url] = rem
+                else:
+                    inflight.pop(url, None)
 
     async def encode_and_recv_items(
         self,

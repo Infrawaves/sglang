@@ -1085,3 +1085,115 @@ def test_dp_dispatcher_health_skips_busy_ranks_and_detects_wedged_or_timed_out_r
         http_server.reset_health_cache()
 
     asyncio.run(run())
+
+
+def test_dp_admission_limit_and_timeout_rank_deprioritization():
+    async def run():
+        dispatcher = _make_dispatcher(dp_size=2)
+        dispatcher._rank_needs_health_probe.add(0)
+        assert dispatcher._select_rank() == 1
+
+        dispatcher.pending_futures[0]["p0"] = asyncio.get_running_loop().create_future()
+        with envs.SGLANG_ENCODER_MAX_PENDING_REQUESTS.override(1):
+            with pytest.raises(MMError) as exc_info:
+                await dispatcher.dispatch(_req("over-limit", 100))
+            assert exc_info.value.code == int(HTTPStatus.TOO_MANY_REQUESTS)
+
+    asyncio.run(run())
+
+
+def test_receiver_routes_to_least_inflight_encoder_url():
+    async def run():
+        receiver = _make_bare_receiver(["http://e1:8000", "http://e2:8000"])
+        receiver._inflight_patches_by_url = {"http://e1:8000": 90000}
+        chosen = []
+
+        async def fake_dispatch(
+            url,
+            part_req_id,
+            spec,
+            embedding_port,
+            timeout_s,
+            *,
+            media_proc_cfg_hash=None,
+            time_stats_json=None,
+        ):
+            chosen.append(url)
+            return SimpleNamespace(
+                item_index=spec.item_index,
+                embedding=torch.zeros(1, 2),
+                grid_thw=(1, 2, 2),
+                modality=Modality.IMAGE,
+            )
+
+        try:
+            spec = EncodeItemSpec(
+                item_index=0,
+                modality=Modality.IMAGE,
+                payload=b"img",
+                expected_grid_thw=(1, 2, 2),
+                patch_count=4,
+            )
+            with patch.object(receiver, "_dispatch_and_wait_item", side_effect=fake_dispatch):
+                await receiver.encode_and_recv_items("lb-req", [spec])
+            assert chosen == ["http://e2:8000"]
+            assert receiver._inflight_patches_by_url == {"http://e1:8000": 90000}
+        finally:
+            await receiver.close_tokenizer_receiver()
+
+    asyncio.run(run())
+
+
+def test_bootstrap_static_urls_exempt_from_evicted_ttl():
+    """Static --encoder-urls never expire from _evicted_urls, while dynamic ones do."""
+
+    async def run():
+        bs = object.__new__(EncoderBootstrapServer)
+        bs._urls = []
+        bs._static_urls = {"http://static-e:8000"}
+        bs._lock = threading.Lock()
+        bs._health_check_interval = 10.0
+        bs._health_check_timeout = 5.0
+        bs._evicted_ttl = 600.0
+        bs._health_fail_threshold = 3
+        bs._health_fail_counts = {}
+        bs._evicted_urls = {
+            "http://static-e:8000": 0.0,
+            "http://dyn-e:8000": 0.0,
+        }
+        bs._req_fail_timestamps = {}
+
+        sleep_calls = 0
+
+        async def fake_sleep(_delay: float):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls > 1:
+                raise asyncio.CancelledError()
+
+        async def fake_probe(_session, url: str) -> bool:
+            return url == "http://static-e:8000"
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.random.uniform",
+                return_value=0.0,
+            ),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.asyncio.sleep",
+                side_effect=fake_sleep,
+            ),
+            patch.object(bs, "_probe", side_effect=fake_probe),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.time.time",
+                return_value=1000.0,
+            ),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await bs._health_check_loop()
+
+        # Dynamic URL was permanently dropped; static URL stayed and revived.
+        assert "http://dyn-e:8000" not in bs._evicted_urls
+        assert bs.list_urls() == ["http://static-e:8000"]
+
+    asyncio.run(run())

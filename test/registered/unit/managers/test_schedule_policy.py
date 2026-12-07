@@ -307,5 +307,39 @@ class TestHRRNPrefillChunkLimit(CustomTestCase):
         )
 
 
+class TestIgnoreEosMmDemand(CustomTestCase):
+    def test_add_one_req_ignore_eos_waits_for_blocking_mm_demand(self):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+
+        adder = object.__new__(PrefillAdder)
+        adder.prefill_max_requests = None
+        adder.tree_cache = MagicMock(disable=True)
+        adder.ceil_paged_tokens = lambda n: n
+        adder.per_req_token_overhead = 0
+        adder._request_slot_reserve_for_req = lambda req: 0
+        adder._state_slots_for_req = lambda req: 0
+        adder._swa_new_tokens = lambda req: 0
+        adder.rem_chunk_tokens = None
+        adder.memory_budget = MagicMock()
+        adder.memory_budget.can_allocate_prefill.return_value = True
+
+        req = _make_req(
+            "mm-ignore-eos",
+            "x" * 16,
+            list(range(16)),
+            sampling_params=SamplingParams(ignore_eos=True, max_new_tokens=8),
+        )
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.prefix_len = 0
+        req.mm_demand = MagicMock()
+        req.mm_demand.blocks.return_value = True
+
+        res = adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(res, AddReqResult.WAIT_FOR_MM)
+        req.mm_demand.blocks.assert_called_once_with(0)
+
+
 if __name__ == "__main__":
     unittest.main()

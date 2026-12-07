@@ -207,6 +207,20 @@ class EncoderPreprocessor:
                 revision=get_model().revision,
                 **image_processor_kwargs,
             )
+            if (
+                self.image_processor is not None
+                and self.model_type in ("kimi_k3", "kimi_k31")
+                and isinstance(
+                    getattr(self.image_processor, "media_proc_cfg", None), dict
+                )
+            ):
+                from sglang.srt.multimodal.processors.kimi_k3 import (
+                    _apply_k3_video_config_overrides,
+                )
+
+                self.image_processor.media_proc_cfg = _apply_k3_video_config_overrides(
+                    self.image_processor.media_proc_cfg
+                )
         except Exception as e:
             logger.warning(f"Failed to load image processor: {e}")
             self.image_processor = None
