@@ -2544,6 +2544,9 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
+    # Optional directory override for K3 SP collective per-GPU tuning JSONs
+    # (world=<W>,H=<H>,device_name=<NAME>.json). Empty uses the checked-in dir.
+    SGLANG_K3_SP_COLLECTIVE_CONFIG_DIR = EnvStr("")
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).

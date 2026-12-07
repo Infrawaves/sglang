@@ -48,9 +48,14 @@ def _device_name(device: torch.device) -> str:
     return torch.cuda.get_device_name(device).replace(" ", "_").replace("/", "_")
 
 
+def _config_dir() -> str:
+    override = os.environ.get("SGLANG_K3_SP_COLLECTIVE_CONFIG_DIR", "").strip()
+    return override if override else _CONFIG_DIR
+
+
 def _table(world_size: int, hidden_size: int, device: torch.device) -> Optional[dict]:
     path = os.path.join(
-        _CONFIG_DIR,
+        _config_dir(),
         (f"world={world_size},H={hidden_size},device_name={_device_name(device)}.json"),
     )
     if path not in _TABLES:
