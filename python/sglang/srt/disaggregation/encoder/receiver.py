@@ -199,7 +199,10 @@ class EncoderBootstrapServer:
                 return ORJSONResponse(
                     {"error": "Missing or empty 'url' field"}, status_code=400
                 )
-            self.register(url)
+            heartbeat = (
+                bool(data.get("heartbeat", False)) if isinstance(data, dict) else False
+            )
+            self.register(url, heartbeat=heartbeat)
             return Response("OK")
 
         @self.app.delete("/unregister_encoder_url")
@@ -228,10 +231,21 @@ class EncoderBootstrapServer:
     def _normalize_url(url: str) -> str:
         return url.rstrip("/")
 
-    def register(self, url: str) -> bool:
-        """Add *url* if not already present.  Returns True if added."""
+    def register(self, url: str, *, heartbeat: bool = False) -> bool:
+        """Add *url* if not already present.  Returns True if added.
+
+        When *heartbeat* is True (periodic keepalive from a running encoder),
+        an already health-evicted URL is NOT revived here — it must pass
+        the bootstrap server's ``/health`` probe loop first.  Unknown URLs
+        (e.g. after a P restart) are admitted normally.
+        """
         url = self._normalize_url(url)
         with self._lock:
+            if heartbeat and url in self._evicted_urls:
+                logger.debug(
+                    f"Ignoring heartbeat registration for evicted encoder URL: {url}"
+                )
+                return False
             self._health_fail_counts.pop(url, None)
             self._evicted_urls.pop(url, None)
             if hasattr(self, "_req_fail_timestamps"):
@@ -3286,8 +3300,10 @@ class MMReceiverHTTP(MMReceiverBase):
                 ):
                     raise
                 # Defensively normalize any unexpected upstream 429 (e.g. from an
-                # external proxy) to 503 so the engine never surfaces HTTP 429.
-                if status == int(HTTPStatus.TOO_MANY_REQUESTS):
+                # external proxy) to 503 so the engine never surfaces HTTP 429,
+                # and treat backpressure as failover-only (never breaker-evict E).
+                is_backpressure = status == int(HTTPStatus.TOO_MANY_REQUESTS)
+                if is_backpressure:
                     status = int(HTTPStatus.SERVICE_UNAVAILABLE)
                     err = EncoderItemError(err.message, status)
                 last_error = err
@@ -3300,7 +3316,7 @@ class MMReceiverHTTP(MMReceiverBase):
                     self._fire_and_forget_release(url, part_req_id)
                 tried_failed.add(url)
                 failures += 1
-                if bootstrap is not None:
+                if bootstrap is not None and not is_backpressure:
                     bootstrap.record_request_failure(url)
                 logger.warning(
                     "Encoder %s failed (%d) for %s (failure %d/%d): %s",

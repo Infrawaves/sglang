@@ -126,33 +126,44 @@ async def _lifespan(app: FastAPI):
 app = FastAPI(lifespan=_lifespan, **fastapi_telemetry_disabled_kwargs())
 
 
-def _register_encoder_url_with_bootstrap():
-    """Asynchronously register this encoder with each bootstrap URL.
+_register_stop_event: Optional[threading.Event] = None
+_register_thread: Optional[threading.Thread] = None
+
+
+def _register_encoder_url_with_bootstrap(
+    *,
+    retry_interval: float = 5.0,
+    max_retry_interval: float = 30.0,
+    heartbeat_interval: float = 30.0,
+    request_timeout: float = 5.0,
+):
+    """Asynchronously register and maintain heartbeat with each bootstrap URL.
 
     Spawns a daemon thread that retries each URL independently with bounded
-    backoff.  The encoder's own startup is not blocked: if some bootstrap
-    server is slow or unreachable, only the background worker waits.
-
-    Inspired by ``_ensure_prefill_info`` in disaggregation/decode.py: each
-    target keeps its own retry count and is retried at a fixed interval
-    instead of serialising sleeps in a single thread.
+    exponential backoff (never permanently giving up) and, once registered,
+    sends periodic ``heartbeat=True`` registrations so restarted/scaled P
+    nodes rediscover running encoders without reviving health-evicted ones.
     """
+    global _register_stop_event, _register_thread
 
     host = get_serving().host
     if not host or host in ("0.0.0.0", "::"):
         host = get_local_ip_auto(get_serving().host)
     scheme = "https" if get_serving().ssl_certfile else "http"
     encoder_url = NetworkAddress(host, get_serving().port).to_url(scheme)
-    payload = {"url": encoder_url}
-    bootstrap_urls = list(get_disagg().encoder_register_urls)
+    bootstrap_urls = [u.rstrip("/") for u in get_disagg().encoder_register_urls if u]
     if not bootstrap_urls:
         return
 
-    max_retries = 30
-    retry_interval = 5.0
-    request_timeout = 5.0
+    if _register_stop_event is not None:
+        _register_stop_event.set()
+    stop_event = threading.Event()
+    _register_stop_event = stop_event
 
-    def _try_register_once(bootstrap_url: str) -> bool:
+    def _try_register_once(bootstrap_url: str, heartbeat: bool) -> bool:
+        payload = {"url": encoder_url}
+        if heartbeat:
+            payload["heartbeat"] = True
         try:
             resp = http_requests.post(
                 f"{bootstrap_url}/register_encoder_url",
@@ -160,10 +171,11 @@ def _register_encoder_url_with_bootstrap():
                 timeout=request_timeout,
             )
             if resp.status_code == 200:
-                logger.info(
-                    f"Registered encoder URL '{encoder_url}' with bootstrap "
-                    f"at {bootstrap_url}"
-                )
+                if not heartbeat:
+                    logger.info(
+                        f"Registered encoder URL '{encoder_url}' with bootstrap "
+                        f"at {bootstrap_url}"
+                    )
                 return True
             logger.warning(
                 f"Bootstrap {bootstrap_url} returned {resp.status_code}: {resp.text}"
@@ -173,32 +185,63 @@ def _register_encoder_url_with_bootstrap():
         return False
 
     def _worker():
-        pending = list(bootstrap_urls)
-        retry_count = {url: 0 for url in pending}
-        while pending:
-            still_pending = []
-            for bootstrap_url in pending:
-                if _try_register_once(bootstrap_url):
+        state = {
+            url: {
+                "has_registered": False,
+                "backoff": retry_interval,
+                "next_at": 0.0,
+                "failing": False,
+            }
+            for url in bootstrap_urls
+        }
+        while not stop_event.is_set():
+            now = time.monotonic()
+            for bootstrap_url, st in state.items():
+                if stop_event.is_set():
+                    break
+                if now < st["next_at"]:
                     continue
-                retry_count[bootstrap_url] += 1
-                if retry_count[bootstrap_url] >= max_retries:
-                    logger.error(
-                        f"Giving up on bootstrap {bootstrap_url} after "
-                        f"{max_retries} attempts. Encoder discovery via this "
-                        f"bootstrap will be incomplete."
-                    )
-                    continue
-                still_pending.append(bootstrap_url)
-            pending = still_pending
-            if pending:
-                time.sleep(retry_interval)
+                ok = _try_register_once(bootstrap_url, heartbeat=st["has_registered"])
+                done_at = time.monotonic()
+                if ok:
+                    if st["failing"] and st["has_registered"]:
+                        logger.info(
+                            f"Re-established bootstrap heartbeat for '{encoder_url}' "
+                            f"at {bootstrap_url}"
+                        )
+                    st["has_registered"] = True
+                    st["failing"] = False
+                    st["backoff"] = retry_interval
+                    st["next_at"] = done_at + heartbeat_interval
+                else:
+                    if not st["failing"]:
+                        logger.warning(
+                            f"Bootstrap {bootstrap_url} unreachable for '{encoder_url}'; "
+                            f"retrying with backoff up to {max_retry_interval:.0f}s."
+                        )
+                        st["failing"] = True
+                    st["next_at"] = done_at + st["backoff"]
+                    st["backoff"] = min(max_retry_interval, st["backoff"] * 2.0)
+            next_wakeup = min(st["next_at"] for st in state.values())
+            wait_s = max(0.0, next_wakeup - time.monotonic())
+            if wait_s > 0 and stop_event.wait(wait_s):
+                break
 
-    threading.Thread(
+    _register_thread = threading.Thread(
         target=_worker, daemon=True, name="encoder-bootstrap-register"
-    ).start()
+    )
+    _register_thread.start()
 
 
 def _unregister_encoder_url_from_bootstrap():
+    global _register_stop_event, _register_thread
+    if _register_stop_event is not None:
+        _register_stop_event.set()
+    if _register_thread is not None and _register_thread.is_alive():
+        _register_thread.join(timeout=1.0)
+    _register_stop_event = None
+    _register_thread = None
+
     host = get_serving().host
     if not host or host in ("0.0.0.0", "::"):
         host = get_local_ip_auto(get_serving().host)
@@ -207,6 +250,7 @@ def _unregister_encoder_url_from_bootstrap():
     payload = {"url": encoder_url}
 
     for bootstrap_url in get_disagg().encoder_register_urls:
+        bootstrap_url = bootstrap_url.rstrip("/")
         try:
             resp = http_requests.delete(
                 f"{bootstrap_url}/unregister_encoder_url",
