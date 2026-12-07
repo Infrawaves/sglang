@@ -597,6 +597,53 @@ class ServingChatTestCase(CustomTestCase):
                     "512" if ttl == 3600 else "0",
                 )
 
+    def test_theoretical_cache_header_uses_first_event_only_when_streaming(self):
+        """X-Sgl-Cache-Gt is internal: streams send the first event's result,
+        non-streaming responses the final one, and neither body carries it."""
+        final_gt = {"st": "ok", "p": 1922, "h": 1792, "c": 0, "h1": 1792, "m5": 1536}
+        first = _spec_result(0)
+        first["meta_info"].update(
+            prompt_tokens=1922,
+            cached_tokens=0,
+            finish_reason=None,
+            cache_gt={"st": "late"},
+        )
+        final = copy.deepcopy(first)
+        final["meta_info"].update(finish_reason={"type": "stop"}, cache_gt=final_gt)
+
+        async def generate_stream(*_args, **_kwargs):
+            yield first
+            yield final
+
+        async def stream():
+            response = await self.chat._handle_streaming_request(
+                Mock(), self.stream_req, self.fastapi_request
+            )
+            chunks = [chunk async for chunk in response.body_iterator]
+            return response.headers, "".join(chunks)
+
+        self.tm.generate_request = generate_stream
+        with envs.SGLANG_USAGE_HEADER_PREFIX.override(""):
+            headers, body = asyncio.run(stream())
+        self.assertEqual(headers["X-Sgl-Cache-Gt"], "v=1;st=late")
+        self.assertNotIn("cache_gt", body)
+
+        async def generate_once(*_args, **_kwargs):
+            yield final
+
+        self.tm.generate_request = generate_once
+        with envs.SGLANG_USAGE_HEADER_PREFIX.override(""):
+            response = asyncio.run(
+                self.chat._handle_non_streaming_request(
+                    Mock(), self.basic_req, self.fastapi_request
+                )
+            )
+        self.assertEqual(
+            response._response_headers["X-Sgl-Cache-Gt"],
+            "v=1;st=ok;p=1922;h=1792;c=0;h1=1792;m5=1536",
+        )
+        self.assertNotIn("cache_gt", response.model_dump_json())
+
     def test_cache_header_uses_prefill_measurement_only_on_decode(self):
         """A warm decode cache cannot conceal a cold or unmeasured prefill."""
         self.chat.chat_encoding_spec = "kimi_k3"
@@ -5706,6 +5753,31 @@ class ServingChatTestCase(CustomTestCase):
         )
         serialized_response = json.dumps(dumped_response)
         self.assertEqual(serialized_response.count('"routed_experts"'), 2)
+
+    def test_returned_meta_info_omits_theoretical_cache_result(self):
+        """return_meta_info must not expose the shared ledger to one caller."""
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            max_tokens=100,
+            return_meta_info=True,
+        )
+        ret = [_spec_result(0)]
+        ret[0]["meta_info"]["cache_gt"] = {
+            "st": "ok",
+            "p": 1922,
+            "h": 1792,
+            "c": 256,
+            "h1": 1792,
+            "m5": 1536,
+        }
+
+        response = self.chat._build_chat_response(req, ret, 1234567890)
+
+        meta_info = response.choices[0].meta_info
+        self.assertEqual(meta_info["prompt_tokens"], 10)
+        self.assertNotIn("cache_gt", meta_info)
+        self.assertNotIn("cache_gt", response.model_dump_json())
 
     def test_non_streaming_meta_info_preserves_cache_and_spec_in_sglext(self):
         req = ChatCompletionRequest(
