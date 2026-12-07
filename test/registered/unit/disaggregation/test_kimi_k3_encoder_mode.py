@@ -415,5 +415,46 @@ def test_epd_encoder_pipelines_zero_copy_sends_per_peer():
     asyncio.run(run_test())
 
 
+def test_epd_encoder_reuses_persistent_socket_for_zmq_to_tokenizer():
+    async def send_twice():
+        context = zmq.asyncio.Context()
+        receiver = context.socket(zmq.PULL)
+        port = receiver.bind_to_random_port("tcp://127.0.0.1")
+        encoder = MMEncoder.__new__(MMEncoder)
+        config_override = get_context().override_server_args(
+            encoder_transfer_backend="zmq_to_tokenizer"
+        )
+        with config_override as server_args:
+            encoder.server_args = server_args
+            encoder.transfer_backend = "zmq_to_tokenizer"
+            encoder.use_mooncake = False
+            encoder.send_timeout = 3
+            encoder.context = context
+            encoder.scheduler_send_sockets = {}
+            encoder.scheduler_send_locks = {}
+            mm_data = EmbeddingData(
+                req_id="test-tok-rid_local_part_0",
+                num_parts=1,
+                part_idx=0,
+                grid_dim=None,
+                modality=Modality.IMAGE,
+                error_msg="probe",
+                error_code=599,
+            )
+            try:
+                for _ in range(2):
+                    await encoder._send(None, mm_data, url=f"127.0.0.1:{port}")
+                    parts = await asyncio.wait_for(receiver.recv_multipart(), timeout=1)
+                    assert pickle.loads(parts[0]).req_id == mm_data.req_id
+                assert len(encoder.scheduler_send_sockets) == 1
+            finally:
+                for socket in encoder.scheduler_send_sockets.values():
+                    socket.close(linger=0)
+                receiver.close(linger=0)
+                context.term()
+
+    asyncio.run(send_twice())
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

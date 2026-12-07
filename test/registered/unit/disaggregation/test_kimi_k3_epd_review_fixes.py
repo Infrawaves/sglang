@@ -719,7 +719,7 @@ def test_vmm_and_mixed_precomputed_fixes():
     assert torch.all(out[(shared_id, 4)] == 9.0)
 
 
-def test_video_fallback_sets_defer_cuda_ipc_key_when_on_device():
+def test_video_fallback_sets_defer_cuda_ipc_key_only_for_cuda_ipc():
     mp4 = _make_mp4(num_frames=4, width=56, height=56, fps=4)
 
     class _StubDecoder:
@@ -730,34 +730,73 @@ def test_video_fallback_sets_defer_cuda_ipc_key_when_on_device():
             pass
 
     async def run():
-        proc = _make_k3_processor(language_only=True, transport="cuda_vmm")
-        try:
-            req_input = SimpleNamespace(
-                rid="vid-defer",
-                audio_data=None,
-                video_data=[mp4],
-                modalities=["video"],
-                mm_content_hashes=None,
-                mm_hashes=None,
-            )
-            _, demand = await proc.process_mm_metadata_async(
-                [], [1, _IMAGE_TOKEN_ID, 2], req_input, ticket=1, require_preprocess_cache=False, allow_video=True
-            )
-            with patch(
-                "sglang.srt.utils.common.load_video", return_value=_StubDecoder()
-            ):
-                out = await proc.materialize_video_chunks_async(demand, [0])
-            assert (
-                out.mm_items[0].model_specific_data.get(
-                    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY
+        for transport, expected_defer in (("cuda_ipc", True), ("cuda_vmm", None)):
+            proc = _make_k3_processor(language_only=True, transport=transport)
+            try:
+                req_input = SimpleNamespace(
+                    rid=f"vid-defer-{transport}",
+                    audio_data=None,
+                    video_data=[mp4],
+                    modalities=["video"],
+                    mm_content_hashes=None,
+                    mm_hashes=None,
                 )
-                is True
-            )
-        finally:
-            proc.shutdown()
-            reset_context()
+                _, demand = await proc.process_mm_metadata_async(
+                    [],
+                    [1, _IMAGE_TOKEN_ID, 2],
+                    req_input,
+                    ticket=1,
+                    require_preprocess_cache=False,
+                    allow_video=True,
+                )
+                with patch(
+                    "sglang.srt.utils.common.load_video", return_value=_StubDecoder()
+                ):
+                    out = await proc.materialize_video_chunks_async(demand, [0])
+                assert (
+                    out.mm_items[0].model_specific_data.get(
+                        DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY
+                    )
+                    is expected_defer
+                )
+            finally:
+                proc.shutdown()
+                reset_context()
 
     asyncio.run(run())
+
+
+def test_k3_video_env_overrides_applied_on_e_and_reflected_in_cfg_hash():
+    base_hash = kimi_k3_media_proc_cfg_hash(_MEDIA_PROC_CFG)
+    changed_cfg = dict(_MEDIA_PROC_CFG, sample_fps=2.0)
+    assert kimi_k3_media_proc_cfg_hash(changed_cfg) != base_hash
+
+    preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
+    preproc.model_type = "kimi_k31"
+    fake_img_proc = SimpleNamespace(media_proc_cfg=dict(_MEDIA_PROC_CFG))
+    with (
+        envs.SGLANG_K3_VIDEO_SAMPLE_FPS.override(2.0),
+        envs.SGLANG_K3_VIDEO_MAX_NUM_FRAMES.override(128),
+        envs.SGLANG_K3_VIDEO_IN_PATCH_LIMIT.override(2048),
+        patch("transformers.AutoImageProcessor.from_pretrained", return_value=fake_img_proc),
+        patch("transformers.AutoVideoProcessor.from_pretrained", return_value=None),
+        patch(
+            "sglang.srt.disaggregation.encoder.preprocessor.AutoProcessor.from_pretrained",
+            side_effect=RuntimeError("no audio"),
+        ),
+        patch(
+            "sglang.srt.disaggregation.encoder.preprocessor.resolve_image_processor_backend",
+            return_value="auto",
+        ),
+        patch("sglang.srt.disaggregation.encoder.preprocessor.get_mm"),
+        patch("sglang.srt.disaggregation.encoder.preprocessor.get_serving"),
+        patch("sglang.srt.disaggregation.encoder.preprocessor.get_model"),
+    ):
+        preproc._load_mm_processor(server_args=SimpleNamespace())
+
+    assert preproc.image_processor.media_proc_cfg["sample_fps"] == 2.0
+    assert preproc.image_processor.media_proc_cfg["max_num_frames_each_video"] == 128
+    assert preproc.image_processor.media_proc_cfg["in_patch_limit_video"] == 2048
 
 
 # ---------------------------------------------------------------------------

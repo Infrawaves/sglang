@@ -319,6 +319,23 @@ MINIMUM_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACX
 MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 
 
+def _check_encoder_admission_limits(
+    pending_count: int, inflight_patches: int, req_patches: int
+) -> None:
+    max_pending = envs.SGLANG_ENCODER_MAX_PENDING_REQUESTS.get()
+    if max_pending > 0 and pending_count >= max_pending:
+        raise server_module.MMError(
+            f"Encoder pending limit reached ({max_pending})",
+            code=HTTPStatus.TOO_MANY_REQUESTS,
+        )
+    max_patches = envs.SGLANG_ENCODER_MAX_INFLIGHT_PATCHES.get()
+    if max_patches > 0 and (inflight_patches + req_patches > max_patches):
+        raise server_module.MMError(
+            f"Encoder inflight patch budget exceeded ({max_patches})",
+            code=HTTPStatus.TOO_MANY_REQUESTS,
+        )
+
+
 class EncoderScheduler:
     """Aggregate concurrent /encode requests into bounded batches and serialize GPU work."""
 
@@ -396,6 +413,11 @@ class EncoderScheduler:
     async def submit(self, request: dict) -> Tuple:
         req_id = request.get("req_id")
         req_patches = estimate_request_patch_count(request)
+        _check_encoder_admission_limits(
+            pending_count=self.pending_queue.qsize(),
+            inflight_patches=self.inflight_patches,
+            req_patches=req_patches,
+        )
         eff_timeout = compute_encoder_timeout(
             max_timeout=self.request_timeout,
             client_timeout_s=request.get("timeout_s"),
@@ -960,6 +982,7 @@ class DPDispatcher:
         rank = min(
             alive_ranks,
             key=lambda r: (
+                r in self._rank_needs_health_probe,
                 self.inflight_patches[r],
                 (r - self._rr_offset) % self.dp_size,
             ),
@@ -967,9 +990,17 @@ class DPDispatcher:
         self._rr_offset = (rank + 1) % self.dp_size
         return rank
 
+    def _check_admission_limits(self, req_patches: int) -> None:
+        _check_encoder_admission_limits(
+            pending_count=sum(self.pending_counts),
+            inflight_patches=sum(self.inflight_patches),
+            req_patches=req_patches,
+        )
+
     async def _dispatch_single(self, request: dict) -> dict:
         req_id = request["req_id"]
         req_patches = estimate_request_patch_count(request)
+        self._check_admission_limits(req_patches)
         rank = self._select_rank()
 
         # If a duplicate active req_id arrives, release any stale accounting entry

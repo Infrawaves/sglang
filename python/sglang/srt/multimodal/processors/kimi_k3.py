@@ -2392,7 +2392,9 @@ class KimiK3ImageProcessor(
                 item.set_identity(
                     kimi_image_identity(artifact.artifact_key, artifact.grid_thw)
                 )
-            if self.keep_mm_features_on_device and item.feature is not None:
+            # Only CUDA IPC benefits from deferred reconstruction; CUDA VMM shares
+            # a fixed-size pool where deferred proxies pin pool chunks while waiting.
+            if self.mm_feature_transport == "cuda_ipc" and item.feature is not None:
                 item.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = (
                     True
                 )
@@ -3182,7 +3184,10 @@ class KimiK3ImageProcessor(
                     item.set_identity(
                         kimi_image_identity(expected.artifact_key, expected.grid_thw)
                     )
-                if self.keep_mm_features_on_device and item.feature is not None:
+                if (
+                    self.mm_feature_transport == "cuda_ipc"
+                    and item.feature is not None
+                ):
                     item.model_specific_data[
                         DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY
                     ] = True
@@ -3461,7 +3466,7 @@ class KimiK3ImageProcessor(
                 sglang_original_input_ids=base_output.input_ids,
                 sglang_use_gpu=use_gpu,
             )
-        if self.keep_mm_features_on_device:
+        if self.mm_feature_transport == "cuda_ipc":
             for item in mm_items:
                 item.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = (
                     True

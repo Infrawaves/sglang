@@ -27,6 +27,21 @@ def kimi_k3_media_proc_cfg_hash(media_proc_cfg: dict) -> str:
         "temporal_merge_kernel_size": int(
             media_proc_cfg.get("temporal_merge_kernel_size", 4)
         ),
+        "sample_fps": (
+            None
+            if media_proc_cfg.get("sample_fps") is None
+            else float(media_proc_cfg["sample_fps"])
+        ),
+        "max_num_frames_each_video": (
+            None
+            if media_proc_cfg.get("max_num_frames_each_video") is None
+            else int(media_proc_cfg["max_num_frames_each_video"])
+        ),
+        "in_patch_limit_video": (
+            None
+            if media_proc_cfg.get("in_patch_limit_video") is None
+            else int(media_proc_cfg["in_patch_limit_video"])
+        ),
         "image_mean": [float(v) for v in media_proc_cfg["image_mean"]],
         "image_std": [float(v) for v in media_proc_cfg["image_std"]],
         "transparent_bg_config": media_proc_cfg.get("transparent_bg_config"),
