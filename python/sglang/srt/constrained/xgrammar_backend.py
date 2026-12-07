@@ -42,6 +42,7 @@ from sglang.srt.constrained.json_schema_validation import (
     validate_xgrammar_json_schema,
 )
 from sglang.srt.constrained.utils import is_legacy_structural_tag
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.common import is_pin_memory_available
 
@@ -243,7 +244,15 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 )
 
         self._tokenizer_info = tokenizer_info
-        self.grammar_compiler = GrammarCompiler(tokenizer_info=tokenizer_info)
+        cache_limit_mb = envs.SGLANG_XGRAMMAR_CACHE_LIMIT_MB.get()
+        cache_limit_bytes = (
+            cache_limit_mb * 1024 * 1024 if cache_limit_mb >= 0 else -1
+        )
+        self.grammar_compiler = GrammarCompiler(
+            tokenizer_info=tokenizer_info,
+            cache_enabled=cache_limit_mb != 0,
+            cache_limit_bytes=cache_limit_bytes,
+        )
         self._framing_compiler = self._new_framing_compiler(tokenizer_info)
         self.vocab_size = vocab_size
         self.override_stop_tokens = override_stop_tokens

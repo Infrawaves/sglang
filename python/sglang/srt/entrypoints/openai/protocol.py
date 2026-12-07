@@ -909,6 +909,8 @@ class ChatCompletionMessageGenericParam(BaseModel):
 class ChatCompletionMessageUserParam(BaseModel):
     role: Literal["user"]
     content: Union[str, List[ChatCompletionMessageContentPart]]
+    # The Kimi K3 encoding renders it as an attribute of the message tag.
+    name: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_thinking_parts_role(self):
@@ -919,6 +921,15 @@ class ChatCompletionMessageUserParam(BaseModel):
                         "thinking content parts are only valid in assistant messages"
                     )
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        # An unnamed message dumps without a "name" key: a null one would still
+        # satisfy a template's `message.name is defined`.
+        data = handler(self)
+        if data.get("name") is None:
+            data.pop("name", None)
+        return data
 
 
 ChatCompletionMessageParam = Union[
@@ -1090,6 +1101,16 @@ class ChatCompletionRequest(PDRoutingFields):
     # before continue_final_message appends an assistant prefix. Empty for raw
     # input_ids. Leads each choice's internal_content.
     _kimi_k3_generation_prefix_ids: List[int] = PrivateAttr(default_factory=list)
+    # K3: canonical parameters per effective tool (None where not strict) for the
+    # tool grammar, set by the async schema step; None until that step has run.
+    _kimi_k3_canonical_parameters: Optional[List[Optional[Dict[str, Any]]]] = (
+        PrivateAttr(default=None)
+    )
+    # K3: canonical response_format.json_schema (None when no json_schema
+    # response format is set or strict is False) for the response grammar.
+    _kimi_k3_canonical_response_schema: Optional[Dict[str, Any]] = PrivateAttr(
+        default=None
+    )
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -2308,6 +2329,10 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    # K3: canonical text.format json_schema (None when no json_schema text.format is set) for the response grammar, set by the async schema step.
+    _kimi_k3_canonical_response_schema: Optional[Dict[str, Any]] = PrivateAttr(
+        default=None
+    )
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False

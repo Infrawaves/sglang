@@ -8,7 +8,8 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from enum import Enum
 from hashlib import sha256
 from http import HTTPStatus
@@ -120,11 +121,21 @@ from sglang.srt.entrypoints.openai.utils import (
     token_id_to_bytes,
 )
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
-from sglang.srt.environ import ToolStrictLevel, envs
+from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
+from sglang.srt.function_call.kimi_k3_tool_schema import (
+    KimiK3ToolSchemaInternalError,
+    WalleBusyError,
+    WalleCrashError,
+    WalleTimeoutError,
+    check_walle_installed,
+    needs_canonical_parameters,
+    resolve_kimi_k3_response_schema,
+    resolve_kimi_k3_tool_schemas,
+)
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.kimik3_format import (
     MESSAGE_CLOSE,
@@ -132,10 +143,6 @@ from sglang.srt.function_call.kimik3_format import (
     THINK_CLOSE,
     THINK_OPEN,
     TOOLS_OPEN,
-)
-from sglang.srt.function_call.tool_schema_guard import (
-    ToolSchemaError,
-    check_tool_schema_terminates,
 )
 from sglang.srt.function_call.utils import (
     check_tool_parameters_schema,
@@ -200,6 +207,19 @@ _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
 _KIMI_K3_MAX_VIDEO_INPUTS = 2
 
 
+@contextmanager
+def _walle_http_errors() -> Iterator[None]:
+    try:
+        yield
+    except WalleBusyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Schema validation is busy: {exc}",
+        ) from None
+    except (WalleCrashError, WalleTimeoutError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
 def _truncate_kimi_k3_videos(messages: List[Dict[str, Any]]) -> None:
     """Keep only the latest two K3 video parts across the whole request.
 
@@ -208,10 +228,12 @@ def _truncate_kimi_k3_videos(messages: List[Dict[str, Any]]) -> None:
     Removing old parts before encoding keeps the rendered placeholders and
     the extracted ``video_data`` list aligned.
     """
+    # Only list content holds parts; iterating a str content walks its chars.
     video_count = sum(
         1
         for message in messages
-        for part in (message.get("content") or [])
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
         if isinstance(part, dict) and part.get("type") == "video_url"
     )
     to_drop = max(0, video_count - _KIMI_K3_MAX_VIDEO_INPUTS)
@@ -506,23 +528,6 @@ def _validate_kimi_k3_message_tools(request: ChatCompletionRequest) -> str | Non
     return None
 
 
-def _validate_kimi_k3_strict_tool_schemas(tools: list[Tool]) -> str | None:
-    # XGrammar compiles a schema with no finite instance and a forced call runs to
-    # max_tokens; walle, and the Kimi Vendor Verifier, expect a 400 instead.
-    strict_level = envs.SGLANG_TOOL_STRICT_LEVEL.get()
-    for tool in tools:
-        function = tool.function
-        if not isinstance(function.parameters, dict):
-            continue
-        if not (function.strict or strict_level >= ToolStrictLevel.PARAMETER):
-            continue
-        try:
-            check_tool_schema_terminates(function.parameters)
-        except ToolSchemaError as exc:
-            return f"tool {function.name!r}: {exc}"
-    return None
-
-
 _M3_THINKING_TYPES = ("adaptive", "enabled", "disabled")
 _M3_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -728,6 +733,8 @@ class OpenAIServingChat(OpenAIServingBase):
         self.chat_encoding_spec = self._resolve_chat_encoding_spec()
         self.supports_inline_system = self._resolve_inline_system_support()
         self._encoding_adapter = self._build_chat_encoding_adapter()
+        if self._resolves_kimi_k3_tool_schemas():
+            check_walle_installed()
 
         # Per-request response parser for custom decoding (set by _encode_messages)
         self._response_parser: ResponseParserProtocol | None = None
@@ -867,6 +874,11 @@ class OpenAIServingChat(OpenAIServingBase):
         tokenizer = self.tokenizer_manager.tokenizer
         return tokenizer is not None and detect_inline_system_support(
             tokenizer.chat_template
+        )
+
+    def _resolves_kimi_k3_tool_schemas(self) -> bool:
+        return envs.SGLANG_ENABLE_KIMI_K3_WALLE.get() and (
+            self.chat_encoding_spec == "kimi_k3" or self.tool_call_parser == "kimi_k3"
         )
 
     def _resolve_chat_encoding_spec(self) -> str | None:
@@ -1917,24 +1929,20 @@ class OpenAIServingChat(OpenAIServingBase):
             if len(names) != len(set(names)):
                 return "Tool names must be unique across request and message tools."
 
-        # Validate tool definitions. This runs on the event loop of every entry
-        # point that validates chat requests (chat, Anthropic, tokenize).
-        started = monotonic_time()
-        error_msg, python_fallbacks = self._validate_tool_schemas(effective_tools)
-        warn_if_slow_preprocessing(
-            "tool schema validation on the event loop",
-            monotonic_time() - started,
-            request,
-            tools=len(effective_tools),
-            python_fallbacks=python_fallbacks,
-        )
-        if error_msg:
-            return error_msg
-        if self.chat_encoding_spec == "kimi_k3":
-            # After the metaschema check, so a malformed schema keeps its error.
-            schema_error = _validate_kimi_k3_strict_tool_schemas(effective_tools)
-            if schema_error:
-                return schema_error
+        # Validate tool definitions on the event loop (chat, Anthropic, tokenize);
+        # Kimi K3 leaves the unmodified schema to Walle, as the official API does.
+        if not self._resolves_kimi_k3_tool_schemas():
+            started = monotonic_time()
+            error_msg, python_fallbacks = self._validate_tool_schemas(effective_tools)
+            warn_if_slow_preprocessing(
+                "tool schema validation on the event loop",
+                monotonic_time() - started,
+                request,
+                tools=len(effective_tools),
+                python_fallbacks=python_fallbacks,
+            )
+            if error_msg:
+                return error_msg
 
         max_output_tokens = request.max_completion_tokens or request.max_tokens
         server_context_length = get_model().context_length
@@ -1957,6 +1965,83 @@ class OpenAIServingChat(OpenAIServingBase):
                 return "schema_ is required for json_schema response format request."
 
         return None
+
+    async def _validate_request_async(
+        self, request: ChatCompletionRequest
+    ) -> Optional[str]:
+        return await self._resolve_kimi_k3_tool_schemas(request)
+
+    async def _resolve_kimi_k3_tool_schemas(
+        self, request: ChatCompletionRequest
+    ) -> Optional[str]:
+        if not self._resolves_kimi_k3_tool_schemas():
+            return None
+        with _walle_http_errors():
+            canonical, error = await resolve_kimi_k3_tool_schemas(
+                tools=self._effective_tools(request),
+            )
+            if error is not None:
+                return error
+            request._kimi_k3_canonical_parameters = canonical
+
+            response_format = request.response_format
+            if (
+                response_format is not None
+                and response_format.type == "json_schema"
+                and response_format.json_schema is not None
+                and isinstance(response_format.json_schema.schema_, dict)
+            ):
+                (
+                    canonical_response,
+                    response_error,
+                ) = await resolve_kimi_k3_response_schema(
+                    schema=response_format.json_schema.schema_,
+                    strict=response_format.json_schema.strict,
+                )
+                if response_error is not None:
+                    return response_error
+                request._kimi_k3_canonical_response_schema = canonical_response
+        return None
+
+    def _kimi_k3_constraint_tools(
+        self, *, request: ChatCompletionRequest, tools: list[Tool]
+    ) -> list[Tool]:
+        # Another tool parser's grammar (or K3 with Walle disabled) keeps the raw schema.
+        if (
+            self.tool_call_parser != "kimi_k3"
+            or not self._resolves_kimi_k3_tool_schemas()
+        ):
+            return tools
+        canonical = request._kimi_k3_canonical_parameters
+        if canonical is None or len(canonical) != len(tools):
+            canonical = [None] * len(tools)
+        missing = [
+            tool.function.name
+            for tool, parameters in zip(tools, canonical)
+            if parameters is None and needs_canonical_parameters(tool)
+        ]
+        if missing:
+            # Constraining the raw schema would serve what walle rejects.
+            raise KimiK3ToolSchemaInternalError(
+                f"Kimi K3 strict tools {missing} reached the tool grammar without "
+                "canonical parameters; the entry point must await "
+                "_resolve_kimi_k3_tool_schemas first."
+            )
+        # The prompt still consumes the original tools in declaration order.
+        return [
+            (
+                tool
+                if parameters is None
+                else tool.model_copy(
+                    update={
+                        "function": tool.function.model_copy(
+                            update={"parameters": parameters}
+                        )
+                    }
+                )
+            )
+            for tool, parameters in zip(tools, canonical)
+        ]
 
     @staticmethod
     def _validate_tool_schemas(tools: List[Tool]) -> tuple[Optional[str], int]:
@@ -2146,11 +2231,21 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.chat_template_kwargs,
                 continuing_answer=continuing_answer,
             )
+            response_format = request.response_format
+            require_canonical_schema = (
+                self._resolves_kimi_k3_tool_schemas()
+                and response_format is not None
+                and response_format.type == "json_schema"
+                and response_format.json_schema is not None
+                and response_format.json_schema.strict is not False
+            )
             self._frame_kimi_k3_json_response(
                 sampling_params,
                 processed_messages.tool_call_constraint,
                 processed_messages.require_reasoning,
                 answer_prefilled=kimi_k3_partial_answer_prefilled(request),
+                canonical_schema=request._kimi_k3_canonical_response_schema,
+                require_canonical_schema=require_canonical_schema,
             )
             tool_call_parsing_active = self._tool_call_parsing_active(request)
             self._stop_kimi_k3_undeclared_tool_calls(
@@ -2388,6 +2483,8 @@ class OpenAIServingChat(OpenAIServingBase):
         tool_call_constraint: ToolCallConstraint | None,
         require_reasoning: bool,
         answer_prefilled: bool = False,
+        canonical_schema: Optional[dict[str, Any]] = None,
+        require_canonical_schema: bool = False,
     ) -> None:
         """Move a JSON response format into the K3 response block it is
         written in, so the grammar admits the block's markers."""
@@ -2404,7 +2501,22 @@ class OpenAIServingChat(OpenAIServingBase):
                 "remove the assistant answer prefix. To keep the prefix with "
                 "prompt-only schema guidance, set response_format.json_schema.strict to false."
             )
-        schema = json.loads(json_schema)
+        if (
+            canonical_schema is None
+            and require_canonical_schema
+            and self._resolves_kimi_k3_tool_schemas()
+        ):
+            # Constraining the raw schema would serve what walle rejects.
+            raise KimiK3ToolSchemaInternalError(
+                "Kimi K3 strict json_schema response format reached the response "
+                "grammar without a canonical schema; the entry point must await "
+                "_resolve_kimi_k3_tool_schemas first."
+            )
+        schema = (
+            canonical_schema
+            if canonical_schema is not None
+            else json.loads(json_schema)
+        )
         # The structural tag compiles the schema without this check.
         validate_xgrammar_json_schema(schema)
         tag = KimiK3Detector().get_json_response_structural_tag(
@@ -2831,8 +2943,8 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal: bool,
         *,
         output_constrained: bool = False,
+        prompt_only: bool = False,
     ) -> MessageProcessingResult:
-        """Process chat messages and apply chat template"""
         if self.is_minimax_m3:
             # Settle the request's own thinking and effort first; server defaults
             # only fill what it left unset.
@@ -2859,6 +2971,29 @@ class OpenAIServingChat(OpenAIServingBase):
 
         self._patch_reasoning_skip_special_tokens(request)
 
+        effective_tools = self._effective_tools(request)
+        tool_calls_allowed = request.tool_choice != "none" and (
+            bool(effective_tools) or isinstance(request.tool_choice, AllowedToolChoice)
+        )
+        tools = None
+        if tool_calls_allowed:
+            request.skip_special_tokens = False
+            if isinstance(request.tool_choice, ToolChoice):
+                tools = [
+                    item.model_dump()
+                    for item in request.tools or []
+                    if item.function.name == request.tool_choice.function.name
+                ] or None
+            elif request.tools:
+                tools = [item.model_dump() for item in request.tools]
+                if self.tool_call_parser == "muse" and request._template_tools:
+                    tools = request._template_tools
+
+        if prompt_only:
+            return self._render_message_prompt(
+                request, tools=tools, is_multimodal=is_multimodal
+            )
+
         thinking_mode = self._get_reasoning_from_request(request)
         # SGLang's ReasonerGrammarBackend owns the reasoning prefix
         # when --reasoning-parser is configured, so builtin xgrammar
@@ -2867,7 +3002,6 @@ class OpenAIServingChat(OpenAIServingBase):
         tool_call_constraint = None
         template_tool_parser = None
 
-        effective_tools = self._effective_tools(request)
         # A grammar reaching its terminal state ends generation regardless of
         # `ignore_eos`, so only install it when the request allows tool calls.
         glm_constraint = (
@@ -2890,30 +3024,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 ),
             )
 
-        # Apply chat template and its stop strings
-        tools = None
         tool_call_stop = None
         required_parsed_natively = glm_constraint
         kimi_k3_tool_grammar = (
             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
         )
-        if (
-            effective_tools or isinstance(request.tool_choice, AllowedToolChoice)
-        ) and request.tool_choice != "none":
-            request.skip_special_tokens = False
-            if isinstance(request.tool_choice, ToolChoice):
-                tools = [
-                    item.model_dump()
-                    for item in request.tools or []
-                    if item.function.name == request.tool_choice.function.name
-                ] or None
-            elif request.tools:
-                tools = [item.model_dump() for item in request.tools]
-                if self.tool_call_parser == "muse" and request._template_tools:
-                    tools = request._template_tools
+        if tool_calls_allowed:
             if self.tool_call_parser and not glm_constraint:
                 parser = FunctionCallParser(
-                    effective_tools,
+                    self._kimi_k3_constraint_tools(
+                        request=request, tools=effective_tools
+                    ),
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
@@ -2996,24 +3117,9 @@ class OpenAIServingChat(OpenAIServingBase):
             if tag is not None:
                 tool_call_constraint = ("structural_tag", tag)
 
-        # When input_ids are provided, skip template tokenization entirely;
-        # only stop tokens and tool_call_constraint are needed.
-        if request.input_ids is not None:
-            if self.chat_encoding_spec == "kimi_k3":
-                self._validated_kimi_k3_partial_message(request)
-            result = MessageProcessingResult(
-                prompt="",
-                prompt_ids=request.input_ids,
-                image_data=None,
-                audio_data=None,
-                video_data=None,
-                modalities=[],
-                stop=request.stop or [],
-            )
-        elif self.template_manager.chat_template_name is None:
-            result = self._apply_jinja_template(request, tools, is_multimodal)
-        else:
-            result = self._apply_conversation_template(request, is_multimodal)
+        result = self._render_message_prompt(
+            request, tools=tools, is_multimodal=is_multimodal
+        )
 
         if tool_call_stop is not None:
             if isinstance(result.stop, str):
@@ -3064,6 +3170,35 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
             result.reasoning_end_token_ids = list(token_ids)
         return result
+
+    def _render_message_prompt(
+        self,
+        request: ChatCompletionRequest,
+        *,
+        tools: list[dict] | None,
+        is_multimodal: bool,
+    ) -> MessageProcessingResult:
+        # When input_ids are provided, skip template tokenization entirely;
+        # only stop tokens and tool_call_constraint are needed.
+        if request.input_ids is not None:
+            if self.chat_encoding_spec == "kimi_k3":
+                self._validated_kimi_k3_partial_message(request)
+            return MessageProcessingResult(
+                prompt="",
+                prompt_ids=request.input_ids,
+                image_data=None,
+                audio_data=None,
+                video_data=None,
+                modalities=[],
+                stop=request.stop or [],
+            )
+        if self.template_manager.chat_template_name is None:
+            return self._apply_jinja_template(
+                request=request, tools=tools, is_multimodal=is_multimodal
+            )
+        return self._apply_conversation_template(
+            request=request, is_multimodal=is_multimodal
+        )
 
     def _apply_jinja_template(
         self,

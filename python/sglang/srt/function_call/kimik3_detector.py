@@ -41,6 +41,7 @@ _ARG_RE = re.compile(
     re.DOTALL,
 )
 _ATTR_RE = re.compile(r'(?P<k>\w+)="(?P<v>[^"]*)"')
+_JSON_WHITESPACE = " \t\r\n"
 
 
 def _unescape_attr(value: str) -> str:
@@ -49,6 +50,57 @@ def _unescape_attr(value: str) -> str:
 
 def _parse_attrs(attrs: str) -> dict:
     return {m["k"]: _unescape_attr(m["v"]) for m in _ATTR_RE.finditer(attrs)}
+
+
+def _classify_json_container_prefix(
+    *, text: str, arg_type: str
+) -> Literal["pending", "stream", "fallback"]:
+    """Classify an object/array argument prefix as pending, streamable JSON, or fallback."""
+    i = 0
+    n = len(text)
+    while i < n and text[i] in _JSON_WHITESPACE:
+        i += 1
+    if i == n:
+        return "pending"
+
+    opener = "{" if arg_type == "object" else "["
+    if text[i] != opener:
+        return "fallback"
+
+    i += 1
+    while i < n and text[i] in _JSON_WHITESPACE:
+        i += 1
+    if i == n:
+        return "pending"
+
+    ch = text[i]
+    if arg_type == "object":
+        if ch == '"':
+            return "stream"
+        if ch == "}":
+            return "pending"
+        return "fallback"
+
+    # arg_type == "array"
+    if ch in ('"', "{", "["):
+        return "stream"
+    if ch == "]":
+        return "pending"
+    if "0" <= ch <= "9":
+        return "stream"
+    if ch == "-":
+        if i + 1 >= n:
+            return "pending"
+        return "stream" if "0" <= text[i + 1] <= "9" else "fallback"
+    rest = text[i:]
+    for lit in ("true", "false", "null"):
+        if rest.startswith(lit):
+            if len(rest) == len(lit):
+                return "pending"
+            return "stream" if rest[len(lit)] in _JSON_WHITESPACE + ",]" else "fallback"
+        if lit.startswith(rest):
+            return "pending"
+    return "fallback"
 
 
 class KimiK3Detector(BaseFormatDetector):
@@ -79,7 +131,11 @@ class KimiK3Detector(BaseFormatDetector):
         self._tool_pos = None
         self._in_call = False
         self._argument_type = None
+        self._argument_mode: Optional[
+            Literal["string", "buffer", "json_pending", "json_stream"]
+        ] = None
         self._argument_value = ""
+        self._pending_source = ""
         self._argument_count = 0
         self.incomplete_tool_call_indices: set[int] = set()
 
@@ -226,22 +282,82 @@ class KimiK3Detector(BaseFormatDetector):
             self._tool_pos = None
             self._in_call = False
             self._argument_type = None
+            self._argument_mode = None
             self._argument_value = ""
+            self._pending_source = ""
             self._argument_count = 0
             return StreamingParseResult()
 
-    def _stream_calls(self) -> list[ToolCallItem]:
-        """Convert XTML incrementally; never wait for a complete string argument.
+    def _stream_argument_value(
+        self, *, remaining: str, argument_close: str, emit
+    ) -> bool:
+        end = remaining.find(argument_close)
+        count = (
+            end
+            if end >= 0
+            else len(remaining) - partial_suffix_len(remaining, [argument_close])
+        )
+        value = remaining[:count]
+        self._tool_pos += count
 
-        Non-string arguments are buffered until their closing marker so invalid
-        JSON retains the same string fallback as the non-streaming decoder.
-        """
+        if self._argument_mode == "string":
+            emit(fragment=json.dumps(value, ensure_ascii=False)[1:-1], source=value)
+        elif self._argument_mode == "json_stream":
+            if value:
+                source = value + argument_close if end >= 0 else value
+                emit(fragment=value, source=source)
+            elif end >= 0:
+                self._pending_source += argument_close
+        elif self._argument_mode == "json_pending":
+            self._argument_value += value
+            decision = _classify_json_container_prefix(
+                text=self._argument_value, arg_type=self._argument_type
+            )
+            if decision == "stream":
+                self._argument_mode = "json_stream"
+                source = (
+                    self._argument_value + argument_close
+                    if end >= 0
+                    else self._argument_value
+                )
+                emit(fragment=self._argument_value, source=source)
+                self._argument_value = ""
+            elif decision == "fallback":
+                self._argument_mode = "buffer"
+        else:
+            self._argument_value += value
+
+        if end < 0:
+            return False
+
+        if self._argument_mode == "string":
+            emit(fragment='"', source=argument_close)
+        elif self._argument_mode != "json_stream":
+            try:
+                parsed_value = json.loads(self._argument_value)
+            except json.JSONDecodeError:
+                parsed_value = self._argument_value
+            emit(
+                fragment=json.dumps(parsed_value, ensure_ascii=False),
+                source=self._argument_value + argument_close,
+            )
+        self._tool_pos += len(argument_close)
+        self._argument_type = None
+        self._argument_mode = None
+        self._argument_value = ""
+        return True
+
+    def _stream_calls(self) -> list[ToolCallItem]:
+        """Convert XTML incrementally; stream string, object, and array arguments."""
         calls = []
         argument_close = "<|close|>argument<|sep|>"
         call_close = "<|close|>call<|sep|>"
 
-        def emit(fragment: str, source: str, name: str | None = None):
+        def emit(*, fragment: str, source: str, name: str | None = None):
             if fragment or name:
+                if self._pending_source:
+                    source = self._pending_source + source
+                    self._pending_source = ""
                 self.streamed_args_for_tool[self.current_tool_id] += fragment
                 calls.append(
                     ToolCallItem(
@@ -255,47 +371,32 @@ class KimiK3Detector(BaseFormatDetector):
         while self._tool_pos < len(self._buffer):
             remaining = self._buffer[self._tool_pos :]
             if self._argument_type is not None:
-                end = remaining.find(argument_close)
-                count = (
-                    end
-                    if end >= 0
-                    else len(remaining)
-                    - partial_suffix_len(remaining, [argument_close])
-                )
-                value = remaining[:count]
-                self._tool_pos += count
-                if self._argument_type == "string":
-                    emit(json.dumps(value, ensure_ascii=False)[1:-1], value)
-                else:
-                    self._argument_value += value
-                if end < 0:
-                    break
-                if self._argument_type == "string":
-                    emit('"', argument_close)
-                else:
-                    try:
-                        value = json.loads(self._argument_value)
-                    except json.JSONDecodeError:
-                        value = self._argument_value
-                    emit(
-                        json.dumps(value, ensure_ascii=False),
-                        self._argument_value + argument_close,
-                    )
-                self._tool_pos += len(argument_close)
-                self._argument_type = None
-                self._argument_value = ""
-                continue
+                if self._stream_argument_value(
+                    remaining=remaining, argument_close=argument_close, emit=emit
+                ):
+                    continue
+                break
 
             # Whitespace between XTML elements is not part of any argument.
             stripped = remaining.lstrip()
-            self._tool_pos += len(remaining) - len(stripped)
+            ws_len = len(remaining) - len(stripped)
+            if ws_len and self._pending_source:
+                self._pending_source += remaining[:ws_len]
+            self._tool_pos += ws_len
             remaining = stripped
             if self._in_call and remaining.startswith(call_close):
-                emit("}", call_close)
-                self.prev_tool_call_arr[self.current_tool_id]["arguments"] = json.loads(
-                    self.streamed_args_for_tool[self.current_tool_id]
-                )
-                self.incomplete_tool_call_indices.discard(self.current_tool_id)
+                emit(fragment="}", source=call_close)
+                try:
+                    self.prev_tool_call_arr[self.current_tool_id]["arguments"] = (
+                        json.loads(self.streamed_args_for_tool[self.current_tool_id])
+                    )
+                except json.JSONDecodeError:
+                    logger.warning(
+                        "Kimi K3 streamed tool call %d produced invalid JSON arguments",
+                        self.current_tool_id,
+                    )
+                else:
+                    self.incomplete_tool_call_indices.discard(self.current_tool_id)
                 self._in_call = False
                 self._tool_pos += len(call_close)
                 continue
@@ -319,14 +420,19 @@ class KimiK3Detector(BaseFormatDetector):
                 self.incomplete_tool_call_indices.add(self.current_tool_id)
                 self._argument_count = 0
                 self._in_call = True
-                emit("{", header[0], name=name)
+                emit(fragment="{", source=header[0], name=name)
             else:
                 prefix = ", " if self._argument_count else ""
                 prefix += json.dumps(attrs.get("key", ""), ensure_ascii=False) + ": "
                 self._argument_type = attrs.get("type", "string")
                 if self._argument_type == "string":
+                    self._argument_mode = "string"
                     prefix += '"'
-                emit(prefix, header[0])
+                elif self._argument_type in ("object", "array"):
+                    self._argument_mode = "json_pending"
+                else:
+                    self._argument_mode = "buffer"
+                emit(fragment=prefix, source=header[0])
                 self._argument_count += 1
             self._tool_pos += header.end()
         return calls

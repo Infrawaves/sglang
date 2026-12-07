@@ -168,12 +168,11 @@ class KimiGridMMDataMixin:
         *,
         images: Optional[List[Any]],
     ) -> List[MultimodalDataItem]:
-        mm_items = super()._postprocess_mm_items_before_transport(
-            mm_items, images=images
-        )
         if self.uses_wide_image_identity:
             self.assign_kimi_image_identities(mm_items, images)
-        return mm_items
+        return super()._postprocess_mm_items_before_transport(
+            mm_items, images=images
+        )
 
     def resolve_image_token_counts(self, images):
         """Kimi's processor is remote-code and does not implement the

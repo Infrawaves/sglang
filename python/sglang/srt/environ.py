@@ -467,6 +467,9 @@ class Envs:
     # ===================================================================
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
+    # Must match across all TP/PP ranks so grammar cache hit/miss stays in sync.
+    SGLANG_GRAMMAR_CACHE_MAX_SIZE = EnvInt(256)
+    SGLANG_XGRAMMAR_CACHE_LIMIT_MB = EnvInt(512)
     SGLANG_DISABLE_OUTLINES_DISK_CACHE = EnvBool(False)
 
     # ===================================================================
@@ -931,6 +934,19 @@ class Envs:
     SGLANG_EXA_SEARCH_TYPE = EnvStr("auto")
     SGLANG_EXA_INCLUDE_HIGHLIGHTS = EnvBool(True)
     SGLANG_TOOL_STRICT_LEVEL = EnvInt(ToolStrictLevel.OFF)
+    # Enable Walle schema validation for Kimi K3. When disabled (0/false),
+    # K3 skips the Walle startup check and schema validation and passes raw
+    # schemas directly to grammar construction.
+    SGLANG_ENABLE_KIMI_K3_WALLE = EnvBool(True)
+    # Walle worker subprocesses per tokenizer worker process.
+    SGLANG_KIMI_K3_WALLE_WORKERS = EnvInt(2)
+    # A schema walle has not finished within this many seconds returns 503
+    # without caching and replaces its worker.
+    SGLANG_KIMI_K3_WALLE_TIMEOUT_S = EnvFloat(3.0)
+    # Waiting this long for an idle walle worker answers 503.
+    SGLANG_KIMI_K3_WALLE_QUEUE_TIMEOUT_S = EnvFloat(2.0)
+    # Per-process cache of walle verdicts, in MB of schema text.
+    SGLANG_KIMI_K3_WALLE_CACHE_MB = EnvInt(64)
     SGLANG_ENABLE_RESPONSE_TEMPLATE_TURN_GRAMMAR = EnvBool(True)
     # Kimi K3 with thinking off: mask `think` right after `<|open|>` and
     # `<|close|>`, so the model can neither open a think channel nor close one
@@ -1718,6 +1734,11 @@ class Envs:
     # materializing the full-vocab log-softmax. Escape hatch only; the two
     # paths are mathematically identical.
     SGLANG_ENABLE_FAST_INPUT_LOGPROBS = EnvBool(True)
+    # Compute speculative-decoding verify logprobs via a single-pass fused
+    # logsumexp/top-k Triton kernel instead of materializing full-vocab
+    # log-softmax. Opt-in (default False); deterministic inference always uses
+    # the eager log-softmax path.
+    SGLANG_ENABLE_FAST_SPEC_LOGPROBS = EnvBool(False)
 
     # ===================================================================
     # Deterministic inference and all-reduce
@@ -2058,6 +2079,14 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Kimi TikTokenTokenizer: find its whitespace / non-whitespace run cuts
+    # with NumPy instead of a per-character loop (same slices, same ids).
+    SGLANG_KIMI_TOKENIZER_FAST_SCAN = EnvBool(True)
+    # Kimi TikTokenTokenizer: threads that encode the pieces of one long chat
+    # prompt concurrently; 1 disables it. The pool is per process, so a node
+    # runs up to threads x tokenizer_worker_num x request preprocessor
+    # processes encode threads.
+    SGLANG_KIMI_TOKENIZER_ENCODE_THREADS = EnvInt(1)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2380,6 +2409,11 @@ class Envs:
     SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION = EnvBool(True)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
+    # Opt-in: the v2 indexer top-k takes the smallest positions among scores
+    # tied at the k-th place and writes positions in ascending order, -1 last,
+    # so its output depends on the scores only. Covers the ragged and packed
+    # prefill entries and the DCP decode merge, not the paged entry without DCP.
+    SGLANG_ENABLE_DSA_CANONICAL_TOPK = EnvBool(False)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
@@ -2689,6 +2723,22 @@ class Envs:
     # one line per request, matching the always-on video logs; turn it off to
     # silence it entirely.
     SGLANG_K3_IMAGE_PREPROCESS_LOG = EnvBool(True)
+    # Demand image preprocessing for Kimi-K3 static images. The tokenizer
+    # sends only metadata (input_ids, offsets, grid, identity) and keeps the raw
+    # bytes; the scheduler asks it to preprocess an image only when the image
+    # is not fully covered by the request's device + host + L3 prefix hit.
+    # Images entirely inside a cached prefix are never decoded or encoded.
+    # Only supports PD prefill: startup fails without PD disaggregation, and
+    # PD decode ignores it with a warning.
+    # Requires --mm-feature-transport cuda_vmm with features kept on device,
+    # TP-only scheduling (no DP attention, no PP) and the preprocess cache;
+    # any other request keeps the full tokenizer path.
+    SGLANG_K3_IMAGE_DEMAND_PREPROCESS = EnvBool(False)
+    # Non-positive values keep one vision launch per owning rank.
+    SGLANG_K3_VISION_MAX_FRAMES_PER_BATCH = EnvInt(0)
+    # Per-source pixel limit above which Kimi GPU bicubic resize falls back to
+    # CPU to avoid OOM on a GPU shared with weights/KV cache. Set <= 0 to disable.
+    SGLANG_K3_MAX_GPU_RESIZE_PIXELS = EnvInt(512 * 1024 * 1024 // (4 * (1 + 4)))
     # MiB of idle preprocessing cache the Kimi-K3 tokenizer may keep on its GPU,
     # which it shares with TP rank 0; above this, all of it goes back to the driver.
     SGLANG_K3_PREPROCESS_RELEASE_THRESHOLD_MB = EnvInt(512)
