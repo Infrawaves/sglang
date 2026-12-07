@@ -5,6 +5,7 @@ The Redis script tests need a disposable Redis >= 6.2 (they FLUSHDB it):
 """
 
 import asyncio
+import importlib.util
 import os
 import random
 import unittest
@@ -36,6 +37,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 NS = '{"deployment":"test","model":"m"}'
 _REDIS_URL = os.environ.get("SGLANG_TEST_REDIS_URL")
+_HAS_REDIS = importlib.util.find_spec("redis") is not None
 
 
 def _random_case(rng):
@@ -142,12 +144,19 @@ class TestHeader(CustomTestCase):
 
 
 class _FakeStore:
-    def __init__(self, result=None, delay=0.0, error=None):
+    def __init__(self, result=None, delay=0.0, error=None, warm_error=None):
         self.result = result
         self.delay = delay
         self.error = error
+        self.warm_error = warm_error
         self.calls = []
+        self.warmups = 0
         self.closed = False
+
+    async def warm_up(self):
+        self.warmups += 1
+        if self.warm_error is not None:
+            raise self.warm_error
 
     async def account(self, keys, *, elapsed_ms):
         self.calls.append((tuple(keys), elapsed_ms))
@@ -363,6 +372,71 @@ class TestAccountant(CustomTestCase):
 
         self._run(case())
 
+    def test_first_request_warms_up_the_store_once(self):
+        async def case():
+            store = _FakeStore(result=_all_hit)
+            accountant = CacheGtAccountant(store, wait_seconds=1.0)
+            for _ in range(3):
+                request = await self._text_request(accountant, 512)
+                self.assertEqual(
+                    (await self._decide(accountant, request, 512))["st"], "ok"
+                )
+            self.assertEqual(store.warmups, 1)
+
+        self._run(case())
+
+    def test_redis_failure_warms_up_again_after_the_pause(self):
+        """The store may have dropped its client; reconnect before deciding."""
+        now = [1000.0]
+
+        async def case():
+            store = _FakeStore(error=CacheGtError("ReadOnlyError"))
+            accountant = CacheGtAccountant(store, wait_seconds=1.0)
+            request = await self._text_request(accountant, 512)
+            self.assertEqual(
+                await self._decide(accountant, request, 512), {"st": "err"}
+            )
+            now[0] += 1  # still paused: neither a warm-up nor a Redis call
+            request = await self._text_request(accountant, 512)
+            self.assertEqual(
+                await self._decide(accountant, request, 512), {"st": "err"}
+            )
+            self.assertEqual((store.warmups, len(store.calls)), (1, 1))
+            store.error, store.result = None, _all_hit
+            now[0] += 5
+            request = await self._text_request(accountant, 512)
+            self.assertEqual((await self._decide(accountant, request, 512))["st"], "ok")
+            self.assertEqual(store.warmups, 2)
+
+        with patch.object(gt, "_clock", lambda: now[0]):
+            self._run(case())
+
+    def test_failed_warm_up_pauses_and_is_retried_after_the_pause(self):
+        now = [1000.0]
+
+        async def case():
+            store = _FakeStore(
+                result=_all_hit, warm_error=CacheGtError("TimeoutError")
+            )
+            metrics = _Metrics()
+            accountant = CacheGtAccountant(store, wait_seconds=1.0, metrics=metrics)
+            with self.assertLogs(gt.logger, level="WARNING") as logs:
+                request = await self._text_request(accountant, 512)
+                await asyncio.sleep(0)
+            self.assertIn("Cache GT Redis warm-up failed", logs.output[0])
+            self.assertEqual(
+                await self._decide(accountant, request, 512), {"st": "err"}
+            )
+            self.assertEqual((store.calls, metrics.redis), ([], []))
+            store.warm_error = None
+            now[0] += 5
+            request = await self._text_request(accountant, 512)
+            self.assertEqual((await self._decide(accountant, request, 512))["st"], "ok")
+            self.assertEqual(store.warmups, 2)
+
+        with patch.object(gt, "_clock", lambda: now[0]):
+            self._run(case())
+
     def test_prompts_shorter_than_a_block_need_no_redis(self):
         async def case():
             store = _FakeStore(error=CacheGtError("ConnectionError"))
@@ -530,6 +604,79 @@ class TestAccountant(CustomTestCase):
                 self.assertEqual(self._run(case(info)), (1, 0, 0, 0, 0))
         self.assertEqual(script_calls, [1, 1])
 
+    @unittest.skipUnless(_HAS_REDIS, "needs redis-py")
+    def test_a_failed_call_never_reuses_its_connections(self):
+        """After a failover, a connection left on the old primary answers
+        READONLY to every write; the next call must reconnect instead."""
+        from redis.exceptions import ReadOnlyError
+
+        class _Client:
+            closed = False
+
+            async def info(self, section):
+                return {}
+
+            async def aclose(self):
+                self.closed = True
+
+        script_calls = []
+
+        async def readonly(*, keys, args):
+            script_calls.append(len(keys))
+            raise ReadOnlyError("You can't write against a read only replica.")
+
+        async def case():
+            store = RedisGtStore("redis://127.0.0.1:1/0", timeout_seconds=0.2)
+            old = _Client()
+            store._redis, store._script = old, readonly
+            keys = build_gt_keys(list(range(256)), NS)
+            with self.assertRaisesRegex(CacheGtError, "ReadOnlyError"):
+                await store.account(keys, elapsed_ms=0)
+            self.assertTrue(old.closed)
+            # The next call connects through the URL (nothing listens there).
+            with self.assertRaisesRegex(CacheGtError, "ConnectionError"):
+                await store.account(keys, elapsed_ms=0)
+            self.assertEqual(script_calls, [1])
+            await store.aclose()
+
+        self._run(case())
+
+    def test_a_late_failure_keeps_the_client_a_newer_call_opened(self):
+        class _Client:
+            closed = False
+
+            async def info(self, section):
+                return {}
+
+            async def aclose(self):
+                self.closed = True
+
+        failing = asyncio.Event()
+
+        async def broken(*, keys, args):
+            await failing.wait()
+            raise ConnectionError("Connection closed by server.")
+
+        async def fine(*, keys, args):
+            return [len(keys), 0, 0, 0, 0]
+
+        async def case():
+            store = RedisGtStore("redis://unused")
+            store._standalone_checked = True
+            old, newer = _Client(), _Client()
+            store._redis, store._script = old, broken
+            keys = build_gt_keys(list(range(256)), NS)
+            in_flight = asyncio.create_task(store.account(keys, elapsed_ms=0))
+            await asyncio.sleep(0)
+            store._redis, store._script = newer, fine  # reconnected meanwhile
+            failing.set()
+            with self.assertRaisesRegex(CacheGtError, "ConnectionError"):
+                await in_flight
+            self.assertFalse(newer.closed)
+            self.assertEqual(await store.account(keys, elapsed_ms=0), (1, 0, 0, 0, 0))
+
+        self._run(case())
+
 
 @unittest.skipUnless(_REDIS_URL, "set SGLANG_TEST_REDIS_URL to a disposable Redis")
 class TestRedisGtStore(CustomTestCase):
@@ -584,6 +731,64 @@ class TestRedisGtStore(CustomTestCase):
         self.assertEqual(self._account(keys), (4, 1, 0, 1, 1))
         self.assertTrue(all(self.redis.exists(key) for key in keys))
         self.assertEqual(self._account(keys), (4, 4, 0, 4, 4))
+
+    def test_warm_up_connects_and_loads_the_script_before_requests(self):
+        """The first concurrent requests neither connect nor hit NOSCRIPT, and
+        no connection adds an error reply on the server."""
+        self.redis.script_flush()
+        keys = build_gt_keys(list(range(512)), NS)
+
+        def server_counts():
+            stats = self.redis.info("stats")
+            errors = self.redis.info("errorstats")
+            return (
+                stats["total_connections_received"],
+                errors.get("errorstat_NOSCRIPT", {}).get("count", 0),
+                errors.get("errorstat_ERR", {}).get("count", 0),
+            )
+
+        async def run():
+            store = RedisGtStore(_REDIS_URL, timeout_seconds=2.0)
+            try:
+                before = server_counts()
+                await store.warm_up()
+                warmed = server_counts()
+                results = await asyncio.gather(
+                    store.account(keys, elapsed_ms=0),
+                    store.account(keys[:1], elapsed_ms=0),
+                )
+                return before, warmed, server_counts(), results
+            finally:
+                await store.aclose()
+
+        before, warmed, after, results = asyncio.run(run())
+        self.assertGreater(warmed[0], before[0] + 1)  # several connections
+        self.assertEqual(warmed, after)
+        self.assertEqual(before[1:], after[1:])
+        self.assertEqual(sorted(result[0] for result in results), [1, 2])
+
+    def test_connections_the_server_closed_are_replaced_without_an_error(self):
+        """Sentinel kills a demoted primary's clients; nothing reports err."""
+        keys = build_gt_keys(list(range(512)), NS)
+        admin = self.redis.client_id()
+
+        async def run():
+            store = RedisGtStore(_REDIS_URL, timeout_seconds=2.0)
+            try:
+                await store.warm_up()
+                for client in self.redis.client_list():
+                    if int(client["id"]) != admin:
+                        self.redis.client_kill_filter(_id=client["id"])
+                await asyncio.sleep(0.2)  # the loop sees the closed sockets
+                return await asyncio.gather(
+                    store.account(keys, elapsed_ms=0),
+                    store.account(keys[:1], elapsed_ms=0),
+                )
+            finally:
+                await store.aclose()
+
+        results = asyncio.run(run())
+        self.assertEqual(sorted(result[0] for result in results), [1, 2])
 
     def test_foreign_values_are_treated_as_missing(self):
         keys = build_gt_keys(list(range(512)), NS)
