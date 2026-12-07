@@ -639,17 +639,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                             tool_call_parsing_active=tool_call_parsing_active,
                             server_stop=processed_messages.server_stop,
                         )
-                    # Match Chat's budget including the reported K3 stub;
-                    # tiny limits keep their original generation budget.
-                    max_new_tokens = sampling_params["max_new_tokens"]
-                    if (
-                        self.chat_encoding_spec == "kimi_k3"
-                        and max_new_tokens is not None
-                        and max_new_tokens > self._KIMI_K3_GENERATION_STUB_TOKENS
-                    ):
-                        sampling_params["max_new_tokens"] = (
-                            max_new_tokens - self._KIMI_K3_GENERATION_STUB_TOKENS
-                        )
                     if processed_messages is not None:
                         set_request_reasoning_end_token_ids(
                             sampling_params,
@@ -1267,10 +1256,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "cache_usage": cache_usage,
                 "finish_reason": finish_reason,
             }
-            if self.chat_encoding_spec == "kimi_k3" and self._k3_generation_started(
-                completion_tokens, finish_reason
-            ):
-                completion_tokens += self._KIMI_K3_GENERATION_STUB_TOKENS
             return UsageProcessor.calculate_token_usage(
                 prompt_tokens=self._reported_prompt_tokens(meta_info),
                 completion_tokens=completion_tokens,
@@ -1281,8 +1266,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         # boundary, so repeated or missing stream metadata cannot subtract twice.
         if self.chat_encoding_spec == "kimi_k3":
             raw_completion_tokens = completion_tokens
-            if self._k3_generation_started(raw_completion_tokens, finish_reason):
-                completion_tokens += self._KIMI_K3_GENERATION_STUB_TOKENS
             prompt_tokens = self._reported_prompt_tokens(
                 {
                     "prompt_tokens": prompt_tokens,
