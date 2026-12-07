@@ -427,6 +427,35 @@ def handle_encoder_disaggregation(server_args: Any):
             f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark."
         )
 
+    from sglang.srt.environ import envs
+
+    epd_local_fallback = bool(
+        cfg.epd_enable_local_fallback or envs.SGLANG_EPD_ENABLE_LOCAL_FALLBACK.get()
+    )
+    if epd_local_fallback and cfg.language_only and not cfg.epd_enable_local_fallback:
+        declare_resolution(
+            server_args,
+            "_handle_encoder_disaggregation",
+            epd_enable_local_fallback=True,
+        )
+    if epd_local_fallback and not cfg.language_only:
+        logger.info(
+            "--epd-enable-local-fallback / SGLANG_EPD_ENABLE_LOCAL_FALLBACK is ignored "
+            "because --language-only is not enabled."
+        )
+
+    if (
+        model_arch in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+        and cfg.language_only
+        and cfg.enable_adaptive_dispatch_to_encoder
+        and not epd_local_fallback
+    ):
+        raise ValueError(
+            "Kimi-K3/K3.1 --language-only omits local vision weights by default; "
+            "--enable-adaptive-dispatch-to-encoder requires --epd-enable-local-fallback "
+            "(or SGLANG_EPD_ENABLE_LOCAL_FALLBACK=1)."
+        )
+
     if (
         model_arch == "MuseSparkForConditionalGeneration"
         and cfg.language_only

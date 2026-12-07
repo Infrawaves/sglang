@@ -119,8 +119,8 @@ ENCODER_MAX_BATCH_SIZE_EXPLICIT = envs.SGLANG_ENCODER_MAX_BATCH_SIZE.is_set()
 ENCODER_REQ_TIMEOUT = envs.SGLANG_ENCODER_REQ_TIMEOUT.get()
 
 
-async def await_task_completion_on_cancel(task: asyncio.Task, operation: str):
-    """Keep task-owned resources live until cancellation reaches a safe point."""
+async def await_task_completion_on_cancel(task: asyncio.Future, operation: str):
+    """Keep resources live until the shielded operation reaches a safe point."""
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -138,13 +138,6 @@ async def await_task_completion_on_cancel(task: asyncio.Task, operation: str):
                 exc_info=task.exception(),
             )
         raise
-
-
-async def _await_transfer_completion(awaitable, operation: str):
-    """Do not let cancellation outlive a zero-copy transfer using its buffer."""
-    return await await_task_completion_on_cancel(
-        asyncio.ensure_future(awaitable), operation
-    )
 
 
 class EncoderMetaRegistry:
@@ -306,6 +299,19 @@ class BadRequestError(MMError):
 class InternalError(MMError):
     def __init__(self, message):
         super().__init__(message, code=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
+class EncoderCancelledError(MMError):
+    """Raised when a queued encode request is cancelled via ``/release`` before execution."""
+
+    def __init__(
+        self,
+        message: str = "encoder request cancelled while queued",
+        *,
+        req_id: Optional[str] = None,
+    ):
+        super().__init__(message, code=HTTPStatus.GATEWAY_TIMEOUT)
+        self.req_id = req_id
 
 
 class EncodeContext(msgspec.Struct):
@@ -528,7 +534,7 @@ def _build_mm_aux_data(mm_inputs, model_type=None):
         attr: _normalize_aux_value(mm_inputs.get(attr))
         for attr in video_meta_attrs_for(model_type)
     }
-    if model_type == "kimi_k3":
+    if model_type in ("kimi_k3", "kimi_k31"):
         aux["original_image_sizes"] = _normalize_aux_value(
             mm_inputs.get("original_image_sizes")
         )
@@ -629,12 +635,13 @@ class MMEncoder:
         )
         maybe_precompile_model_kernels_after_loading(self.model, self.device)
 
-        # CPU preprocessing pipeline (Rust-replaceable)
+        # CPU/GPU preprocessing pipeline (Rust-replaceable)
         self.preprocessor = EncoderPreprocessor(
             server_args=server_args,
             model_config=self.model_config,
             model_preprocessor=getattr(self.model, "preprocess_mm_for_encoder", None),
             encoder_media_processor_config=encoder_media_processor_config,
+            gpu_id=self.gpu_id,
         )
         self.cache_namespace = build_processor_fingerprint(
             self.preprocessor,
@@ -1057,7 +1064,7 @@ class MMEncoder:
             return selected
 
         split_kimi_k3_images = (
-            self.model_type == "kimi_k3" and modality == Modality.IMAGE
+            self.model_type in ("kimi_k3", "kimi_k31") and modality == Modality.IMAGE
         )
 
         if modality == Modality.AUDIO:
@@ -1995,7 +2002,18 @@ class MMEncoder:
                 buffer = embedding_tensor.__buffer__()
 
         transfer_start = time.perf_counter()
-        if self.transfer_backend == "zmq_to_scheduler" and url is not None:
+        # Reuse persistent async PUSH sockets for both zmq_to_scheduler and
+        # zmq_to_tokenizer so a single dead P peer cannot stall a shared sync
+        # thread pool via per-request socket linger.
+        if (
+            self.transfer_backend in ("zmq_to_scheduler", "zmq_to_tokenizer")
+            and url is not None
+        ):
+            peer_send_timeout = (
+                min(self.send_timeout, envs.SGLANG_ENCODER_TOKENIZER_SEND_TIMEOUT.get())
+                if self.transfer_backend == "zmq_to_tokenizer"
+                else self.send_timeout
+            )
             lock = self.scheduler_send_locks.get(endpoint)
             if lock is None:
                 lock = asyncio.Lock()
@@ -2007,7 +2025,7 @@ class MMEncoder:
                     sock = self.context.socket(zmq.PUSH)
                     config_socket(sock, zmq.PUSH)
                     sock.setsockopt(zmq.IMMEDIATE, 1)
-                    sock.setsockopt(zmq.SNDTIMEO, int(self.send_timeout * 1000))
+                    sock.setsockopt(zmq.SNDTIMEO, int(peer_send_timeout * 1000))
                     sock.connect(endpoint)
                     self.scheduler_send_sockets[endpoint] = sock
                 try:
@@ -2029,8 +2047,10 @@ class MMEncoder:
             # Queue sends in order under the lock, then wait for buffer
             # ownership independently so libzmq can pipeline the connection.
             try:
-                await _await_transfer_completion(
-                    asyncio.to_thread(tracker.wait, self.send_timeout),
+                await await_task_completion_on_cancel(
+                    asyncio.get_running_loop().run_in_executor(
+                        None, tracker.wait, peer_send_timeout
+                    ),
                     f"ZMQ transfer for req_id={mm_data.req_id}",
                 )
             except Exception:
@@ -2046,13 +2066,14 @@ class MMEncoder:
                 )
             return
 
-        # Per-request sockets remain for zmq_to_tokenizer and legacy direct
-        # scheduler sends. Scheduler URL sends use persistent sockets above.
+        # Legacy direct scheduler sends without URL keep per-request sockets.
+        peer_send_timeout = self.send_timeout
+
         def send_with_socket():
             sock = self.sync_context.socket(zmq.PUSH)
             config_socket(sock, zmq.PUSH)
             sock.setsockopt(zmq.IMMEDIATE, 1)
-            sock.setsockopt(zmq.SNDTIMEO, int(self.send_timeout * 1000))
+            sock.setsockopt(zmq.SNDTIMEO, int(peer_send_timeout * 1000))
             try:
                 sock.connect(endpoint)
                 if buffer is not None:
@@ -2063,11 +2084,11 @@ class MMEncoder:
                     tracker = sock.send_multipart(
                         [serialized_data], copy=False, track=True
                     )
-                tracker.wait(timeout=self.send_timeout)
+                tracker.wait(timeout=peer_send_timeout)
             finally:
                 sock.close(linger=5000)
 
-        await _await_transfer_completion(
+        await await_task_completion_on_cancel(
             asyncio.get_running_loop().run_in_executor(self.executor, send_with_socket),
             f"ZMQ transfer for req_id={mm_data.req_id}",
         )
@@ -2088,8 +2109,11 @@ class MMEncoder:
         size: int,
     ) -> int:
         """Keep the send active until its blocking transfer stops using the MR."""
-        return await _await_transfer_completion(
-            asyncio.to_thread(
+        # Event-loop shutdown cancels all Tasks, including shielded Tasks.
+        # Await the executor Future directly to keep the MR live until completion.
+        return await await_task_completion_on_cancel(
+            asyncio.get_running_loop().run_in_executor(
+                None,
                 self.engine.transfer_sync,
                 session_id,
                 source_address,

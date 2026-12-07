@@ -1952,6 +1952,9 @@ class Envs:
     # told apart only by their 62-bit pad sentinels: a match ending within the
     # first 3 tokens of a span is not collision-proof. Trusted traffic only.
     SGLANG_MM_DISABLE_REQUEST_CACHE_NAMESPACE = EnvBool(False)
+    # Namespace every multimodal request's KV by its media identities, even when
+    # its padding already carries them; disables text-prefix sharing across media.
+    SGLANG_FORCE_MM_KV_NAMESPACE = EnvBool(False)
     # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)
     # PD decode only: drop multimodal feature tensors in the tokenizer before
@@ -2098,22 +2101,43 @@ class Envs:
     SGLANG_ENCODER_MM_RECEIVER_MODE = EnvStr("http")
     SGLANG_ENCODER_RECV_TIMEOUT = EnvFloat(180.0)
     SGLANG_ENCODER_SEND_TIMEOUT = EnvFloat(180.0)
+    # Shorter per-send ZMQ timeout for zmq_to_tokenizer so a vanished P tokenizer
+    # cannot pin an encoder send-pool thread for the full 180s mooncake sweep TTL.
+    SGLANG_ENCODER_TOKENIZER_SEND_TIMEOUT = EnvFloat(15.0)
     SGLANG_ENCODER_HTTP_TIMEOUT = EnvFloat(1800.0)
     SGLANG_ENCODER_REQ_TIMEOUT = EnvFloat(180.0)
     SGLANG_ENCODER_DISPATCH_MIN_ITEMS = EnvInt(2)
     SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU = EnvBool(False)
+    # Video decode device on E: when unset, follows SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU
+    # (uses NVDEC via TorchCodec with automatic runtime CUDA->CPU fallback).
+    SGLANG_ENCODER_VIDEO_DECODE_USE_GPU = EnvBool(False)
     SGLANG_ENCODER_MAX_BATCH_SIZE = EnvInt(8)
     SGLANG_ENCODER_PREPROC_WORKERS = EnvInt(8)
     SGLANG_ENCODER_MM_LOAD_WORKERS = EnvInt(4)
     # EncoderBootstrapServer health-check tuning.  Interval == 0 disables it.
     SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL = EnvFloat(10.0)
-    SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT = EnvFloat(2.0)
+    SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT = EnvFloat(5.0)
     # Seconds before permanently dropping an unhealthy encoder (0 = keep probing).
     SGLANG_ENCODER_BOOTSTRAP_EVICTED_TTL = EnvFloat(600.0)
     # Persistent receiver-side GPU embedding pool size for mooncake EPD transport.
     # 0 disables (per-request register/deregister). 4096 = 4GB default per TP
     SGLANG_EMBEDDING_POOL_SIZE_MB = EnvInt(4096)
     SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT = EnvInt(64)
+    # Encoder plain inflight-patch LB, fixed per-item timeout, retry, and
+    # request-level failure circuit breaker.
+    # Fixed per-item / video-slice encode timeout (seconds); bounded on P by
+    # SGLANG_ENCODER_RECV_TIMEOUT and on E by SGLANG_ENCODER_REQ_TIMEOUT and
+    # client_timeout_s + 1.0.
+    SGLANG_ENCODER_ITEM_TIMEOUT_S = EnvFloat(30.0)
+    SGLANG_ENCODER_MAX_RETRIES = EnvInt(2)
+    SGLANG_ENCODER_FAIL_EVICT_THRESHOLD = EnvInt(5)
+    SGLANG_ENCODER_FAIL_EVICT_WINDOW_S = EnvFloat(30.0)
+    # Maximum patches per grouped video /encode_bin task before slicing into
+    # sub-groups across multiple E ranks/instances (<= 0 falls back to 90000).
+    SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES = EnvInt(90000)
+    # Linked opt-in local fallback for EPD --language-only canary rollout.
+    # Default False omits vision_tower/mm_projector (~0.9 GiB/rank saved).
+    SGLANG_EPD_ENABLE_LOCAL_FALLBACK = EnvBool(False)
 
     # ===================================================================
     # Native gRPC server
@@ -2739,6 +2763,10 @@ class Envs:
     # Per-source pixel limit above which Kimi GPU bicubic resize falls back to
     # CPU to avoid OOM on a GPU shared with weights/KV cache. Set <= 0 to disable.
     SGLANG_K3_MAX_GPU_RESIZE_PIXELS = EnvInt(512 * 1024 * 1024 // (4 * (1 + 4)))
+    # Use the two-stage demand metadata path on EPD language-only prefill
+    # (zmq_to_tokenizer) so K3 images/videos get origin-based identities and
+    # skip encoder calls when wholly covered by device/host/L3 prefix cache.
+    SGLANG_K3_EPD_DEMAND_ENCODE = EnvBool(True)
     # MiB of idle preprocessing cache the Kimi-K3 tokenizer may keep on its GPU,
     # which it shares with TP rank 0; above this, all of it goes back to the driver.
     SGLANG_K3_PREPROCESS_RELEASE_THRESHOLD_MB = EnvInt(512)

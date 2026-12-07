@@ -1604,7 +1604,7 @@ def test_kimi_k3_output_affecting_media_options_do_not_share_artifacts():
     )
 
 
-def test_kimi_k3_rejects_changed_feature_hash_for_same_artifact():
+def test_kimi_k3_replaces_changed_feature_hash_for_same_artifact():
     processor = _bare_k3_processor()
     processor.processor_fingerprint = "processor"
     processor.trust_mm_content_hashes = False
@@ -1623,12 +1623,13 @@ def test_kimi_k3_rejects_changed_feature_hash_for_same_artifact():
 
     processor._run_preprocess_and_build_artifact_batch = prepare
     try:
-        with pytest.raises(RuntimeError, match="feature hash changed"):
-            asyncio.run(processor.prepare_media_artifacts([image]))
+        (resolved,) = asyncio.run(processor.prepare_media_artifacts([image]))
     finally:
         processor.io_executor.shutdown()
 
-    assert key not in processor.mm_preprocess_cache
+    assert resolved == new
+    assert processor.mm_preprocess_cache.stats()["drifts"] == 1
+    assert processor.mm_preprocess_cache.pop(key) == new.cache_value()
 
 
 def test_kimi_k3_artifact_and_data_item_share_hash_resolution():

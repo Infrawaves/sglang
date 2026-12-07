@@ -166,6 +166,13 @@ class Disagg(msgspec.Struct):
         bool,
         "When enabled, adaptively dispatch: multi-image requests go to encoder in language_only epd mode, single-image requests are processed locally.",
     ] = False
+    epd_enable_local_fallback: A[
+        bool,
+        "Linked with --language-only: retain and load local vision weights on prefill "
+        "workers during EPD canary rollout so items that fail across all encoders "
+        "(non-400) automatically fall back to local preprocessing + ViT. Default False "
+        "omits vision_tower/mm_projector to save ~0.9 GiB/rank.",
+    ] = False
 
     disaggregation_decode_host_receive_threshold: A[
         float,

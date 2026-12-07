@@ -20,7 +20,7 @@ from typing import Annotated, List, Optional
 import requests as http_requests
 import uvicorn
 import zmq
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from fastapi.responses import ORJSONResponse, Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
@@ -29,6 +29,7 @@ from sglang.srt.disaggregation.encoder.runtime import (
     DPDispatcher,
     EncoderRuntime,
     EncoderScheduler,
+    check_encoder_busy_or_wedged,
     execute_encode_pipeline,
     launch_dp_runtime,
     launch_local_runtime,
@@ -40,6 +41,7 @@ from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     MMError,
 )
+from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin
 from sglang.srt.managers.io_struct import (
     ProfileReq,
     ProfileReqType,
@@ -65,6 +67,10 @@ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 logger = logging.getLogger(__name__)
 
 HEALTH_CHECK_TIMEOUT = 30
+# Positive-only TTL for coalesced DP /health probes (never masks dead ranks or
+# 503 failures). Prevents N concurrent P-node probes from fanning out N*dp_size
+# ZMQ broadcasts per second.
+_HEALTH_CACHE_TTL_S = 1.5
 
 # Minimal 32x32 black PNG for health check dummy encode
 MINIMUM_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAbUlEQVRYhe3VsQ2AMAxE0Y/lIgNQULD/OqyCMgCihCKSG4yRuKuiNH6JLsoEbMACOGBcua9HOR7Y6w6swBwMy0qLTpkeI77qdEBpBFAHBBDAGH8WrwJKI4AAegUCfAKgEgpQDvh3CR3oQCuav58qlAw73kKCSgAAAABJRU5ErkJggg=="
@@ -80,6 +86,22 @@ local_runtime: Optional[EncoderRuntime] = None
 # DP mode (--dp-size > 1): the protocol-neutral runtime owns worker processes
 # and ZMQ; HTTP only keeps the dispatcher handle used by route handlers.
 dp_dispatcher: Optional["DPDispatcher"] = None
+
+# Singleflight + short positive TTL cache for DP /health probes.
+_health_cache_ok_until: float = 0.0
+_health_cache_dispatcher: Optional["DPDispatcher"] = None
+_health_inflight_task: Optional[asyncio.Task] = None
+_health_inflight_dispatcher: Optional["DPDispatcher"] = None
+
+
+def reset_health_cache() -> None:
+    """Clear cached /health state (used on dispatcher swap and in unit tests)."""
+    global _health_cache_ok_until, _health_cache_dispatcher
+    global _health_inflight_task, _health_inflight_dispatcher
+    _health_cache_ok_until = 0.0
+    _health_cache_dispatcher = None
+    _health_inflight_task = None
+    _health_inflight_dispatcher = None
 
 
 def is_health_check_request(rid: Optional[str]) -> bool:
@@ -104,33 +126,44 @@ async def _lifespan(app: FastAPI):
 app = FastAPI(lifespan=_lifespan, **fastapi_telemetry_disabled_kwargs())
 
 
-def _register_encoder_url_with_bootstrap():
-    """Asynchronously register this encoder with each bootstrap URL.
+_register_stop_event: Optional[threading.Event] = None
+_register_thread: Optional[threading.Thread] = None
+
+
+def _register_encoder_url_with_bootstrap(
+    *,
+    retry_interval: float = 5.0,
+    max_retry_interval: float = 30.0,
+    heartbeat_interval: float = 30.0,
+    request_timeout: float = 5.0,
+):
+    """Asynchronously register and maintain heartbeat with each bootstrap URL.
 
     Spawns a daemon thread that retries each URL independently with bounded
-    backoff.  The encoder's own startup is not blocked: if some bootstrap
-    server is slow or unreachable, only the background worker waits.
-
-    Inspired by ``_ensure_prefill_info`` in disaggregation/decode.py: each
-    target keeps its own retry count and is retried at a fixed interval
-    instead of serialising sleeps in a single thread.
+    exponential backoff (never permanently giving up) and, once registered,
+    sends periodic ``heartbeat=True`` registrations so restarted/scaled P
+    nodes rediscover running encoders without reviving health-evicted ones.
     """
+    global _register_stop_event, _register_thread
 
     host = get_serving().host
     if not host or host in ("0.0.0.0", "::"):
         host = get_local_ip_auto(get_serving().host)
     scheme = "https" if get_serving().ssl_certfile else "http"
     encoder_url = NetworkAddress(host, get_serving().port).to_url(scheme)
-    payload = {"url": encoder_url}
-    bootstrap_urls = list(get_disagg().encoder_register_urls)
+    bootstrap_urls = [u.rstrip("/") for u in get_disagg().encoder_register_urls if u]
     if not bootstrap_urls:
         return
 
-    max_retries = 30
-    retry_interval = 5.0
-    request_timeout = 5.0
+    if _register_stop_event is not None:
+        _register_stop_event.set()
+    stop_event = threading.Event()
+    _register_stop_event = stop_event
 
-    def _try_register_once(bootstrap_url: str) -> bool:
+    def _try_register_once(bootstrap_url: str, heartbeat: bool) -> bool:
+        payload = {"url": encoder_url}
+        if heartbeat:
+            payload["heartbeat"] = True
         try:
             resp = http_requests.post(
                 f"{bootstrap_url}/register_encoder_url",
@@ -138,10 +171,11 @@ def _register_encoder_url_with_bootstrap():
                 timeout=request_timeout,
             )
             if resp.status_code == 200:
-                logger.info(
-                    f"Registered encoder URL '{encoder_url}' with bootstrap "
-                    f"at {bootstrap_url}"
-                )
+                if not heartbeat:
+                    logger.info(
+                        f"Registered encoder URL '{encoder_url}' with bootstrap "
+                        f"at {bootstrap_url}"
+                    )
                 return True
             logger.warning(
                 f"Bootstrap {bootstrap_url} returned {resp.status_code}: {resp.text}"
@@ -151,32 +185,63 @@ def _register_encoder_url_with_bootstrap():
         return False
 
     def _worker():
-        pending = list(bootstrap_urls)
-        retry_count = {url: 0 for url in pending}
-        while pending:
-            still_pending = []
-            for bootstrap_url in pending:
-                if _try_register_once(bootstrap_url):
+        state = {
+            url: {
+                "has_registered": False,
+                "backoff": retry_interval,
+                "next_at": 0.0,
+                "failing": False,
+            }
+            for url in bootstrap_urls
+        }
+        while not stop_event.is_set():
+            now = time.monotonic()
+            for bootstrap_url, st in state.items():
+                if stop_event.is_set():
+                    break
+                if now < st["next_at"]:
                     continue
-                retry_count[bootstrap_url] += 1
-                if retry_count[bootstrap_url] >= max_retries:
-                    logger.error(
-                        f"Giving up on bootstrap {bootstrap_url} after "
-                        f"{max_retries} attempts. Encoder discovery via this "
-                        f"bootstrap will be incomplete."
-                    )
-                    continue
-                still_pending.append(bootstrap_url)
-            pending = still_pending
-            if pending:
-                time.sleep(retry_interval)
+                ok = _try_register_once(bootstrap_url, heartbeat=st["has_registered"])
+                done_at = time.monotonic()
+                if ok:
+                    if st["failing"] and st["has_registered"]:
+                        logger.info(
+                            f"Re-established bootstrap heartbeat for '{encoder_url}' "
+                            f"at {bootstrap_url}"
+                        )
+                    st["has_registered"] = True
+                    st["failing"] = False
+                    st["backoff"] = retry_interval
+                    st["next_at"] = done_at + heartbeat_interval
+                else:
+                    if not st["failing"]:
+                        logger.warning(
+                            f"Bootstrap {bootstrap_url} unreachable for '{encoder_url}'; "
+                            f"retrying with backoff up to {max_retry_interval:.0f}s."
+                        )
+                        st["failing"] = True
+                    st["next_at"] = done_at + st["backoff"]
+                    st["backoff"] = min(max_retry_interval, st["backoff"] * 2.0)
+            next_wakeup = min(st["next_at"] for st in state.values())
+            wait_s = max(0.0, next_wakeup - time.monotonic())
+            if wait_s > 0 and stop_event.wait(wait_s):
+                break
 
-    threading.Thread(
+    _register_thread = threading.Thread(
         target=_worker, daemon=True, name="encoder-bootstrap-register"
-    ).start()
+    )
+    _register_thread.start()
 
 
 def _unregister_encoder_url_from_bootstrap():
+    global _register_stop_event, _register_thread
+    if _register_stop_event is not None:
+        _register_stop_event.set()
+    if _register_thread is not None and _register_thread.is_alive():
+        _register_thread.join(timeout=1.0)
+    _register_stop_event = None
+    _register_thread = None
+
     host = get_serving().host
     if not host or host in ("0.0.0.0", "::"):
         host = get_local_ip_auto(get_serving().host)
@@ -185,6 +250,7 @@ def _unregister_encoder_url_from_bootstrap():
     payload = {"url": encoder_url}
 
     for bootstrap_url in get_disagg().encoder_register_urls:
+        bootstrap_url = bootstrap_url.rstrip("/")
         try:
             resp = http_requests.delete(
                 f"{bootstrap_url}/unregister_encoder_url",
@@ -280,8 +346,72 @@ async def _drain_health_encode(
             cleanup_failed = True
             logger.exception("Encoder health cleanup failed for req_id=%s", req_id)
         finally:
+            health_encoder._encode_lock_acquired_monotonic = None
+            health_encoder._encode_lock_first_seen_locked_monotonic = None
             health_encoder.encode_dispatch_lock.release()
     return None if cleanup_failed else result
+
+
+@app.post("/encode_bin")
+async def handle_encode_bin_request(raw_request: Request):
+    """Binary /encode endpoint carrying raw media bytes without base64 inflation."""
+    from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES
+
+    content_length = raw_request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            declared = 0
+        if declared > MAX_REQUEST_BYTES:
+            return ORJSONResponse(
+                status_code=HTTPStatus.BAD_REQUEST,
+                content={
+                    "status": "error",
+                    "message": "Media exceeds the request byte budget",
+                    "req_id": None,
+                },
+            )
+    try:
+        body = await raw_request.body()
+        if len(body) > MAX_REQUEST_BYTES:
+            raise ValueError("Media exceeds the request byte budget")
+        request = unpack_encode_bin(body)
+    except ValueError as e:
+        return ORJSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content={
+                "status": "error",
+                "message": str(e),
+                "req_id": None,
+            },
+        )
+    return await handle_encode_request(request)
+
+
+@app.post("/release")
+async def handle_release_request(request: dict):
+    """Best-effort early cancellation/release of an abandoned encode request."""
+    req_id = request.get("req_id") if isinstance(request, dict) else None
+    if not isinstance(req_id, str) or not req_id:
+        return ORJSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content={"status": "error", "message": "missing or invalid req_id"},
+        )
+    released = False
+    if dp_dispatcher is not None:
+        released = dp_dispatcher.release(req_id)
+    else:
+        if encoder_scheduler is not None:
+            released = encoder_scheduler.cancel_queued(req_id)
+        if encoder is not None:
+            try:
+                await encoder.release_request(req_id)
+            except Exception:
+                logger.warning("Encoder /release cleanup failed for req_id=%s", req_id, exc_info=True)
+    return ORJSONResponse(
+        content={"status": "ok", "req_id": req_id, "released": released}
+    )
 
 
 @app.post("/encode")
@@ -541,6 +671,62 @@ async def handle_scheduler_receive_url_request(request: dict):
     return ORJSONResponse(content=None)
 
 
+async def _probe_dp_health(dispatcher: DPDispatcher) -> bool:
+    """Run one shared DP health probe and cache positive outcomes briefly."""
+    global _health_cache_ok_until, _health_cache_dispatcher
+    global _health_inflight_task, _health_inflight_dispatcher
+    try:
+        if hasattr(dispatcher, "select_health_probe_ranks"):
+            probe_ranks, wedged_ranks = dispatcher.select_health_probe_ranks()
+            if wedged_ranks:
+                logger.error(
+                    "Encoder DP health check failed: rank(s) %s stalled past "
+                    "encode hang budget without forward progress",
+                    wedged_ranks,
+                )
+                if _health_cache_dispatcher is dispatcher:
+                    _health_cache_ok_until = 0.0
+                return False
+            if not probe_ranks:
+                ok = dispatcher.all_ranks_alive
+                if ok:
+                    _health_cache_dispatcher = dispatcher
+                    _health_cache_ok_until = time.monotonic() + _HEALTH_CACHE_TTL_S
+                elif _health_cache_dispatcher is dispatcher:
+                    _health_cache_ok_until = 0.0
+                return ok
+            results = await dispatcher.broadcast(
+                {"_dp_type": "health_encode"},
+                timeout=HEALTH_CHECK_TIMEOUT,
+                ranks=probe_ranks,
+            )
+        else:
+            results = await dispatcher.broadcast(
+                {"_dp_type": "health_encode"},
+                timeout=HEALTH_CHECK_TIMEOUT,
+            )
+        ok = dispatcher.all_ranks_alive and not any(r.get("_error") for r in results)
+        if ok:
+            _health_cache_dispatcher = dispatcher
+            _health_cache_ok_until = time.monotonic() + _HEALTH_CACHE_TTL_S
+        elif _health_cache_dispatcher is dispatcher:
+            _health_cache_ok_until = 0.0
+        return ok
+    except MMError:
+        if _health_cache_dispatcher is dispatcher:
+            _health_cache_ok_until = 0.0
+        return False
+    except Exception:
+        logger.exception("Encoder DP health probe failed unexpectedly")
+        if _health_cache_dispatcher is dispatcher:
+            _health_cache_ok_until = 0.0
+        return False
+    finally:
+        if _health_inflight_dispatcher is dispatcher:
+            _health_inflight_task = None
+            _health_inflight_dispatcher = None
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate():
@@ -549,25 +735,51 @@ async def health_generate():
     Performs a dummy encode to verify the encoder is functional.
     Returns 200 if the encoder is healthy, 503 otherwise.
     """
+    global _health_cache_ok_until
+    global _health_inflight_task, _health_inflight_dispatcher
     if dp_dispatcher is not None:
-        # Strict: any dead (exited) rank fails health → orchestrator restarts.
+        # Strict: any dead (exited) rank fails health immediately — never masked
+        # by the positive TTL cache.
         if not dp_dispatcher.all_ranks_alive:
+            if _health_cache_dispatcher is dp_dispatcher:
+                _health_cache_ok_until = 0.0
             return Response(status_code=503)
+        if (
+            _health_cache_dispatcher is dp_dispatcher
+            and time.monotonic() < _health_cache_ok_until
+        ):
+            return Response(status_code=200)
         # Process-liveness (proc.sentinel) can't see a worker that's alive but
-        # wedged (hung GPU / NCCL deadlock / stalled ZMQ). Probe every rank with
-        # a tiny dummy encode; each worker runs it only when idle and otherwise
-        # reports healthy at once, keeping the probe off the GPU under load.
-        try:
-            results = await dp_dispatcher.broadcast(
-                {"_dp_type": "health_encode"},
-                timeout=HEALTH_CHECK_TIMEOUT,
-            )
-        except MMError:
-            return Response(status_code=503)
-        if any(r.get("_error") for r in results):
+        # wedged (hung GPU / NCCL deadlock / stalled ZMQ). Coalesce concurrent
+        # probes via singleflight into one broadcast across all ranks.
+        loop = asyncio.get_running_loop()
+        task = _health_inflight_task
+        if (
+            task is None
+            or task.done()
+            or _health_inflight_dispatcher is not dp_dispatcher
+            or task.get_loop() is not loop
+        ):
+            task = asyncio.create_task(_probe_dp_health(dp_dispatcher))
+            _health_inflight_task = task
+            _health_inflight_dispatcher = dp_dispatcher
+        ok = await asyncio.shield(task)
+        if not ok or not dp_dispatcher.all_ranks_alive:
+            if _health_cache_dispatcher is dp_dispatcher:
+                _health_cache_ok_until = 0.0
             return Response(status_code=503)
         return Response(status_code=200)
     if encoder is None:
+        return Response(status_code=503)
+
+    # Non-blocking busy/hang check before touching encode_dispatch_lock so
+    # active video/image encodes never stall /health while wedged GPUs still
+    # fail with 503.
+    try:
+        if check_encoder_busy_or_wedged(encoder, sched=encoder_scheduler):
+            return Response(status_code=200)
+    except MMError as e:
+        logger.error(f"Encoder health check failed: {e}")
         return Response(status_code=503)
 
     # Pick the first available modality for the dummy encode
@@ -598,6 +810,8 @@ async def health_generate():
         # collective dispatch, then recheck whether traffic made the probe
         # unnecessary while it waited for the lock.
         await encoder.encode_dispatch_lock.acquire()
+        encoder._encode_lock_acquired_monotonic = time.monotonic()
+        encoder._encode_lock_first_seen_locked_monotonic = None
         owns_dispatch_lock = True
         if encoder.has_pending_embeddings():
             return Response(status_code=200)
@@ -642,6 +856,8 @@ async def health_generate():
         return Response(status_code=503)
     finally:
         if owns_dispatch_lock:
+            encoder._encode_lock_acquired_monotonic = None
+            encoder._encode_lock_first_seen_locked_monotonic = None
             encoder.encode_dispatch_lock.release()
 
 
