@@ -2593,6 +2593,11 @@ class Envs:
     # the weight bytes are fixed per layer while the activation bytes scale
     # with rows, so re-tune from a prefill-length sweep.
     SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS = EnvInt(1024)
+    # Run the entire K3 shared-expert AG -> MLP -> RS chain on alt_stream while
+    # non-MegaMoE EP all-to-all (e.g. DeepEP v2) executes on the current stream.
+    # Requires a dedicated shared-expert subgroup (--shared-experts-tp-size <
+    # attn_tp_size); MegaMoE ignores this and keeps its fenced path.
+    SGLANG_K3_SHARED_EXPERTS_OVERLAP_EP_COMM = EnvBool(False)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)
