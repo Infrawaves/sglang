@@ -43,6 +43,8 @@ GT_KEY_PREFIX = b"g1:"
 GT_STATUSES = ("ok", "err", "media", "skip")
 _GT_DOMAIN = b"sglang:cache-gt:v1\x00"
 _ERROR_PAUSE_SECONDS = 5.0
+# Connections opened before the first request needs one (see warm_up).
+_WARM_CONNECTIONS = 4
 # Text after the first media item: b"t" + big-endian uint32, as in page_cache.
 _TYPED_TEXT = np.dtype([("t", "S1"), ("v", ">u4")])
 # Same clock as sglang.srt.observability.req_time_stats.monotonic_time, which
@@ -256,7 +258,14 @@ class CacheGtError(RuntimeError):
 
 
 class RedisGtStore:
-    """Lazy async client for one standalone Redis; no retries, no cluster mode."""
+    """Lazy async client for one standalone Redis; no retries, no cluster mode.
+
+    A failed call drops the whole client, so the next call reconnects through
+    the configured address. redis-py keeps a connection that got an error
+    reply: one left on a demoted primary (its clients not killed, or a
+    reconnect before the service moved) would answer READONLY to every write
+    until the process restarts.
+    """
 
     def __init__(
         self,
@@ -297,9 +306,15 @@ class RedisGtStore:
                 retry_on_timeout=False,
                 username=self._username,
                 password=self._password,
+                # redis-py 8 defaults to RESP3 with maintenance notifications:
+                # each connect sends CLIENT MAINT_NOTIFICATIONS (Redis 7.4
+                # answers ERR), and the pool stops replacing idle connections
+                # the server closed, so every connection a failover killed
+                # fails one call. RESP2 has neither.
+                protocol=2,
             )
             self._script = self._redis.register_script(_GT_LUA)
-        return self._redis
+        return self._redis, self._script
 
     async def account(
         self, keys: Sequence[bytes], *, elapsed_ms: int
@@ -311,17 +326,19 @@ class RedisGtStore:
         """
         if not keys:
             return (0, 0, 0, 0, 0)
+        client = None
         try:
-            client = self._client()
+            client, script = self._client()
             if not self._standalone_checked:
                 await self._check_standalone(client)
             result = await asyncio.wait_for(
-                self._script(keys=list(keys), args=[GT_WINDOW_MS, elapsed_ms]),
+                script(keys=list(keys), args=[GT_WINDOW_MS, elapsed_ms]),
                 timeout=self._timeout_seconds,
             )
         except (asyncio.CancelledError, CacheGtError):
             raise
         except Exception as exc:
+            await self._drop(client)
             raise CacheGtError(type(exc).__name__) from exc
         if (
             not isinstance(result, (list, tuple))
@@ -351,6 +368,48 @@ class RedisGtStore:
         if info.get("cluster_enabled"):
             raise CacheGtError("Redis Cluster is unsupported; use a standalone Redis")
         self._standalone_checked = True
+
+    async def warm_up(self, connections: int = _WARM_CONNECTIONS) -> None:
+        """Open connections and load the script before requests need them.
+
+        Otherwise a request's call on a new connection also pays the connect
+        and the AUTH handshake, and on a server without the script (a new
+        primary) NOSCRIPT and SCRIPT LOAD, which can exceed the header wait.
+        """
+        client = None
+        try:
+            client, _ = self._client()
+            if not self._standalone_checked:
+                await self._check_standalone(client)
+            # Concurrent commands make the pool open one connection each.
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    client.script_load(_GT_LUA),
+                    *(client.ping() for _ in range(connections - 1)),
+                    return_exceptions=True,
+                ),
+                timeout=self._timeout_seconds,
+            )
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result
+        except (asyncio.CancelledError, CacheGtError):
+            raise
+        except Exception as exc:
+            await self._drop(client)
+            raise CacheGtError(type(exc).__name__) from exc
+
+    async def _drop(self, client) -> None:
+        """Forget a failed client; the next call reconnects through the URL."""
+        if client is None or client is not self._redis:
+            return  # never created, or another call already replaced it
+        self._redis = self._script = None
+        try:
+            await client.aclose()
+        except Exception as exc:
+            logger.debug(
+                "Cache GT Redis close failed error_type=%s", type(exc).__name__
+            )
 
     async def aclose(self) -> None:
         client, self._redis, self._script = self._redis, None, None
@@ -413,6 +472,7 @@ class CacheGtAccountant:
         self._tasks: set[asyncio.Task] = set()
         self._paused_until = 0.0
         self._closing = False
+        self._warm = False  # the store's current client has been warmed up
 
     def track(
         self,
@@ -422,7 +482,16 @@ class CacheGtAccountant:
         multimodal: bool,
         namespace: str,
     ) -> GtRequest:
-        """Decide before dispatch; multimodal requests need the final input."""
+        """Decide before dispatch; multimodal requests need the final input.
+
+        The first request, and the first one after a Redis error pause, also
+        warms up the store in the background; its decision comes after prefill.
+        """
+        if not self._warm and not self._closing and _clock() >= self._paused_until:
+            self._warm = True
+            task = asyncio.create_task(self._warm_up())
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
         return GtRequest(
             arrival=arrival if arrival is not None else _clock(),
             namespace=namespace,
@@ -569,6 +638,7 @@ class CacheGtAccountant:
             counts = await self._store.account(keys, elapsed_ms=elapsed_ms)
         except CacheGtError as exc:
             self._paused_until = _clock() + _ERROR_PAUSE_SECONDS
+            self._warm = False  # rewarm after the pause: the client may be gone
             self._observe_redis("error", _clock() - started)
             logger.warning(
                 "Cache GT Redis failed rid=%s blocks=%d error=%s; pausing %.0fs",
@@ -580,6 +650,22 @@ class CacheGtAccountant:
             return GtResult("err")
         self._observe_redis("success", _clock() - started)
         return counts
+
+    async def _warm_up(self) -> None:
+        try:
+            await self._store.warm_up()
+        except CacheGtError as exc:
+            self._paused_until = _clock() + _ERROR_PAUSE_SECONDS
+            self._warm = False
+            logger.warning(
+                "Cache GT Redis warm-up failed error=%s; pausing %.0fs",
+                exc,
+                _ERROR_PAUSE_SECONDS,
+            )
+        except Exception as exc:  # observation only; never retried per request
+            logger.warning(
+                "Cache GT Redis warm-up failed error_type=%s", type(exc).__name__
+            )
 
     async def attach(self, request: GtRequest, meta_info: Optional[dict]) -> None:
         """Put the decision into an output's meta_info, waiting once if needed."""
