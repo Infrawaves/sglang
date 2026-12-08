@@ -463,7 +463,7 @@ def _declared_order(*, canonical: str, original: str) -> str:
     return json.dumps(restored, ensure_ascii=False, separators=(",", ":"))
 
 
-_VALIDATE_CONFIG = {"validateLevel": "lite"}
+_VALIDATE_CONFIG = {"validateLevel": "loose"}
 
 
 def main() -> None:
