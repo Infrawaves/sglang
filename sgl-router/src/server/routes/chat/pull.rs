@@ -171,7 +171,7 @@ pub(super) async fn dispatch(
         || value.get("sampling_params").is_some_and(|params| {
             !params.is_null()
                 && (!params.is_object()
-                    || params.get("n").is_some_and(|n| n.as_u64() != Some(1))
+                    || params.get("n").is_some_and(|n| !n.is_null() && n.as_u64() != Some(1))
                     || params
                         .get("beam_width")
                         .is_some_and(|width| !width.is_null() && width.as_u64() != Some(1)))
