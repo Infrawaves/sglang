@@ -1,9 +1,4 @@
-"""ScheduleBatch.filter_batch drops the dense logit_bias with its last biased request.
-
-Before the release, the zero rows stayed on the running batch for as long as it
-was nonempty, and every merge and filter reallocated them at the current batch
-size. CPU-only.
-"""
+"""ScheduleBatch.filter_batch drops the dense logit_bias with its last biased request."""
 
 import types
 import unittest

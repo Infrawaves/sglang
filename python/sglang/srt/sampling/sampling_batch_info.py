@@ -185,18 +185,13 @@ class SamplingBatchInfo:
 
         logit_bias = None
         if any(r.sampling_params.logit_bias is not None for r in reqs):
+            # Temporary, paired with the release in ScheduleBatch.filter_batch;
+            # removed with upstream's per-slot logit_bias (sgl-project/sglang#53695).
             logit_bias = torch.zeros(len(reqs), vocab_size, device=device)
-            # Temporary, with the release in ScheduleBatch.filter_batch: remove
-            # after moving to upstream's per-slot logit_bias (sgl-project/sglang#53695).
-            logger.info(
-                "Dense logit_bias [%d, %d] created for rids=%s",
-                len(reqs),
-                vocab_size,
-                [r.rid for r in reqs if r.sampling_params.logit_bias is not None],
-            )
-            rows, cols, vals = [], [], []
+            rows, cols, vals, biased_rids = [], [], [], []
             for i, r in enumerate(reqs):
                 if r.sampling_params.logit_bias is not None:
+                    biased_rids.append(r.rid)
                     # Dedup on int(key) first ("1" and "01" collide): duplicate
                     # indices make the index_put below nondeterministic on CUDA.
                     row_bias = {
@@ -207,6 +202,12 @@ class SamplingBatchInfo:
                         rows.append(i)
                         cols.append(token_id)
                         vals.append(value)
+            logger.info(
+                "Dense logit_bias [%d, %d] created for rids=%s",
+                len(reqs),
+                vocab_size,
+                biased_rids,
+            )
             if rows:
                 logit_bias[
                     _rows_to_device_indices(rows, device, _pin),

@@ -3540,13 +3540,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
-        # Temporary fix: drop the dense [bs, vocab] logit_bias once no remaining
-        # request has one. Otherwise the zero rows outlive the biased request for as
-        # long as the running batch stays nonempty, and every later merge and filter
-        # reallocates them at the new batch size, which leaves one idle allocator
-        # segment per batch-size high on the scheduler stream. Remove after the
-        # rebase onto upstream's per-slot logit_bias (sgl-project/sglang#53695),
-        # which no longer builds this tensor.
+        # Temporary: free the dense logit_bias with the last biased request;
+        # removed with upstream's per-slot logit_bias (sgl-project/sglang#53695).
         if self.sampling_info.logit_bias is not None and not any(
             req.sampling_params.logit_bias is not None for req in self.reqs
         ):
