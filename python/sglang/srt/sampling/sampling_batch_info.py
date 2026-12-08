@@ -186,6 +186,14 @@ class SamplingBatchInfo:
         logit_bias = None
         if any(r.sampling_params.logit_bias is not None for r in reqs):
             logit_bias = torch.zeros(len(reqs), vocab_size, device=device)
+            # Temporary, with the release in ScheduleBatch.filter_batch: remove
+            # after moving to upstream's per-slot logit_bias (sgl-project/sglang#53695).
+            logger.info(
+                "Dense logit_bias [%d, %d] created for rids=%s",
+                len(reqs),
+                vocab_size,
+                [r.rid for r in reqs if r.sampling_params.logit_bias is not None],
+            )
             rows, cols, vals = [], [], []
             for i, r in enumerate(reqs):
                 if r.sampling_params.logit_bias is not None:
