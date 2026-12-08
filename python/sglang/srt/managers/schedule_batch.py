@@ -3540,6 +3540,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
+        # Temporary: free the dense logit_bias with the last biased request;
+        # removed with upstream's per-slot logit_bias (sgl-project/sglang#53695).
+        if self.sampling_info.logit_bias is not None and not any(
+            req.sampling_params.logit_bias is not None for req in self.reqs
+        ):
+            logger.info(
+                "Dense logit_bias released: no biased request left (bs=%d)",
+                len(self.reqs),
+            )
+            self.sampling_info.logit_bias = None
+
         self.sampling_info.filter_batch(keep_indices, keep_indices_device)
         if self.spec_info:
             self.spec_info.filter_batch(
