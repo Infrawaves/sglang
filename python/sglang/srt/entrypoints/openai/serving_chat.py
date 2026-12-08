@@ -51,6 +51,7 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
 from fastapi.responses import ORJSONResponse, StreamingResponse
 from jsonschema import SchemaError
 
+from sglang.srt.cache_accounting.gt import GT_HEADER, format_gt_header
 from sglang.srt.constrained.json_schema_validation import (
     validate_xgrammar_json_schema,
 )
@@ -3603,7 +3604,8 @@ class OpenAIServingChat(OpenAIServingBase):
 
     @staticmethod
     def _physical_cache_headers(meta_info: Dict[str, Any]) -> Dict[str, str]:
-        """Expose prefill reuse, excluding decode-local radix reuse in PD."""
+        """Expose prefill reuse (excluding decode-local radix reuse in PD) and the
+        shared theoretical 2-hour cache result; both are internal headers."""
         finish_reason = meta_info.get("finish_reason")
         reason = (
             finish_reason.get("type")
@@ -3612,14 +3614,18 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         if reason in ("abort", "error"):
             return {}
+        headers = {}
+        cache_gt = format_gt_header(meta_info.get("cache_gt"))
+        if cache_gt is not None:
+            headers[GT_HEADER] = cache_gt
         if get_disagg().disaggregation_mode == "decode":
             # Missing is unknown, not zero; never substitute max(P, D).
             cached_tokens = meta_info.get("prefill_cached_tokens")
         else:
             cached_tokens = meta_info.get("cached_tokens", 0) or 0
-        if cached_tokens is None:
-            return {}
-        return {"X-Sgl-Cached-Tokens": str(cached_tokens)}
+        if cached_tokens is not None:
+            headers["X-Sgl-Cached-Tokens"] = str(cached_tokens)
+        return headers
 
     def _usage_headers(
         self, meta_info: Dict[str, Any], *, generation_stub_tokens: int = 3
@@ -4550,11 +4556,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 ret_item["output_ids"] if request.return_token_ids else None
             )
 
+            # cache_gt reflects every user's prompts; it stays in internal headers.
             choice_meta_info = (
                 {
                     key: value
                     for key, value in ret_item["meta_info"].items()
-                    if key != "cache_usage"
+                    if key not in ("cache_usage", "cache_gt")
                 }
                 if request.return_meta_info
                 else None

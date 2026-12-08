@@ -574,5 +574,9 @@ POSITIONAL_FIELD_ORDER = (
     "cache_redis_cluster",
     # Request log additions preserve all existing positional slots.
     "log_requests_logprobs",
+    # Theoretical prompt-cache ledger additions preserve all existing slots.
+    "cache_gt_redis_url",
+    "cache_gt_timeout",
+    "cache_gt_header_wait_ms",
 )
 # fmt: on
