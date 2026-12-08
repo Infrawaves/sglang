@@ -2439,6 +2439,57 @@ class MultimodalRequestTestCase(CustomTestCase):
         )
         self.assertEqual(captured["adapted_request"].modalities, ["image"])
 
+    def test_input_image_detail_original_is_accepted(self):
+        """An input_image with detail "original" used to get a 400 once converted
+        to a chat image part; an unknown detail must still 400 before generation."""
+        serving = make_serving(is_multimodal=True)
+        seen_details = []
+
+        def fake_process(chat_request, is_multimodal, **_):
+            seen_details.append(chat_request.messages[0].content[1].image_url.detail)
+            return MessageProcessingResult(
+                prompt="rendered multimodal prompt",
+                prompt_ids=[9, 9, 9],
+                image_data=["http://example.com/cat.png"],
+                audio_data=None,
+                video_data=None,
+                modalities=["image"],
+                stop=[],
+            )
+
+        serving._process_messages = Mock(side_effect=fake_process)
+
+        def request_with(detail):
+            return ResponsesRequest(
+                model="x",
+                input=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "describe it"},
+                            {
+                                "type": "input_image",
+                                "image_url": "http://example.com/cat.png",
+                                "detail": detail,
+                            },
+                        ],
+                    }
+                ],
+                store=False,
+            )
+
+        asyncio.run(
+            serving._make_request(
+                request_with("original"), None, serving.tokenizer_manager.tokenizer
+            )
+        )
+        self.assertEqual(seen_details, ["original"])
+
+        response = asyncio.run(serving.create_responses(request_with("foo")))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(seen_details, ["original"])
+        serving.tokenizer_manager.generate_request.assert_not_called()
+
     def test_multimodal_token_first_specs_route_through_prompt_ids(self):
         """Bug regression: token-first encoders leave prompt == "" with
         non-empty prompt_ids; forwarding the empty text 400s in
