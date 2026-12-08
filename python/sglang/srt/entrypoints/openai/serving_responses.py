@@ -46,7 +46,7 @@ from openai.types.responses.response_reasoning_summary_part_done_event import (
     Part as ResponseReasoningSummaryDonePart,
 )
 from openai_harmony import Message as OpenAIMessage
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from sglang.srt.entrypoints.context import (
     ConversationContext,
@@ -107,6 +107,7 @@ from sglang.srt.entrypoints.openai.serving_chat import (
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
+from sglang.srt.entrypoints.validation_errors import validation_error_message
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -139,6 +140,10 @@ class _MediaInputValidationError(ValueError):
 
 
 class _ToolSchemaValidationError(ValueError):
+    pass
+
+
+class _InputValidationError(ValueError):
     pass
 
 
@@ -482,7 +487,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
                 require_reasoning = processed_messages.require_reasoning
 
-        except (_MediaInputValidationError, _ToolSchemaValidationError) as e:
+        except (
+            _MediaInputValidationError,
+            _ToolSchemaValidationError,
+            _InputValidationError,
+        ) as e:
             return self.create_error_response(str(e))
         except HTTPException as e:
             # Preserve upstream HTTP status codes, including server failures.
@@ -961,29 +970,35 @@ class OpenAIServingResponses(OpenAIServingChat):
         is_allowed_tools = (
             isinstance(tool_choice, dict) and tool_choice["type"] == "allowed_tools"
         )
-        chat_request = ChatCompletionRequest(
-            model=request.model,
-            messages=messages,
-            stream=request.stream,
-            tools=chat_tools or None,
-            # Preserve an omitted choice: an explicit "none" adds a K3 control
-            # message even without tools, changing the prompt and cache keys.
-            tool_choice=(
-                self._chat_tool_choice(tool_choice)
-                if chat_tools
-                or is_allowed_tools
-                or "tool_choice" in request.model_fields_set
-                else None
-            ),
-            parallel_tool_calls=(
-                request.parallel_tool_calls
-                if request.parallel_tool_calls is not None
-                else True
-            ),
-            stop=request.stop,
-            reasoning_effort=(request.reasoning.effort if request.reasoning else None),
-            chat_template_kwargs=request.chat_template_kwargs,
-        )
+        try:
+            chat_request = ChatCompletionRequest(
+                model=request.model,
+                messages=messages,
+                stream=request.stream,
+                tools=chat_tools or None,
+                # Preserve an omitted choice: an explicit "none" adds a K3 control
+                # message even without tools, changing the prompt and cache keys.
+                tool_choice=(
+                    self._chat_tool_choice(tool_choice)
+                    if chat_tools
+                    or is_allowed_tools
+                    or "tool_choice" in request.model_fields_set
+                    else None
+                ),
+                parallel_tool_calls=(
+                    request.parallel_tool_calls
+                    if request.parallel_tool_calls is not None
+                    else True
+                ),
+                stop=request.stop,
+                reasoning_effort=(
+                    request.reasoning.effort if request.reasoning else None
+                ),
+                chat_template_kwargs=request.chat_template_kwargs,
+            )
+        except ValidationError as e:
+            # The broad handler would log a traceback and echo the whole input.
+            raise _InputValidationError(validation_error_message(e.errors())) from None
         chat_request._template_tools = self._response_tools_to_template_tools(request)
 
         media_error = self._validate_media_content(chat_request)
@@ -1896,6 +1911,16 @@ class OpenAIServingResponses(OpenAIServingChat):
             ],
         }
 
+    @staticmethod
+    def _replayed_tool_call_name(message: dict) -> str:
+        # The chat encoder looks the name up while rendering the history.
+        name = message.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise _InputValidationError(
+                f"input {message['type']} item: 'name' must be a non-empty string."
+            )
+        return name
+
     @classmethod
     def _normalize_response_message_for_chat(
         cls,
@@ -1941,7 +1966,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 raw = orjson.dumps(raw).decode("utf-8")
             else:
                 raw = "{}"
-            name = message.get("name")
+            name = cls._replayed_tool_call_name(message)
             if tool_call_parser == "muse" and message.get("namespace"):
                 name = f"{message['namespace']}.{name}"
             return cls._chat_tool_call_message(message, name, raw)
@@ -1949,7 +1974,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Replay through the same single-string shim the tool was offered as.
             return cls._chat_tool_call_message(
                 message,
-                message.get("name"),
+                cls._replayed_tool_call_name(message),
                 encode_custom_tool_input(message.get("input") or ""),
             )
         if msg_type in ("function_call_output", "custom_tool_call_output"):

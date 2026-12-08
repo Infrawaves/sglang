@@ -884,18 +884,6 @@ class ChatCompletionMessageGenericParam(BaseModel):
     # the Kimi K3 encoding only; a flag on any other message is ignored.
     partial: Optional[bool] = None
 
-    @model_validator(mode="after")
-    def validate_assistant_tool_call_names(self):
-        # FunctionResponse.name is optional for streaming deltas,
-        # but request history must name each call so the chat template can render it.
-        if self.role != "assistant" or not self.tool_calls:
-            return self
-        for index, tool_call in enumerate(self.tool_calls):
-            name = tool_call.function.name
-            if not isinstance(name, str) or not name:
-                raise ValueError(f"tool_calls[{index}]: 'function.name' is required")
-        return self
-
     @field_validator("role", mode="before")
     @classmethod
     def _normalize_role(cls, v):
@@ -1375,6 +1363,27 @@ class ChatCompletionRequest(PDRoutingFields):
             for tool_index, tool in enumerate(tools):
                 cls._validate_dynamic_tool(index, tool_index, tool)
         return values
+
+    # FunctionResponse.name is optional for streaming deltas, but request history
+    # must name each call so the chat template can render it. Checked on the
+    # request, not the message: a message-level error would also report the
+    # failed ChatCompletionMessageUserParam union branch.
+    @model_validator(mode="after")
+    def validate_assistant_tool_call_names(self):
+        for message_index, message in enumerate(self.messages):
+            if (
+                not isinstance(message, ChatCompletionMessageGenericParam)
+                or message.role != "assistant"
+            ):
+                continue
+            for tool_index, tool_call in enumerate(message.tool_calls or []):
+                name = tool_call.function.name
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError(
+                        f"messages[{message_index}].tool_calls[{tool_index}]"
+                        ".function.name must be a non-empty string."
+                    )
+        return self
 
     @classmethod
     def _validate_dynamic_tool(cls, index: int, tool_index: int, tool: Any) -> None:

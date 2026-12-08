@@ -1074,11 +1074,18 @@ class TestAssistantToolCallNames(unittest.TestCase):
             "missing": {"arguments": "{}"},
             "null": {"name": None, "arguments": "{}"},
             "empty": {"name": "", "arguments": "{}"},
+            "blank": {"name": "   ", "arguments": "{}"},
         }.items():
             with self.subTest(case=label):
                 with self.assertRaises(ValidationError) as ctx:
                     self._request(function)
-                self.assertIn("'function.name' is required", str(ctx.exception))
+                # One request-level error: no failed Union branch beside it.
+                (error,) = ctx.exception.errors()
+                self.assertEqual(error["loc"], ())
+                self.assertIn(
+                    "messages[1].tool_calls[0].function.name must be a non-empty string.",
+                    error["msg"],
+                )
 
 
 if __name__ == "__main__":

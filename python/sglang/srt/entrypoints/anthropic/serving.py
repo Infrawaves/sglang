@@ -53,6 +53,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.entrypoints.validation_errors import validation_error_message
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 if TYPE_CHECKING:
@@ -202,6 +203,12 @@ class AnthropicServing:
             chat_request = self._convert_to_chat_completion_request(request)
         except asyncio.CancelledError:
             raise
+        except ValidationError as e:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message=validation_error_message(e.errors()),
+            )
         except Exception as e:
             logger.exception("Error converting Anthropic request: %s", e)
             return self._error_response(
@@ -1490,6 +1497,12 @@ class AnthropicServing:
             chat_request = self._convert_to_chat_completion_request(messages_request)
         except asyncio.CancelledError:
             raise
+        except ValidationError as e:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message=validation_error_message(e.errors()),
+            )
         except Exception as e:
             logger.exception("Error converting count_tokens request: %s", e)
             return self._error_response(
