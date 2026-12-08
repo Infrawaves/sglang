@@ -25,6 +25,15 @@ const FLEET_RECHECK: Duration = Duration::from_secs(1);
 /// someone can claim skip it: at scale it ran bucket checks for every queued
 /// request against every prefill. Arbitrary; bounds a stuck request to 5 s.
 const FLEET_REFRESH_EMPTY: Duration = Duration::from_secs(5);
+/// A queued request that nobody has been able to claim for this long fails, so
+/// a client can retry another router instead of waiting out the request
+/// timeout while every prefill is gone. Arbitrary; agent liveness already
+/// takes up to 45 s to lapse, so the total stays around a minute.
+const NO_CLAIMANT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request whose claim found no admissible decode stays out of
+/// the queue, so the next claim reaches the requests behind it. Arbitrary;
+/// about one agent retry backoff.
+const DECODE_REJECT_BACKOFF: Duration = Duration::from_millis(250);
 /// Room left in the offer body for the rid, bootstrap fields and sampling
 /// defaults dispatch adds after this check. Arbitrary but generous.
 const OFFER_BODY_HEADROOM: usize = 64 * 1024;
@@ -208,6 +217,8 @@ pub(super) async fn dispatch(
             "pull requires a nonempty prompt".into(),
         ));
     }
+    // Accepted above as one sample; the prefill intake must read it the same way.
+    request.drop_null_sample_count()?;
     request.forward_prompt_ids()?;
     // Replacing text with JSON ids can grow the body past what an offer may
     // carry; refuse here rather than after the request was queued and claimed.
@@ -239,6 +250,7 @@ pub(super) async fn dispatch(
     let mut next_check = Instant::now() + FLEET_RECHECK;
     let mut next_refresh = Instant::now() + FLEET_REFRESH_EMPTY;
     let mut nobody_eligible = false;
+    let mut nobody_since: Option<Instant> = None;
     let dispatch = async {
         loop {
             let assignment = loop {
@@ -254,8 +266,20 @@ pub(super) async fn dispatch(
                         next_refresh = now + FLEET_REFRESH_EMPTY;
                         let eligible = eligible_prefills(ctx, resolver, &request, &headers).await?;
                         nobody_eligible = eligible.is_empty();
+                        nobody_since = if nobody_eligible {
+                            Some(nobody_since.unwrap_or(now))
+                        } else {
+                            None
+                        };
                         let matched = prefix_hits(ctx, &request, &eligible, tokens);
                         ctx.pull_queue.update_candidates(&lease, eligible, matched);
+                    }
+                    if nobody_since
+                        .is_some_and(|since| now.duration_since(since) >= NO_CLAIMANT_TIMEOUT)
+                    {
+                        return Err(ApiError::NoPrefillWorkersAvailable {
+                            model: request.model.0.clone(),
+                        });
                     }
                 }
                 tokio::select! {
@@ -285,13 +309,20 @@ pub(super) async fn dispatch(
             {
                 Ok(workers) => workers,
                 Err(
-                    ApiError::NoPrefillWorkersAvailable { .. }
-                    | ApiError::NoDecodeWorkersAvailable { .. }
-                    | ApiError::NoHealthyWorkers { .. }
-                    | ApiError::PolicySelectionFailed { .. },
+                    ApiError::NoPrefillWorkersAvailable { .. } | ApiError::NoHealthyWorkers { .. },
                 ) => {
                     assignment.reject();
                     ctx.pull_queue.requeue(&lease);
+                    continue;
+                }
+                // Decode is full or gone: requeued at once, the next poll from any
+                // prefill claims this request again ahead of ones that could run.
+                Err(
+                    ApiError::NoDecodeWorkersAvailable { .. }
+                    | ApiError::PolicySelectionFailed { .. },
+                ) => {
+                    assignment.reject();
+                    ctx.pull_queue.requeue_after(&lease, DECODE_REJECT_BACKOFF);
                     continue;
                 }
                 Err(error) => {

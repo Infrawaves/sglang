@@ -46,6 +46,8 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.fail_status = False
         self.fail_outcome = False
         self.delay_intake = False
+        # Request ids whose local intake waits for intake_continue.
+        self.blocked_rids = set()
         self.assignment_offered = False
         self.offer_started = asyncio.Event()
         self.offer_continue = asyncio.Event()
@@ -116,6 +118,31 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             ready=ready,
         )
         await self.agent.start()
+
+    async def _serve_router(self, handler) -> str:
+        app = web.Application()
+        app.router.add_post("/internal/pull/{action}", handler)
+        # Cleanup must not wait for a parked long poll to finish.
+        runner = web.AppRunner(app, shutdown_timeout=0.1)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        return f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+
+    @staticmethod
+    def _offer(assignment_id: str, request_id: str) -> web.Response:
+        return web.json_response(
+            {
+                "status": "offer",
+                "assignment_id": assignment_id,
+                "request_id": request_id,
+                "path": "/generate",
+                "input_tokens": 3,
+                "body": {"input_ids": [1, 2, 3]},
+                "expires_in_ms": 30000,
+            }
+        )
 
     async def _budget(self, *, action, reservation_id, **kwargs):
         if action == "peek" and self.stall_scheduler:
@@ -215,7 +242,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.execution_bodies.append(body)
         self.local_auth.append(request.headers.get("Authorization"))
         self.intake_started.set()
-        if self.delay_intake:
+        if self.delay_intake or body["rid"] in self.blocked_rids:
             await self.intake_continue.wait()
         reservation_id = body["prefill_pull_reservation_id"]
         if self.reservations[reservation_id] != "bound":
@@ -800,9 +827,9 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.assertEqual(rejected, ["assignment-b"])
         self.assertEqual(list(self.agent._assignments), ["assignment-a"])
 
-    async def test_one_assignment_releases_its_grant_once(self):
-        """Each release is a scheduler IPC plus a TP collective; one assignment
-        sent up to three."""
+    async def test_a_successful_assignment_sends_no_release(self):
+        """Each release is a scheduler IPC plus a TP collective. A 2xx prefill
+        already consumed its grant, yet still sent one (once sent up to three)."""
         self.local_status = 200
         self.local_response = b"{}"
         await self._start()
@@ -810,7 +837,195 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         async with asyncio.timeout(3):
             while self.agent._assignments:
                 await asyncio.sleep(0.005)
+        self.assertEqual(self.release_calls, 0)
+
+    async def test_a_failed_assignment_releases_its_grant_once(self):
+        """A non-2xx intake may not have consumed its grant, so it must still be
+        revoked, exactly once."""
+        await self._start()
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        async with asyncio.timeout(3):
+            while self.agent._assignments:
+                await asyncio.sleep(0.005)
         self.assertEqual(self.release_calls, 1)
+
+    async def test_shutdown_releases_a_running_assignment_once(self):
+        """Shutdown released a running assignment's grant again after its own
+        cleanup had already done so: another scheduler IPC and TP collective."""
+        self.delay_intake = True
+        await self._start()
+        await asyncio.wait_for(self.intake_started.wait(), 3)
+        await self.agent.close()
+        self.assertEqual(self.release_calls, 1)
+
+    async def test_shutdown_does_not_release_an_assignment_that_ended_meanwhile(self):
+        """Close listed the assignments, awaited the claim loops' shutdown, then
+        read which had started: one ending in between was on the list but no
+        longer started, so its grant was released a second time."""
+        self.delay_intake = True
+        await self._start()
+        await asyncio.wait_for(self.intake_started.wait(), 3)
+        stop_claims = self.agent._stop_claims
+
+        async def finish_the_assignment_then_stop(**kwargs):
+            self.intake_continue.set()
+            async with asyncio.timeout(3):
+                while self.agent._assignments:
+                    await asyncio.sleep(0.005)
+            await stop_claims(**kwargs)
+
+        self.agent._stop_claims = finish_the_assignment_then_stop
+        await self.agent.close()
+        self.assertEqual(self.release_calls, 1)
+
+    async def test_an_outcome_retry_does_not_hold_a_request_slot(self):
+        """An assignment retrying an unacknowledged outcome kept its request
+        slot, so a router slow to acknowledge outcomes cut concurrency."""
+        other_polls = []
+
+        async def other(request):
+            body = await request.json()
+            action = request.match_info["action"]
+            if action != "acquire":
+                return web.json_response({"status": "committed"})
+            if body["max_tokens"] == 0:
+                return web.json_response({"status": "empty"})
+            other_polls.append(body["poll_id"])
+            if len(other_polls) == 1:
+                # Offered only once assignment-a is reporting, so the agent
+                # holds one reporting and one executing assignment.
+                await self.outcome_attempted.wait()
+                return self._offer("assignment-b", "other-rid")
+            await asyncio.sleep(30)
+            return web.json_response({"status": "empty"})
+
+        other_url = await self._serve_router(other)
+        self.fail_outcome = True
+        self.blocked_rids.add("other-rid")
+        await self._start(max_inflight=2, other_routers=(other_url,))
+        async with asyncio.timeout(3):
+            while len(other_polls) < 2:
+                await asyncio.sleep(0.005)
+        self.assertEqual(
+            sorted(self.agent._assignments), ["assignment-a", "assignment-b"]
+        )
+
+    async def test_a_hold_from_one_router_pauses_claims_from_the_others(self):
+        """A router holding this worker for a starved request only paused its
+        own claims; the other routers kept taking the room it waited for."""
+        self.empty_reply = {"status": "empty", "held": True}
+        self.empty_polls = 10**6
+        other_polls = []
+        rejected = []
+
+        async def other(request):
+            body = await request.json()
+            action = request.match_info["action"]
+            if action == "reject":
+                rejected.append(body["assignment_id"])
+                return web.json_response({"status": "expired"})
+            if action != "acquire" or body["max_tokens"] == 0:
+                return web.json_response({"status": "empty"})
+            other_polls.append(body["poll_id"])
+            if len(other_polls) == 1:
+                # An offer from a poll opened before the hold began.
+                while not self.agent._held_until:
+                    await asyncio.sleep(0.005)
+                return self._offer("assignment-b", "other-rid")
+            await asyncio.sleep(0.01)
+            return web.json_response({"status": "empty"})
+
+        other_url = await self._serve_router(other)
+        await self._start(max_inflight=2, other_routers=(other_url,))
+        async with asyncio.timeout(3):
+            while not rejected:
+                await asyncio.sleep(0.005)
+        self.assertEqual(rejected, ["assignment-b"])
+        await asyncio.sleep(0.2)
+        self.assertEqual(len(other_polls), 1)
+        self.assertNotIn("other-rid", self.executed)
+        # Once the hold ends, the other router is claimed from again.
+        self.empty_polls = 0
+        async with asyncio.timeout(3):
+            while len(other_polls) < 2:
+                await asyncio.sleep(0.005)
+
+    async def test_a_holding_routers_offer_is_admitted_while_another_holds(self):
+        """The agent cleared a router's own hold on its offer before admitting
+        it, so with a second router holding, the first one's executable offer
+        was rejected and both starved requests waited."""
+        self.empty_reply = {"status": "empty", "held": True}
+        self.empty_polls = 10**6
+
+        async def holder(request):
+            if request.match_info["action"] == "acquire":
+                return web.json_response({"status": "empty", "held": True})
+            return web.json_response({"status": "expired"})
+
+        holder_url = await self._serve_router(holder)
+        await self._start(max_inflight=2, other_routers=(holder_url,))
+        async with asyncio.timeout(3):
+            while len(self.agent._held_until) < 2:
+                await asyncio.sleep(0.005)
+        # The main router's next poll offers the request it was holding for.
+        self.empty_polls = 0
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        self.assertEqual(self.executed, ["router-engine-rid"])
+        self.assertFalse(self.assignment_rejected.is_set())
+
+    async def _serve_healthy_router(self, offered_after: asyncio.Event):
+        # Offers one request once `offered_after` is set and acknowledges its
+        # outcome; returns the URL and the outcomes it received.
+        outcomes = []
+
+        async def healthy(request):
+            body = await request.json()
+            action = request.match_info["action"]
+            if action == "acquire":
+                if body["max_tokens"] == 0 or outcomes:
+                    return web.json_response({"status": "empty"})
+                await offered_after.wait()
+                return self._offer("assignment-b", "other-rid")
+            if action == "outcome":
+                outcomes.append(body)
+                return web.json_response({"status": "completed"})
+            return web.json_response({"status": "committed"})
+
+        return await self._serve_router(healthy), outcomes
+
+    async def test_one_routers_outcome_backlog_does_not_block_another(self):
+        """The outcome backlog was capped across routers: with max_inflight=1,
+        one router failing to acknowledge an outcome rejected every offer from
+        the healthy routers too."""
+        self.fail_outcome = True
+        healthy_url, outcomes = await self._serve_healthy_router(self.outcome_attempted)
+        await self._start(max_inflight=1, other_routers=(healthy_url,))
+        async with asyncio.timeout(3):
+            while not outcomes:
+                await asyncio.sleep(0.005)
+        self.assertIn("other-rid", self.executed)
+
+    async def test_a_failed_execution_frees_its_slot_while_reporting(self):
+        """Only the normal path freed the request slot before reporting: after
+        an execution error, the outcome retries kept the worker full."""
+        self.fail_outcome = True
+        self.offer_continue.clear()
+        healthy_url, outcomes = await self._serve_healthy_router(self.outcome_attempted)
+        await self._start(max_inflight=1, other_routers=(healthy_url,))
+        execute = self.agent._execute
+
+        async def fail_the_first(body, headers):
+            if body["rid"] == "router-engine-rid":
+                raise RuntimeError("local /generate failed")
+            return await execute(body, headers)
+
+        self.agent._execute = fail_the_first
+        self.offer_continue.set()
+        async with asyncio.timeout(3):
+            while not outcomes:
+                await asyncio.sleep(0.005)
+        self.assertEqual(self.outcomes[0]["status_code"], 502)
+        self.assertEqual(outcomes[0]["assignment_id"], "assignment-b")
 
     async def test_finished_execution_wins_a_tie_with_the_monitor(self):
         """When /generate returns in the same round the monitor gives up, the
@@ -941,7 +1156,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         )
         await self.agent.start()
         # Prime the shared peek cache, then admit an offer that blocks in bind.
-        first_poll = await self.agent._next_poll()
+        first_poll = await self.agent._next_poll(self.url)
         self.assertEqual(first_poll["max_tokens"], 100)
         peeks_before = self.peek_calls
         await self.agent._admit_offer(
@@ -959,7 +1174,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         )
         await asyncio.wait_for(bind_entered.wait(), 2)
         # While bind is in flight, a sibling poll reuses the cached peek minus 40.
-        sibling_poll = await self.agent._next_poll()
+        sibling_poll = await self.agent._next_poll(self.url)
         self.assertEqual(self.peek_calls, peeks_before)
         self.assertEqual(sibling_poll["max_tokens"], 60)
 
@@ -970,7 +1185,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         async with asyncio.timeout(2):
             while "pending-1" in self.agent._pending_bind_tokens:
                 await asyncio.sleep(0.005)
-        after_bind_poll = await self.agent._next_poll()
+        after_bind_poll = await self.agent._next_poll(self.url)
         self.assertGreater(self.peek_calls, peeks_before)
         self.assertEqual(after_bind_poll["max_tokens"], 55)
 

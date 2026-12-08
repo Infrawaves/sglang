@@ -382,6 +382,15 @@ def validate_prefill_pull(cfg) -> None:
         )
 
 
+def validate_final_prefill_pull(server_args: ServerArgs) -> None:
+    """Re-check request pull once later hooks have set the final topology.
+
+    DWDP sets `attn_dp_size` and DeepSeek-V4 prefill CP sets `attn_cp_size`
+    after `handle_pd_disaggregation` runs its early check.
+    """
+    validate_prefill_pull(resolving_view(server_args))
+
+
 def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:
     """Rust-server prefill serves the KV bootstrap registry on the api listener
     itself, so the resolved bootstrap port must BE the api port — every internal

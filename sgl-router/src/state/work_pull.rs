@@ -126,6 +126,9 @@ struct AssignmentState {
     /// Set once the client's response ended while still committed. The
     /// background prefill task still needs its outcome before this deadline.
     orphaned_until: Option<Instant>,
+    /// Committed work ended by the prefill side (its agent rejected it, or its
+    /// epoch rotated): a prefill failure, not a router-side cancellation.
+    prefill_cancelled: bool,
 }
 impl AssignmentState {
     /// Preserve the background task's result after the client no longer needs
@@ -297,7 +300,10 @@ impl Assignment {
         let mut state = self.state();
         let to = match state.phase {
             Phase::Offered => Phase::Expired,
-            Phase::Committed => Phase::Cancelled,
+            Phase::Committed => {
+                state.prefill_cancelled = true;
+                Phase::Cancelled
+            }
             other => other,
         };
         self.transition(&mut state, to);
@@ -360,13 +366,9 @@ impl Assignment {
             ));
         }
         let body = serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-        let headers = [
-            "x-request-id",
-            "venus-request-id",
-            "traceparent",
-            "tracestate",
-            "x-sgl-decode-url",
-        ]
+        // Must match what the agent forwards to its local /generate
+        // (`PrefillPullAgent._execute`): trace context only.
+        let headers = ["traceparent", "tracestate", "baggage"]
         .into_iter()
         .filter_map(|name| {
             headers
@@ -413,6 +415,9 @@ impl Assignment {
                         .header("content-type", "application/json")
                         .body(Body::from(body))
                         .unwrap());
+                }
+                if state.phase == Phase::Cancelled && !state.prefill_cancelled {
+                    return Err(ApiError::PullAssignmentCancelled);
                 }
                 if state.phase.terminal() {
                     return Err(ApiError::PrefillFailed { status: None });
@@ -491,6 +496,8 @@ struct Pending {
     enqueued: Instant,
     /// Prompt tokens each eligible worker held cached at enqueue, by URL.
     matched: HashMap<String, usize>,
+    /// Skipped by claims until then, after its decode could not admit it.
+    not_before: Option<Instant>,
 }
 #[derive(Default)]
 struct QueueState {
@@ -503,9 +510,10 @@ struct QueueState {
     pending: HashMap<String, Pending>,
     fifo: VecDeque<String>,
     assignments: HashMap<String, Arc<Assignment>>,
-    // Retired epochs never become current again. Rotation count is bounded;
-    // after 128 agent restarts this experimental single-router session must restart.
-    epochs: HashMap<String, (String, HashSet<String>)>,
+    /// Per worker: the current epoch, and retired ones with when each last
+    /// retired or was refused. A retired epoch is refused until it stays silent
+    /// for `TOMBSTONE_TTL`; at most `MAX_RETIRED_EPOCHS` are kept.
+    epochs: HashMap<String, (String, HashMap<String, Instant>)>,
     /// Largest grant each worker has reported: a request above it may never fit.
     largest_grant: HashMap<String, usize>,
     /// Committed assignments whose client finished, by outcome deadline; the
@@ -537,6 +545,9 @@ fn live<'a>(
 
 /// How long a terminal assignment answers status/outcome before it is dropped.
 const TOMBSTONE_TTL: Duration = Duration::from_secs(600);
+/// Bounds the fencing history of one worker URL. Arbitrary; an agent that
+/// restarts this often within `TOMBSTONE_TTL` is refused until older ones age out.
+const MAX_RETIRED_EPOCHS: usize = 128;
 
 impl QueueState {
     /// Drops the epoch fence and grant history of workers that stopped polling
@@ -593,16 +604,31 @@ impl PullQueue {
     }
 
     /// Resolves once no request is held: every queued, claimed or decoding
-    /// request has answered its client or given up.
+    /// request has answered its client or given up, and every committed
+    /// prefill whose client already finished has reported or passed its grace.
+    /// Exiting earlier left the agent retrying that outcome against a gone router.
     pub async fn drained(&self) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.state.lock().unwrap().pending.is_empty() {
-                return;
+            let next_orphan = {
+                let mut state = self.state.lock().unwrap();
+                Self::expire_orphans(&mut state, Instant::now());
+                state
+                    .orphans
+                    .retain(|(_, a)| a.state().phase == Phase::Committed);
+                if state.pending.is_empty() && state.orphans.is_empty() {
+                    return;
+                }
+                state.orphans.front().map(|(at, _)| *at)
+            };
+            match next_orphan {
+                Some(at) => {
+                    let _ = tokio::time::timeout_at(at.into(), changed).await;
+                }
+                None => changed.await,
             }
-            changed.await;
         }
     }
 
@@ -805,6 +831,7 @@ impl PullQueue {
                 current: None,
                 enqueued: Instant::now(),
                 matched,
+                not_before: None,
             },
         );
         state.fifo.push_back(id.clone());
@@ -839,12 +866,23 @@ impl PullQueue {
     }
 
     pub fn requeue(&self, lease: &RequestLease) {
+        self.requeue_at(lease, None);
+    }
+
+    /// Like [`Self::requeue`], but claims skip the request for `delay`; it keeps
+    /// its FIFO position.
+    pub fn requeue_after(&self, lease: &RequestLease, delay: Duration) {
+        self.requeue_at(lease, Some(Instant::now() + delay));
+    }
+
+    fn requeue_at(&self, lease: &RequestLease, not_before: Option<Instant>) {
         let mut state = self.state.lock().unwrap();
         if let Some(p) = state.pending.get_mut(&lease.id) {
             if p.current.as_ref().is_some_and(|a| a.expired()) {
                 // Its original queue position remains reserved while offered.
                 // Only an uncommitted attempt can return to the waiting set.
                 p.current = None;
+                p.not_before = not_before;
                 self.changed.notify_waiters();
             }
         }
@@ -874,7 +912,10 @@ impl PullQueue {
             let Some(p) = state.pending.get(id) else {
                 continue;
             };
-            if p.current.is_some() || !p.eligible.contains(worker) {
+            if p.current.is_some()
+                || !p.eligible.contains(worker)
+                || p.not_before.is_some_and(|at| now < at)
+            {
                 continue;
             }
             let waited = now.saturating_duration_since(p.enqueued);
@@ -900,7 +941,12 @@ impl PullQueue {
                 .map(|(_, &tokens)| tokens)
                 .max()
                 .unwrap_or(0);
-            if elsewhere <= mine && pick.is_none_or(|(_, best)| mine > best) {
+            // One left for another worker's longer prefix does not use up the
+            // scan, or a run of them could hide the next request this worker fits.
+            if elsewhere > mine {
+                continue;
+            }
+            if pick.is_none_or(|(_, best)| mine > best) {
                 pick = Some((position, mine));
             }
             compared += 1;
@@ -943,12 +989,22 @@ impl PullQueue {
         state.forget_idle_workers(now);
         if let Some((current, retired)) = state.epochs.get_mut(&input.worker_url) {
             if current != &input.worker_epoch {
-                if retired.contains(&input.worker_epoch) || retired.len() >= 128 {
-                    return Err(ApiError::BadRequest(
+                retired.retain(|_, at| now.saturating_duration_since(*at) < TOMBSTONE_TTL);
+                let stale = || {
+                    ApiError::BadRequest(
                         "stale worker epoch; restart the agent/router session".into(),
-                    ));
+                    )
+                };
+                if let Some(seen) = retired.get_mut(&input.worker_epoch) {
+                    // An old agent still retrying stays fenced: aging out from its
+                    // retirement would let it rotate the live agent's epoch away.
+                    *seen = now;
+                    return Err(stale());
                 }
-                retired.insert(std::mem::replace(current, input.worker_epoch.clone()));
+                if retired.len() >= MAX_RETIRED_EPOCHS {
+                    return Err(stale());
+                }
+                retired.insert(std::mem::replace(current, input.worker_epoch.clone()), now);
                 // A restarted agent may have less room (smaller pool, new
                 // flags). The old epoch's largest grant would let a request
                 // it can no longer fit hold back the shorter ones behind it.
@@ -963,7 +1019,7 @@ impl PullQueue {
         } else {
             state.epochs.insert(
                 input.worker_url.clone(),
-                (input.worker_epoch.clone(), HashSet::new()),
+                (input.worker_epoch.clone(), HashMap::new()),
             );
         }
         // A stale epoch must neither revive a dead agent nor keep the new
@@ -1036,6 +1092,7 @@ impl PullQueue {
                 prefill_worker: None,
                 outcome: None,
                 orphaned_until: None,
+                prefill_cancelled: false,
             }),
             changed: Notify::new(),
             queue_changed: self.changed.clone(),
@@ -1137,6 +1194,9 @@ impl PullQueue {
             .filter_map(|id| state.pending.get(id))
             .filter(|p| p.current.is_none() && p.eligible.contains(worker))
             .filter_map(|p| {
+                if let Some(at) = p.not_before.filter(|&at| at > now) {
+                    return Some(at);
+                }
                 if p.tokens > input.max_tokens {
                     if p.tokens > largest_grant {
                         return None;
@@ -1231,6 +1291,8 @@ impl RequestLease {
                 s.orphaned_until = Some(until);
                 s.outcome = None;
                 drop(s);
+                // A response() already parked on `changed` must re-arm with the deadline.
+                a.notify_changed();
                 state.orphans.push_back((until, a.clone()));
                 committed = true;
             } else {
@@ -1512,6 +1574,12 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(a.status(), "cancelled");
+        // Losing the prefill after commit is a prefill failure: counting it as a
+        // client cancellation hid P crashes behind the cancelled metric.
+        assert!(matches!(
+            a.response().await,
+            Err(ApiError::PrefillFailed { status: None })
+        ));
         assert_eq!(a.accept(), "cancelled");
         assert_eq!(a.reject(), "cancelled");
         queue.requeue(&lease);
@@ -1520,6 +1588,25 @@ mod tests {
             .unwrap()
             .is_none());
     }
+    #[tokio::test]
+    async fn a_router_side_cancellation_stays_a_cancellation() {
+        let queue = PullQueue::new(PullConfig::default());
+        let (lease, _) = queue
+            .enqueue(HashSet::from(["p".into()]), HashMap::new(), 10, 10)
+            .unwrap();
+        let a = queue
+            .try_acquire(&acquire("p", "e", "1", 10))
+            .unwrap()
+            .unwrap();
+        a.state().phase = Phase::Committed;
+        // The client left before P reported.
+        drop(lease);
+        assert!(matches!(
+            a.response().await,
+            Err(ApiError::PullAssignmentCancelled)
+        ));
+    }
+
     #[test]
     fn stale_actions_cannot_commit_another_workers_assignment() {
         let queue = PullQueue::new(PullConfig::default());
@@ -2149,7 +2236,7 @@ mod tests {
         // Largest grant 100 under the old epoch, 20 after the restart: an
         // 80-token request starved past its wait kept blocking the 10-token one.
         let queue = PullQueue::new(PullConfig {
-            starvation_ms: 0,
+            starvation_ms: 1000,
             ..Default::default()
         });
         assert!(queue
@@ -2162,11 +2249,93 @@ mod tests {
         let (_short, mut short_claims) = queue
             .enqueue(HashSet::from(["p".into()]), HashMap::new(), 10, 10)
             .unwrap();
+        // Inside the hold window, the old epoch's grant of 100 holds it back.
+        let inside_hold = Instant::now() + Duration::from_millis(1500);
+        let breaker = CircuitBreaker::disabled();
+        assert!(matches!(
+            queue.try_claim(&acquire("p", "old", "1", 20), &breaker, inside_hold, true),
+            Ok(Err(Unclaimed::Held))
+        ));
         let short = queue
-            .try_acquire(&acquire("p", "new", "1", 20))
+            .try_acquire_at(&acquire("p", "new", "2", 20), inside_hold)
             .unwrap()
             .expect("the old epoch's capacity must not hold back a fitting request");
         assert_eq!(short_claims.try_recv().unwrap().id, short.id);
+    }
+
+    #[test]
+    fn a_decode_rejected_request_lets_the_next_one_be_claimed() {
+        // Requeued at once, the head request with no admissible decode was
+        // claimed again by every poll, starving requests behind it.
+        let queue = PullQueue::new(PullConfig::default());
+        let p = || HashSet::from(["p".to_string()]);
+        let (head, mut head_claims) = queue.enqueue(p(), HashMap::new(), 10, 10).unwrap();
+        let (_next, mut next_claims) = queue.enqueue(p(), HashMap::new(), 10, 10).unwrap();
+        let now = Instant::now();
+        let first = queue
+            .try_acquire_at(&acquire("p", "e", "1", 100), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head_claims.try_recv().unwrap().id, first.id);
+        first.reject();
+        queue.requeue_after(&head, Duration::from_millis(250));
+        let second = queue
+            .try_acquire_at(&acquire("p", "e", "2", 100), now)
+            .unwrap()
+            .expect("the request behind must be claimable during the backoff");
+        assert_eq!(next_claims.try_recv().unwrap().id, second.id);
+        second.reject();
+        let later = now + Duration::from_millis(300);
+        let third = queue
+            .try_acquire_at(&acquire("p", "e", "3", 100), later)
+            .unwrap()
+            .expect("the backed-off request is claimable once its backoff ends");
+        assert_eq!(head_claims.try_recv().unwrap().id, third.id);
+    }
+
+    #[test]
+    fn retired_epochs_age_out_instead_of_blocking_restarts_forever() {
+        // After 128 restarts at one URL every new epoch was refused until the
+        // worker sat idle for ten minutes or the router restarted.
+        let queue = PullQueue::new(PullConfig::default());
+        let now = Instant::now();
+        for i in 0..=MAX_RETIRED_EPOCHS {
+            queue
+                .try_acquire_at(&acquire("p", &format!("e{i}"), "0", 0), now)
+                .unwrap();
+        }
+        assert!(queue
+            .try_acquire_at(&acquire("p", "fresh", "0", 0), now)
+            .is_err());
+        let later = now + TOMBSTONE_TTL;
+        // The live agent keeps polling, so idle-worker cleanup (also ten
+        // minutes) cannot be what lets the fresh epoch in.
+        let current = acquire("p", &format!("e{MAX_RETIRED_EPOCHS}"), "0", 0);
+        queue
+            .try_acquire_at(&current, later - Duration::from_secs(1))
+            .unwrap();
+        assert!(queue
+            .try_acquire_at(&acquire("p", "fresh", "0", 0), later)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_retrying_old_agent_stays_fenced_past_the_tombstone_ttl() {
+        // The retired epoch aged out ten minutes after retirement even while
+        // its agent kept retrying; its next acquire then rotated the live
+        // agent's epoch away and cancelled that agent's committed work.
+        let queue = PullQueue::new(PullConfig::default());
+        let poll =
+            |epoch: &str, at: Instant| queue.try_acquire_at(&acquire("p", epoch, "0", 0), at);
+        let start = Instant::now();
+        poll("old", start).unwrap();
+        poll("new", start).unwrap();
+        let retry = start + TOMBSTONE_TTL - Duration::from_secs(100);
+        poll("new", retry).unwrap();
+        assert!(poll("old", retry).is_err());
+        let past_ttl = start + TOMBSTONE_TTL + Duration::from_secs(100);
+        poll("new", past_ttl).unwrap();
+        assert!(poll("old", past_ttl).is_err());
     }
 
     #[tokio::test]

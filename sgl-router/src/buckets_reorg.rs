@@ -236,12 +236,20 @@ impl Bucket {
     pub fn has_ready_workers(&self, workers: &WorkerRegistry, model: &ModelId) -> bool {
         match &self.groups {
             BucketGroups::Plain(group) => !group.members(workers, model, Stage::Plain).is_empty(),
-            BucketGroups::Pd { prefill, decode } => !paired_prefills(
-                prefill.members(workers, model, Stage::Prefill),
-                &decode.members(workers, model, Stage::Decode),
-            )
-            .is_empty(),
+            BucketGroups::Pd { .. } => !self.ready_prefills(workers, model).is_empty(),
         }
+    }
+
+    /// Healthy prefill members with a healthy decode peer of their version;
+    /// empty for a plain bucket.
+    pub fn ready_prefills(&self, workers: &WorkerRegistry, model: &ModelId) -> Vec<Arc<Worker>> {
+        let BucketGroups::Pd { prefill, decode } = &self.groups else {
+            return Vec::new();
+        };
+        paired_prefills(
+            prefill.members(workers, model, Stage::Prefill),
+            &decode.members(workers, model, Stage::Decode),
+        )
     }
 
     /// Select this bucket's plain engine or complete P/D pair, without dispatching.

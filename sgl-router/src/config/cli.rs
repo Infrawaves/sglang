@@ -136,7 +136,9 @@ pub struct ServerArgs {
     /// Maximum request payload bytes of queued and offered pull requests.
     #[arg(long, default_value_t = 67_108_864)]
     pub pull_max_bytes: usize,
-    /// Maximum input tokens of queued and offered pull requests.
+    /// Maximum input tokens of queued and offered pull requests. Size it from
+    /// the prompt length: with 100K-token prompts the default queues only
+    /// about 40 requests per router before returning 503 pull_queue_full.
     #[arg(long, default_value_t = 4_194_304)]
     pub pull_max_tokens: usize,
     /// Uncommitted offer lease in milliseconds; expiry permits reassignment.
@@ -715,13 +717,13 @@ impl Cli {
             .server
             .worker_api_key
             .as_deref()
-            .map(bearer)
+            .map(|key| bearer("--worker-api-key", key))
             .transpose()?;
         let pull_control_auth = self
             .server
             .pull_control_api_key
             .as_deref()
-            .map(bearer)
+            .map(|key| bearer("--pull-control-api-key", key))
             .transpose()?;
         let config = Config {
             server: ServerConfig {
@@ -1316,9 +1318,9 @@ fn join_selector(terms: &[String]) -> Option<String> {
 }
 
 /// `Bearer <key>`, marked sensitive so it stays out of `Debug` output.
-fn bearer(key: &str) -> Result<HeaderValue> {
+fn bearer(flag: &str, key: &str) -> Result<HeaderValue> {
     let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
-        .context("--worker-api-key is not a valid HTTP header value")?;
+        .with_context(|| format!("{flag} is not a valid HTTP header value"))?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -1346,6 +1348,33 @@ mod tests {
         let args = base.iter().chain(["--max-chat-body-bytes", "536870912"].iter());
         let config = Cli::try_parse_from(args).unwrap().into_config().unwrap();
         assert_eq!(config.proxy.max_chat_body_bytes, 512 << 20);
+    }
+
+    #[test]
+    fn pull_refuses_disabled_input_ids_forwarding() {
+        // Pull serves only /generate and only forwarding lowers chat to it, so
+        // this combination started fine and then answered every chat with 400.
+        let base = [
+            "router",
+            "--model-id",
+            "tiny",
+            "--worker-urls",
+            "http://localhost:30000",
+            "--chat-routing",
+            "reorg",
+            "--prefill-dispatch-mode",
+            "pull",
+            "--pull-control-api-key",
+            "control-key",
+        ];
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(base.iter().chain(args))
+                .unwrap()
+                .into_config()
+        };
+        assert!(parse(&[]).is_ok());
+        let error = parse(&["--disable-input-ids-forwarding"]).unwrap_err();
+        assert!(format!("{error:#}").contains("--disable-input-ids-forwarding"));
     }
 
     #[test]

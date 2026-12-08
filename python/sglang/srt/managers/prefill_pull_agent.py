@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
-import json
 import logging
 import socket
 import ssl
@@ -67,6 +66,10 @@ class PrefillPullAgentConfig(msgspec.Struct, frozen=True):
     # How often an open long poll checks whether room grew past what it asked
     # for; an assignment ending here checks at once. Arbitrary.
     poll_refresh_interval: float = 0.5
+    # How long one `held` answer pauses claims from the other routers. The
+    # holding router's loop renews it about every no_capacity_retry_interval
+    # while the hold lasts; arbitrary, it only bounds a hold whose renewal stopped.
+    held_pause: float = 1.0
     # Repeated claim failures of one kind log a warning at most this often.
     warning_interval: float = 30.0
     max_response_bytes: int = 4 * 1024 * 1024
@@ -131,6 +134,13 @@ class PrefillPullAgent:
         self._assignment_reservations: dict[str, str] = {}
         self._assignment_routers: dict[str, str] = {}
         self._started_assignments: set[str] = set()
+        # Assignments done executing that only report their outcome. They hold
+        # no scheduler room, so they leave max_inflight; at most max_inflight per
+        # router keeps the backlog bounded while that router stops answering.
+        self._reporting: set[str] = set()
+        # Router -> loop clock until which it holds this worker for a starved
+        # request; other routers' claims wait so they do not take that room.
+        self._held_until: dict[str, float] = {}
         # Admitted offers not yet answered by reserve_and_bind: assignment_id ->
         # input_tokens. Subtracted from the shared peek so sibling claim loops
         # across routers do not advertise the same unbound headroom.
@@ -210,6 +220,9 @@ class PrefillPullAgent:
 
     async def close(self):
         self._stopping = True
+        await self._stop_claims(finish_polls=False)
+        # Both snapshots with no await between: an assignment ending in between
+        # leaves `_started_assignments` but not the list, and is released twice.
         assignments = [
             (
                 assignment_id,
@@ -219,26 +232,24 @@ class PrefillPullAgent:
             )
             for assignment_id, task in self._assignments.items()
         ]
-        await self._stop_claims(finish_polls=False)
+        started = set(self._started_assignments)
         tasks = [task for *_, task in assignments]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         # A task cancelled before its coroutine first runs has no finally block
-        # to revoke the grant. Tasks that entered _run_assignment already ran
-        # their own revoke() in finally, so only release unstarted ones here.
+        # to revoke the grant; one that started revoked it there already.
         await asyncio.gather(
             *(
                 self._close_assignment(
                     router,
                     assignment_id,
                     reservation_id,
-                    release=assignment_id not in self._started_assignments,
+                    release=assignment_id not in started,
                 )
                 for assignment_id, router, reservation_id, _ in assignments
             )
         )
-        self._started_assignments.clear()
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -305,6 +316,9 @@ class PrefillPullAgent:
         for task in loops:
             if task is not current:
                 task.cancel()
+        for key in [key for key in self._warned_at if key[0] == router]:
+            del self._warned_at[key]
+        self._held_until.pop(router, None)
         logger.info("Prefill pull router %s is unreachable; stopped claiming", router)
 
     async def _heartbeat_loop(self, router: str):
@@ -468,7 +482,12 @@ class PrefillPullAgent:
             # long poll while another router's queue waits for it.
             reservation_id = uuid.uuid4().hex
             try:
-                poll = await self._next_poll()
+                if self._held_elsewhere(router):
+                    await self._wait_for_capacity(
+                        self.config.no_capacity_retry_interval
+                    )
+                    continue
+                poll = await self._next_poll(router)
                 if not isinstance(poll, dict):
                     await self._wait_for_capacity(poll)
                     continue
@@ -504,12 +523,18 @@ class PrefillPullAgent:
                     continue
                 unreachable_since = None
                 if offer.get("status") == "empty":
+                    self._note_hold(router, held=bool(offer.get("held")))
                     retry_delay = await self._after_empty(
                         offer, started=started, retry_delay=retry_delay
                     )
                     continue
                 retry_delay = 0.0
-                await self._admit_offer(router, reservation_id, offer)
+                try:
+                    # Admitted while this router still counts as a holder: a
+                    # holder's offer competes with the other holders' room.
+                    await self._admit_offer(router, reservation_id, offer)
+                finally:
+                    self._note_hold(router, held=False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -557,15 +582,34 @@ class PrefillPullAgent:
             await asyncio.sleep(self.config.retry_interval)
         return 0.0
 
+    def _note_hold(self, router: str, *, held: bool):
+        if held:
+            clock = asyncio.get_running_loop().time()
+            self._held_until[router] = clock + self.config.held_pause
+        else:
+            self._held_until.pop(router, None)
+
+    def _held_elsewhere(self, router: str) -> bool:
+        # Holders themselves keep claiming, so two holding routers compete
+        # for the room instead of pausing each other forever.
+        clock = asyncio.get_running_loop().time()
+        if self._held_until.get(router, float("-inf")) > clock:
+            return False
+        return any(
+            until > clock
+            for other, until in self._held_until.items()
+            if other != router
+        )
+
     def _effective_max_tokens(self, grant: dict[str, Any]) -> int:
         if not grant.get("success"):
             return 0
         pending_tokens = sum(self._pending_bind_tokens.values())
         return max(0, grant["data"]["max_tokens"] - pending_tokens)
 
-    async def _next_poll(self) -> dict[str, Any] | float:
+    async def _next_poll(self, router: str) -> dict[str, Any] | float:
         """The next acquire request, or how long to wait for room."""
-        if not self._can_claim() or len(self._assignments) >= self.config.max_inflight:
+        if not self._can_claim() or self._slots_full(router):
             return self.config.retry_interval
         grant = await self._peek()
         if not self._can_claim():
@@ -654,8 +698,13 @@ class PrefillPullAgent:
             raise PullProtocolError("Duplicate live prefill pull assignment")
         # Loops for every router passed the pre-poll check while their
         # polls were open; admit only as many offers as there is room.
-        # No await between this check and the insertion below.
-        if not self._can_claim() or len(self._assignments) >= self.config.max_inflight:
+        # No await between this check and the insertion below. A poll that was
+        # open when another router started a hold returns its offer at once.
+        if (
+            not self._can_claim()
+            or self._slots_full(router)
+            or self._held_elsewhere(router)
+        ):
             with contextlib.suppress(
                 aiohttp.ClientError, TimeoutError, PullProtocolError
             ):
@@ -734,13 +783,32 @@ class PrefillPullAgent:
         self._assignment_reservations.pop(assignment_id, None)
         self._assignment_routers.pop(assignment_id, None)
         self._started_assignments.discard(assignment_id)
+        self._reporting.discard(assignment_id)
         self._pending_bind_tokens.pop(assignment_id, None)
+        self._wake_claims()
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Prefill pull assignment failed: %s", task.exception())
+
+    def _wake_claims(self):
         self._capacity_freed.set()
         self._capacity_freed = asyncio.Event()
         # The woken loops need a fresh answer, not the one from before.
         self._peek_answered_at = float("-inf")
-        if not task.cancelled() and task.exception() is not None:
-            logger.error("Prefill pull assignment failed: %s", task.exception())
+
+    def _start_reporting(self, assignment_id: str):
+        self._reporting.add(assignment_id)
+        self._wake_claims()
+
+    def _slots_full(self, router: str) -> bool:
+        executing = len(self._assignments) - len(self._reporting)
+        # The backlog is bounded per router, so one router that stops
+        # acknowledging outcomes cannot keep the healthy ones from claiming.
+        backlog = sum(
+            1 for key in self._reporting if self._assignment_routers.get(key) == router
+        )
+        return (
+            executing >= self.config.max_inflight or backlog >= self.config.max_inflight
+        )
 
     async def _commit(self, router: str, identity: dict[str, Any]) -> bool:
         try:
@@ -832,11 +900,18 @@ class PrefillPullAgent:
                 )
             else:
                 status_code, response_body = execution.result()
+                # A 2xx means intake consumed the grant, which release would
+                # only answer `already_consumed`: skip that IPC and collective.
+                if 200 <= status_code < 300:
+                    released = True
             monitor.cancel()
             await asyncio.gather(monitor, return_exceptions=True)
             # Before reporting, which may retry for long: an intake that failed
             # before consuming the grant should free it now.
             await revoke()
+            # Execution has ended and its grant is resolved: retrying the
+            # outcome must not keep a request slot from the next claim.
+            self._start_reporting(assignment_id)
             await self._report_outcome(router, identity, status_code, response_body)
         except asyncio.CancelledError:
             raise
@@ -850,25 +925,29 @@ class PrefillPullAgent:
             await revoke()
             if committed:
                 self._abort_local(request_id)
+            # Stopped before the slot is freed, as on the normal path.
+            await self._cancel_local(execution, monitor)
+            self._start_reporting(assignment_id)
             # Accept may have committed before a transport failure. Reporting
             # failure resolves that attempt; it never authorizes replay.
             await self._report_outcome(
                 router,
                 identity,
                 502,
-                json.dumps({"error": "Prefill pull execution failed"}),
+                '{"error":"Prefill pull execution failed"}',
             )
         finally:
             await revoke()
             if execution is not None and not execution.done():
                 self._abort_local(request_id)
-            for task in (execution, monitor):
-                if task is not None:
-                    task.cancel()
-            await asyncio.gather(
-                *(task for task in (execution, monitor) if task is not None),
-                return_exceptions=True,
-            )
+            await self._cancel_local(execution, monitor)
+
+    @staticmethod
+    async def _cancel_local(*tasks: asyncio.Task | None):
+        running = [task for task in tasks if task is not None]
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
 
     @staticmethod
     def _execution_body(offer: dict[str, Any], reservation_id: str) -> dict[str, Any]:
@@ -943,7 +1022,7 @@ class PrefillPullAgent:
     async def _report_outcome(self, router: str, identity, status_code: int, body: str):
         # A router that still answers, even one removed from DNS and draining
         # its clients, is owed the outcome. One that stays unreachable is given
-        # up on: retrying it forever would pin this in-flight slot.
+        # up on: retrying it forever would pin this outcome slot.
         clock = asyncio.get_running_loop()
         unreachable_since = None
         terminal = ("completed", "cancelled", "expired")

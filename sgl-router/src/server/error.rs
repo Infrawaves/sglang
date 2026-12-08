@@ -135,6 +135,12 @@ pub enum ApiError {
     #[error("prefill failed before KV transfer completed")]
     PrefillFailed { status: Option<StatusCode> },
 
+    /// The router cancelled a committed pull assignment because the client left,
+    /// decode failed or the deadline passed. Counted as cancelled, not as a
+    /// prefill error, matching push mode where the prefill would just finish.
+    #[error("pull assignment cancelled before prefill finished")]
+    PullAssignmentCancelled,
+
     /// Wall-clock timeout exceeded while waiting for the upstream worker's
     /// response (per-request `request_timeout`).
     ///
@@ -230,6 +236,7 @@ impl ApiError {
             ApiError::UpstreamStatus { .. } | ApiError::PrefillFailed { .. } => {
                 ErrorClass::Upstream
             }
+            ApiError::PullAssignmentCancelled => ErrorClass::Upstream,
             ApiError::UpstreamTimeout { .. } => ErrorClass::Timeout,
             ApiError::NoHealthyWorkers { .. } => ErrorClass::NoTarget,
             ApiError::NoPrefillWorkersAvailable { .. } => ErrorClass::NoTarget,
@@ -267,6 +274,7 @@ impl ApiError {
             ApiError::UpstreamStatus { .. } => "upstream_body_incomplete",
             // Prefill client errors pass through as `PREFILL_REQUEST_REJECTED`.
             ApiError::PrefillFailed { .. } => "prefill_worker_error",
+            ApiError::PullAssignmentCancelled => "pull_assignment_cancelled",
             ApiError::UpstreamTimeout { .. } => "upstream_timeout",
             ApiError::NoHealthyWorkers { .. } => "no_healthy_workers",
             ApiError::NoPrefillWorkersAvailable { .. } => "no_prefill_workers_available",
@@ -295,6 +303,7 @@ impl ApiError {
             | ApiError::PullQueueFull
             | ApiError::PullDraining
             | ApiError::PullWorkerNotRegistered
+            | ApiError::PullAssignmentCancelled
             | ApiError::SamplingContract { .. }
             | ApiError::ModelNotFound(_)
             | ApiError::UpstreamUnreachable { .. }
@@ -466,6 +475,7 @@ impl ApiError {
             | ApiError::PullQueueFull
             | ApiError::PullDraining
             | ApiError::PullWorkerNotRegistered
+            | ApiError::PullAssignmentCancelled
             | ApiError::ModelNotFound(_)
             | ApiError::SamplingContract { .. } => self.to_string(),
             ApiError::UpstreamGrpc(status) => status.message().to_string(),

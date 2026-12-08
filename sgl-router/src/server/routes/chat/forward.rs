@@ -1166,7 +1166,9 @@ impl DispatchMetrics {
 fn dispatch_outcome<T: Transport>(result: &Result<T::Response, ApiError>) -> RequestOutcome {
     match result {
         Ok(response) => outcome_from_status(T::status(response)),
-        Err(ApiError::StaleRequestExpired { .. }) => RequestOutcome::Cancelled,
+        Err(ApiError::StaleRequestExpired { .. } | ApiError::PullAssignmentCancelled) => {
+            RequestOutcome::Cancelled
+        }
         // These 503s come from the router, not worker backpressure.
         Err(ApiError::BreakerOpen { .. } | ApiError::WorkerMisconfigured { .. }) => {
             RequestOutcome::Error

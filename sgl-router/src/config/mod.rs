@@ -65,6 +65,13 @@ impl Config {
                 self.proxy.decode_dispatch_limit.is_none(),
                 "pull does not support decode-dispatch-limit"
             );
+            // Pull accepts only /generate, and only forwarding lowers a chat to
+            // /generate: every chat request would fail 400.
+            ensure!(
+                !self.model.disable_input_ids_forwarding,
+                "pull does not support --disable-input-ids-forwarding: chat requests \
+                 reach pull only as router-rendered /generate"
+            );
             let p = self.proxy.pull;
             ensure!(
                 p.max_requests > 0 && p.max_bytes > 0 && p.max_tokens > 0 && p.offer_timeout_ms > 0,

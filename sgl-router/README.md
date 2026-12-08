@@ -38,6 +38,25 @@ worker prefers requests whose prefix it caches, for up to
 claiming younger ones. GPU inference and performance validation are still
 pending.
 
+Pull serves only `/generate`, with the router's token ids, because the prefill
+ledger reserves capacity by the exact prompt length. A chat request reaches
+pull only when the router renders it to `/generate` itself, so the router
+refuses to start with both pull and `--disable-input-ids-forwarding`. Chats
+the router cannot render (a model whose renderer is unverified, or workers
+whose `default_chat_template_kwargs` differ from the router's) fail with 400.
+
+A pull router is ready only once a prefill agent has found it. Agents find
+routers by resolving a headless Service, which must set
+`publishNotReadyAddresses: true`; otherwise a new router stays out of DNS until
+it is ready and never becomes ready. Point clients at a separate Service that
+honors readiness.
+
+Size `--pull-max-tokens` (default 4M) from the prompt length: with
+100K-token prompts a router queues only about 40 uncommitted requests before
+returning 503 `pull_queue_full`, where push would have queued them on prefill.
+A queued request that no prefill can claim for 30 s fails with
+`no_prefill_workers_available` so the client can retry another router.
+
 ## Architecture
 
 A deployment is a **router** in front of **buckets of SGLang engines**. A bucket

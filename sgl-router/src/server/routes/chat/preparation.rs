@@ -688,6 +688,26 @@ impl PreparedRequest {
         Ok(())
     }
 
+    /// Drops a `sampling_params.n` of null, so the engine applies its default
+    /// of one sample: SGLang reads a present `n` as is and rejects null.
+    pub(super) fn drop_null_sample_count(&mut self) -> Result<(), ApiError> {
+        let mut value = match self.parsed_body.take() {
+            Some(value) => value,
+            None => serde_json::from_slice(&self.body).map_err(|_| invalid_request())?,
+        };
+        let params = value
+            .get_mut("sampling_params")
+            .and_then(Value::as_object_mut);
+        if let Some(params) = params.filter(|p| p.get("n").is_some_and(Value::is_null)) {
+            params.remove("n");
+            self.body = serde_json::to_vec(&value)
+                .map_err(|error| ApiError::Internal(error.into()))?
+                .into();
+        }
+        self.parsed_body = Some(value);
+        Ok(())
+    }
+
     /// The body key carrying the engine request ID.
     fn request_id_key(&self) -> &'static str {
         match self.path {
@@ -2047,6 +2067,19 @@ mod tests {
     fn prepare_generate(body: Value) -> PreparedRequest {
         let body = Bytes::from(body.to_string());
         PreparedRequest::generate(&tokenizer_ctx(), ModelId("stub-model".into()), body).unwrap()
+    }
+
+    #[test]
+    fn a_null_sample_count_reaches_the_engine_as_its_default() {
+        // Pull admitted `n: null` as one sample but forwarded it, and the prefill
+        // intake's `get("n", 1) != 1` failed the request after it was committed.
+        let mut request = prepare_generate(json!({
+            "text": "hi",
+            "sampling_params": {"n": null, "temperature": 0.5},
+        }));
+        request.drop_null_sample_count().unwrap();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["sampling_params"], json!({"temperature": 0.5}));
     }
 
     fn prepare_embeddings(ctx: &AppContext, input: Value) -> (PreparedRequest, Value) {
