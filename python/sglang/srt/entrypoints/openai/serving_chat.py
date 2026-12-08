@@ -2257,17 +2257,6 @@ class OpenAIServingChat(OpenAIServingBase):
                 tool_call_parsing_active=tool_call_parsing_active,
                 server_stop=processed_messages.server_stop,
             )
-        # K3 reports the generation stub as output, so reserve it in the budget.
-        # Preserve tiny limits (1..3) rather than turning them into zero/negative.
-        max_new_tokens = sampling_params["max_new_tokens"]
-        generation_stub_tokens = self._k3_stub_tokens(request)
-        if (
-            self.chat_encoding_spec == "kimi_k3"
-            and generation_stub_tokens
-            and max_new_tokens is not None
-            and max_new_tokens > generation_stub_tokens
-        ):
-            sampling_params["max_new_tokens"] -= generation_stub_tokens
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
         )
@@ -4151,11 +4140,6 @@ class OpenAIServingChat(OpenAIServingBase):
                         reasoning_tokens=reasoning_tokens.get(idx, 0) or 0,
                         cached_tokens=cached_tokens.get(idx, 0) or 0,
                         cache_usage=cache_usage.get(idx),
-                        stub_tokens=self._k3_stub_tokens(request)
-                        if self._k3_generation_started(
-                            completion_tokens.get(idx, 0), finish_reason_data
-                        )
-                        else 0,
                     )
                 yield self._build_sse(
                     chunk_id=self._wire_id(request, content["meta_info"]["id"]),
@@ -4319,7 +4303,6 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
                 usage = self._apply_k3_usage_details(
                     usage,
-                    stub_tokens=self._k3_stub_tokens(request) * sum(started.values()),
                     reasoning_tokens=sum(reasoning_tokens.values()),
                     cached_tokens=sum(
                         tok
@@ -4368,9 +4351,6 @@ class OpenAIServingChat(OpenAIServingBase):
                             reasoning_tokens=reasoning_tokens.get(idx, 0) or 0,
                             cached_tokens=cached_tokens.get(idx, 0) or 0,
                             cache_usage=cache_usage.get(idx),
-                            stub_tokens=self._k3_stub_tokens(request)
-                            if completion_tokens.get(idx, 0) > 0
-                            else 0,
                         ),
                     )
             else:
@@ -4658,7 +4638,6 @@ class OpenAIServingChat(OpenAIServingBase):
         # The K3 usage rules cover every usage object, non-streaming responses included.
         usage = self._apply_k3_usage_details(
             usage,
-            stub_tokens=self._k3_stub_tokens(request) * sum(started.values()),
             reasoning_tokens=sum(
                 r["meta_info"].get("reasoning_tokens", 0) or 0 for r in ret
             ),
@@ -4810,7 +4789,6 @@ class OpenAIServingChat(OpenAIServingBase):
         reasoning_tokens: int,
         cached_tokens: int,
         cache_usage: CacheUsage | dict[str, int] | None = None,
-        stub_tokens: int = 0,
     ) -> Dict[str, Any]:
         """A complete K3 usage object.
 
@@ -4833,7 +4811,6 @@ class OpenAIServingChat(OpenAIServingBase):
             ),
             reasoning_tokens=reasoning_tokens,
             cached_tokens=cached_tokens,
-            stub_tokens=stub_tokens,
         ).model_dump()
 
     def _apply_k3_usage_details(
@@ -4842,21 +4819,14 @@ class OpenAIServingChat(OpenAIServingBase):
         *,
         reasoning_tokens: int,
         cached_tokens: int,
-        stub_tokens: int,
     ) -> UsageInfo:
-        """Account for K3's generation stub and fill mandatory token details.
-
-        stub_tokens is the stub moved to output: the template's stub for each
-        choice that started generating, the same amount the reported prompt
-        tokens leave out.
+        """Fill mandatory K3 token details.
 
         A no-op under every other encoding, so their usage keeps its shape.
         """
         if self.chat_encoding_spec != "kimi_k3":
             return usage
         # Keep engine completion counters unchanged for decoding and token IDs.
-        usage.completion_tokens += stub_tokens
-        usage.total_tokens += stub_tokens
         usage.completion_tokens_details = CompletionTokensDetails(
             reasoning_tokens=int(reasoning_tokens or 0)
         )

@@ -8555,10 +8555,11 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
 
     def test_partial_message_usage_keeps_the_generation_stub_in_place(self):
         """A continued message renders its channel opening as input, which
-        Moonshot reports as input; only other requests move the K3 stub."""
+        Moonshot reports as input; only other requests exclude the generation stub
+        from prompt_tokens."""
         partial = {"role": "assistant", "content": "1, 2,", "partial": True}
         for messages, expected in (
-            ([{"role": "user", "content": "Hi?"}], (10 - self._STUB, 2 + self._STUB)),
+            ([{"role": "user", "content": "Hi?"}], (10 - self._STUB, 2)),
             ([{"role": "user", "content": "Hi?"}, partial], (10, 2)),
         ):
             with self.subTest(messages=messages):
