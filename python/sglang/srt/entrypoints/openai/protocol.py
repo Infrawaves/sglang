@@ -72,6 +72,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 from typing_extensions import Literal
 
 try:
@@ -1363,6 +1364,32 @@ class ChatCompletionRequest(PDRoutingFields):
             for tool_index, tool in enumerate(tools):
                 cls._validate_dynamic_tool(index, tool_index, tool)
         return values
+
+    # FunctionResponse.name is optional for streaming deltas, but request history
+    # must name each call so the chat template can render it. Checked on the
+    # request, not the message: a message-level error would also report the
+    # failed ChatCompletionMessageUserParam union branch. Upstream
+    # sgl-project/sglang#49475 checks on ChatCompletionMessageGenericParam;
+    # drop that copy when rebasing onto it, or the union noise comes back.
+    @model_validator(mode="after")
+    def validate_assistant_tool_call_names(self):
+        for message_index, message in enumerate(self.messages):
+            if (
+                not isinstance(message, ChatCompletionMessageGenericParam)
+                or message.role != "assistant"
+            ):
+                continue
+            for tool_index, tool_call in enumerate(message.tool_calls or []):
+                name = tool_call.function.name
+                if not isinstance(name, str) or not name.strip():
+                    # PydanticCustomError keeps the "Value error, " prefix out.
+                    raise PydanticCustomError(
+                        "tool_call_name",
+                        "messages[{message_index}].tool_calls[{tool_index}]"
+                        ".function.name must be a non-empty string.",
+                        {"message_index": message_index, "tool_index": tool_index},
+                    )
+        return self
 
     @classmethod
     def _validate_dynamic_tool(cls, index: int, tool_index: int, tool: Any) -> None:

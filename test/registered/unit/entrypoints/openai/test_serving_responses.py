@@ -2301,6 +2301,77 @@ class ReplayedWebSearchCallTestCase(CustomTestCase):
                 self.assertNotIn("paris weather", repr(messages))
 
 
+class NamelessToolCallInputTestCase(CustomTestCase):
+    """A replayed tool call without a name is a bounded 400, not a 500 or a
+    Pydantic dump that echoes the input."""
+
+    NAMES = {"missing": None, "null": None, "empty": "", "blank": "   "}
+
+    def _item(self, item_type, label):
+        item = {"type": item_type, "call_id": "call_1", "status": "completed"}
+        if item_type == "function_call":
+            item["arguments"] = '{"secret": "' + "A" * 4096 + '"}'
+        else:
+            item["input"] = "A" * 4096
+        if label != "missing":
+            item["name"] = self.NAMES[label]
+        return item
+
+    def _create(self, input_items):
+        serving = make_serving()
+        request = ResponsesRequest(model="x", input=input_items, store=False)
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.logger"
+        ) as mock_logger:
+            response = asyncio.run(serving.create_responses(request))
+        mock_logger.exception.assert_not_called()
+        serving.tokenizer_manager.generate_request.assert_not_called()
+        return response
+
+    def _assert_clean_400(self, response, expected):
+        self.assertEqual(response.status_code, 400)
+        message = orjson.loads(response.body)["error"]["message"]
+        self.assertIn(expected, message)
+        for leaked in ("errors.pydantic.dev", "input_value", "AAAA", " None"):
+            self.assertNotIn(leaked, message)
+
+    def test_nameless_tool_call_items_rejected(self):
+        for item_type in ("function_call", "custom_tool_call"):
+            for label in self.NAMES:
+                with self.subTest(item_type=item_type, case=label):
+                    response = self._create(
+                        [
+                            {"role": "user", "content": "hi"},
+                            self._item(item_type, label),
+                        ]
+                    )
+                    self._assert_clean_400(
+                        response,
+                        f"input {item_type} item: 'name' must be a non-empty string.",
+                    )
+
+    def test_nameless_raw_assistant_tool_call_rejected(self):
+        response = self._create(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "   ", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ]
+        )
+        self._assert_clean_400(
+            response, "tool_calls[0].function.name must be a non-empty string."
+        )
+
+
 class FullResponseUsageTestCase(CustomTestCase):
     def test_full_response_uses_dict_meta_info_for_usage(self):
         serving = make_serving()
