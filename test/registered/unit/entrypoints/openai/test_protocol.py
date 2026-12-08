@@ -1082,9 +1082,9 @@ class TestAssistantToolCallNames(unittest.TestCase):
                 # One request-level error: no failed Union branch beside it.
                 (error,) = ctx.exception.errors()
                 self.assertEqual(error["loc"], ())
-                self.assertIn(
-                    "messages[1].tool_calls[0].function.name must be a non-empty string.",
+                self.assertEqual(
                     error["msg"],
+                    "messages[1].tool_calls[0].function.name must be a non-empty string.",
                 )
 
 
