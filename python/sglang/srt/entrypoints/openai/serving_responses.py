@@ -1969,6 +1969,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "role": "assistant",
                 "reasoning_content": "\n".join(text_parts),
             }
+        # A replayed hosted web_search_call carries the search action (queries,
+        # source URLs) but not the results, which a hosted-search provider
+        # restores by item id. This server runs no hosted search and can restore
+        # nothing, so the item is accepted and renders nothing.
+        if msg_type == "web_search_call":
+            return None
         if msg_type not in (None, "message"):
             raise ValueError(f"Unsupported Responses API input item type: {msg_type!r}")
 

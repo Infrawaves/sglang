@@ -2150,11 +2150,155 @@ class InputItemNormalizationTestCase(CustomTestCase):
             {"role": "tool", "tool_call_id": "call_abc", "content": "42"},
         )
 
-    def test_unknown_input_item_type_raises(self):
-        with self.assertRaises(ValueError):
-            OpenAIServingResponses._normalize_response_message_for_chat(
-                {"type": "web_search_call", "id": "ws_1"}
+    def test_web_search_call_renders_nothing(self):
+        """A replayed hosted search carries no results; every action shape,
+        status and a missing action are accepted and dropped."""
+        for action in (
+            {
+                "type": "search",
+                "query": "paris weather",
+                "queries": ["paris weather", "paris forecast"],
+                "sources": [{"type": "url", "url": "https://example.com/paris"}],
+            },
+            {"type": "open_page", "url": "https://example.com/paris"},
+            {
+                "type": "find_in_page",
+                "url": "https://example.com/paris",
+                "pattern": "sunny",
+            },
+            None,
+        ):
+            for status in ("completed", "failed"):
+                item = {"type": "web_search_call", "id": "ws_1", "status": status}
+                if action is not None:
+                    item["action"] = action
+                with self.subTest(action=action, status=status):
+                    self.assertIsNone(
+                        OpenAIServingResponses._normalize_response_message_for_chat(
+                            item
+                        )
+                    )
+
+    def test_other_hosted_tool_items_raise(self):
+        """Hosted tool items other than web_search_call stay rejected."""
+        for item_type in (
+            "file_search_call",
+            "code_interpreter_call",
+            "image_generation_call",
+            "computer_call",
+            "computer_call_output",
+            "mcp_list_tools",
+            "mcp_call",
+            "mcp_approval_request",
+            "mcp_approval_response",
+            "local_shell_call",
+            "local_shell_call_output",
+            "item_reference",
+        ):
+            with self.subTest(item_type=item_type):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"Unsupported Responses API input item type: '{item_type}'",
+                ):
+                    OpenAIServingResponses._normalize_response_message_for_chat(
+                        {"type": item_type, "id": "x_1"}
+                    )
+
+
+class ReplayedWebSearchCallTestCase(CustomTestCase):
+    """History replayed from a hosted-search turn must not 400 on either
+    transport, and the search item must not reach the prompt."""
+
+    _TURN = [
+        {"role": "user", "content": "Weather in Paris?"},
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "Search first."}],
+        },
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "paris weather",
+                "queries": ["paris weather"],
+                "sources": [{"type": "url", "url": "https://example.com/paris"}],
+            },
+        },
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Sunny.", "annotations": []}],
+        },
+        {"role": "user", "content": "And tomorrow?"},
+    ]
+
+    def setUp(self):
+        reset_context()
+        self.serving = make_serving()
+        self.serving.use_harmony = False
+        self.serving.default_chat_template_kwargs = {}
+        self.serving.template_manager.chat_template_name = None
+        self.serving.template_manager.jinja_template_content_format = "string"
+        self.serving.reasoning_parser = None
+        self.serving.tool_call_parser = None
+
+    def tearDown(self):
+        reset_context()
+
+    def _rendered_messages(self, items, *, stream):
+        rendered = []
+
+        def apply_chat_template(messages, **kwargs):
+            rendered.append(deepcopy(messages))
+            return [1, 2, 3]
+
+        self.serving.tokenizer_manager.tokenizer.apply_chat_template = Mock(
+            side_effect=apply_chat_template
+        )
+
+        async def generate(*args, **kwargs):
+            yield engine_chunk("ok", finish=True)
+
+        self.serving.tokenizer_manager.generate_request = generate
+
+        async def run():
+            result = await self.serving.create_responses(
+                ResponsesRequest(model="x", input=items, stream=stream, store=False)
             )
+            if stream:
+                self.assertIsInstance(result, StreamingResponse)
+                events = event_payloads(
+                    await collect_stream_events(result.body_iterator)
+                )
+                self.assertEqual(events[-1]["type"], "response.completed")
+            else:
+                self.assertIsInstance(result, ResponsesResponse)
+                self.assertEqual(result.status, "completed")
+
+        asyncio.run(run())
+        self.assertTrue(rendered)
+        return rendered[-1]
+
+    def test_replayed_web_search_call_is_accepted_and_renders_nothing(self):
+        without_search = [
+            item for item in self._TURN if item.get("type") != "web_search_call"
+        ]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                messages = self._rendered_messages(self._TURN, stream=stream)
+                self.assertEqual(
+                    messages, self._rendered_messages(without_search, stream=stream)
+                )
+                # Reasoning and answer still render as one assistant turn.
+                self.assertEqual(
+                    [m["role"] for m in messages], ["user", "assistant", "user"]
+                )
+                self.assertNotIn("paris weather", repr(messages))
 
 
 class FullResponseUsageTestCase(CustomTestCase):
