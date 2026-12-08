@@ -421,6 +421,14 @@ pub fn lower_chat(
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
+    // The chat worker owns the continuation's output parser, grammar and usage.
+    // The router can still render and forward its prompt ids on the chat route.
+    #[cfg(feature = "render")]
+    if model.is_kimi_k3()
+        && crate::render::kimi_k3_continues_final_message(&original).unwrap_or(true)
+    {
+        return Err(Unsupported("kimi_k3_continuation"));
+    }
     let Value::Object(mut raw) = original.clone() else {
         return Err(Unsupported("unparsed_request"));
     };
@@ -853,7 +861,10 @@ fn valid_message(message: &Value) -> bool {
     };
     match role {
         // `ChatCompletionMessageUserParam`: the role is case-sensitive and content is required.
-        Some("user") => message.get("content").is_some_and(text_content),
+        Some("user") => {
+            message.get("content").is_some_and(text_content)
+                && optional(message, "name", Value::is_string)
+        }
         Some(role) if GENERIC_ROLES.contains(&role.to_lowercase().as_str()) => {
             optional(message, "content", text_content)
                 && optional(message, "name", Value::is_string)
@@ -1598,6 +1609,7 @@ mod tests {
             json!([{"role": "user", "content": 1}]),
             json!(["hi"]),
             json!([{"role": "assistant", "content": "a", "name": 1}]),
+            json!([{"role": "user", "content": "hi", "name": 1}]),
             json!([{"role": "assistant", "content": "a", "phase": "draft"}]),
             json!([{"role": "system", "content": "a", "tools": false}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": null}]}]),
@@ -1616,7 +1628,7 @@ mod tests {
     fn text_messages_are_lowered() {
         let messages = json!([
             {"role": "System", "content": "be brief", "tools": []},
-            {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "tool_reference", "name": "f"}], "name": 1},
+            {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "tool_reference", "name": "f"}], "name": "memory", "extra": 1},
             {"role": "Assistant", "content": [{"type": "thinking", "thinking": "t"}, {"type": "text", "text": "a"}]},
             {"role": "assistant", "content": null, "phase": null, "tool_calls": [
                 {"id": "c", "index": 0, "type": "function", "function": {"name": "f", "arguments": {}}}

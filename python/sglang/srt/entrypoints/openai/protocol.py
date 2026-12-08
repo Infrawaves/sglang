@@ -20,7 +20,7 @@ import re
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Annotated,
     Any,
@@ -72,6 +72,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 from typing_extensions import Literal
 
 try:
@@ -292,9 +293,29 @@ class StreamOptions(BaseModel):
     # turns it on, which a False default cannot express.
     include_usage: Optional[bool] = None
     continuous_usage_stats: Optional[bool] = False
-    # K3 API extension: attach choices[].internal_content[].token_ids to
-    # every increment frame — the raw token ids behind that increment.
+    # K3 API extension: attach choices[].internal_content[] to every increment
+    # frame -- token_ids, the raw token ids behind that increment, and
+    # logprobs, each one's selected logprob (-9999.0 when unknown). A token
+    # backing two frames repeats in both (see KimiTokenProvenance).
     include_internal_content: Optional[bool] = False
+    # Internal opt-in on top of include_internal_content: each
+    # internal_content[] entry also carries token_positions, the 0-based
+    # generated position of each of its token_ids (same length). A token that
+    # backs two frames repeats with the same position, so consumers deduplicate
+    # by (choice index, token position). The prompt's generation prefix that
+    # leads a choice's first entry (see KimiTokenProvenance) takes the
+    # negative positions -len..-1 (-3, -2, -1 for K3); generated token 0 keeps
+    # position 0.
+    include_internal_token_positions: Optional[bool] = False
+
+    @model_validator(mode="after")
+    def _token_positions_need_internal_content(self) -> "StreamOptions":
+        if self.include_internal_token_positions and not self.include_internal_content:
+            raise ValueError(
+                "stream_options.include_internal_token_positions requires "
+                "stream_options.include_internal_content"
+            )
+        return self
 
 
 class JsonSchemaResponseFormat(BaseModel):
@@ -696,7 +717,7 @@ class ChatCompletionMessageContentThinkingPart(BaseModel):
 
 class ChatCompletionMessageContentImageURL(BaseModel):
     url: str
-    detail: Optional[Literal["auto", "low", "high"]] = "auto"
+    detail: Optional[Literal["auto", "low", "high", "original"]] = "auto"
     max_dynamic_patch: Optional[int] = None
     min_dynamic_patch: Optional[int] = None
     max_long_side_pixel: Optional[int] = None
@@ -889,6 +910,9 @@ class ChatCompletionMessageGenericParam(BaseModel):
     tools: Optional[List[Tool]] = Field(default=None, examples=[None])
     # DeepSeek API prefix completion: continue this final assistant message.
     prefix: Optional[bool] = None
+    # Moonshot partial mode: continue this final assistant message. Honored by
+    # the Kimi K3 encoding only; a flag on any other message is ignored.
+    partial: Optional[bool] = None
 
     @field_validator("role", mode="before")
     @classmethod
@@ -915,6 +939,8 @@ class ChatCompletionMessageGenericParam(BaseModel):
 class ChatCompletionMessageUserParam(BaseModel):
     role: Literal["user"]
     content: Union[str, List[ChatCompletionMessageContentPart]]
+    # The Kimi K3 encoding renders it as an attribute of the message tag.
+    name: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_thinking_parts_role(self):
@@ -925,6 +951,15 @@ class ChatCompletionMessageUserParam(BaseModel):
                         "thinking content parts are only valid in assistant messages"
                     )
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        # An unnamed message dumps without a "name" key: a null one would still
+        # satisfy a template's `message.name is defined`.
+        data = handler(self)
+        if data.get("name") is None:
+            data.pop("name", None)
+        return data
 
 
 ChatCompletionMessageParam = Union[
@@ -1091,6 +1126,21 @@ class ChatCompletionRequest(PDRoutingFields):
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
+    # K3: the last prompt token ids the chat template rendered as the
+    # generation prefix (the opened think or response channel), captured
+    # before continue_final_message appends an assistant prefix. Empty for raw
+    # input_ids. Leads each choice's internal_content.
+    _kimi_k3_generation_prefix_ids: List[int] = PrivateAttr(default_factory=list)
+    # K3: canonical parameters per effective tool (None where not strict) for the
+    # tool grammar, set by the async schema step; None until that step has run.
+    _kimi_k3_canonical_parameters: Optional[List[Optional[Dict[str, Any]]]] = (
+        PrivateAttr(default=None)
+    )
+    # K3: canonical response_format.json_schema (None when no json_schema
+    # response format is set or strict is False) for the response grammar.
+    _kimi_k3_canonical_response_schema: Optional[Dict[str, Any]] = PrivateAttr(
+        default=None
+    )
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -1343,6 +1393,32 @@ class ChatCompletionRequest(PDRoutingFields):
             for tool_index, tool in enumerate(tools):
                 cls._validate_dynamic_tool(index, tool_index, tool)
         return values
+
+    # FunctionResponse.name is optional for streaming deltas, but request history
+    # must name each call so the chat template can render it. Checked on the
+    # request, not the message: a message-level error would also report the
+    # failed ChatCompletionMessageUserParam union branch. Upstream
+    # sgl-project/sglang#49475 checks on ChatCompletionMessageGenericParam;
+    # drop that copy when rebasing onto it, or the union noise comes back.
+    @model_validator(mode="after")
+    def validate_assistant_tool_call_names(self):
+        for message_index, message in enumerate(self.messages):
+            if (
+                not isinstance(message, ChatCompletionMessageGenericParam)
+                or message.role != "assistant"
+            ):
+                continue
+            for tool_index, tool_call in enumerate(message.tool_calls or []):
+                name = tool_call.function.name
+                if not isinstance(name, str) or not name.strip():
+                    # PydanticCustomError keeps the "Value error, " prefix out.
+                    raise PydanticCustomError(
+                        "tool_call_name",
+                        "messages[{message_index}].tool_calls[{tool_index}]"
+                        ".function.name must be a non-empty string.",
+                        {"message_index": message_index, "tool_index": tool_index},
+                    )
+        return self
 
     @classmethod
     def _validate_dynamic_tool(cls, index: int, tool_index: int, tool: Any) -> None:
@@ -1743,10 +1819,15 @@ class ChatCompletionResponseStreamChoice(BaseModel):
     ] = None
     matched_stop: Union[None, int, str] = None
     internal_content: Optional[List[Dict[str, Any]]] = None
+    # K3 forbids a null logprobs key: with this set, a frame without a logprobs
+    # object omits the key. Other encodings keep serializing null.
+    omit_null_logprobs: bool = Field(default=False, exclude=True)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
+        if self.logprobs is None and self.omit_null_logprobs:
+            data.pop("logprobs", None)
         if self.internal_content is None:
             data.pop("internal_content", None)
         if self.delta.tool_calls is None:
@@ -2304,6 +2385,10 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    # K3: canonical text.format json_schema (None when no json_schema text.format is set) for the response grammar, set by the async schema step.
+    _kimi_k3_canonical_response_schema: Optional[Dict[str, Any]] = PrivateAttr(
+        default=None
+    )
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False
@@ -2316,6 +2401,8 @@ class ResponsesRequest(PDRoutingFields):
                 "message.input_image.image_url",
                 "message.output_text.logprobs",
                 "reasoning.encrypted_content",
+                "web_search_call.action.sources",
+                "web_search_call.results",
             ]
         ]
     ] = None
@@ -2871,6 +2958,8 @@ class MessageProcessingResult:
     video_data: Optional[Any]
     modalities: List[str]
     stop: List[str]
+    # Server stops that still apply inside tool calls; client stops are not listed.
+    server_stop: List[str] = field(default_factory=list)
     tool_call_constraint: Optional[ToolCallConstraint] = None
     skip_special_tokens: bool = True
     require_reasoning: bool = False

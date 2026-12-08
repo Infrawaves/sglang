@@ -209,10 +209,6 @@ def validate_kda_hicache_node_aggregate(server_args: Any):
             f"{flag} requires --hicache-mem-layout page_first or "
             f"page_first_direct, got {cfg.hicache_mem_layout!r}."
         )
-    if cfg.hicache_host_memory_mode == "buffer_only":
-        raise ValueError(
-            f"{flag} does not support --hicache-host-memory-mode buffer_only."
-        )
     if cfg.pp_size > 1:
         raise ValueError(f"{flag} requires --pp-size 1.")
     if cfg.enable_dp_attention:
@@ -356,13 +352,6 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
             "HiCache with --dcp-size > 1 and --enable-prefill-cp supports only "
             "the file and mooncake L3 backends, got "
             f"{cfg.hicache_storage_backend}."
-        )
-    if (
-        cfg.hicache_storage_backend is not None
-        and cfg.hicache_host_memory_mode == "buffer_only"
-    ):
-        raise NotImplementedError(
-            "HiCache L3 with DCP does not support buffer_only host memory."
         )
     # A DFLASH MLA draft holds this rank's rows; its sidecar host pool
     # translates with dcp_size like the target's.

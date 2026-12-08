@@ -49,7 +49,7 @@ from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
-from sglang.srt.function_call.kimik3_format import THINK_CLOSE
+from sglang.srt.function_call.kimik3_format import THINK_CLOSE, TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.parser.template_detection import ReasoningToggleConfig
 from sglang.srt.runtime_context import (
     get_context,
@@ -61,9 +61,13 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
     get_request_reasoning_in_grammar,
+    get_request_tool_calls_start,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kimi_k3_tool_schema_utils import (
+    patch_passthrough_walle_if_uninstalled,
+)
 from sglang.test.test_utils import CustomTestCase, enter_override
 
 register_cpu_ci(est_time=13, suite="base-a-test-cpu")
@@ -128,6 +132,26 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 {"role": "user", "content": "new input"},
             ],
         )
+
+    def test_partial_on_an_input_message_does_not_reach_chat(self):
+        """Moonshot ignores `partial` on the Responses API, and this path budgets
+        and reports usage for a fresh assistant turn."""
+        serving = make_serving()
+        for content in ("1, 2,", [{"type": "output_text", "text": "1, 2,"}]):
+            with self.subTest(content=content):
+                request = ResponsesRequest(
+                    model="x",
+                    input=[
+                        {"role": "user", "content": "Count to ten."},
+                        {"role": "assistant", "content": content, "partial": True},
+                    ],
+                    store=False,
+                )
+
+                messages = serving._construct_input_messages(request)
+
+                self.assertEqual(messages[-1]["role"], "assistant")
+                self.assertNotIn("partial", messages[-1])
 
     def test_stored_tool_turn_matches_client_replay_without_old_instructions(self):
         publish(
@@ -559,6 +583,7 @@ class AllowedToolsResponsesTestCase(CustomTestCase):
         super().setUp()
         reset_context()
         self.addCleanup(reset_context)
+        self.enterContext(patch_passthrough_walle_if_uninstalled())
         self.serving = make_serving()
         self.serving.chat_encoding_spec = "kimi_k3"
         self.serving.tool_call_parser = "kimi_k3"
@@ -863,9 +888,12 @@ class AllowedToolsResponsesTestCase(CustomTestCase):
 
     def test_allowlist_preserves_schema_admission_and_rendering(self):
         """Selecting a subset must not rewrite or reject previously accepted schemas."""
+        # K3 validates every tool schema with Walle lite (which rejects invalid
+        # types like "int" and "not_a_json_schema_type"), so test schema
+        # preservation with Walle-valid schemas.
         for schema in (
-            {"type": "object", "properties": {"n": {"type": "int"}}},
-            {"type": "not_a_json_schema_type"},
+            {"type": "object", "properties": {"n": {"type": "integer"}}},
+            {"type": "object", "properties": {"label": {"type": "string"}}},
         ):
             for allowed in (False, True):
                 with self.subTest(schema=schema, allowed=allowed):
@@ -1120,6 +1148,8 @@ class AllowedToolsResponsesTestCase(CustomTestCase):
         )
         self.assertIsInstance(result, ResponsesResponse)
 
+    # With Walle on, a non-object root is a 400 before any grammar is built.
+    @envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False)
     def test_constraint_failure_uses_existing_fallback(self):
         for mode in ("auto", "required"):
             for stream in (False, True):
@@ -1270,6 +1300,7 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
         super().setUp()
         reset_context()
         self.addCleanup(reset_context)
+        self.enterContext(patch_passthrough_walle_if_uninstalled())
         publish(
             ServerArgs(model_path="dummy", enable_response_store=True),
             role="tokenizer",
@@ -1318,6 +1349,83 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             return response
 
         return asyncio.run(respond())
+
+    def test_stops_reasoning_written_without_thinking(self):
+        """Responses stops on the think close only when reasoning is off and the
+        answer is not JSON."""
+        for effort, text, stops in (
+            ("none", None, True),
+            ("high", None, False),
+            ("none", {"format": {"type": "json_object"}}, False),
+        ):
+            with self.subTest(effort=effort, text=text):
+                captured = {}
+
+                async def generate(internal_request, raw_request):
+                    captured["stop"] = internal_request.sampling_params.get("stop")
+                    chunk = engine_chunk("ok")
+                    chunk["meta_info"]["finish_reason"] = {"type": "stop"}
+                    yield chunk
+
+                self.serving.tokenizer_manager.generate_request = generate
+                asyncio.run(
+                    self.serving.create_responses(
+                        ResponsesRequest(
+                            model="x",
+                            input="Hi",
+                            reasoning={"effort": effort},
+                            text=text,
+                            stop=["END"],
+                        )
+                    )
+                )
+                self.assertIn("END", captured["stop"])
+                self.assertEqual(THINK_CLOSE in captured["stop"], stops)
+
+    def test_client_stops_end_at_the_tools_channel(self):
+        """With a tool-call parser, the client's stops end at the tools open's
+        special tokens, so a stop in call arguments keeps the call; the server's
+        tools close stop still applies to the whole output, even when the client
+        sends the same stop."""
+        tools_open = [900, 911, 902]
+        tokenizer = self.serving.tokenizer_manager.tokenizer
+        tokenizer.encode.side_effect = lambda text, add_special_tokens=False: (
+            tools_open if text == TOOLS_OPEN else []
+        )
+        tokenizer.convert_tokens_to_ids.side_effect = {
+            "<|open|>": 900,
+            "<|sep|>": 902,
+        }.get
+        for tools, expected in (
+            ([self.TOOL], (tools_open, [TOOLS_CLOSE])),
+            ([], None),
+        ):
+            with self.subTest(tools=tools):
+                captured = {}
+
+                async def generate(internal_request, raw_request):
+                    captured["params"] = internal_request.sampling_params
+                    chunk = engine_chunk("ok")
+                    chunk["meta_info"]["finish_reason"] = {"type": "stop"}
+                    yield chunk
+
+                self.serving.tokenizer_manager.generate_request = generate
+                asyncio.run(
+                    self.serving.create_responses(
+                        ResponsesRequest(
+                            model="x",
+                            input="Hi",
+                            tools=tools,
+                            stop=["Shanghai", TOOLS_CLOSE],
+                        )
+                    )
+                )
+                self.assertEqual(
+                    get_request_tool_calls_start(
+                        captured["params"].get("custom_params")
+                    ),
+                    expected,
+                )
 
     def test_declares_tools_in_place_and_parses_their_calls(self):
         """Declared tools render at their position and their calls are parsed."""
@@ -2042,11 +2150,226 @@ class InputItemNormalizationTestCase(CustomTestCase):
             {"role": "tool", "tool_call_id": "call_abc", "content": "42"},
         )
 
-    def test_unknown_input_item_type_raises(self):
-        with self.assertRaises(ValueError):
-            OpenAIServingResponses._normalize_response_message_for_chat(
-                {"type": "web_search_call", "id": "ws_1"}
+    def test_web_search_call_renders_nothing(self):
+        """A replayed hosted search carries no results; every action shape,
+        status and a missing action are accepted and dropped."""
+        for action in (
+            {
+                "type": "search",
+                "query": "paris weather",
+                "queries": ["paris weather", "paris forecast"],
+                "sources": [{"type": "url", "url": "https://example.com/paris"}],
+            },
+            {"type": "open_page", "url": "https://example.com/paris"},
+            {
+                "type": "find_in_page",
+                "url": "https://example.com/paris",
+                "pattern": "sunny",
+            },
+            None,
+        ):
+            for status in ("completed", "failed"):
+                item = {"type": "web_search_call", "id": "ws_1", "status": status}
+                if action is not None:
+                    item["action"] = action
+                with self.subTest(action=action, status=status):
+                    self.assertIsNone(
+                        OpenAIServingResponses._normalize_response_message_for_chat(
+                            item
+                        )
+                    )
+
+    def test_other_hosted_tool_items_raise(self):
+        """Hosted tool items other than web_search_call stay rejected."""
+        for item_type in (
+            "file_search_call",
+            "code_interpreter_call",
+            "image_generation_call",
+            "computer_call",
+            "computer_call_output",
+            "mcp_list_tools",
+            "mcp_call",
+            "mcp_approval_request",
+            "mcp_approval_response",
+            "local_shell_call",
+            "local_shell_call_output",
+            "item_reference",
+        ):
+            with self.subTest(item_type=item_type):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"Unsupported Responses API input item type: '{item_type}'",
+                ):
+                    OpenAIServingResponses._normalize_response_message_for_chat(
+                        {"type": item_type, "id": "x_1"}
+                    )
+
+
+class ReplayedWebSearchCallTestCase(CustomTestCase):
+    """History replayed from a hosted-search turn must not 400 on either
+    transport, and the search item must not reach the prompt."""
+
+    _TURN = [
+        {"role": "user", "content": "Weather in Paris?"},
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "Search first."}],
+        },
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "paris weather",
+                "queries": ["paris weather"],
+                "sources": [{"type": "url", "url": "https://example.com/paris"}],
+            },
+        },
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Sunny.", "annotations": []}],
+        },
+        {"role": "user", "content": "And tomorrow?"},
+    ]
+
+    def setUp(self):
+        reset_context()
+        self.serving = make_serving()
+        self.serving.use_harmony = False
+        self.serving.default_chat_template_kwargs = {}
+        self.serving.template_manager.chat_template_name = None
+        self.serving.template_manager.jinja_template_content_format = "string"
+        self.serving.reasoning_parser = None
+        self.serving.tool_call_parser = None
+
+    def tearDown(self):
+        reset_context()
+
+    def _rendered_messages(self, items, *, stream):
+        rendered = []
+
+        def apply_chat_template(messages, **kwargs):
+            rendered.append(deepcopy(messages))
+            return [1, 2, 3]
+
+        self.serving.tokenizer_manager.tokenizer.apply_chat_template = Mock(
+            side_effect=apply_chat_template
+        )
+
+        async def generate(*args, **kwargs):
+            yield engine_chunk("ok", finish=True)
+
+        self.serving.tokenizer_manager.generate_request = generate
+
+        async def run():
+            result = await self.serving.create_responses(
+                ResponsesRequest(model="x", input=items, stream=stream, store=False)
             )
+            if stream:
+                self.assertIsInstance(result, StreamingResponse)
+                events = event_payloads(
+                    await collect_stream_events(result.body_iterator)
+                )
+                self.assertEqual(events[-1]["type"], "response.completed")
+            else:
+                self.assertIsInstance(result, ResponsesResponse)
+                self.assertEqual(result.status, "completed")
+
+        asyncio.run(run())
+        self.assertTrue(rendered)
+        return rendered[-1]
+
+    def test_replayed_web_search_call_is_accepted_and_renders_nothing(self):
+        without_search = [
+            item for item in self._TURN if item.get("type") != "web_search_call"
+        ]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                messages = self._rendered_messages(self._TURN, stream=stream)
+                self.assertEqual(
+                    messages, self._rendered_messages(without_search, stream=stream)
+                )
+                # Reasoning and answer still render as one assistant turn.
+                self.assertEqual(
+                    [m["role"] for m in messages], ["user", "assistant", "user"]
+                )
+                self.assertNotIn("paris weather", repr(messages))
+
+
+class NamelessToolCallInputTestCase(CustomTestCase):
+    """A replayed tool call without a name is a bounded 400, not a 500 or a
+    Pydantic dump that echoes the input."""
+
+    NAMES = {"missing": None, "null": None, "empty": "", "blank": "   "}
+
+    def _item(self, item_type, label):
+        item = {"type": item_type, "call_id": "call_1", "status": "completed"}
+        if item_type == "function_call":
+            item["arguments"] = '{"secret": "' + "A" * 4096 + '"}'
+        else:
+            item["input"] = "A" * 4096
+        if label != "missing":
+            item["name"] = self.NAMES[label]
+        return item
+
+    def _create(self, input_items):
+        serving = make_serving()
+        request = ResponsesRequest(model="x", input=input_items, store=False)
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.logger"
+        ) as mock_logger:
+            response = asyncio.run(serving.create_responses(request))
+        mock_logger.exception.assert_not_called()
+        serving.tokenizer_manager.generate_request.assert_not_called()
+        return response
+
+    def _assert_clean_400(self, response, expected):
+        self.assertEqual(response.status_code, 400)
+        message = orjson.loads(response.body)["error"]["message"]
+        self.assertIn(expected, message)
+        for leaked in ("errors.pydantic.dev", "input_value", "AAAA", " None"):
+            self.assertNotIn(leaked, message)
+
+    def test_nameless_tool_call_items_rejected(self):
+        for item_type in ("function_call", "custom_tool_call"):
+            for label in self.NAMES:
+                with self.subTest(item_type=item_type, case=label):
+                    response = self._create(
+                        [
+                            {"role": "user", "content": "hi"},
+                            self._item(item_type, label),
+                        ]
+                    )
+                    self._assert_clean_400(
+                        response,
+                        f"input {item_type} item: 'name' must be a non-empty string.",
+                    )
+
+    def test_nameless_raw_assistant_tool_call_rejected(self):
+        response = self._create(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "   ", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ]
+        )
+        self._assert_clean_400(
+            response, "tool_calls[0].function.name must be a non-empty string."
+        )
 
 
 class FullResponseUsageTestCase(CustomTestCase):
@@ -2186,6 +2509,57 @@ class MultimodalRequestTestCase(CustomTestCase):
             captured["adapted_request"].image_data, ["http://example.com/cat.png"]
         )
         self.assertEqual(captured["adapted_request"].modalities, ["image"])
+
+    def test_input_image_detail_original_is_accepted(self):
+        """An input_image with detail "original" used to get a 400 once converted
+        to a chat image part; an unknown detail must still 400 before generation."""
+        serving = make_serving(is_multimodal=True)
+        seen_details = []
+
+        def fake_process(chat_request, is_multimodal, **_):
+            seen_details.append(chat_request.messages[0].content[1].image_url.detail)
+            return MessageProcessingResult(
+                prompt="rendered multimodal prompt",
+                prompt_ids=[9, 9, 9],
+                image_data=["http://example.com/cat.png"],
+                audio_data=None,
+                video_data=None,
+                modalities=["image"],
+                stop=[],
+            )
+
+        serving._process_messages = Mock(side_effect=fake_process)
+
+        def request_with(detail):
+            return ResponsesRequest(
+                model="x",
+                input=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "describe it"},
+                            {
+                                "type": "input_image",
+                                "image_url": "http://example.com/cat.png",
+                                "detail": detail,
+                            },
+                        ],
+                    }
+                ],
+                store=False,
+            )
+
+        asyncio.run(
+            serving._make_request(
+                request_with("original"), None, serving.tokenizer_manager.tokenizer
+            )
+        )
+        self.assertEqual(seen_details, ["original"])
+
+        response = asyncio.run(serving.create_responses(request_with("foo")))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(seen_details, ["original"])
+        serving.tokenizer_manager.generate_request.assert_not_called()
 
     def test_multimodal_token_first_specs_route_through_prompt_ids(self):
         """Bug regression: token-first encoders leave prompt == "" with
@@ -3484,10 +3858,13 @@ def test_inline_instruction_keeps_history_prefix(
     tokenizer_manager.tokenizer.chat_template = jinja_template
     template_manager = MockTemplateManager()
     template_manager.chat_template_name = chat_template_name
-    with patch.object(
-        OpenAIServingResponses,
-        "_resolve_chat_encoding_spec",
-        return_value=encoding_spec,
+    with (
+        patch.object(
+            OpenAIServingResponses,
+            "_resolve_chat_encoding_spec",
+            return_value=encoding_spec,
+        ),
+        patch("sglang.srt.entrypoints.openai.serving_chat.check_walle_installed"),
     ):
         serving = OpenAIServingResponses(tokenizer_manager, template_manager)
     history = [

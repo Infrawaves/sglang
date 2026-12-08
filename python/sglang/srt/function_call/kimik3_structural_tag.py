@@ -1,3 +1,4 @@
+import logging
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
 from xgrammar import StructuralTag
@@ -7,6 +8,7 @@ from xgrammar.structural_tag import (
     ConstStringFormat,
     ExcludeTokenFormat,
     Format,
+    GrammarFormat,
     JSONSchemaFormat,
     OptionalFormat,
     OrFormat,
@@ -32,6 +34,9 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
+from sglang.srt.runtime_context import get_serving
+
+logger = logging.getLogger(__name__)
 
 _JSON_TYPES = (
     "string",
@@ -54,6 +59,28 @@ _JSON_TO_XTML_TYPE = {
     "null": "null",
 }
 _STRING_KEYWORDS = {"format", "maxLength", "minLength", "pattern"}
+_LENGTH_ONLY_STRING_KEYS = frozenset(
+    {
+        "type",
+        "minLength",
+        "maxLength",
+        "description",
+        "title",
+        "default",
+        "examples",
+        "$comment",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+        "$defs",
+        "definitions",
+    }
+)
+# Caps the 2-state `<|` DFA so uncached compile stays under ~200 ms.
+_MAX_CLOSE_FREE_DFA_MIN_LENGTH = 32
+# Longer than ~99.9% of vocab tokens (the rest are runs of spaces or separators),
+# avoiding slow mask fills across the minLength boundary in the `[^<]` fallback.
+_MIN_LENGTH_SPELLED_OUT_CHARS = 32
 _NUMBER_KEYWORDS = {
     "exclusiveMaximum",
     "exclusiveMinimum",
@@ -267,6 +294,45 @@ def _localize_root_refs(
     return result
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# min > max makes walle degrade the enclosing schema to {}
+# (SimplifyDegradeEnclosingSchema); XGrammar would refuse to compile it.
+_BOUND_PAIRS = (
+    ("minLength", "maxLength"),
+    ("minimum", "maximum"),
+    ("minItems", "maxItems"),
+)
+
+
+_BOUND_KEYS = frozenset(key for pair in _BOUND_PAIRS for key in pair)
+
+
+def _has_contradicting_bounds(schema: Dict[str, Any]) -> bool:
+    for low_key, high_key in _BOUND_PAIRS:
+        low, high = schema.get(low_key), schema.get(high_key)
+        if _is_number(low) and _is_number(high) and low > high:
+            return True
+    return False
+
+
+def _merge_anyof_branch(
+    parent: Dict[str, Any], branch: Dict[str, Any]
+) -> Dict[str, Any]:
+    merged = {**parent, **branch}
+    for low_key, high_key in _BOUND_PAIRS:
+        for key, stricter in ((low_key, max), (high_key, min)):
+            values = (parent.get(key), branch.get(key))
+            if all(_is_number(value) for value in values):
+                merged[key] = stricter(*values)
+    if _has_contradicting_bounds(merged):
+        # walle moved the parent's bounds into the branch it degraded.
+        return {key: value for key, value in parent.items() if key not in _BOUND_KEYS}
+    return merged
+
+
 def _restrict_schema_type(
     schema: Union[bool, Dict[str, Any]],
     json_type: str,
@@ -309,7 +375,7 @@ def _restrict_schema_type(
             return False
         if len(restricted) == 1 and isinstance(restricted[0], dict):
             result.pop(keyword)
-            result.update(restricted[0])
+            result = _merge_anyof_branch(parent=result, branch=restricted[0])
         else:
             result[keyword] = restricted
 
@@ -325,83 +391,36 @@ def _restrict_schema_type(
     return _with_root_definitions(result, root_schema)
 
 
-_PROPERTY_NAME_KEYWORDS = ("properties", "patternProperties", "dependentSchemas")
-# Definition pools are only reachable through a $ref, which the walk follows, so
-# scanning them directly would let an unreferenced definition speak for the whole
-# schema. Literal keywords hold values, not property names: a non-ASCII enum or
-# const compiles fine (only its \u-escaped spelling is refused, and models emit
-# raw UTF-8), so they are not a source of unsatisfiable grammars.
-_NON_PROPERTY_KEYWORDS = (
-    "$defs",
-    "definitions",
-    "const",
-    "enum",
-    "default",
-    "examples",
-)
-
-
-def _declares_non_ascii_property(
-    schema: Any,
-    root: Optional[Dict[str, Any]] = None,
-    depth: int = 0,
-    seen_refs: Optional[Set[str]] = None,
-) -> bool:
-    """Does this schema declare a property name xgrammar cannot express?
-
-    XGrammar builds a literal matcher for each declared property name and clamps
-    it to ASCII, so an object schema naming a non-ASCII property (an emoji or CJK
-    key) compiles to a grammar that rejects every instance -- a forced tool call
-    on it can only fail. Drop back to the bare type constraint for that argument
-    instead: an unconstrained object still admits the key, raw or escaped.
-
-    Only what this argument can actually reach counts. ``_restrict_schema_type``
-    copies the root ``$defs`` onto every argument, so walking them blindly would
-    strip the constraints off every argument of the tool because of one key in a
-    definition none of them reference.
-    """
-    if depth > 64 or not isinstance(schema, (dict, list)):
-        return False
-    if isinstance(schema, list):
-        return any(
-            _declares_non_ascii_property(item, root, depth + 1, seen_refs)
-            for item in schema
+def _length_bounded_close_free_string(
+    min_length: int,
+    max_length: Optional[int],
+) -> GrammarFormat:
+    # 2-state DFA over the first min_length codepoints: s{k} is normal,
+    # and t{k} follows "<" to forbid "|"; t0 carries that guard across the seam.
+    lines = [f"root ::= s{min_length}"]
+    for k in range(min_length, 0, -1):
+        lines.append(f's{k} ::= [^<] s{k - 1} | "<" t{k - 1}')
+        if k < min_length:
+            lines.append(f't{k} ::= [^<|] s{k - 1} | "<" t{k - 1}')
+    if max_length == min_length:
+        lines.append('s0 ::= ""')
+        lines.append('t0 ::= ""')
+    else:
+        tail_dispatch = (
+            f'TagDispatch(loop_after_dispatch=false, excludes=("{_CLOSE_TOKEN}"))'
         )
-    if root is None:
-        root = schema
-
-    ref = schema.get("$ref")
-    if isinstance(ref, str):
-        seen_refs = set() if seen_refs is None else seen_refs
-        if ref not in seen_refs:
-            seen_refs.add(ref)
-            target = _resolve_local_ref(ref, root)
-            if target is not None and _declares_non_ascii_property(
-                target, root, depth + 1, seen_refs
-            ):
-                return True
-
-    for keyword in _PROPERTY_NAME_KEYWORDS:
-        names = schema.get(keyword)
-        if isinstance(names, dict) and any(not str(key).isascii() for key in names):
-            return True
-    required = schema.get("required")
-    if isinstance(required, list) and any(
-        isinstance(item, str) and not item.isascii() for item in required
-    ):
-        return True
-    dependent_required = schema.get("dependentRequired")
-    if isinstance(dependent_required, dict) and any(
-        not str(key).isascii()
-        or (isinstance(names, list) and any(not str(n).isascii() for n in names))
-        for key, names in dependent_required.items()
-    ):
-        return True
-    return any(
-        _declares_non_ascii_property(value, root, depth + 1, seen_refs)
-        for key, value in schema.items()
-        if key not in _NON_PROPERTY_KEYWORDS
-    )
+        if max_length is None:
+            lines.append(f"s0 ::= {tail_dispatch}")
+            lines.append('t0 ::= "" | [^<|] s0 | "<" t0')
+        else:
+            rem = max_length - min_length
+            lines.append(f"s0[max_chars={rem}] ::= {tail_dispatch}")
+            lines.append(f"tail0_raw ::= {tail_dispatch}")
+            lines.append(
+                f't0[max_chars={rem}] ::= "" | [^<|] tail0_raw | "<" tail1_inner'
+            )
+            lines.append('tail1_inner ::= "" | [^<|] tail0_raw | "<" tail1_inner')
+    return GrammarFormat(grammar="\n".join(lines))
 
 
 def _value_format(
@@ -411,8 +430,68 @@ def _value_format(
 ) -> Format:
     if loose_string and json_type == "string":
         return AnyTextFormat()
-    if _declares_non_ascii_property(schema):
-        schema = {"type": json_type}
+    if (
+        json_type == "string"
+        and isinstance(schema, dict)
+        and _LENGTH_ONLY_STRING_KEYS.issuperset(schema)
+    ):
+        min_length = schema.get("minLength", 0)
+        max_length = schema.get("maxLength")
+        if (
+            isinstance(min_length, int)
+            and not isinstance(min_length, bool)
+            and min_length >= 0
+            and (
+                "maxLength" not in schema
+                or (
+                    isinstance(max_length, int)
+                    and not isinstance(max_length, bool)
+                    and max_length >= min_length
+                )
+            )
+        ):
+            # XGrammar 0.2.7 qwen_xml strings admit <|close|>, allowing early stop;
+            # remove once length bounds work with excludes (mlc-ai/xgrammar#989).
+            if max_length is not None and (min_length == 0 or max_length > min_length):
+                logger.warning(
+                    "Kimi-K3 strict string uses XGrammar max_chars budget "
+                    "(min_length=%d, max_length=%d), which may increase "
+                    "fill_next_token_bitmask latency near the length boundary.",
+                    min_length,
+                    max_length,
+                )
+            if min_length == 0:
+                return AnyTextFormat(excludes=[_CLOSE_TOKEN], max_chars=max_length)
+            if min_length <= _MAX_CLOSE_FREE_DFA_MIN_LENGTH:
+                return _length_bounded_close_free_string(
+                    min_length=min_length, max_length=max_length
+                )
+            logger.warning(
+                "Kimi-K3 strict string min_length=%d exceeds close-free DFA "
+                "threshold (%d); falling back to [^<] prefix (higher uncached "
+                "compile latency and '<' disallowed in prefix).",
+                min_length,
+                _MAX_CLOSE_FREE_DFA_MIN_LENGTH,
+            )
+            # Spell out trailing chars so XGrammar precomputes masks across minLength.
+            spelled_out = min(min_length, _MIN_LENGTH_SPELLED_OUT_CHARS)
+            remainder = min_length - spelled_out
+            prefix_terms = [f"[^<]{{{remainder}}}"] if remainder else []
+            prefix_terms.extend(["[^<]"] * spelled_out)
+            prefix_format = GrammarFormat(grammar="root ::= " + " ".join(prefix_terms))
+            if max_length == min_length:
+                return prefix_format
+            return SequenceFormat(
+                elements=[
+                    prefix_format,
+                    AnyTextFormat(
+                        excludes=[_CLOSE_TOKEN],
+                        max_chars=(
+                            None if max_length is None else max_length - min_length
+                        ),
+                    ),
+                ]
+            )
     # XGrammar 0.2.1 miscompiles a one-sided negative integer lower bound:
     # {"type": "integer", "minimum": -N} accepts the incomplete value "-"
     # and rejects every valid negative integer. Splitting the range at zero
@@ -490,15 +569,62 @@ def _known_argument_format(
     return OrFormat(elements=variants)
 
 
+# Characters an argument key attribute can hold unescaped; `&` and `"` only
+# appear escaped, so a raw key is drawn from the rest.
+_KEY_CLASS_EXCLUDES = r'"& \t\r\n\f\v=<>'
+_KEY_FORBIDDEN_CHARS = frozenset(_KEY_CLASS_EXCLUDES.encode().decode("unicode_escape"))
+_ANY_KEY_CHAR = f"[^{_KEY_CLASS_EXCLUDES}]"
+_REGEX_META = frozenset("\\.^$|?*+()[]{}/")
+_CLASS_META = frozenset("\\]^-[")
+
+
+def _attribute_key_regex(excluded_keys) -> str:
+    # A declared key spelled through the additionalProperties path would escape
+    # its typed tag. Only ASCII names are excluded: XGrammar's negated character
+    # classes do not exclude a multi-byte character.
+    names = {
+        key
+        for key in excluded_keys
+        if isinstance(key, str)
+        and key
+        and key.isascii()
+        and not (_KEY_FORBIDDEN_CHARS & set(key))
+    }
+    if not names:
+        return _ANY_KEY_CHAR + "+"
+
+    trie: Dict[Optional[str], Any] = {}
+    for name in names:
+        node = trie
+        for char in name:
+            node = node.setdefault(char, {})
+        node[None] = True
+
+    def build(node: Dict[Optional[str], Any], is_root: bool) -> str:
+        children = sorted(char for char in node if char is not None)
+        diverge = "".join("\\" + c if c in _CLASS_META else c for c in children)
+        alternatives = [f"[^{_KEY_CLASS_EXCLUDES}{diverge}]{_ANY_KEY_CHAR}*"]
+        for char in children:
+            literal = "\\" + char if char in _REGEX_META else char
+            alternatives.append(literal + build(node[char], False))
+        group = "(" + "|".join(alternatives) + ")"
+        # The empty key is not a key; a declared name may not stop here.
+        return group if is_root or None in node else group + "?"
+
+    return build(trie, True)
+
+
 def _dynamic_argument_format(
     schema: Union[bool, Dict[str, Any]],
     root_schema: Dict[str, Any],
     loose_strings: bool = False,
+    excluded_keys=(),
 ) -> Format:
+    key_pattern = _attribute_key_regex(excluded_keys)
     variants = [
         SequenceFormat(
             elements=[
-                RegexFormat(pattern=r'[^"& \t\r\n\f\v=<>]+'),
+                RegexFormat(pattern=key_pattern),
                 ConstStringFormat(
                     value=(f'" type="{_JSON_TO_XTML_TYPE[json_type]}"<|sep|>')
                 ),
@@ -551,12 +677,19 @@ def _strict_arguments_format(parameters: Dict[str, Any]) -> Format:
             argument if key in required_set else OptionalFormat(content=argument)
         )
 
-    additional = parameters.get("additionalProperties", True)
-    if additional is True:
-        elements.append(StarFormat(content=_dynamic_argument_format(True, parameters)))
-    elif isinstance(additional, dict):
+    # Omitted, it closes a root that declares keys, as XGrammar closes nested
+    # objects; an open root's key regex is slow to compile.
+    additional = parameters.get("additionalProperties", not properties)
+    if additional is True or isinstance(additional, dict):
+        # additionalProperties governs only undeclared keys.
         elements.append(
-            StarFormat(content=_dynamic_argument_format(additional, parameters))
+            StarFormat(
+                content=_dynamic_argument_format(
+                    schema=additional,
+                    root_schema=parameters,
+                    excluded_keys=properties.keys(),
+                )
+            )
         )
     elif additional is not False:
         raise ValueError(
@@ -582,6 +715,8 @@ def _tool_arguments_format(tool: Tool) -> Format:
         raise ValueError(
             f"Kimi K3 strict tool {tool.function.name!r} must define parameters"
         )
+    # The caller passes the canonical form from kimi_k3_tool_schema.py: what it
+    # repairs would otherwise raise here or fail to compile in XGrammar.
     schema_types = _schema_types(parameters, parameters)
     if "object" not in schema_types:
         raise ValueError(
@@ -697,37 +832,128 @@ def _nonempty_argument_format(key: str, xtml_type: str) -> Format:
     )
 
 
-def _auto_tool_arguments_format(tool: Tool) -> Format:
+_AUTO_KEY_PATTERN = rf"(?:{_ANY_KEY_CHAR}|&amp;|&quot;)+"
+_AUTO_SCALAR_TYPE_PATTERN = r"string|number|boolean|null"
+# Measured on Kimi's 164k vocab to bound compiled grammar size when
+# --constrained-json-max-whitespace-cnt is unset.
+_DEFAULT_AUTO_JSON_MAX_WHITESPACE_CNT = 16
+
+
+def _resolve_auto_json_max_whitespace_cnt(
+    max_whitespace_cnt: Optional[int] = None,
+) -> int:
+    if max_whitespace_cnt is not None:
+        return max(0, max_whitespace_cnt)
+    try:
+        configured = get_serving().constrained_json_max_whitespace_cnt
+    except ValueError:
+        configured = None
+    if configured is not None:
+        return max(0, configured)
+    return _DEFAULT_AUTO_JSON_MAX_WHITESPACE_CNT
+
+
+def _auto_json_container_format(
+    *, xtml_type: Literal["object", "array"], max_whitespace_cnt: int
+) -> JSONSchemaFormat:
+    return JSONSchemaFormat(
+        json_schema={"type": xtml_type},
+        style="json",
+        max_whitespace_cnt=max_whitespace_cnt,
+    )
+
+
+def _auto_argument_format(
+    *, key: str, xtml_type: str, max_whitespace_cnt: int
+) -> Format:
+    if xtml_type in ("object", "array"):
+        return TagFormat(
+            begin=(
+                f'<|open|>argument key="{_escape_attr(key)}" type="{xtml_type}"<|sep|>'
+            ),
+            content=_auto_json_container_format(
+                xtml_type=xtml_type, max_whitespace_cnt=max_whitespace_cnt
+            ),
+            end=ARGUMENT_CLOSE,
+        )
+    return _nonempty_argument_format(key=key, xtml_type=xtml_type)
+
+
+def _auto_extra_arguments_format(*, max_whitespace_cnt: int) -> Format:
+    variants: List[Format] = [
+        SequenceFormat(
+            elements=[
+                RegexFormat(pattern=_AUTO_KEY_PATTERN),
+                ConstStringFormat(value='" type="'),
+                RegexFormat(pattern=_AUTO_SCALAR_TYPE_PATTERN),
+                ConstStringFormat(value='"<|sep|>'),
+                AnyTextFormat(),
+            ]
+        ),
+        *(
+            SequenceFormat(
+                elements=[
+                    RegexFormat(pattern=_AUTO_KEY_PATTERN),
+                    ConstStringFormat(value=f'" type="{xtml_type}"<|sep|>'),
+                    _auto_json_container_format(
+                        xtml_type=xtml_type, max_whitespace_cnt=max_whitespace_cnt
+                    ),
+                ]
+            )
+            for xtml_type in ("object", "array")
+        ),
+    ]
+    return StarFormat(
+        content=TagFormat(
+            begin='<|open|>argument key="',
+            content=OrFormat(elements=variants),
+            end=ARGUMENT_CLOSE,
+        )
+    )
+
+
+def _auto_tool_arguments_format(tool: Tool, *, max_whitespace_cnt: int) -> Format:
+    fallback = _auto_extra_arguments_format(max_whitespace_cnt=max_whitespace_cnt)
     parameters = tool.function.parameters
     if not isinstance(parameters, dict):
-        return AnyTextFormat()
+        return fallback
     properties = parameters.get("properties", {})
     required = parameters.get("required", [])
     if not isinstance(properties, dict) or not isinstance(required, list):
-        return AnyTextFormat()
+        return fallback
 
     required_tags: List[Format] = []
     for key in required:
         schema = properties.get(key)
         if not isinstance(key, str) or not isinstance(schema, (bool, dict)):
-            return AnyTextFormat()
+            return fallback
         xtml_type = _single_xtml_type(schema, parameters)
         if xtml_type is None:
-            return AnyTextFormat()
-        required_tags.append(_nonempty_argument_format(key, xtml_type))
+            return fallback
+        required_tags.append(
+            _auto_argument_format(
+                key=key,
+                xtml_type=xtml_type,
+                max_whitespace_cnt=max_whitespace_cnt,
+            )
+        )
 
     if required_tags:
         elements = required_tags
     else:
         alternatives = [
-            _nonempty_argument_format(key, xtml_type)
+            _auto_argument_format(
+                key=key,
+                xtml_type=xtml_type,
+                max_whitespace_cnt=max_whitespace_cnt,
+            )
             for key, schema in properties.items()
             if isinstance(key, str)
             and isinstance(schema, (bool, dict))
             and (xtml_type := _single_xtml_type(schema, parameters)) is not None
         ]
         if not alternatives:
-            return AnyTextFormat()
+            return fallback
         elements = [
             (
                 alternatives[0]
@@ -737,7 +963,10 @@ def _auto_tool_arguments_format(tool: Tool) -> Format:
         ]
 
     return SequenceFormat(
-        elements=[*elements, AnyTextFormat(excludes=[CALL_OPEN, CALL_CLOSE])]
+        elements=[
+            *elements,
+            _auto_extra_arguments_format(max_whitespace_cnt=max_whitespace_cnt),
+        ]
     )
 
 
@@ -745,12 +974,18 @@ def get_kimik3_auto_tool_call_structural_tag(
     tools: List[Tool],
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
+    max_whitespace_cnt: Optional[int] = None,
 ) -> Optional[StructuralTag]:
     if not tools:
         return None
+    resolved_max_ws = _resolve_auto_json_max_whitespace_cnt(max_whitespace_cnt)
 
     call_tags = [
-        _tool_call_tag(tool, _auto_tool_arguments_format(tool)) for tool in tools
+        _tool_call_tag(
+            tool,
+            _auto_tool_arguments_format(tool, max_whitespace_cnt=resolved_max_ws),
+        )
+        for tool in tools
     ]
     suffix = _auto_suffix(
         _tool_calls_tag(call_tags, parallel_tool_calls), parallel_tool_calls
@@ -805,6 +1040,7 @@ def get_kimik3_structural_tag(
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
     response_channel_open: bool = False,
+    answer_prefilled: bool = False,
 ) -> StructuralTag:
     """Build the K3 tool-call constraint.
 
@@ -813,11 +1049,16 @@ def get_kimik3_structural_tag(
     decides how a forced call reaches the tools section: from inside an open
     response channel the model must close it first, otherwise the tools section
     comes immediately.
+
+    ``answer_prefilled`` says that open channel already holds answer text the
+    request asked to continue, so the answer is not empty however it goes on.
     """
     if tool_choice == "none":
         # The K3 prompt still lists the tools, so forbid the tools section
-        # instead of letting raw call markup reach the content.
-        suffix = SequenceFormat(elements=[_NONEMPTY_RESPONSE, _OPTIONAL_MESSAGE_CLOSE])
+        # instead of letting raw call markup reach the content. A continued
+        # answer may resume with whitespace or end at once.
+        response = _RESPONSE if answer_prefilled else _NONEMPTY_RESPONSE
+        suffix = SequenceFormat(elements=[response, _OPTIONAL_MESSAGE_CLOSE])
         return StructuralTag(format=_with_reasoning(suffix, thinking_mode))
 
     selected_tools, at_least_one = _select_tools(tools, tool_choice)

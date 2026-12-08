@@ -283,6 +283,10 @@ class Serving(msgspec.Struct):
         bool,
         "Allow automatically truncating requests that exceed the maximum input length instead of returning an error.",
     ] = False
+    clamp_max_new_tokens: A[
+        bool,
+        "When input + max_new_tokens exceeds the context length, clamp max_new_tokens to the remaining room instead of returning an error. Inputs that alone exceed the context length are still rejected. Not supported by the Rust server (SGLANG_RUST_SERVER).",
+    ] = False
 
     # -------------------------------------------------------------------------
     # Streaming
@@ -351,3 +355,22 @@ class Serving(msgspec.Struct):
         "Use Redis Cluster for cache accounting. The Redis URL is a discovery seed; "
         "workers must reach all advertised Redis nodes. Only database 0 is supported.",
     ] = False
+    cache_gt_redis_url: A[
+        Optional[str],
+        "Standalone Redis URL without credentials or query parameters (redis:// or "
+        "rediss://) for the shared theoretical 2-hour prompt-cache ledger on "
+        "decode/standalone workers; unset disables it. It must not be the cache "
+        "accounting Redis and needs Redis 6.2 or newer. Results reach the internal "
+        "X-Sgl-Cache-Gt header of OpenAI-compatible responses, meta_info of native "
+        "/generate responses, and metrics; never usage or billing. Set "
+        "SGLANG_CACHE_GT_REDIS_USERNAME/PASSWORD in the environment for "
+        "authentication. Prefill ignores it.",
+    ] = None
+    cache_gt_timeout: A[
+        float, "Timeout in seconds for each theoretical prompt-cache Redis operation."
+    ] = 0.5
+    cache_gt_header_wait_ms: A[
+        int,
+        "Maximum milliseconds a response waits after the first output for the "
+        "theoretical prompt-cache result before reporting it as late.",
+    ] = 20

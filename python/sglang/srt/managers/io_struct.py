@@ -1210,6 +1210,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal opt-in for one scheduler-finalized MM accounting input snapshot.
     # Identity and TTL remain in TokenizerManager, outside scheduler IPC.
     return_cache_input: bool = False
+    # Set when mm_inputs carry feature-less image items whose features the
+    # scheduler requests on demand (SGLANG_K3_IMAGE_DEMAND_PREPROCESS).
+    mm_demand_ticket: Optional[int] = None
     # See GenerateReqInput.allow_migration.
     allow_migration: bool = False
 
@@ -2414,6 +2417,33 @@ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
     error_code: int
 
 
+class MaterializeImagesReq(BaseReq, kw_only=True):
+    """Scheduler-to-tokenizer request to preprocess some images of a demand
+    request; see sglang.srt.multimodal.demand_preprocess."""
+
+    ticket: int
+    materialization_id: int
+    image_indices: List[int]
+
+
+class ImagesReadyReq(BaseReq, kw_only=True):
+    """Tokenizer-to-scheduler answer to one MaterializeImagesReq: either the
+    requested items with features, or an error for the whole round."""
+
+    ticket: int
+    materialization_id: int
+    image_indices: List[int]
+    mm_inputs: Optional[MultimodalProcessorOutput] = None
+    error_msg: Optional[str] = None
+    status_code: Optional[int] = None
+
+    def wrap_pickle_fields(self):
+        self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
+
+    def unwrap_pickle_fields(self):
+        self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
+
+
 class ActiveRanksOutput(BaseReq, kw_only=True):
     status: List[bool]
 
@@ -2530,6 +2560,7 @@ class ConfigureLoggingReq(BaseReq, kw_only=True):
     log_requests: Optional[bool] = None
     log_requests_level: Optional[int] = None
     log_requests_format: Optional[str] = None
+    log_requests_logprobs: Optional[str] = None
     log_level: Optional[str] = None
     dump_requests_folder: Optional[str] = None
     dump_requests_threshold: Optional[int] = None
@@ -2864,12 +2895,12 @@ def msgpack_decode(data: bytes) -> Any:
     return _maybe_unwrap_pickle(_msgpack_decoder.decode(data))
 
 
-def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0) -> None:
+def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0):
+    """Return enqueue completion for async sockets; sync sockets return None."""
     if _USE_PICKLE_IPC:
-        socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
-        return
+        return socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
 
-    socket.send(msgpack_encode(obj), flags=flags)
+    return socket.send(msgpack_encode(obj), flags=flags)
 
 
 def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:

@@ -18,6 +18,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import hashlib
+import itertools
 import json
 import logging
 import os
@@ -72,7 +74,12 @@ from sglang.srt.cache_accounting import (
     RedisPageCacheStore,
     build_page_cache_plan,
 )
-from sglang.srt.cache_accounting.metrics import CacheAccountingMetrics
+from sglang.srt.cache_accounting.gt import (
+    CacheGtAccountant,
+    GtRequest,
+    RedisGtStore,
+)
+from sglang.srt.cache_accounting.metrics import CacheAccountingMetrics, CacheGtMetrics
 from sglang.srt.cache_accounting.multimodal import prepare_media_digests
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
@@ -116,7 +123,9 @@ from sglang.srt.managers.io_struct import (
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
+    ImagesReadyReq,
     LoadLoRAAdapterReqInput,
+    MaterializeImagesReq,
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
@@ -137,11 +146,16 @@ from sglang.srt.managers.io_struct import (
     row_output_ids,
     sock_send,
     unwrap_from_pickle,
+    unwrap_object_fields_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.mm_utils import (
+    discard_shm_features,
     drop_mm_features_for_decode,
     wrap_shm_features,
+)
+from sglang.srt.managers.mm_utils import (
+    wrap_shm_features as mm_utils_wrap_shm_features,
 )
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.pause_admission import PauseAdmission
@@ -163,9 +177,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
+from sglang.srt.multimodal.demand_preprocess import DemandImageSources
 from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
@@ -240,7 +256,7 @@ from sglang.srt.utils.hf_transformers import (
     get_tokenizer_from_processor,
     resolve_image_processor_backend,
 )
-from sglang.srt.utils.network import get_zmq_socket
+from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.request_logger import RequestLogger
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -271,6 +287,30 @@ def _validate_watermark_request(sampling_params: SamplingParams) -> None:
         raise ValueError("beam search is not supported with watermarking")
 
 
+def _wrap_shm_with_pending(obj, pending_handles: list):
+    """Call ``wrap_shm_features`` forwarding ``pending_handles`` when supported."""
+    if wrap_shm_features is mm_utils_wrap_shm_features:
+        return wrap_shm_features(obj, pending_handles=pending_handles)
+    import inspect
+
+    target = getattr(wrap_shm_features, "side_effect", None) or wrap_shm_features
+    if callable(target):
+        try:
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and (
+            "pending_handles" in sig.parameters
+            or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        ):
+            return wrap_shm_features(obj, pending_handles=pending_handles)
+        return wrap_shm_features(obj)
+    return wrap_shm_features(obj)
+
+
 def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
     """Do not silently turn a failed EPD request into local vision work."""
     disagg = get_disagg()
@@ -297,6 +337,19 @@ _INCREMENTAL_STREAMING_META_INFO_KEYS = (
     "output_token_sampling_logprobs",
 )
 
+# Absolute generated position of each incremental event's entries of a key in
+# _INCREMENTAL_STREAMING_META_INFO_KEYS, under ``<key>_segments`` as
+# ``[start, count]`` pairs (one per event, concatenated on coalescing). Each
+# cumulative list can lag behind ``output_ids`` (an entry arrives in a later
+# batch), so every list keeps its own offset, separate from the output-id one.
+_STREAMING_SEGMENTS_SUFFIX = "_segments"
+# Absolute generated position of an incremental event's first ``output_ids`` entry.
+OUTPUT_IDS_START_KEY = "output_ids_start"
+
+
+class _MMDemandGone(Exception):
+    """The request of a MaterializeImagesReq finished or was aborted."""
+
 
 @dataclasses.dataclass
 class ReqState:
@@ -318,6 +371,8 @@ class ReqState:
     cache_usage: Optional[CacheUsage] = None
     cache_finished_event: Optional[asyncio.Event] = None
     cache_renewal_task: Optional[asyncio.Task] = None
+    # Shared theoretical 2-hour cache ledger; observation only.
+    cache_gt: Optional[GtRequest] = None
     last_completion_tokens: int = 1
     # The latest stats the scheduler sent; see RequestOutputStats for when.
     request_stats: Optional[RequestOutputStats] = None
@@ -328,12 +383,21 @@ class ReqState:
     # Held at generate_request's pause gate; an abort_all leaves it to run
     # after the pause.
     waiting_at_pause_gate: bool = False
+    # Raw image bytes kept for SGLANG_K3_IMAGE_DEMAND_PREPROCESS; freed with
+    # this state.
+    mm_demand: Optional[DemandImageSources] = None
 
     # Prevent duplicate releases after completion or ownership transfer.
     lora_released: bool = False
 
     # For streaming output
     last_output_offset: int = 0
+    # Incremental streaming: entries of each cumulative output-side meta list
+    # already sent, per key. Lists may lag ``output_ids``, so an entry that
+    # arrives late is still sent once instead of being sliced away.
+    streaming_meta_sent: Dict[str, int] = dataclasses.field(default_factory=dict)
+    # Incremental streaming: characters of the output text already sent.
+    streaming_text_sent: int = 0
 
     # Accumulate text lazily so incremental streaming can emit the incoming
     # delta directly without rebuilding the full output prefix.
@@ -426,13 +490,31 @@ def _slice_streaming_output_meta_info(
     meta_info: Dict[Any, Any],
     last_output_offset: int,
     customized_info_keys: Optional[Iterable[str]] = None,
+    sent_offsets: Optional[Dict[str, int]] = None,
 ) -> None:
-    """Align output-side metadata with the current incremental streaming chunk."""
+    """Align output-side metadata with the current incremental streaming chunk.
+
+    With ``sent_offsets`` (the request's per-key sent counts), the built-in
+    cumulative lists are sliced from what was already sent and the counts are
+    advanced, and each gets its absolute ``[start, count]`` segment under
+    ``<key>_segments``; customized keys keep slicing at ``last_output_offset``.
+    """
     streaming_meta_info_keys = set(_INCREMENTAL_STREAMING_META_INFO_KEYS)
     if customized_info_keys is not None:
         streaming_meta_info_keys.update(customized_info_keys)
     for key in meta_info.keys() & streaming_meta_info_keys:
-        meta_info[key] = meta_info[key][last_output_offset:]
+        if sent_offsets is not None and key in _INCREMENTAL_STREAMING_META_INFO_KEYS:
+            full = meta_info[key]
+            start = sent_offsets.get(key, 0)
+            meta_info[key] = full[start:]
+            sent_offsets[key] = max(start, len(full))
+            meta_info[key + _STREAMING_SEGMENTS_SUFFIX] = [
+                [start, len(meta_info[key])]
+            ]
+        else:
+            meta_info[key] = meta_info[key][last_output_offset:]
+    if sent_offsets is not None:
+        meta_info[OUTPUT_IDS_START_KEY] = last_output_offset
 
 
 def _build_flat_top_logprobs_fields(
@@ -538,6 +620,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
     _engine_state_changed_callback: Optional[Callable[[], None]] = None
+    _mm_demand_supported: Optional[bool] = None
+    _drop_decode_mm_features: bool = False
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -614,6 +698,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.enable_lora = get_lora().enable_lora
         self.enable_trace = get_observability().enable_trace
         self.allow_auto_truncate = get_serving().allow_auto_truncate
+        self.clamp_max_new_tokens = get_serving().clamp_max_new_tokens
         self.skip_tokenizer_init = get_serving().skip_tokenizer_init
         self.preferred_sampling_params = get_serving().preferred_sampling_params
         self.crash_dump_folder = get_observability().crash_dump_folder
@@ -634,6 +719,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init running status
         self.init_running_status()
         self._init_cache_accounting()
+        self._init_cache_gt()
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -857,10 +943,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             caller="TokenizerManager",
         )
 
-    def _dispatch_to_scheduler(self, obj: Any) -> None:
+    def _dispatch_to_scheduler(self, obj: Any) -> Optional[asyncio.Future]:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
-        sock_send(self.send_to_scheduler, obj)
+        return sock_send(self.send_to_scheduler, obj)
 
     async def _async_dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
@@ -875,6 +961,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.asyncio_tasks = set()
         # Keep pending LoRA release tasks alive.
         self._lora_release_tasks = set()
+        # Demand image preprocessing (SGLANG_K3_IMAGE_DEMAND_PREPROCESS)
+        self._mm_demand_supported: Optional[bool] = None
+        self._mm_demand_tickets = itertools.count(1)
+        self._mm_demand_tasks: Set[asyncio.Task] = set()
+        self._mm_demand_tasks_by_rid: Dict[str, Set[asyncio.Task]] = {}
 
         # Health check
         self.server_status = ServerStatus.Starting
@@ -903,6 +994,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             log_requests_level=get_observability().log_requests_level,
             log_requests_format=get_observability().log_requests_format,
             log_requests_target=get_observability().log_requests_target,
+            log_requests_logprobs=get_observability().log_requests_logprobs,
         )
 
         # Dumping
@@ -963,13 +1055,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for lora_ref in get_lora().lora_paths:
                 self.lora_ref_cache[lora_ref.lora_name] = lora_ref
 
-    def init_disaggregation(self, *, start_pd_bootstrap_service: bool = True):
-        # PD Disaggregation
-        self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
+    def _sync_disaggregation_mode(self, mode: DisaggregationMode) -> None:
+        """Update the tokenizer's cached disaggregation mode and derived flags."""
+        self.disaggregation_mode = mode
+        self._mm_demand_supported = None
         self._drop_decode_mm_features = (
             self.disaggregation_mode == DisaggregationMode.DECODE
             and envs.SGLANG_DISAGG_DECODE_DROP_MM_FEATURES.get()
         )
+
+    def init_disaggregation(self, *, start_pd_bootstrap_service: bool = True):
+        # PD Disaggregation
+        self._sync_disaggregation_mode(
+            DisaggregationMode(get_disagg().disaggregation_mode)
+        )
+        self._check_mm_demand_disaggregation_mode()
         if self._drop_decode_mm_features:
             logger.info(
                 "PD decode: dropping multimodal feature tensors before dispatch "
@@ -1078,6 +1178,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (ActiveRanksOutput, self.update_active_ranks),
                 (ElasticScaleUpdateReq, self.forward_elastic_scale_update),
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
+                (MaterializeImagesReq, self._handle_materialize_images_req),
             ]
         )
         self.init_communicators()
@@ -1122,6 +1223,34 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "cluster" if getattr(cfg, "cache_redis_cluster", False) else "standalone",
         )
 
+    def _init_cache_gt(self) -> None:
+        cfg = get_serving()
+        role = get_disagg().disaggregation_mode
+        self._cache_gt = None
+        if not getattr(cfg, "cache_gt_redis_url", None) or role == "prefill":
+            return
+        role = "standalone" if role == "null" else role
+        self._cache_gt = CacheGtAccountant(
+            RedisGtStore(
+                cfg.cache_gt_redis_url,
+                timeout_seconds=cfg.cache_gt_timeout,
+                username=os.environ.get("SGLANG_CACHE_GT_REDIS_USERNAME"),
+                password=os.environ.get("SGLANG_CACHE_GT_REDIS_PASSWORD"),
+            ),
+            wait_seconds=cfg.cache_gt_header_wait_ms / 1000,
+            close_wait_seconds=cfg.cache_gt_timeout,
+            metrics=CacheGtMetrics(role=role) if self.enable_metrics else None,
+        )
+        # Every worker of one cluster must report the same namespace digest.
+        logger.info(
+            "Cache GT startup enabled=True role=%s block_size=%d window_s=7200 "
+            "header_wait_ms=%d namespace_digest=%s",
+            role,
+            CACHE_BLOCK_SIZE,
+            cfg.cache_gt_header_wait_ms,
+            hashlib.sha256(self._cache_namespace().encode()).hexdigest()[:8],
+        )
+
     def _validate_cache_request(self, obj: GenerateReqInput) -> None:
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             obj.cache_ttl_seconds = None
@@ -1140,27 +1269,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # access Redis, including shapes unsupported by the Redis plan.
             obj.cache_user_id = None
             return
-        params = obj.sampling_params or {}
-        if isinstance(params, dict):
-            params = {
-                **(getattr(self, "preferred_sampling_params", None) or {}),
-                **params,
-            }
-        if (
-            not isinstance(params, dict)
-            or params.get("n", 1) != 1
-            or (params.get("beam_width") or 1) != 1
-            or params.get("use_beam_search", False)
-            or params.get("max_new_tokens") == 0
-            or isinstance(obj.text, list)
-            or (obj.input_ids and isinstance(obj.input_ids[0], list))
-            or obj.input_embeds is not None
-            or obj.session_params is not None
-            or obj.positional_embed_overrides is not None
-            or obj.lora_path is not None
-            or obj.lora_id is not None
-            or not self.is_generation
-        ):
+        if not self._cache_request_shape_supported(obj):
             if not obj.cache_required:
                 # Optional accounting: serve the request without cache usage
                 # instead of rejecting shapes the accountant cannot price.
@@ -1177,6 +1286,47 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "generation without sessions, adapters, embeddings, or beam search"
             )
 
+    def _cache_request_shape_supported(self, obj: GenerateReqInput) -> bool:
+        """A single generation without sessions, adapters, embeddings, or beams."""
+        params = obj.sampling_params or {}
+        if isinstance(params, dict):
+            params = {
+                **(getattr(self, "preferred_sampling_params", None) or {}),
+                **params,
+            }
+        return not (
+            not isinstance(params, dict)
+            or params.get("n", 1) != 1
+            or (params.get("beam_width") or 1) != 1
+            or params.get("use_beam_search", False)
+            or params.get("max_new_tokens") == 0
+            or isinstance(obj.text, list)
+            or (obj.input_ids and isinstance(obj.input_ids[0], list))
+            or obj.input_embeds is not None
+            or obj.session_params is not None
+            or obj.positional_embed_overrides is not None
+            or obj.lora_path is not None
+            or obj.lora_id is not None
+            or not self.is_generation
+        )
+
+    def _cache_namespace(self) -> str:
+        """Deployment, model, weights, tokenizer, and templates of prompt KV."""
+        cfg = get_serving()
+        return json.dumps(
+            {
+                "deployment": cfg.cache_namespace,
+                "model": self.model_path,
+                "weights": self.config_value("weight_version"),
+                "tokenizer": cfg.tokenizer_path,
+                "tokenizer_template": getattr(self.tokenizer, "chat_template", None),
+                "chat_template": cfg.chat_template,
+                "hf_chat_template_name": cfg.hf_chat_template_name,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
     async def _prepare_cache_plan(
         self, obj: GenerateReqInput, input_ids: Optional[List[int]]
     ) -> None:
@@ -1190,22 +1340,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 obj.rid
             ].cache_physical_ttl_seconds = obj.cache_ttl_seconds
             return
-        cfg = get_serving()
         # Accounting uses 256-token blocks independently of GPU KV page size.
         # Keep all namespace inputs fixed before Scheduler dispatch.
-        namespace = json.dumps(
-            {
-                "deployment": cfg.cache_namespace,
-                "model": self.model_path,
-                "weights": self.config_value("weight_version"),
-                "tokenizer": cfg.tokenizer_path,
-                "tokenizer_template": getattr(self.tokenizer, "chat_template", None),
-                "chat_template": cfg.chat_template,
-                "hf_chat_template_name": cfg.hf_chat_template_name,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        namespace = self._cache_namespace()
         if obj.contains_mm_input():
             self.rid_to_state[obj.rid].cache_plan_context = (
                 obj.cache_user_id,
@@ -1229,6 +1366,51 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         state.cache_plan = plan
 
+    def _track_cache_gt(self, obj: GenerateReqInput) -> None:
+        """Register a request with the theoretical ledger before dispatch."""
+        accountant = getattr(self, "_cache_gt", None)
+        if accountant is None:
+            return
+        state = self.rid_to_state.get(obj.rid)
+        # Health checks (log_metrics=False) are not traffic. Startup warmups
+        # are counted: a few short prompts per DP rank.
+        if state is None or not obj.log_metrics:
+            return
+        try:
+            state.cache_gt = accountant.track(
+                arrival=obj.received_time,
+                supported=self._cache_request_shape_supported(obj),
+                multimodal=obj.contains_mm_input(),
+                namespace=self._cache_namespace(),
+            )
+        except Exception as exc:  # observation only; never fail the request
+            logger.warning(
+                "Cache GT tracking failed rid=%s error_type=%s",
+                obj.rid,
+                type(exc).__name__,
+            )
+
+    def _prepare_cache_gt_keys(
+        self,
+        obj: GenerateReqInput,
+        tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+    ) -> None:
+        """Hash a tracked text prompt from its dispatched input, off the loop."""
+        if getattr(self, "_cache_gt", None) is None:
+            return
+        state = self.rid_to_state.get(obj.rid)
+        cache_gt = getattr(state, "cache_gt", None)
+        if cache_gt is None:
+            return
+        try:
+            self._cache_gt.prepare_text(cache_gt, tokenized_obj.input_ids)
+        except Exception as exc:
+            logger.warning(
+                "Cache GT hashing failed rid=%s error_type=%s",
+                obj.rid,
+                type(exc).__name__,
+            )
+
     def _start_cache_accounting(
         self,
         state: ReqState,
@@ -1250,10 +1432,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and isinstance(finish_reason, dict)
             and finish_reason.get("type") in ("stop", "length")
         )
+        # A stop sequence excluded from the output still processed the prompt.
+        stopped_before_output = isinstance(finish_reason, dict) and bool(
+            finish_reason.get("stop_excluded")
+        )
         if (
             (plan is None and context is None and physical_ttl is None)
             or state.cache_task is not None
-            or (completion_tokens <= 0 and not physical_finished_without_output)
+            or (
+                completion_tokens <= 0
+                and not physical_finished_without_output
+                and not stopped_before_output
+            )
             or (
                 isinstance(finish_reason, dict)
                 and finish_reason.get("type") in ("abort", "error")
@@ -1477,30 +1667,45 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         out["meta_info"]["cache_usage"] = state.cache_usage.to_dict()
 
     async def close_cache_accounting(self) -> None:
-        if self._cache_store is not None:
-            self._cache_accounting_closing = True
-            if self._cache_tasks:
-                # In-flight confirmations may still register a final renewal.
-                await asyncio.gather(*tuple(self._cache_tasks), return_exceptions=True)
-            renewals = getattr(self, "_cache_renewal_tasks", {})
-            renewal_tasks = tuple(renewals)
-            # Let a terminal response finish its bounded Redis renewal. Cancelling
-            # it would also interrupt a response awaiting that task via shield.
-            # Signal active maintainers too, so forced shutdown never waits for
-            # another engine output.
-            for finished_event in tuple(renewals.values()):
-                finished_event.set()
-            if renewal_tasks:
-                await asyncio.gather(*renewal_tasks, return_exceptions=True)
-            await self._cache_store.aclose()
+        try:
+            if self._cache_store is not None:
+                self._cache_accounting_closing = True
+                if self._cache_tasks:
+                    # In-flight confirmations may still register a final renewal.
+                    await asyncio.gather(
+                        *tuple(self._cache_tasks), return_exceptions=True
+                    )
+                renewals = getattr(self, "_cache_renewal_tasks", {})
+                renewal_tasks = tuple(renewals)
+                # Let a terminal response finish its bounded Redis renewal.
+                # Cancelling it would also interrupt a response awaiting that
+                # task via shield. Signal active maintainers too, so forced
+                # shutdown never waits for another engine output.
+                for finished_event in tuple(renewals.values()):
+                    finished_event.set()
+                if renewal_tasks:
+                    await asyncio.gather(*renewal_tasks, return_exceptions=True)
+                await self._cache_store.aclose()
+        finally:
+            # The observation goes last, even if the billing ledger failed to
+            # close; it never raises and waits at most --cache-gt-timeout for
+            # its decisions in flight.
+            if getattr(self, "_cache_gt", None) is not None:
+                await self._cache_gt.aclose()
 
     async def _prepare_cache_media_digests(self, obj, mm_inputs) -> None:
-        if (
-            not isinstance(obj, GenerateReqInput)
-            or obj.cache_ttl_seconds is None
-            or obj.cache_user_id is None
-            or mm_inputs is None
-        ):
+        if not isinstance(obj, GenerateReqInput) or mm_inputs is None:
+            return
+        needs_ledger = (
+            obj.cache_ttl_seconds is not None and obj.cache_user_id is not None
+        )
+        # Only requests the theoretical ledger will decide (see _track_cache_gt).
+        needs_gt = (
+            getattr(self, "_cache_gt", None) is not None
+            and obj.log_metrics
+            and self._cache_request_shape_supported(obj)
+        )
+        if not needs_ledger and not needs_gt:
             return
         try:
             # Hash real processor payloads before transport/release, off the
@@ -1508,7 +1713,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.to_thread(prepare_media_digests, mm_inputs)
         except Exception as exc:
             logger.warning(
-                "Cache accounting multimodal identity unavailable rid=%s error_type=%s",
+                "%s multimodal identity unavailable rid=%s error_type=%s",
+                "Cache accounting" if needs_ledger else "Cache GT",
                 obj.rid,
                 type(exc).__name__,
             )
@@ -1680,8 +1886,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
-                    await self._send_one_request(tokenized_obj)
-                    async for response in self._wait_one_response(obj, request):
+                    await self._send_with_disconnect_monitor(
+                        self._send_one_request(tokenized_obj), obj, request
+                    )
+                    async for response in self._wait_one_response(
+                        obj, request, state=state
+                    ):
                         yield response
                 else:
                     async for response in self._handle_batch_request(
@@ -1935,6 +2145,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     self._normalize_mm_content_hashes(obj)
 
             mm_inputs = None
+            mm_demand = None
             mm_processor_input = (
                 input_ids
                 if self.mm_processor.prefer_tokenized_input and input_ids is not None
@@ -1959,6 +2170,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             "Encoder embedding not available, "
                             "falling back to local mm processing"
                         )
+                    if self._decode_mm_metadata_only_eligible(obj):
+                        mm_inputs = (
+                            await self.mm_processor.process_mm_metadata_only_async(
+                                image_data=obj.image_data,
+                                input_text=mm_processor_input,
+                                request_obj=obj,
+                                max_req_input_len=self.max_req_input_len,
+                            )
+                        )
+                    elif self._mm_demand_eligible(obj):
+                        demand_result = (
+                            await self.mm_processor.process_mm_metadata_async(
+                                image_data=obj.image_data,
+                                input_text=mm_processor_input,
+                                request_obj=obj,
+                                ticket=next(self._mm_demand_tickets),
+                                max_req_input_len=self.max_req_input_len,
+                            )
+                        )
+                        if demand_result is not None:
+                            mm_inputs, mm_demand = demand_result
+                if mm_inputs is None:
                     mm_inputs = await self.mm_processor.process_mm_data_async(
                         image_data=obj.image_data,
                         audio_data=obj.audio_data,
@@ -2008,13 +2241,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 drop_mm_features_for_decode(mm_inputs.mm_items)
         else:
             mm_inputs = None
+            mm_demand = None
 
         self._validate_one_request(obj, input_ids)
         if isinstance(obj, GenerateReqInput):
             await self._prepare_cache_plan(obj, input_ids)
-        return self._create_tokenized_object(
+            self._track_cache_gt(obj)
+        tokenized_obj = self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
+        if mm_demand is not None:
+            self._register_mm_demand(tokenized_obj, mm_demand)
+        if isinstance(obj, GenerateReqInput):
+            self._prepare_cache_gt_keys(obj, tokenized_obj)
+        return tokenized_obj
 
     @staticmethod
     def _normalize_mm_content_hashes(obj: GenerateReqInput) -> None:
@@ -2100,15 +2340,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and max_new_tokens is not None
             and (max_new_tokens + input_token_num) > _max_req_len
         ):
-            if self.allow_auto_truncate:
-                logger.warning(
+            if self.allow_auto_truncate or self.clamp_max_new_tokens:
+                # Under --clamp-max-new-tokens the clamp is the expected
+                # behavior, so keep it out of the warning log.
+                log = logger.warning if self.allow_auto_truncate else logger.debug
+                log(
                     f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
                     f"exceeds the model's context length ({self.context_len} tokens). "
                     "Truncating max_new_tokens."
                 )
-                obj.sampling_params["max_new_tokens"] = max(
-                    0, _max_req_len - input_token_num
-                )
+                # Rebind instead of writing in place: batch items share one dict.
+                obj.sampling_params = {
+                    **obj.sampling_params,
+                    "max_new_tokens": max(0, _max_req_len - input_token_num),
+                }
             else:
                 total_tokens = max_new_tokens + input_token_num
                 error_msg = (
@@ -2325,10 +2570,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bootstrap_room = self.fake_bootstrap_room_counter
                 self.fake_bootstrap_room_counter += 1
 
+            req_state = self.rid_to_state[obj.rid]
+            cache_gt = getattr(req_state, "cache_gt", None)
             tokenized_obj = self.tokenized_generate_req_type(
                 input_text=input_text,
                 return_cache_input=(
-                    self.rid_to_state[obj.rid].cache_plan_context is not None
+                    req_state.cache_plan_context is not None
+                    or (cache_gt is not None and cache_gt.needs_input_metadata)
                 ),
                 input_ids=input_ids_arr,
                 mm_inputs=mm_inputs,
@@ -2460,6 +2708,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_one_request(obj[i], input_ids_list[i])
             if isinstance(req, GenerateReqInput):
                 await self._prepare_cache_plan(req, input_ids_list[i])
+                self._track_cache_gt(req)
             token_type_ids = (
                 token_type_ids_list[i] if token_type_ids_list is not None else None
             )
@@ -2468,6 +2717,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     req, req.text, input_ids_list[i], None, None, token_type_ids
                 )
             )
+            if isinstance(req, GenerateReqInput):
+                self._prepare_cache_gt_keys(req, tokenized_objs[-1])
         logger.debug(f"Completed batch processing for {batch_size} requests")
         return tokenized_objs
 
@@ -2517,13 +2768,392 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         )
 
+    def _check_mm_demand_disaggregation_mode(self) -> None:
+        """Fail startup when demand image preprocessing runs without PD.
+
+        Without PD, a request rejected at admission (e.g. over-length) still
+        enters the waiting queue with its demand state and stays in
+        WAIT_FOR_MM forever. PD prefill retires rejected requests before they
+        are queued; PD decode only warns, since P and D may share one env.
+        """
+        if (
+            envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.get()
+            and self.disaggregation_mode == DisaggregationMode.NULL
+        ):
+            raise ValueError(
+                "SGLANG_K3_IMAGE_DEMAND_PREPROCESS only supports PD prefill "
+                "(--disaggregation-mode prefill). Without PD disaggregation, an "
+                "image request rejected at admission (e.g. over-length) stays in "
+                "WAIT_FOR_MM forever. Unset it or run as PD prefill."
+            )
+
+    def _mm_demand_unsupported_reason(self) -> Optional[str]:
+        # Non-PD mode never gets here: _check_mm_demand_disaggregation_mode
+        # fails startup. The reasons below only warn and keep the full path.
+        if not envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.get():
+            return "disabled"
+        if not hasattr(self.mm_processor, "process_mm_metadata_async"):
+            return "the multimodal processor has no metadata path"
+        if (
+            get_mm().mm_feature_transport != "cuda_vmm"
+            or not self.mm_processor.keep_mm_features_on_device
+        ):
+            return "it requires --mm-feature-transport cuda_vmm"
+        parallel = get_parallel()
+        # Readiness is replicated by the TP request broadcast; DP attention and
+        # PP route requests and control messages through other channels.
+        if (
+            parallel.attn_dp_enabled
+            or parallel.num_dp_ranks != 1
+            or parallel.pp_size != 1
+        ):
+            return "it requires TP-only scheduling (no DP attention, dp 1, pp 1)"
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            return "PD decode receives KV cache, not images"
+        if get_disagg().language_only:
+            return "EPD language-only receives embeddings from the encoder"
+        if get_memory().disable_radix_cache:
+            return "without the radix cache no image is ever covered by a prefix"
+        if get_exec().features.enable_encoder_swa_bounded_replay:
+            return "encoder SWA bounded replay needs every image feature"
+        if get_exec().dllm.dllm_algorithm is not None:
+            return "dLLM scheduling has its own admission path"
+        if envs.SGLANG_RUST_SERVER.get() or get_serving().tokenizer_worker_num > 1:
+            return "scheduler replies must reach this tokenizer worker"
+        if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+            return "SGLANG_MM_SKIP_COMPUTE_HASH identifies items by pixels"
+        return None
+
+    def _mm_demand_eligible(self, obj: Union[GenerateReqInput, EmbeddingReqInput]):
+        """Whether *obj* may take the demand image path.
+
+        See sglang.srt.multimodal.demand_preprocess. A request that is not
+        eligible, or for which the processor declines, takes the full path.
+        """
+        if self._mm_demand_supported is None:
+            reason = self._mm_demand_unsupported_reason()
+            if reason is not None and reason != "disabled":
+                logger.warning(
+                    "SGLANG_K3_IMAGE_DEMAND_PREPROCESS is ignored: %s.", reason
+                )
+            self._mm_demand_supported = reason is None
+        if not self._mm_demand_supported:
+            return False
+        if not isinstance(obj, GenerateReqInput) or not isinstance(obj.rid, str):
+            return False
+        if (
+            not obj.image_data
+            or has_valid_data(obj.video_data)
+            or has_valid_data(obj.audio_data)
+            or obj.input_embeds is not None
+        ):
+            return False
+        # Sessions reuse mm_inputs across turns, and cache accounting hashes the
+        # processor payloads before dispatch; both need features up front.
+        if (
+            obj.session_params is not None
+            or obj.session_id is not None
+            or obj.cache_ttl_seconds is not None
+        ):
+            return False
+        # Parallel sampling and beam search copy the tokenized request under new
+        # rids, which could not be mapped back to the retained sources.
+        sampling_params = obj.sampling_params or {}
+        if not isinstance(sampling_params, dict):
+            return False
+        if (
+            sampling_params.get("n", 1) != 1
+            or (sampling_params.get("beam_width") or 1) > 1
+        ):
+            return False
+        return obj.rid in self.rid_to_state
+
+    def _decode_mm_metadata_only_eligible(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput]
+    ) -> bool:
+        """Whether a PD decode request can skip image decode/preprocessing.
+
+        When ``SGLANG_DISAGG_DECODE_DROP_MM_FEATURES`` is on, decode discards
+        feature tensors before dispatch anyway; processors with a header-only
+        metadata path can produce the identical tokens, grids, and cache
+        identities directly without decoding pixels or touching the GPU.
+        Only pure-image requests use this fast path; video and mixed
+        image+video requests fall back to the full path.
+        """
+        if not self._drop_decode_mm_features:
+            return False
+        if not hasattr(self.mm_processor, "process_mm_metadata_only_async"):
+            return False
+        if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+            return False
+        if not isinstance(obj, GenerateReqInput):
+            return False
+        if (
+            not has_valid_data(obj.image_data)
+            or has_valid_data(obj.video_data)
+            or has_valid_data(obj.audio_data)
+            or obj.input_embeds is not None
+        ):
+            return False
+        return True
+
+    def _register_mm_demand(
+        self, tokenized_obj: TokenizedGenerateReqInput, demand: DemandImageSources
+    ) -> None:
+        # The ticket marks the items as feature-less even if the request is
+        # already gone: the scheduler then asks, gets an error and aborts it.
+        tokenized_obj.mm_demand_ticket = demand.ticket
+        state = self.rid_to_state.get(tokenized_obj.rid)
+        if state is None:
+            return
+        # The bytes live exactly as long as the request state, like obj.image_data.
+        state.mm_demand = demand
+
+    def _live_mm_demand(
+        self, recv_req: MaterializeImagesReq
+    ) -> Optional[DemandImageSources]:
+        state = self.rid_to_state.get(recv_req.rid)
+        if state is None or state.finished or state.abort_sent:
+            return None
+        demand = state.mm_demand
+        if demand is None or demand.ticket != recv_req.ticket:
+            return None
+        return demand
+
+    def _handle_materialize_images_req(self, recv_req: MaterializeImagesReq) -> None:
+        task = asyncio.create_task(self._materialize_images(recv_req))
+        self._mm_demand_tasks.add(task)
+        by_rid = getattr(self, "_mm_demand_tasks_by_rid", None)
+        if by_rid is None:
+            by_rid = {}
+            self._mm_demand_tasks_by_rid = by_rid
+        rid_tasks = by_rid.setdefault(recv_req.rid, set())
+        rid_tasks.add(task)
+
+        def _cleanup_task(done: asyncio.Task, rid: str = recv_req.rid) -> None:
+            self._mm_demand_tasks.discard(done)
+            bucket = by_rid.get(rid)
+            if bucket is not None:
+                bucket.discard(done)
+                if not bucket:
+                    by_rid.pop(rid, None)
+
+        task.add_done_callback(_cleanup_task)
+        task.add_done_callback(
+            lambda done: self._on_materialize_images_done(recv_req, done)
+        )
+
+    def _cancel_mm_demand_tasks(
+        self, rid: str = "", *, abort_all: bool = False
+    ) -> None:
+        by_rid = getattr(self, "_mm_demand_tasks_by_rid", None)
+        if abort_all:
+            for task in list(getattr(self, "_mm_demand_tasks", ())):
+                if not task.done():
+                    task.cancel()
+            return
+        if not by_rid or not rid:
+            return
+        for task in list(by_rid.get(rid, ())):
+            if not task.done():
+                task.cancel()
+
+    def _on_materialize_images_done(
+        self, recv_req: MaterializeImagesReq, task: asyncio.Task
+    ) -> None:
+        """Reply with an error when _materialize_images raised, e.g. its send.
+
+        Otherwise the scheduler would keep the round REQUESTED and the request
+        waiting forever. A failed retry is only logged.
+        """
+        if task.cancelled() or task.exception() is None:
+            return
+        error = task.exception()
+        logger.error("Demand image reply failed rid=%s", recv_req.rid, exc_info=error)
+        reply = ImagesReadyReq(
+            rid=recv_req.rid,
+            ticket=recv_req.ticket,
+            materialization_id=recv_req.materialization_id,
+            image_indices=list(recv_req.image_indices),
+            error_msg=f"Image preprocessing failed: {type(error).__name__}: {error}",
+            status_code=int(HTTPStatus.INTERNAL_SERVER_ERROR),
+        )
+        try:
+            reply.wrap_pickle_fields()
+            self._dispatch_to_scheduler(reply)
+        except Exception:
+            logger.exception(
+                "Failed to send the demand image error reply rid=%s", recv_req.rid
+            )
+
+    async def _materialize_images(self, recv_req: MaterializeImagesReq) -> None:
+        """Answer one MaterializeImagesReq with features or an error, exactly once.
+
+        The scheduler keeps the request waiting until this reply arrives, so
+        every outcome, including a request gone meanwhile, replies.
+        """
+        reply = ImagesReadyReq(
+            rid=recv_req.rid,
+            ticket=recv_req.ticket,
+            materialization_id=recv_req.materialization_id,
+            image_indices=list(recv_req.image_indices),
+        )
+        prepared = []
+        pending_handles = []
+        try:
+            demand = self._live_mm_demand(recv_req)
+            if demand is None:
+                raise _MMDemandGone()
+            mm_inputs = await self.mm_processor.materialize_images_async(
+                demand, list(recv_req.image_indices)
+            )
+            # Same identity finalization as the full path in _tokenize_one_request.
+            self.mm_processor.finalize_cache_identities(mm_inputs)
+            if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
+                await self.mm_processor.hash_executor.set_pad_values(
+                    mm_inputs.mm_items
+                )
+            prepared = await self.cuda_vmm_feature_transport.prepare_for_dispatch_async(
+                (mm_inputs,)
+            )
+            if self._live_mm_demand(recv_req) is None:
+                raise _MMDemandGone()
+            reply.mm_inputs = mm_inputs
+            # Same as _send_one_request: CPU features (e.g. a VMM pool fallback)
+            # travel through shared memory instead of the pickle.
+            _wrap_shm_with_pending(reply, pending_handles)
+        except _MMDemandGone:
+            reply.error_msg = "Request finished before its images were preprocessed."
+            reply.status_code = int(HTTPStatus.BAD_REQUEST)
+        except ValueError as error:
+            # Includes the full path's "Could not decode image: ..." rejection.
+            reply.error_msg = str(error)
+            reply.status_code = int(HTTPStatus.BAD_REQUEST)
+        except Exception as error:
+            logger.exception("Demand image preprocessing failed rid=%s", recv_req.rid)
+            reply.error_msg = (
+                f"Image preprocessing failed: {type(error).__name__}: {error}"
+            )
+            reply.status_code = int(HTTPStatus.INTERNAL_SERVER_ERROR)
+        except BaseException:
+            for pointer in pending_handles:
+                pointer.close_and_unlink()
+            self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared)
+            self._cancel_cuda_ipc_features((reply,))
+            raise
+        if reply.error_msg is not None and reply.mm_inputs is not None:
+            # wrap_shm_features failed partway; drop what it already wrapped.
+            for pointer in pending_handles:
+                pointer.close_and_unlink()
+            pending_handles.clear()
+            discard_shm_features(reply)
+            self._cancel_cuda_ipc_features((reply,))
+            reply.mm_inputs = None
+        if reply.mm_inputs is None:
+            for pointer in pending_handles:
+                pointer.close_and_unlink()
+            pending_handles.clear()
+            self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared)
+            prepared = []
+
+        dispatched = False
+
+        def mark_dispatched():
+            nonlocal dispatched
+            dispatched = True
+
+        try:
+            reply.wrap_pickle_fields()
+            send_future = self._dispatch_to_scheduler(reply)
+            await await_zmq_send(
+                send_future,
+                mark_dispatched,
+                require_future=isinstance(
+                    getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
+                ),
+            )
+        finally:
+            if not dispatched:
+                try:
+                    for pointer in pending_handles:
+                        pointer.close_and_unlink()
+                    reply.unwrap_pickle_fields()
+                    discard_shm_features(reply)
+                except Exception:
+                    logger.warning(
+                        "Failed to discard SHM features for failed demand reply rid=%s",
+                        recv_req.rid,
+                        exc_info=True,
+                    )
+                self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared)
+                self._cancel_cuda_ipc_features((reply,))
+
+    async def _send_with_disconnect_monitor(
+        self,
+        send: Awaitable[None],
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        request: Optional[fastapi.Request],
+    ):
+        if request is None or obj.background:
+            return await send
+
+        owner = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        if (
+            sys.version_info >= (3, 12)
+            and asyncio.iscoroutine(send)
+            and loop.get_task_factory() is None
+        ):
+            send_task = asyncio.Task(send, loop=loop, eager_start=True)
+        else:
+            send_task = asyncio.ensure_future(send)
+        if send_task.done():
+            # Eager enqueue does not yield. Scheduled cancellation arrives at
+            # the next suspension; queued samples use dispatched-request cleanup.
+            return send_task.result()
+        try:
+            while True:
+                done, _ = await asyncio.wait(
+                    (send_task,), timeout=_REQUEST_STATE_WAIT_TIMEOUT
+                )
+                if done:
+                    return await send_task
+                cancellations = owner.cancelling()
+                disconnected = await request.is_disconnected()
+                # Starlette's self-cancelling AnyIO scope can also suppress an
+                # external Task.cancel() delivered during the disconnect probe.
+                if owner.cancelling() > cancellations:
+                    raise asyncio.CancelledError
+                if disconnected:
+                    raise ValueError(
+                        f"Request is disconnected from the client side during dispatch. {obj.rid=}"
+                    )
+        finally:
+            # Drain the sender so its enqueue callback and resource cleanup run
+            # before generate_request releases request state and the reader lock.
+            if send_task.done():
+                if not send_task.cancelled():
+                    send_task.exception()
+            else:
+                send_task.cancel()
+                await asyncio.gather(send_task, return_exceptions=True)
+
     async def _send_one_request(
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
     ):
         prepared_mm_items = []
         prepared_embeds = []
+        pending_handles = []
         dispatched = False
+        state = self.rid_to_state.get(tokenized_obj.rid)
+        dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
+
+        def mark_dispatched():
+            nonlocal dispatched
+            dispatched = True
+            self._mark_request_dispatched(tokenized_obj.rid, state, dispatch_ready)
+
         try:
             prepared_mm_items = (
                 await self.cuda_vmm_feature_transport.prepare_for_dispatch_async(
@@ -2531,7 +3161,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
             )
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
-                self._cancel_cuda_ipc_features((tokenized_obj,))
                 return
             prepared_embeds = self.positional_embeds_transport.prepare_for_dispatch(
                 (tokenized_obj,)
@@ -2541,21 +3170,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 hook.on_request_dispatched(
                     rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                 )
-            tokenized_obj = wrap_shm_features(tokenized_obj)
+            tokenized_obj = _wrap_shm_with_pending(tokenized_obj, pending_handles)
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
-            self._dispatch_to_scheduler(tokenized_obj)
-            self._mark_state_dispatched(tokenized_obj.rid)
-            dispatched = True
-            dispatch_ready = self.encoder_dispatch_ready.pop(tokenized_obj.rid, None)
-            if dispatch_ready is not None:
-                dispatch_ready.set()
-            tokenized_obj.time_stats = time_stats
-            tokenized_obj.time_stats.set_api_server_dispatch_finish_time()
+            send_future = self._dispatch_to_scheduler(tokenized_obj)
+            try:
+                tokenized_obj.time_stats = time_stats
+                tokenized_obj.time_stats.set_api_server_dispatch_finish_time()
+            finally:
+                await await_zmq_send(
+                    send_future,
+                    mark_dispatched,
+                    require_future=isinstance(
+                        getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
+                    ),
+                )
         finally:
             if not dispatched:
+                for pointer in pending_handles:
+                    pointer.close_and_unlink()
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
+                self._cancel_cuda_ipc_features((tokenized_obj,))
 
     def _drop_aborted_before_dispatch(self, tokenized_objs):
         """Return *tokenized_objs* without the requests aborted before dispatch.
@@ -2613,13 +3249,33 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         pool = getattr(self.mm_processor, "cudaipc_mmfeature_pool", None)
         if pool is None:
             return
+        seen = set()
         for tokenized_obj in tokenized_objs:
             if tokenized_obj.mm_inputs is None:
                 continue
-            for item in tokenized_obj.mm_inputs.mm_items:
+            mm_inputs = unwrap_object_fields_from_pickle(tokenized_obj.mm_inputs)
+            for item in mm_inputs.mm_items:
                 for tensor in (item.feature, item.precomputed_embeddings):
                     if isinstance(tensor, CudaIpcTensorTransportProxy):
-                        pool.cancel_proxy(tensor)
+                        proxy_state = getattr(tensor, "proxy_state", None)
+                        if isinstance(proxy_state, dict) and isinstance(
+                            proxy_state.get("ipc_extra"), dict
+                        ):
+                            lease_key = (
+                                tuple(proxy_state["ipc_extra"]["pool_handle"]),
+                                tensor.ready_byte_offset,
+                                tensor.ack_byte_offset,
+                                tensor.generation,
+                            )
+                        else:
+                            lease_key = id(tensor)
+                        if lease_key in seen:
+                            continue
+                        seen.add(lease_key)
+                        try:
+                            pool.cancel_proxy(tensor)
+                        except InactivePoolLeaseError:
+                            continue
 
     def _mark_state_dispatched(self, rid: str):
         """Record that *rid* reached the scheduler.
@@ -2631,6 +3287,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if state is not None:
             state.dispatched = True
 
+    def _mark_request_dispatched(
+        self,
+        rid: str,
+        state: Optional[ReqState],
+        dispatch_ready: Optional[threading.Event] = None,
+    ):
+        """Complete enqueue bookkeeping without affecting a newer request."""
+        if self.rid_to_state.get(rid) is state:
+            self._mark_state_dispatched(rid)
+        if dispatch_ready is not None:
+            if self.encoder_dispatch_ready.get(rid) is dispatch_ready:
+                del self.encoder_dispatch_ready[rid]
+            dispatch_ready.set()
+
     async def _send_batch_request(
         self,
         tokenized_objs: List[
@@ -2641,6 +3311,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_mm_items = []
         prepared_embeds = []
         dispatched = False
+        states = {
+            tokenized_obj.rid: self.rid_to_state.get(tokenized_obj.rid)
+            for tokenized_obj in tokenized_objs
+        }
+
+        def mark_dispatched():
+            nonlocal dispatched
+            dispatched = True
+            for tokenized_obj in tokenized_objs:
+                self._mark_request_dispatched(
+                    tokenized_obj.rid, states[tokenized_obj.rid]
+                )
+
         try:
             prepared_mm_items = (
                 await self.cuda_vmm_feature_transport.prepare_for_dispatch_async(
@@ -2669,17 +3352,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 batch_req = BatchTokenizedEmbeddingReqInput(batch=tokenized_objs)
 
-            self._dispatch_to_scheduler(batch_req)
-            for tokenized_obj in tokenized_objs:
-                self._mark_state_dispatched(tokenized_obj.rid)
-            dispatched = True
-            for tokenized_obj, time_stat in zip(tokenized_objs, time_stats):
-                tokenized_obj.time_stats = time_stat
-            set_time_batch(tokenized_objs, "set_api_server_dispatch_finish_time")
+            send_future = self._dispatch_to_scheduler(batch_req)
+            try:
+                for tokenized_obj, time_stat in zip(tokenized_objs, time_stats):
+                    tokenized_obj.time_stats = time_stat
+                set_time_batch(tokenized_objs, "set_api_server_dispatch_finish_time")
+            finally:
+                await await_zmq_send(
+                    send_future,
+                    mark_dispatched,
+                    require_future=isinstance(
+                        getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
+                    ),
+                )
         finally:
             if not dispatched:
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
+                self._cancel_cuda_ipc_features(tokenized_objs)
 
     def _coalesce_streaming_chunks(
         self,
@@ -2710,6 +3400,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             incremental_streaming_keys = set(_INCREMENTAL_STREAMING_META_INFO_KEYS)
             if customized_info_keys is not None:
                 incremental_streaming_keys.update(customized_info_keys)
+            incremental_streaming_keys.update(
+                key + _STREAMING_SEGMENTS_SUFFIX
+                for key in _INCREMENTAL_STREAMING_META_INFO_KEYS
+            )
+            if OUTPUT_IDS_START_KEY in meta_info_list[0]:
+                meta_info[OUTPUT_IDS_START_KEY] = meta_info_list[0][
+                    OUTPUT_IDS_START_KEY
+                ]
             for key in incremental_streaming_keys:
                 if any(key in m for m in meta_info_list):
                     meta_info[key] = [
@@ -2767,11 +3465,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
+        *,
+        state: Optional[ReqState] = None,
     ):
-        # Batch dispatch builds every waiter before advancing any.
-        # Both removers append the output after the del, so the ReqState stays valid.
-        state = self.rid_to_state[obj.rid]
-        if state.abort_sent and not state.dispatched:
+        # Dispatch can yield until after a terminal response removes this RID.
+        # Callers retain the original state so completion or RID reuse is safe.
+        if state is None:
+            state = self.rid_to_state[obj.rid]
+        if (
+            state.abort_sent
+            and not state.dispatched
+            and self.rid_to_state.get(obj.rid) is state
+        ):
             # Skipped by _skip_dispatch_if_aborted. Finish it here, once the
             # waiter holds its state, as the scheduler finishes a queued abort.
             self._handle_abort_req(AbortReq(rid=obj.rid))
@@ -2836,17 +3541,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             if key in state.customized_info_reported_keys:
                                 meta_info.setdefault(key, list(values))
 
-            try:
-                await self._attach_cache_usage(state, out)
-            except CacheAccountingError as exc:
-                raise fastapi.HTTPException(
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    detail="Cache accounting is temporarily unavailable",
-                ) from exc
-
-            # Resolve deferred text for non-incremental streaming.
-            # _handle_batch_output sets "text": None on intermediate chunks
-            # to avoid O(n) string rebuild per step (O(n^2) total).
+            # Snapshot the text alongside this chunk's completion_tokens.
+            # The next batch can append text while cache accounting is pending.
             if (
                 is_stream
                 and not incremental_stream
@@ -2854,6 +3550,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and out["text"] is None
             ):
                 out["text"] = state.get_text()
+
+            try:
+                await self._attach_cache_usage(state, out)
+            except CacheAccountingError as exc:
+                raise fastapi.HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    detail="Cache accounting is temporarily unavailable",
+                ) from exc
+            cache_gt = getattr(state, "cache_gt", None)
+            if cache_gt is not None and getattr(self, "_cache_gt", None):
+                try:
+                    await self._cache_gt.attach(cache_gt, out.get("meta_info"))
+                except Exception as exc:  # cancellation still propagates
+                    logger.warning(
+                        "Cache GT attach failed rid=%s error_type=%s",
+                        obj.rid,
+                        type(exc).__name__,
+                    )
 
             # Flattened so the downstream finished/logging/metrics logic is shared.
             if out.get("beam_results"):
@@ -2926,15 +3640,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if getattr(obj, "parallel_sample_num", 1) == 1:
             if self._should_use_batch_tokenization(batch_size, obj):
                 tokenized_objs = await self._batch_tokenize_and_process(batch_size, obj)
-                await self._send_batch_request(tokenized_objs)
 
-                # Set up generators for each request in the batch
                 for i in range(batch_size):
                     tmp_obj = obj[i]
-                    state = self.rid_to_state[tmp_obj.rid]
+                    state = request_states[tmp_obj.rid]
                     if tmp_obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_objs[i].input_ids)
-                    generators.append(self._wait_one_response(tmp_obj, request))
+
+                await self._send_with_disconnect_monitor(
+                    self._send_batch_request(tokenized_objs), obj, request
+                )
+                # Build waiters after dispatch so requests aborted during
+                # preparation are finalized by _wait_one_response.
+                for i in range(batch_size):
+                    tmp_obj = obj[i]
+                    generators.append(
+                        self._wait_one_response(
+                            tmp_obj, request, state=request_states[tmp_obj.rid]
+                        )
+                    )
                     rids.append(tmp_obj.rid)
             else:
                 # Sequential tokenization and processing
@@ -2951,8 +3675,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         state = self.rid_to_state[tmp_obj.rid]
                         if tmp_obj.return_prompt_token_ids:
                             state.prompt_token_ids = list(tokenized_obj.input_ids)
-                        await self._send_one_request(tokenized_obj)
-                        generators.append(self._wait_one_response(tmp_obj, request))
+                        await self._send_with_disconnect_monitor(
+                            self._send_one_request(tokenized_obj), tmp_obj, request
+                        )
+                        generators.append(
+                            self._wait_one_response(tmp_obj, request, state=state)
+                        )
                         rids.append(tmp_obj.rid)
         else:
             # FIXME: When using batch and parallel_sample_num together, the perf is not optimal.
@@ -2992,22 +3720,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 tmp_obj.cache_user_id = None
                 tmp_obj.cache_required = False
                 self._init_req_state(tmp_obj)
-                request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
-                await self._send_one_request(tokenized_obj)
-                await self._wait_one_response(tmp_obj, request).__anext__()
+                state = self.rid_to_state[tmp_obj.rid]
+                request_states[tmp_obj.rid] = state
+                await self._send_with_disconnect_monitor(
+                    self._send_one_request(tokenized_obj), tmp_obj, request
+                )
+                await self._wait_one_response(tmp_obj, request, state=state).__anext__()
 
-            # Retain initial states until all warmups succeed so errors can
-            # release their LoRA references. Sampling requests take ownership below.
             initial_req_states = {}
             for initial_rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:
                 initial_state = request_states[initial_rid]
                 if self.rid_to_state.get(initial_rid) is initial_state:
-                    del self.rid_to_state[initial_rid]
-                    initial_state.lora_released = True
                     initial_req_states[initial_rid] = initial_state
 
-            # Expand requests, assign new rids for them, and send them
+            sample_requests = []
             for i in range(batch_size):
+                samples = []
                 for _ in range(obj.parallel_sample_num):
                     tmp_obj = copy.copy(objs[i])
                     tokenized_obj = copy.copy(tokenized_objs[i])
@@ -3020,6 +3748,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
+                    # Initial states own the references until every sample exists.
+                    state.lora_released = True
                     request_states[tmp_obj.rid] = state
                     if state.cache_physical_ttl_seconds is not None:
                         # The initial rid has left rid_to_state; its state is kept here.
@@ -3027,8 +3757,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.time_stats = state.time_stats
                     if tmp_obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_objs[i].input_ids)
-                    await self._send_one_request(tokenized_obj)
-                    generators.append(self._wait_one_response(tmp_obj, request))
+                    samples.append((tmp_obj, tokenized_obj, state))
+                sample_requests.append(samples)
+
+            for initial_rid, initial_state in initial_req_states.items():
+                if self.rid_to_state.get(initial_rid) is initial_state:
+                    del self.rid_to_state[initial_rid]
+                initial_state.lora_released = True
+            for samples in sample_requests:
+                for _, _, state in samples:
+                    state.lora_released = False
+
+            for i, samples in enumerate(sample_requests):
+                for tmp_obj, tokenized_obj, state in samples:
+                    await self._send_with_disconnect_monitor(
+                        self._send_one_request(tokenized_obj), tmp_obj, request
+                    )
+                    generators.append(
+                        self._wait_one_response(tmp_obj, request, state=state)
+                    )
                     rids.append(tmp_obj.rid)
 
                 if objs[i].rid in initial_req_states:
@@ -3113,6 +3860,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for pending in self.rid_to_state.values():
                 if not pending.dispatched and not pending.waiting_at_pause_gate:
                     pending.abort_sent = True
+        self._cancel_mm_demand_tasks(rid=rid, abort_all=abort_all)
         if self.enable_metrics:
             # TODO: also use custom_labels from the request
             self.metrics_collector.observe_one_aborted_request(
@@ -3306,6 +4054,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             log_requests=obj.log_requests,
             log_requests_level=obj.log_requests_level,
             log_requests_format=obj.log_requests_format,
+            log_requests_logprobs=obj.log_requests_logprobs,
         )
         if obj.dump_requests_folder is not None:
             self.dump_requests_folder = obj.dump_requests_folder
@@ -3475,18 +4224,37 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
 
             if not isinstance(recv_obj, BatchEmbeddingOutput):
+                cache_input_metadata = (
+                    recv_obj.cache_input_metadata[i]
+                    if recv_obj.cache_input_metadata is not None
+                    else None
+                )
                 self._start_cache_accounting(
                     state,
                     request_stats.prompt_tokens,
                     recv_obj.completion_tokens[i],
                     recv_obj.finished_reasons[i],
                     cached_tokens=request_stats.cached_tokens,
-                    cache_input_metadata=(
-                        recv_obj.cache_input_metadata[i]
-                        if recv_obj.cache_input_metadata is not None
-                        else None
-                    ),
+                    cache_input_metadata=cache_input_metadata,
                 )
+                cache_gt = getattr(state, "cache_gt", None)
+                if cache_gt is not None and getattr(self, "_cache_gt", None):
+                    # Reads the same one-time snapshot as the ledger, read-only.
+                    try:
+                        self._cache_gt.start(
+                            cache_gt,
+                            prompt_tokens=request_stats.prompt_tokens,
+                            completion_tokens=recv_obj.completion_tokens[i],
+                            finish_reason=recv_obj.finished_reasons[i],
+                            input_metadata=cache_input_metadata,
+                            rid=state.obj.rid,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Cache GT start failed rid=%s error_type=%s",
+                            state.obj.rid,
+                            type(exc).__name__,
+                        )
                 meta_info.update(
                     {
                         "reasoning_tokens": recv_obj.reasoning_tokens[i],
@@ -3577,8 +4345,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             meta_info,
                             output_offset,
                             state.customized_info_accumulated.keys(),
+                            state.streaming_meta_sent,
                         )
                         state.last_output_offset = len(state.output_ids)
+                        state.streaming_text_sent += len(delta_text)
                         out_dict = {
                             "text": delta_text,
                             "output_ids": output_token_ids,
@@ -3623,6 +4393,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             meta_info,
                             output_offset,
                             state.customized_info_accumulated.keys(),
+                            state.streaming_meta_sent,
                         )
                         state.last_output_offset = len(state.output_ids)
                         out_dict = {
@@ -4507,10 +5278,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         output_ids = state.output_ids
         meta_info["completion_tokens"] = len(output_ids)
+        text = state.get_text()
         if is_stream and self.incremental_streaming_output:
-            output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
+            # Earlier incremental events already carried their text/id deltas
+            # and logprob entries; the abort event carries only what is still
+            # unsent (normally nothing) plus its positions.
+            output_offset = state.last_output_offset
+            output_ids = output_ids[output_offset:]
+            text = text[state.streaming_text_sent :]
+            state.streaming_text_sent += len(text)
+            _slice_streaming_output_meta_info(
+                meta_info,
+                output_offset,
+                state.customized_info_accumulated.keys(),
+                state.streaming_meta_sent,
+            )
+            state.last_output_offset = len(state.output_ids)
         out = {
-            "text": state.get_text(),
+            "text": text,
             "output_ids": output_ids,
             "meta_info": meta_info,
         }
