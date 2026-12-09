@@ -28,6 +28,7 @@ from sglang.srt.configs.unlimited_ocr_v2 import (
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionResponse,
     ChatCompletionStreamResponse,
+    CompletionTokensDetails,
     PromptTokensDetails,
     UsageInfo,
 )
@@ -410,7 +411,11 @@ def _window_batch(
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
         "prompt_tokens_details": usage.prompt_tokens_details,
-        "reasoning_tokens": usage.reasoning_tokens or 0,
+        "reasoning_tokens": (
+            usage.completion_tokens_details.reasoning_tokens
+            if usage.completion_tokens_details is not None
+            else 0
+        ),
     }
     return owned, batch
 
@@ -432,16 +437,11 @@ def _merged_usage(batches) -> UsageInfo:
         for batch in batches
         if batch.get("prompt_tokens_details") is not None
     ]
+    cached_tokens = sum(row.cached_tokens for row in detail_rows)
     prompt_details = (
-        PromptTokensDetails(
-            cached_tokens=sum(row.cached_tokens for row in detail_rows),
-            image_tokens=sum(row.image_tokens or 0 for row in detail_rows) or None,
-            audio_tokens=sum(row.audio_tokens or 0 for row in detail_rows) or None,
-            video_tokens=sum(row.video_tokens or 0 for row in detail_rows) or None,
-        )
-        if detail_rows
-        else None
+        PromptTokensDetails(cached_tokens=cached_tokens) if cached_tokens > 0 else None
     )
+    reasoning_tokens = sum(batch.get("reasoning_tokens", 0) for batch in batches)
     return UsageInfo(
         prompt_tokens=sum(batch["prompt_tokens"] for batch in batches),
         completion_tokens=sum(batch["completion_tokens"] for batch in batches),
@@ -449,7 +449,11 @@ def _merged_usage(batches) -> UsageInfo:
             batch["prompt_tokens"] + batch["completion_tokens"] for batch in batches
         ),
         prompt_tokens_details=prompt_details,
-        reasoning_tokens=sum(batch.get("reasoning_tokens", 0) for batch in batches),
+        completion_tokens_details=(
+            CompletionTokensDetails(reasoning_tokens=reasoning_tokens)
+            if reasoning_tokens
+            else None
+        ),
     )
 
 
