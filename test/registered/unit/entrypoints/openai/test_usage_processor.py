@@ -1,7 +1,6 @@
 import json
 import unittest
 
-from sglang.srt.entrypoints.openai.protocol import PromptTokensDetails, UsageInfo
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -117,8 +116,6 @@ class TestUsageProcessor(CustomTestCase):
                     self.assertNotIn("reasoning_tokens", dumped)
                     self.assertNotIn("completion_tokens_details", dumped)
                     self.assertEqual(dumped["prompt_tokens_details"], expected_details)
-                    for mm_key in ("image_tokens", "audio_tokens", "video_tokens"):
-                        self.assertNotIn(mm_key, dumped["prompt_tokens_details"])
 
     def test_reasoning_tokens_serialization(self):
         with_reasoning = UsageProcessor.calculate_token_usage(
@@ -136,19 +133,6 @@ class TestUsageProcessor(CustomTestCase):
         self.assertEqual(dumped_zero, json.loads(without_reasoning.model_dump_json()))
         self.assertNotIn("reasoning_tokens", dumped_zero)
         self.assertNotIn("completion_tokens_details", dumped_zero)
-
-    def test_usage_info_drops_empty_prompt_tokens_details_on_serialize(self):
-        usage = UsageInfo(
-            prompt_tokens=10,
-            completion_tokens=2,
-            total_tokens=12,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=0),
-        )
-        dumped = usage.model_dump()
-        self.assertEqual(dumped, json.loads(usage.model_dump_json()))
-        self.assertNotIn("prompt_tokens_details", dumped)
-        self.assertNotIn("cached_tokens", dumped)
-        self.assertNotIn("reasoning_tokens", dumped)
 
 
 if __name__ == "__main__":

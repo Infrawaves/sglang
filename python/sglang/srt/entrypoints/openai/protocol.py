@@ -203,6 +203,7 @@ class PromptTokensDetails(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
+        # Match Kimi K3.1: omit cached_tokens at 0, keep cache_write_tokens at 0.
         if not data.get("cached_tokens"):
             data.pop("cached_tokens", None)
         if data.get("cache_write_tokens") is None:

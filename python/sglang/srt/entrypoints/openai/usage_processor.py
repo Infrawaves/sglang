@@ -70,9 +70,6 @@ class UsageProcessor:
             reasoning_tokens=reasoning_tokens,
             completion_tokens=completion_tokens,
             cached_tokens=cached_details,
-            image_tokens=image_tokens,
-            audio_tokens=audio_tokens,
-            video_tokens=video_tokens,
             cache_usage=cache_usage,
         )
 
@@ -112,9 +109,6 @@ class UsageProcessor:
             reasoning_tokens=total_reasoning_tokens,
             completion_tokens=total_completion_tokens,
             cached_tokens=cached_details,
-            image_tokens=image_tokens,
-            audio_tokens=audio_tokens,
-            video_tokens=video_tokens,
             cache_usage=UsageProcessor._cache_total(
                 snapshot
                 for index, snapshot in (cache_usage or {}).items()
