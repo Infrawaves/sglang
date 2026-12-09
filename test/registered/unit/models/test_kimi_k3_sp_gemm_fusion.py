@@ -117,9 +117,6 @@ def runtime(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        fusion, "get_disagg", lambda: SimpleNamespace(enable_pdmux=False)
-    )
-    monkeypatch.setattr(
         fusion, "get_lora", lambda: SimpleNamespace(enable_lora=False, lora_paths=None)
     )
     monkeypatch.setattr(fusion, "get_forward", lambda: SimpleNamespace(sp_active=False))
@@ -149,15 +146,16 @@ def o_proj(monkeypatch, group):
     o_proj.bias = None
     o_proj.scheme = None
     o_proj.use_decode_attn_tp = False
-    o_proj.tp_size = group.world_size
+    o_proj.tp_group = group
     o_proj.output_size = 7168
     o_proj.weight = Tensor((7168, 3072))
     return o_proj
 
 
 class FakeOperator:
-    def __init__(self, *args):
+    def __init__(self, *args, reserved_sms=0):
         self.args = args
+        self.reserved_sms = reserved_sms
         self.layout = SimpleNamespace(max_m=args[3])
         self.prepare = Mock()
         self.calls = []
@@ -226,7 +224,7 @@ def test_missing_ops_or_table_keeps_native(group, runtime, caplog):
     assert "has no table for TP2" in caplog.text
 
 
-@pytest.mark.parametrize("regime", ["pdmux", "tbo", "sbo", "lora", "compile"])
+@pytest.mark.parametrize("regime", ["tbo", "sbo", "lora", "compile"])
 def test_unsupported_execution_regimes_disable_fusion_at_initialization(
     group, runtime, monkeypatch, caplog, regime
 ):
@@ -238,9 +236,6 @@ def test_unsupported_execution_regimes_disable_fusion_at_initialization(
         graph=SimpleNamespace(enable_torch_compile=regime == "compile"),
     )
     monkeypatch.setattr(fusion, "get_exec", lambda: execution)
-    monkeypatch.setattr(
-        fusion, "get_disagg", lambda: SimpleNamespace(enable_pdmux=regime == "pdmux")
-    )
     monkeypatch.setattr(
         fusion,
         "get_lora",
@@ -259,6 +254,8 @@ def test_prepare_sizes_workspace_for_shapes_under_service_ceiling(
     operator = manager.gemm_rs_operator
     assert operator.args[:5] == (group.cpu_group, 1, 4, 12288, 7168)
     assert operator.args[6] == {PULL.kernel}
+    # SGLANG_K3_GEMM_RESERVED_SMS defaults to a two-SM residency margin.
+    assert operator.reserved_sms == 2
     assert [call.args for call in operator.prepare.call_args_list] == [
         (8192, 3072, PULL),
         (12288, 3072, PULL),
@@ -378,7 +375,7 @@ def test_supported_o_proj(manager, o_proj):
         ("skip_bias_add", True),
         ("bias", object()),
         ("scheme", object()),
-        ("tp_size", 8),
+        ("tp_group", SimpleNamespace(rank_in_group=1, world_size=8)),
         ("output_size", 4096),
         ("quant_method", object()),
     ],
@@ -452,8 +449,11 @@ KDA_N, MLA_N = 6144, 2112
 
 
 class FakeAgOperator:
-    def __init__(self, group, rank, world_size, max_m, k, device, configs):
+    def __init__(
+        self, group, rank, world_size, max_m, k, device, configs, reserved_sms=0
+    ):
         self.args = (group, rank, world_size, max_m, k, device, configs)
+        self.reserved_sms = reserved_sms
         self.layout = SimpleNamespace(max_m=max_m)
         self.world_size = world_size
         self.prepare = Mock()
@@ -556,6 +556,8 @@ def test_ag_prepare_shares_one_arena_across_projections(ag_manager):
     operator = ag_manager.manager.ag_gemm_operator
     assert operator.args[2:5] == (8, 16384, 7168)
     assert operator.args[6] == {AG_PULL.kernel, AG_PULL_128.kernel}
+    # SGLANG_K3_GEMM_RESERVED_SMS defaults to a two-SM residency margin.
+    assert operator.reserved_sms == 2
     # The order is collective-visible, so it is deterministic on every rank.
     assert [call.args[:2] for call in operator.prepare.call_args_list] == [
         (2048, MLA_N),

@@ -9,6 +9,9 @@ import torch.distributed._symmetric_memory as symm_mem
 from sglang.kernels.ops.communication.sm100_peer_access import (
     check_sm100_peer_access,
 )
+from sglang.kernels.ops.communication.sm100_residency import (
+    reserve_resident_clusters,
+)
 from sglang.srt.utils.nvtx_utils import operations_nvtx_range
 
 from .workspace import WorkspaceLayout
@@ -29,10 +32,13 @@ class AgGemm:
     """
 
     @torch.inference_mode(False)
-    def __init__(self, group, rank, world_size, max_m, k, device, configs):
+    def __init__(
+        self, group, rank, world_size, max_m, k, device, configs, reserved_sms=0
+    ):
         self.group, self.group_name = group, group.group_name
         self.rank, self.world_size = rank, world_size
         self.k, self.device = k, device
+        self.reserved_sms = max(int(reserved_sms), 0)
         self.layout = WorkspaceLayout(max_m, k, world_size, tuple(configs))
         self._prepared_kernel_grids = {}
 
@@ -106,7 +112,10 @@ class AgGemm:
         )
         # The exit grid barrier requires every CTA of the grid to be resident.
         self._prepared_kernel_grids[key] = min(
-            resident_capacity, self.layout.cluster_work(m, n, config)
+            reserve_resident_clusters(
+                resident_capacity, self.reserved_sms, self.device
+            ),
+            self.layout.cluster_work(m, n, config),
         )
 
     def forward(self, local_input, weight, output, dispatch):

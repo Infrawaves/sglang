@@ -2558,6 +2558,11 @@ class Envs:
     # batches the fused kernels do not take fall back to its fused collectives
     # under SP, and to the CP collectives under prefill CP.
     SGLANG_K3_SP_GEMM_FUSION = EnvBool(False)
+    # The fused AG + qkv_proj (exit grid barrier) and o_proj + RS (cooperative
+    # launch) kernels need their whole grid co-resident. Keep a residency
+    # margin so every cluster can launch beside kernels on other streams
+    # (e.g. the PP stage NCCL send/recv).
+    SGLANG_K3_GEMM_RESERVED_SMS = EnvInt(2)
     # Keep K3's post-MoE residual stream token-sharded between consecutive
     # SP-MoE layers. The next attention-residual aggregation and snapshot
     # bank write run on the local shard, then only the normalized attention
