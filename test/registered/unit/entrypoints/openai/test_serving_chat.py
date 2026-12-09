@@ -519,11 +519,14 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertNotIn("X-Sgl-Cached-Tokens", response.model_dump_json())
                 self.assertEqual(body["usage"]["prompt_tokens"], 1919)
                 if cache_usage is not None:
+                    self.assertEqual(body["usage"]["cached_tokens"], 256)
                     self.assertEqual(
                         body["usage"]["prompt_tokens_details"]["cached_tokens"], 256
                     )
                     self.assertEqual(headers["Msh-Usage-Cache-Write-Tokens-5m"], "512")
                     self.assertEqual(headers["Msh-Usage-Cache-Write-Tokens-1h"], "0")
+                else:
+                    self.assertNotIn("cached_tokens", body["usage"])
                 if prefix:
                     self.assertEqual(headers[f"{prefix}-Prompt-Tokens"], "1919")
                 if prefix == "X-Billing":
@@ -584,6 +587,7 @@ class ServingChatTestCase(CustomTestCase):
                 summaries = [frame for frame in frames if not frame.get("choices")]
                 self.assertEqual(len(summaries), int(include_usage))
                 if include_usage:
+                    self.assertEqual(summaries[0]["usage"]["cached_tokens"], 256)
                     self.assertEqual(
                         summaries[0]["usage"]["prompt_tokens_details"]["cached_tokens"],
                         256,
@@ -2298,8 +2302,9 @@ class ServingChatTestCase(CustomTestCase):
         response = self.chat._build_chat_response(self.basic_req, ret, created=123)
 
         self.assertEqual(response.usage.prompt_tokens, 2072)
+        self.assertEqual(response.usage.completion_tokens, 1)
         self.assertEqual(response.usage.total_tokens, 2073)
-        self.assertEqual(response.usage.prompt_tokens_details.image_tokens, 2035)
+        self.assertNotIn("prompt_tokens_details", response.usage.model_dump())
 
     def test_kimi_tool_call_keeps_default_reasoning(self):
         self.template_manager.reasoning_config = ReasoningToggleConfig(
@@ -6382,7 +6387,7 @@ class ServingChatTestCase(CustomTestCase):
         return [c["usage"] for c in self._parse_chunks(chunks) if c.get("usage")]
 
     def test_continuous_usage_reports_cached_tokens(self):
-        """continuous_usage_stats chunks include cached tokens when cache reporting is on."""
+        """continuous_usage_stats chunks include cached tokens only when positive."""
         enter_override(
             self, get_context().override_server_args(enable_cache_report=True)
         )
@@ -6390,10 +6395,13 @@ class ServingChatTestCase(CustomTestCase):
             with self.subTest(cached_tokens=cached_tokens):
                 usages = self._collect_continuous_usage(cached_tokens=cached_tokens)
                 self.assertTrue(usages, "continuous_usage_stats attached no usage")
-                self.assertEqual(
-                    usages[0]["prompt_tokens_details"]["cached_tokens"],
-                    cached_tokens,
-                )
+                if cached_tokens > 0:
+                    self.assertEqual(
+                        usages[0]["prompt_tokens_details"]["cached_tokens"],
+                        cached_tokens,
+                    )
+                else:
+                    self.assertNotIn("prompt_tokens_details", usages[0])
 
     def test_continuous_usage_omits_cached_tokens_when_report_disabled(self):
         """With cache reporting off, continuous_usage_stats must not leak cached tokens."""
@@ -8499,17 +8507,17 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
             self.assertEqual(end_usage[key], summary_usage[key], key)
 
     def test_other_encodings_keep_the_historical_usage_shape(self):
-        """Other models keep their usage shape except upstream's OpenAI location
-        of reasoning tokens (#46133), present only when there are some."""
+        """Other models report reasoning tokens only in completion_tokens_details."""
         self.chat.chat_encoding_spec = None
         req = self._req(stream_options={"include_usage": True})
         frames = self._frames(
             self._stream([self._event(finish={"type": "stop", "matched": None})], req)
         )
         summary = [f for f in frames if f["choices"] == []][0]
+        self.assertNotIn("reasoning_tokens", summary["usage"])
         self.assertEqual(
             summary["usage"].get("completion_tokens_details"),
-            {"reasoning_tokens": summary["usage"]["reasoning_tokens"]},
+            {"reasoning_tokens": 4},
         )
         # ...and no per-choice usage is bolted onto the end frame either.
         end = [f for f in frames if f["choices"] and f["choices"][0]["finish_reason"]]

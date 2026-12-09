@@ -1294,7 +1294,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens or (prompt_tokens + completion_tokens),
-            reasoning_tokens=reasoning_tokens,
             completion_tokens_details=(
                 CompletionTokensDetails(reasoning_tokens=reasoning_tokens)
                 if reasoning_tokens

@@ -200,23 +200,15 @@ class PromptTokensDetails(BaseModel):
 
     cached_tokens: int = 0
     cache_write_tokens: Optional[int] = Field(default=None, ge=0)
-    # Multimodal prompt token counts (only populated when present in the prompt)
-    image_tokens: Optional[int] = None
-    audio_tokens: Optional[int] = None
-    video_tokens: Optional[int] = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
-        # Keep existing response shapes when optional details are absent.
-        for key in (
-            "cache_write_tokens",
-            "image_tokens",
-            "audio_tokens",
-            "video_tokens",
-        ):
-            if data.get(key) is None:
-                data.pop(key, None)
+        # Match Kimi K3.1: omit cached_tokens at 0, keep cache_write_tokens at 0.
+        if not data.get("cached_tokens"):
+            data.pop("cached_tokens", None)
+        if data.get("cache_write_tokens") is None:
+            data.pop("cache_write_tokens", None)
         return data
 
 
@@ -269,7 +261,6 @@ class UsageInfo(BaseModel):
     completion_tokens: Optional[int] = 0
     # Used to return cached tokens info when --enable-cache-report is set
     prompt_tokens_details: Optional[PromptTokensDetails] = None
-    reasoning_tokens: Optional[int] = 0
     # The OpenAI location of reasoning_tokens; set only when there are some.
     completion_tokens_details: Optional[CompletionTokensDetails] = None
     # Kept on the object for internal protocol adapters, never on the OpenAI wire.
@@ -278,11 +269,13 @@ class UsageInfo(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
+        if not data.get("prompt_tokens_details"):
+            data.pop("prompt_tokens_details", None)
         # Absent unless a surface fills it (K3 does, per its stream spec), so
         # every other model's usage object keeps its historical shape.
         if data.get("completion_tokens_details") is None:
             data.pop("completion_tokens_details", None)
-        if self.cache_usage is not None:
+        if self.cache_usage is not None and self.cache_usage.read_tokens > 0:
             data["cached_tokens"] = self.cache_usage.read_tokens
         return data
 
@@ -2758,7 +2751,7 @@ class ResponsesResponse(BaseModel):
         reasoning_tokens = (
             usage.completion_tokens_details.reasoning_tokens
             if usage.completion_tokens_details
-            else usage.reasoning_tokens or 0
+            else 0
         )
         return {
             "input_tokens": usage.prompt_tokens,
