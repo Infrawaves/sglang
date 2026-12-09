@@ -70,9 +70,6 @@ class UsageProcessor:
             reasoning_tokens=reasoning_tokens,
             completion_tokens=completion_tokens,
             cached_tokens=cached_details,
-            image_tokens=image_tokens,
-            audio_tokens=audio_tokens,
-            video_tokens=video_tokens,
             cache_usage=cache_usage,
         )
 
@@ -112,9 +109,6 @@ class UsageProcessor:
             reasoning_tokens=total_reasoning_tokens,
             completion_tokens=total_completion_tokens,
             cached_tokens=cached_details,
-            image_tokens=image_tokens,
-            audio_tokens=audio_tokens,
-            video_tokens=video_tokens,
             cache_usage=UsageProcessor._cache_total(
                 snapshot
                 for index, snapshot in (cache_usage or {}).items()
@@ -135,10 +129,6 @@ class UsageProcessor:
         cache_usage: Optional[CacheUsage | Dict[str, int]] = None,
     ) -> UsageInfo:
         """Calculate token usage information"""
-        # `cached_tokens` is already a PromptTokensDetails (or None) carrying the
-        # cached count. Attach multimodal counts to the same object, creating one
-        # only when there is something to report so plain-text requests keep
-        # prompt_tokens_details=None (backward compatible).
         details = cached_tokens
         if cache_usage is not None:
             cache_usage = CacheUsage.model_validate(cache_usage)
@@ -153,22 +143,12 @@ class UsageProcessor:
             )
             details.cached_tokens = cache_usage.read_tokens
             details.cache_write_tokens = cache_usage.write_tokens
-        if image_tokens or audio_tokens or video_tokens:
-            if details is None:
-                details = PromptTokensDetails()
-            if image_tokens:
-                details.image_tokens = image_tokens
-            if audio_tokens:
-                details.audio_tokens = audio_tokens
-            if video_tokens:
-                details.video_tokens = video_tokens
 
         return UsageInfo(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             prompt_tokens_details=details,
-            reasoning_tokens=reasoning_tokens,
             completion_tokens_details=(
                 CompletionTokensDetails(reasoning_tokens=reasoning_tokens)
                 if reasoning_tokens
