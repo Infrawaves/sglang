@@ -54,7 +54,7 @@ class _FakeOpenAIServingChat:
     def apply_reasoning_enabled(self, chat_request, enabled):
         self.apply_reasoning_calls.append(enabled)
 
-    async def _resolve_kimi_k3_tool_schemas(self, chat_request):
+    async def _resolve_kimi_k3_tool_schemas(self, chat_request, raw_request=None):
         return None
 
     def wrap_reasoning_history(self, text):
@@ -75,7 +75,7 @@ class _FakeNonStreamingErrorOpenAI:
     def _validate_request(self, chat_request):
         return None
 
-    async def _resolve_kimi_k3_tool_schemas(self, chat_request):
+    async def _resolve_kimi_k3_tool_schemas(self, chat_request, raw_request=None):
         return None
 
     def _convert_to_internal_request(self, chat_request, raw_request):

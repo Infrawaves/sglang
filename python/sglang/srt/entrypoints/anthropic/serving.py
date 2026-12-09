@@ -751,7 +751,7 @@ class AnthropicServing:
                 error_type="invalid_request_error",
                 message=error_msg,
             )
-        schema_error = await self._kimi_k3_tool_schema_error(chat_request)
+        schema_error = await self._kimi_k3_tool_schema_error(chat_request, raw_request)
         if schema_error is not None:
             return schema_error
 
@@ -822,7 +822,7 @@ class AnthropicServing:
                 error_type="invalid_request_error",
                 message=error_msg,
             )
-        schema_error = await self._kimi_k3_tool_schema_error(chat_request)
+        schema_error = await self._kimi_k3_tool_schema_error(chat_request, raw_request)
         if schema_error is not None:
             return schema_error
 
@@ -1413,11 +1413,11 @@ class AnthropicServing:
         )
 
     async def _kimi_k3_tool_schema_error(
-        self, chat_request: ChatCompletionRequest
+        self, chat_request: ChatCompletionRequest, raw_request: Request
     ) -> Optional[JSONResponse]:
         try:
             error_msg = await self.openai_serving_chat._resolve_kimi_k3_tool_schemas(
-                chat_request
+                chat_request, raw_request
             )
         except asyncio.CancelledError:
             raise

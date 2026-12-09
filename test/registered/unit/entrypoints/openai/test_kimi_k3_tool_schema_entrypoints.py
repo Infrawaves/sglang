@@ -20,6 +20,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicMessagesRequest,
 )
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+from sglang.srt.entrypoints.openai import serving_chat
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     Function,
@@ -49,6 +50,7 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_OPEN,
 )
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.utils import request_logger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kimi_k3_tool_schema_utils import (
     run_on_tool_schema_loop,
@@ -194,7 +196,7 @@ class _ToolSchemaServingTest(CustomTestCase):
             )
 
     # Also the gRPC bridge's path.
-    def _chat(self, *tools, **fields):
+    def _chat(self, *tools, raw_request=None, **fields):
         request = ChatCompletionRequest(
             model="x",
             messages=[{"role": "user", "content": "Call f."}],
@@ -202,10 +204,10 @@ class _ToolSchemaServingTest(CustomTestCase):
             tool_choice="required",
             **fields,
         )
-        raw_request = Mock(headers={})
+        raw_request = raw_request or Mock(headers={})
         return _run(self.serving.handle_request(request, raw_request))
 
-    def _responses(self, parameters, **fields):
+    def _responses(self, parameters, raw_request=None, **fields):
         request = ResponsesRequest(
             model="x",
             input="Call f.",
@@ -221,7 +223,7 @@ class _ToolSchemaServingTest(CustomTestCase):
             tool_choice="required",
             **fields,
         )
-        return _run(self.serving.create_responses(request))
+        return _run(self.serving.create_responses(request, raw_request))
 
     def _anthropic_body(self, parameters, **fields):
         return {
@@ -260,7 +262,7 @@ class _ToolSchemaServingTest(CustomTestCase):
         request = TokenizeRequest.model_validate(body)
         return _run(tokenize._handle_non_streaming_request(request, request, None))
 
-    def _chat_response_format(self, schema, *, strict=True, **fields):
+    def _chat_response_format(self, schema, *, strict=True, raw_request=None, **fields):
         js = {"name": "answer", "schema": schema}
         if strict is not None:
             js["strict"] = strict
@@ -270,9 +272,12 @@ class _ToolSchemaServingTest(CustomTestCase):
             response_format={"type": "json_schema", "json_schema": js},
             **fields,
         )
-        return _run(self.serving.handle_request(request, Mock(headers={})))
+        raw_request = raw_request or Mock(headers={})
+        return _run(self.serving.handle_request(request, raw_request))
 
-    def _responses_text_format(self, schema, *, strict=True, **fields):
+    def _responses_text_format(
+        self, schema, *, strict=True, raw_request=None, **fields
+    ):
         fmt = {"type": "json_schema", "name": "answer", "schema": schema}
         if strict is not None:
             fmt["strict"] = strict
@@ -283,9 +288,11 @@ class _ToolSchemaServingTest(CustomTestCase):
             text={"format": fmt},
             **fields,
         )
-        return _run(self.serving.create_responses(request))
+        return _run(self.serving.create_responses(request, raw_request))
 
-    def _anthropic_output_config(self, schema, *, stream=False, **fields):
+    def _anthropic_output_config(
+        self, schema, *, stream=False, raw_request=None, **fields
+    ):
         anthropic = AnthropicServing(self.serving)
         request = AnthropicMessagesRequest.model_validate(
             {
@@ -297,7 +304,8 @@ class _ToolSchemaServingTest(CustomTestCase):
                 **fields,
             }
         )
-        return _run(anthropic.handle_messages(request, Mock(headers={})))
+        raw_request = raw_request or Mock(headers={})
+        return _run(anthropic.handle_messages(request, raw_request))
 
 
 @unittest.skipUnless(walle_installed(), "walle is not installed")
@@ -1101,6 +1109,76 @@ class TestKimiK3SchemaValidationLevel(_ToolSchemaServingTest):
                             self.assertIsInstance(response, TokenizeResponse)
                         else:
                             self.assertIsNotNone(self.internal_request)
+
+    def test_each_rejection_logs_its_level_source_and_request_headers(self):
+        """A rejected request logs one line with the walle level, whether the
+        request or the server default chose it, and the whitelisted request
+        headers, so a 400 can be traced to its caller; an accepted one logs none."""
+        pool = self._mock_worker_pool()
+        pool.canonical.side_effect = lambda text, level: (
+            WalleReply(canonical=text)
+            if level == "loose"
+            else WalleReply(error=f"rejected at {level}")
+        )
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        anthropic = AnthropicServing(self.serving)
+        raw_request = Mock(headers={"x-request-id": "req-1", "x-other": "unlogged"})
+        routes = {
+            "chat_tools": lambda **fields: self._chat(
+                _tool(schema), raw_request=raw_request, **fields
+            ),
+            "chat_response_format": lambda **fields: self._chat_response_format(
+                schema, raw_request=raw_request, **fields
+            ),
+            "responses_tools": lambda **fields: self._responses(
+                schema, raw_request=raw_request, **fields
+            ),
+            "responses_text_format": lambda **fields: self._responses_text_format(
+                schema, raw_request=raw_request, **fields
+            ),
+            "messages_tools": lambda **fields: _run(
+                anthropic.handle_messages(
+                    AnthropicMessagesRequest.model_validate(
+                        self._anthropic_body(schema, **fields)
+                    ),
+                    raw_request,
+                )
+            ),
+            "messages_output_config": lambda **fields: self._anthropic_output_config(
+                schema, raw_request=raw_request, **fields
+            ),
+        }
+        # Unset and unknown fall back to the default; loose is accepted.
+        expected = [("ultra", "default"), ("ultra", "default"), ("strict", "requested")]
+        with (
+            envs.SGLANG_KIMI_K3_WALLE_LEVEL.override("ultra"),
+            patch.object(request_logger, "WHITELISTED_HEADERS", ["x-request-id"]),
+        ):
+            for route, call in routes.items():
+                with self.subTest(route=route):
+                    with self.assertLogs(serving_chat.logger, level="INFO") as logs:
+                        for requested in (None, "unknown", "strict", "loose"):
+                            fields = (
+                                {"schema_validation_level": requested}
+                                if requested
+                                else {}
+                            )
+                            call(**fields)
+                    rejections = [
+                        record.getMessage()
+                        for record in logs.records
+                        if record.getMessage().startswith("Rejected schema")
+                    ]
+                    self.assertEqual(len(rejections), len(expected), rejections)
+                    for line, (level, source) in zip(rejections, expected):
+                        self.assertTrue(
+                            line.startswith(
+                                f"Rejected schema at walle level {level} ({source}), "
+                                "headers={'x-request-id': 'req-1'}: Invalid request: "
+                            ),
+                            line,
+                        )
+                        self.assertIn(f"rejected at {level}", line)
 
 
 class TestKimiK3WalleStartup(CustomTestCase):
