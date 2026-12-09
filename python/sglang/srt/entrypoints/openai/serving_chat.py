@@ -1305,10 +1305,9 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> PromptTokensDetails | None:
         if not get_serving().enable_cache_report:
             return None
-        cached_tokens = content["meta_info"].get("cached_tokens", 0)
-        if cached_tokens <= 0:
-            return None
-        return PromptTokensDetails(cached_tokens=cached_tokens)
+        return PromptTokensDetails(
+            cached_tokens=content["meta_info"].get("cached_tokens", 0)
+        )
 
     @staticmethod
     def _k3_prompt_choices(started: Dict[int, bool], n: int) -> Dict[int, int]:
@@ -4862,18 +4861,12 @@ class OpenAIServingChat(OpenAIServingBase):
             # UsageProcessor has already populated the Redis read/write snapshot.
             return usage
         cached_tokens = min(int(cached_tokens or 0), usage.prompt_tokens)
-        if cached_tokens > 0:
-            if usage.prompt_tokens_details is None:
-                usage.prompt_tokens_details = PromptTokensDetails(
-                    cached_tokens=cached_tokens
-                )
-            else:
-                usage.prompt_tokens_details.cached_tokens = cached_tokens
-        elif (
-            usage.prompt_tokens_details is not None
-            and usage.prompt_tokens_details.cache_write_tokens is None
-        ):
-            usage.prompt_tokens_details = None
+        if usage.prompt_tokens_details is None:
+            usage.prompt_tokens_details = PromptTokensDetails(
+                cached_tokens=cached_tokens
+            )
+        else:
+            usage.prompt_tokens_details.cached_tokens = cached_tokens
         return usage
 
     def create_error_response(

@@ -14,7 +14,7 @@ class TestUsageProcessor(CustomTestCase):
         for enable_cache_report, cached_tokens in (
             (False, 7),
             (True, 0),
-            (True, 64),
+            (True, 7),
         ):
             with self.subTest(
                 enable_cache_report=enable_cache_report,
@@ -40,17 +40,19 @@ class TestUsageProcessor(CustomTestCase):
                     self.assertEqual(dumped, json_dumped)
                     self.assertNotIn("cached_tokens", dumped)
                     self.assertNotIn("reasoning_tokens", dumped)
-                    if enable_cache_report and cached_tokens > 0:
+                    if enable_cache_report:
                         self.assertIsNotNone(usage.prompt_tokens_details)
                         self.assertEqual(
                             usage.prompt_tokens_details.cached_tokens, cached_tokens
                         )
+                    else:
+                        self.assertIsNone(usage.prompt_tokens_details)
+                    if enable_cache_report and cached_tokens > 0:
                         self.assertEqual(
                             dumped["prompt_tokens_details"],
                             {"cached_tokens": cached_tokens},
                         )
                     else:
-                        self.assertIsNone(usage.prompt_tokens_details)
                         self.assertNotIn("prompt_tokens_details", dumped)
 
     def test_cache_usage_serialization_matches_kimi_parity(self):

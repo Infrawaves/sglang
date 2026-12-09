@@ -58,8 +58,7 @@ class UsageProcessor:
                 responses[i]["meta_info"].get("cached_tokens", 0)
                 for i in range(0, len(responses), n_choices)
             )
-            if cached_total > 0:
-                cached_details = PromptTokensDetails(cached_tokens=cached_total)
+            cached_details = PromptTokensDetails(cached_tokens=cached_total)
 
         cache_usage = UsageProcessor._cache_total(
             responses[i]["meta_info"].get("cache_usage")
@@ -98,14 +97,13 @@ class UsageProcessor:
         total_reasoning_tokens = sum(reasoning_tokens.values())
         total_completion_tokens = sum(completion_tokens.values())
 
-        cached_total = (
-            sum(tok for idx, tok in cached_tokens.items() if idx % n_choices == 0)
-            if enable_cache_report
-            else 0
-        )
         cached_details = (
-            PromptTokensDetails(cached_tokens=cached_total)
-            if cached_total > 0
+            PromptTokensDetails(
+                cached_tokens=sum(
+                    tok for idx, tok in cached_tokens.items() if idx % n_choices == 0
+                )
+            )
+            if enable_cache_report
             else None
         )
 
@@ -137,15 +135,7 @@ class UsageProcessor:
         cache_usage: Optional[CacheUsage | Dict[str, int]] = None,
     ) -> UsageInfo:
         """Calculate token usage information"""
-        details = (
-            cached_tokens
-            if cached_tokens is not None
-            and (
-                cached_tokens.cached_tokens > 0
-                or cached_tokens.cache_write_tokens is not None
-            )
-            else None
-        )
+        details = cached_tokens
         if cache_usage is not None:
             cache_usage = CacheUsage.model_validate(cache_usage)
             cache_tokens = cache_usage.read_tokens + cache_usage.write_tokens

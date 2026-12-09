@@ -437,9 +437,12 @@ def _merged_usage(batches) -> UsageInfo:
         for batch in batches
         if batch.get("prompt_tokens_details") is not None
     ]
-    cached_tokens = sum(row.cached_tokens for row in detail_rows)
     prompt_details = (
-        PromptTokensDetails(cached_tokens=cached_tokens) if cached_tokens > 0 else None
+        PromptTokensDetails(
+            cached_tokens=sum(row.cached_tokens for row in detail_rows),
+        )
+        if detail_rows
+        else None
     )
     reasoning_tokens = sum(batch.get("reasoning_tokens", 0) for batch in batches)
     return UsageInfo(
