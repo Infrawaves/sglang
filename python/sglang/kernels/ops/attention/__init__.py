@@ -441,6 +441,25 @@ for _fn in ("fp4_index_logits_paged", "finish_paged_indexer_topk"):
         )
     )
 del _fn
+register_kernel(
+    KernelSpec(
+        op="attention.topk_page_table_transform_",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.topk_page_table:topk_page_table_transform_",
+        capabilities=CUDA_ONLY,
+    )
+)
+# DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only.
+register_kernel(
+    KernelSpec(
+        op="attention.fp8_indexer_topk",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.litetopk_prefill.indexer_topk:fp8_indexer_topk",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+        ),
+    )
+)
 
 # Muse Spark QK norm (+ RoPE, + KV store), built per layer: inventoried through
 # its class methods.
