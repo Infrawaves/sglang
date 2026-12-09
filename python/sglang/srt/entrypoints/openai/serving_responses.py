@@ -102,6 +102,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    _log_walle_rejection,
     _walle_http_errors,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
@@ -114,6 +115,7 @@ from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimi_k3_tool_schema import (
     KimiK3ToolSchemaInternalError,
     resolve_kimi_k3_response_schema,
+    resolve_walle_level,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -483,7 +485,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                     engine_prompts,
                     processed_messages,
                 ) = await self._make_request(
-                    request, prev_response, tokenizer, tool_adapter=tool_adapter
+                    request,
+                    prev_response,
+                    tokenizer,
+                    tool_adapter=tool_adapter,
+                    raw_request=raw_request,
                 )
                 require_reasoning = processed_messages.require_reasoning
 
@@ -948,6 +954,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         tokenizer: Any,
         *,
         tool_adapter=None,
+        raw_request: Optional[Request] = None,
     ):
         messages = self._construct_input_messages(
             request, prev_response, tool_adapter=tool_adapter
@@ -984,6 +991,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request.reasoning.effort if request.reasoning else None
                 ),
                 chat_template_kwargs=request.chat_template_kwargs,
+                schema_validation_level=request.schema_validation_level,
             )
         except ValidationError as e:
             # The broad handler would log a traceback and echo the whole input.
@@ -994,7 +1002,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         if media_error:
             raise _MediaInputValidationError(media_error)
         try:
-            schema_error = await self._resolve_kimi_k3_tool_schemas(chat_request)
+            schema_error = await self._resolve_kimi_k3_tool_schemas(
+                chat_request, raw_request
+            )
             if (
                 not schema_error
                 and self._resolves_kimi_k3_tool_schemas()
@@ -1002,6 +1012,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 and isinstance(request.text.format, ResponseFormatTextJSONSchemaConfig)
                 and isinstance(request.text.format.schema_, dict)
             ):
+                level = resolve_walle_level(request.schema_validation_level)
                 with _walle_http_errors():
                     (
                         canonical_response,
@@ -1009,9 +1020,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                     ) = await resolve_kimi_k3_response_schema(
                         schema=request.text.format.schema_,
                         strict=True,
+                        level=level,
                         field_name="text.format",
                     )
                 if response_error is not None:
+                    _log_walle_rejection(
+                        response_error,
+                        requested=request.schema_validation_level,
+                        level=level,
+                        raw_request=raw_request,
+                    )
                     schema_error = response_error
                 else:
                     request._kimi_k3_canonical_response_schema = canonical_response

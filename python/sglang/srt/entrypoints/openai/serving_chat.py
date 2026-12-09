@@ -128,14 +128,17 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimi_k3_tool_schema import (
+    WALLE_LEVELS,
     KimiK3ToolSchemaInternalError,
     WalleBusyError,
     WalleCrashError,
     WalleTimeoutError,
     check_walle_installed,
+    check_walle_level,
     needs_canonical_parameters,
     resolve_kimi_k3_response_schema,
     resolve_kimi_k3_tool_schemas,
+    resolve_walle_level,
 )
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.kimik3_format import (
@@ -189,6 +192,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_in_grammar,
     set_request_tool_calls_start,
 )
+from sglang.srt.utils.request_logger import _extract_whitelisted_headers
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
 from sglang.utils import convert_json_schema_to_str
 
@@ -219,6 +223,25 @@ def _walle_http_errors() -> Iterator[None]:
         ) from None
     except (WalleCrashError, WalleTimeoutError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+def _log_walle_rejection(
+    rejection: str,
+    *,
+    requested: Optional[str],
+    level: str,
+    raw_request: Optional[Request],
+) -> None:
+    # One line per rejected request: walle's own log line covers cache misses
+    # only and names neither the request nor where its level came from.
+    headers = _extract_whitelisted_headers(raw_request)
+    logger.info(
+        "Rejected schema at walle level %s (%s)%s: %s",
+        level,
+        "requested" if requested in WALLE_LEVELS else "default",
+        f", headers={headers}" if headers else "",
+        rejection,
+    )
 
 
 def _truncate_kimi_k3_videos(messages: List[Dict[str, Any]]) -> None:
@@ -735,6 +758,7 @@ class OpenAIServingChat(OpenAIServingBase):
         self.supports_inline_system = self._resolve_inline_system_support()
         self._encoding_adapter = self._build_chat_encoding_adapter()
         if self._resolves_kimi_k3_tool_schemas():
+            check_walle_level()
             check_walle_installed()
 
         # Per-request response parser for custom decoding (set by _encode_messages)
@@ -1952,20 +1976,28 @@ class OpenAIServingChat(OpenAIServingBase):
         return None
 
     async def _validate_request_async(
-        self, request: ChatCompletionRequest
+        self, request: ChatCompletionRequest, raw_request: Optional[Request] = None
     ) -> Optional[str]:
-        return await self._resolve_kimi_k3_tool_schemas(request)
+        return await self._resolve_kimi_k3_tool_schemas(request, raw_request)
 
     async def _resolve_kimi_k3_tool_schemas(
-        self, request: ChatCompletionRequest
+        self, request: ChatCompletionRequest, raw_request: Optional[Request] = None
     ) -> Optional[str]:
         if not self._resolves_kimi_k3_tool_schemas():
             return None
+        level = resolve_walle_level(request.schema_validation_level)
         with _walle_http_errors():
             canonical, error = await resolve_kimi_k3_tool_schemas(
                 tools=self._effective_tools(request),
+                level=level,
             )
             if error is not None:
+                _log_walle_rejection(
+                    error,
+                    requested=request.schema_validation_level,
+                    level=level,
+                    raw_request=raw_request,
+                )
                 return error
             request._kimi_k3_canonical_parameters = canonical
 
@@ -1982,8 +2014,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 ) = await resolve_kimi_k3_response_schema(
                     schema=response_format.json_schema.schema_,
                     strict=response_format.json_schema.strict,
+                    level=level,
                 )
                 if response_error is not None:
+                    _log_walle_rejection(
+                        response_error,
+                        requested=request.schema_validation_level,
+                        level=level,
+                        raw_request=raw_request,
+                    )
                     return response_error
                 request._kimi_k3_canonical_response_schema = canonical_response
         return None

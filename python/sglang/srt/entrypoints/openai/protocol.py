@@ -1157,6 +1157,11 @@ class ChatCompletionRequest(PDRoutingFields):
         repr=False,
         description="User identity supplied by the authenticating gateway for cache isolation.",
     )
+    schema_validation_level: Optional[str] = Field(
+        default=None,
+        description="Walle level for Kimi K3 tool and response schemas: loose, lite, "
+        "strict or ultra. Unset or unknown uses SGLANG_KIMI_K3_WALLE_LEVEL.",
+    )
     # Set by /v1/responses when the request has namespace tools: the chat template
     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
     # drives tool-call parsing.
@@ -2413,6 +2418,11 @@ class ResponsesRequest(PDRoutingFields):
         pattern=r"\S",
         repr=False,
         description="User identity supplied by the authenticating gateway for cache isolation.",
+    )
+    schema_validation_level: Optional[str] = Field(
+        default=None,
+        description="Walle level for Kimi K3 tool and response schemas: loose, lite, "
+        "strict or ultra. Unset or unknown uses SGLANG_KIMI_K3_WALLE_LEVEL.",
     )
     chat_template_kwargs: Optional[Dict[str, Any]] = None
     request_id: str = Field(

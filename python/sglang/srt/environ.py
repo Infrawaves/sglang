@@ -938,6 +938,9 @@ class Envs:
     # K3 skips the Walle startup check and schema validation and passes raw
     # schemas directly to grammar construction.
     SGLANG_ENABLE_KIMI_K3_WALLE = EnvBool(True)
+    # Walle validateLevel (loose, lite, strict or ultra) for requests whose
+    # schema_validation_level is unset or unknown; prefill and decode must agree.
+    SGLANG_KIMI_K3_WALLE_LEVEL = EnvStr("lite")
     # Walle worker subprocesses per tokenizer worker process.
     SGLANG_KIMI_K3_WALLE_WORKERS = EnvInt(2)
     # A schema walle has not finished within this many seconds returns 503
