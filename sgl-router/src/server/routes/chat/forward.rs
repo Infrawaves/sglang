@@ -200,7 +200,7 @@ async fn dispatch<T: Transport>(
     }
     // Only the router chooses DP ranks; a client-supplied rank is never forwarded.
     headers.remove(X_DATA_PARALLEL_RANK);
-    let pull = ctx.config.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull;
+    let pull = transport.pulled();
     let dp_aware = (ctx.config.model.dp_aware || pull) && request.accepts_dp_rank();
     // The engine gives fan-out item i the room `room + i`, so in PD decode looks
     // for each item on a different prefill rank; one pinned rank would break that.
@@ -531,6 +531,12 @@ trait Transport: Clone + Send + Sync + 'static {
         decode_slot: Option<DecodeSlot>,
     ) -> impl Future<Output = Result<Self::Response, ApiError>> + Send;
 
+    /// Whether this dispatch serves a pull assignment. In pull mode a request
+    /// pull cannot serve still goes through push, with push's DP-rank rules.
+    fn pulled(&self) -> bool {
+        false
+    }
+
     /// Publish a pull offer and wait for an atomic commit before dispatching D.
     fn prepare_prefill(
         &self,
@@ -585,6 +591,10 @@ impl Leg {
 struct Http(Option<Arc<crate::state::work_pull::Assignment>>);
 
 impl Transport for Http {
+    fn pulled(&self) -> bool {
+        self.0.is_some()
+    }
+
     async fn prepare_prefill(
         &self,
         leg: &Leg,

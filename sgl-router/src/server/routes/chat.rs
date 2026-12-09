@@ -367,11 +367,17 @@ impl<'a> ModelRouting<'a> {
         &self,
         ctx: &AppContext,
         mut request: PreparedRequest,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         start: Instant,
     ) -> Result<Response<Body>, ApiError> {
         if ctx.config.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull {
-            return pull::dispatch(ctx, self, request, headers, start).await;
+            match pull::dispatch(ctx, self, request, headers, start).await? {
+                pull::Pulled::Served(response) => return Ok(response),
+                pull::Pulled::Push(unserved, unserved_headers) => {
+                    request = *unserved;
+                    headers = unserved_headers;
+                }
+            }
         }
         let mut excluded = Vec::new();
         let mut failed = None;

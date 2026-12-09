@@ -68,6 +68,19 @@ impl Fixture {
         )
         .await
     }
+    async fn with_push_fallback(push_fallback: bool) -> Self {
+        Self::build(
+            MockWorker::start(vec![]).await,
+            true,
+            1000,
+            10,
+            None,
+            None,
+            CircuitBreakerConfig::default(),
+            |cfg| cfg.proxy.pull.push_fallback = push_fallback,
+        )
+        .await
+    }
     async fn with_decode(
         decode: MockWorker,
         stream_after_prefill: bool,
@@ -76,6 +89,29 @@ impl Fixture {
         admission: Option<Arc<dyn EngineAdmission>>,
         tokenizer: Option<&str>,
         prefill_breaker: CircuitBreakerConfig,
+    ) -> Self {
+        Self::build(
+            decode,
+            stream_after_prefill,
+            lease_ms,
+            max_requests,
+            admission,
+            tokenizer,
+            prefill_breaker,
+            |_| {},
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn build(
+        decode: MockWorker,
+        stream_after_prefill: bool,
+        lease_ms: u64,
+        max_requests: usize,
+        admission: Option<Arc<dyn EngineAdmission>>,
+        tokenizer: Option<&str>,
+        prefill_breaker: CircuitBreakerConfig,
+        tweak: impl FnOnce(&mut sgl_router::config::Config),
     ) -> Self {
         let prefill = MockWorker::start(vec![]).await;
         let mut cfg = Cli::try_parse_from([
@@ -106,6 +142,7 @@ impl Fixture {
             // Pull must forward ids even when text forwarding is disabled.
             cfg.model.disable_input_ids_forwarding = true;
         }
+        tweak(&mut cfg);
         let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
         let registry = Arc::new(WorkerRegistry::default());
         for (id, url, mode) in [
@@ -826,6 +863,54 @@ async fn pull_rejects_unsupported_request_shapes_before_queueing() {
     f.post("accept", Fixture::action(&offer)).await;
     f.outcome(&offer, 200, "{}").await;
     assert_eq!(client.await.unwrap().status(), 200);
+}
+
+fn chat_request() -> Request<Body> {
+    request(
+        "/v1/chat/completions",
+        json!({"model":"tiny", "messages":[{"role":"user","content":"hi"}], "stream":false}),
+    )
+}
+
+#[tokio::test]
+async fn pull_push_fallback_serves_what_pull_cannot_through_push() {
+    // Pull served only one text /generate prompt: a chat the router did not
+    // lower to /generate (always, with --disable-input-ids-forwarding), n>1,
+    // multimodal or sessions all failed 400 instead of reaching a prefill.
+    let f = Fixture::with_push_fallback(true).await;
+    let n2 = json!({"input_ids":[1], "sampling_params":{"n":2}, "stream":false});
+    for (name, unservable) in [("chat", chat_request()), ("n=2", request("/generate", n2))] {
+        f.prefill.captured.lock().unwrap().last_body = None;
+        let response =
+            tokio::time::timeout(Duration::from_secs(2), f.app.clone().oneshot(unservable))
+                .await
+                .expect("a push fallback must not wait for a pull claim")
+                .unwrap();
+        assert_eq!(response.status(), 200, "{name}");
+        assert!(
+            f.prefill.captured.lock().unwrap().last_body.is_some(),
+            "{name} must reach the prefill through push"
+        );
+    }
+    assert_eq!(f.acquire("nothing-queued").await["status"], "empty");
+
+    // What pull can serve still waits for a claim instead of being pushed.
+    f.prefill.captured.lock().unwrap().last_body = None;
+    let client = f.generate();
+    let offer = f.acquire("pulled").await;
+    assert_eq!(offer["status"], "offer");
+    assert!(f.prefill.captured.lock().unwrap().last_body.is_none());
+    f.post("accept", Fixture::action(&offer)).await;
+    f.outcome(&offer, 200, "{}").await;
+    assert_eq!(client.await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn pull_without_push_fallback_still_refuses_a_chat_it_cannot_serve() {
+    let f = Fixture::with_push_fallback(false).await;
+    let response = f.app.clone().oneshot(chat_request()).await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(f.prefill.captured.lock().unwrap().last_body.is_none());
 }
 
 #[tokio::test]

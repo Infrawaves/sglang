@@ -153,6 +153,13 @@ pub struct ServerArgs {
     /// for at most one more such period.
     #[arg(long, default_value_t = 5_000)]
     pub pull_starvation_ms: u64,
+    /// In pull mode, dispatch requests pull cannot serve (chat the router does
+    /// not render to /generate, multimodal, bodies over 15 MiB, n>1, sessions,
+    /// adapters, beam search) through push instead of refusing them with 400.
+    /// Prefill workers must run `--prefill-pull-allow-push`, which charges push
+    /// requests to the same budget; without it they reject these requests.
+    #[arg(long)]
+    pub pull_push_fallback: bool,
 
     /// Address to bind the HTTP server to.
     #[arg(long, default_value_t = default_host())]
@@ -787,6 +794,7 @@ impl Cli {
                     offer_timeout_ms: self.server.pull_offer_timeout_ms,
                     affinity_max_wait_ms: self.server.pull_affinity_max_wait_ms,
                     starvation_ms: self.server.pull_starvation_ms,
+                    push_fallback: self.server.pull_push_fallback,
                 },
                 request_timeout_secs: self.server.request_timeout_secs,
                 stream_idle_timeout_secs: self.server.stream_idle_timeout_secs,
@@ -1351,9 +1359,10 @@ mod tests {
     }
 
     #[test]
-    fn pull_refuses_disabled_input_ids_forwarding() {
+    fn pull_refuses_disabled_input_ids_forwarding_without_push_fallback() {
         // Pull serves only /generate and only forwarding lowers chat to it, so
         // this combination started fine and then answered every chat with 400.
+        // The push fallback serves those chats, so it makes the combination valid.
         let base = [
             "router",
             "--model-id",
@@ -1374,7 +1383,9 @@ mod tests {
         };
         assert!(parse(&[]).is_ok());
         let error = parse(&["--disable-input-ids-forwarding"]).unwrap_err();
-        assert!(format!("{error:#}").contains("--disable-input-ids-forwarding"));
+        assert!(format!("{error:#}").contains("--pull-push-fallback"));
+        let config = parse(&["--disable-input-ids-forwarding", "--pull-push-fallback"]).unwrap();
+        assert!(config.proxy.pull.push_fallback);
     }
 
     #[test]

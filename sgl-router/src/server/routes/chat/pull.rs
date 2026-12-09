@@ -145,20 +145,61 @@ fn prefix_hits(
     hits
 }
 
+/// What pull did with one request.
+pub(super) enum Pulled {
+    Served(Response<Body>),
+    /// Pull cannot serve it and `--pull-push-fallback` is on: dispatch it
+    /// through push, unchanged.
+    Push(Box<PreparedRequest>, HeaderMap),
+}
+
 pub(super) async fn dispatch(
     ctx: &AppContext,
     routing: &ModelRouting<'_>,
-    mut request: PreparedRequest,
+    request: PreparedRequest,
     headers: HeaderMap,
     start: Instant,
-) -> Result<Response<Body>, ApiError> {
+) -> Result<Pulled, ApiError> {
     let ModelRouting::Reorg(resolver) = routing else {
         return Err(ApiError::BadRequest(
             "pull requires HTTP reorg PD routing".into(),
         ));
     };
+    if let Some(reason) = unservable(&request)? {
+        if !ctx.config.proxy.pull.push_fallback {
+            return Err(ApiError::BadRequest(reason.into()));
+        }
+        ctx.pull_queue.record_push_fallback();
+        tracing::debug!(
+            reason,
+            "pull cannot serve this request; dispatching it through push"
+        );
+        return Ok(Pulled::Push(Box::new(request), headers));
+    }
+    // A byte estimate can prevent a valid prompt from ever fitting a P's token
+    // grant (especially for non-ASCII text). Preparation already tokenizes text
+    // when a model tokenizer is available, even with ID forwarding disabled.
+    let tokens = request
+        .tokens
+        .as_ref()
+        .expect("unservable() requires prompt tokens")
+        .ids
+        .len();
+    if tokens == 0 {
+        return Err(ApiError::BadRequest(
+            "pull requires a nonempty prompt".into(),
+        ));
+    }
+    serve(ctx, resolver, request, headers, start, tokens)
+        .await
+        .map(Pulled::Served)
+}
+
+/// Why pull cannot serve `request`, or `None` when it can. Push can serve
+/// every request that fails these checks, which is what the fallback relies on.
+fn unservable(request: &PreparedRequest) -> Result<Option<&'static str>, ApiError> {
     if request.body.len() > crate::state::work_pull::MAX_OFFER_BODY_BYTES {
-        return Err(ApiError::BadRequest("pull request exceeds 15 MiB".into()));
+        return Ok(Some("pull request exceeds 15 MiB"));
     }
     let value: serde_json::Value =
         serde_json::from_slice(&request.body).map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -186,37 +227,34 @@ pub(super) async fn dispatch(
                         .is_some_and(|width| !width.is_null() && width.as_u64() != Some(1)))
         })
     {
-        return Err(ApiError::BadRequest(
-            "pull supports one text /generate prompt, n=1, without sessions, adapters, positional overrides or beam search".into(),
+        return Ok(Some(
+            "pull supports one text /generate prompt, n=1, without sessions, adapters, positional overrides or beam search",
         ));
     }
     let ids = value.get("input_ids").and_then(|v| v.as_array());
     if !(value.get("text").is_some_and(|v| v.is_string())
         || ids.is_some_and(|ids| ids.iter().all(|v| v.is_u64())))
     {
-        return Err(ApiError::BadRequest(
-            "pull requires scalar text or a single input_ids array".into(),
+        return Ok(Some(
+            "pull requires scalar text or a single input_ids array",
         ));
     }
-    // A byte estimate can prevent a valid prompt from ever fitting a P's token
-    // grant (especially for non-ASCII text). Preparation already tokenizes text
-    // when a model tokenizer is available, even with ID forwarding disabled.
-    let tokens = request
-        .tokens
-        .as_ref()
-        .ok_or_else(|| {
-            ApiError::BadRequest(
-                "pull requires exact prompt tokens; configure a router tokenizer or send input_ids"
-                    .into(),
-            )
-        })?
-        .ids
-        .len();
-    if tokens == 0 {
-        return Err(ApiError::BadRequest(
-            "pull requires a nonempty prompt".into(),
+    if request.tokens.is_none() {
+        return Ok(Some(
+            "pull requires exact prompt tokens; configure a router tokenizer or send input_ids",
         ));
     }
+    Ok(None)
+}
+
+async fn serve(
+    ctx: &AppContext,
+    resolver: &crate::buckets_reorg::BucketResolver,
+    mut request: PreparedRequest,
+    headers: HeaderMap,
+    start: Instant,
+    tokens: usize,
+) -> Result<Response<Body>, ApiError> {
     // Accepted above as one sample; the prefill intake must read it the same way.
     request.drop_null_sample_count()?;
     request.forward_prompt_ids()?;

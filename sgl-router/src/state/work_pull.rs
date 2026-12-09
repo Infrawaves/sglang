@@ -102,6 +102,7 @@ impl Phase {
 struct PullCounters {
     enqueued: AtomicU64,
     queue_full: AtomicU64,
+    push_fallback: AtomicU64,
     offered: AtomicU64,
     committed: AtomicU64,
     completed: AtomicU64,
@@ -698,6 +699,10 @@ impl PullQueue {
         }
     }
 
+    pub fn record_push_fallback(&self) {
+        self.counters.push_fallback.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Prometheus text for the pull queue: live occupancy plus cumulative counters.
     pub fn render_metrics(&self) -> String {
         let (waiting, claimed, bytes, tokens) = {
@@ -755,6 +760,12 @@ impl PullQueue {
             "counter",
             "Requests refused with 503 pull_queue_full.",
             &[("", read(&c.queue_full).to_string())],
+        );
+        metric(
+            "sgl_router_pull_push_fallback_total",
+            "counter",
+            "Requests pull could not serve that --pull-push-fallback dispatched through push.",
+            &[("", read(&c.push_fallback).to_string())],
         );
         metric(
             "sgl_router_pull_assignments_total",

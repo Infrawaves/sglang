@@ -35,6 +35,9 @@ pub struct PullConfig {
     /// Queue age after which a request that does not fit stops its workers
     /// from claiming younger ones.
     pub starvation_ms: u64,
+    /// Dispatch requests pull cannot serve through push instead of refusing
+    /// them with 400. Prefill workers must run `--prefill-pull-allow-push`.
+    pub push_fallback: bool,
 }
 
 impl Default for PullConfig {
@@ -47,6 +50,7 @@ impl Default for PullConfig {
             offer_timeout_ms: 30_000,
             affinity_max_wait_ms: 500,
             starvation_ms: 5_000,
+            push_fallback: false,
         }
     }
 }
