@@ -73,6 +73,7 @@ mod tests {
             dp_ranks,
             openai: None,
             grpc_port: None,
+            accepts_push: None,
         };
         Worker::with_cb_config(spec, None, profile)
     }

@@ -906,6 +906,44 @@ async fn pull_push_fallback_serves_what_pull_cannot_through_push() {
 }
 
 #[tokio::test]
+async fn pull_push_fallback_skips_a_prefill_that_refuses_push() {
+    // A prefill without --prefill-pull-allow-push rejects push dispatches, so
+    // a fallback sent to it failed although another prefill would take it.
+    let f = Fixture::with_push_fallback(true).await;
+    let refusing = EngineProfile {
+        accepts_push: Some(false),
+        ..EngineProfile::from(sgl_router::workers::WireProtocol::default())
+    };
+    f.registry
+        .add_with_cb(
+            prefill_spec("p", &f.prefill.url, WorkerMode::Prefill),
+            None,
+            refusing,
+        )
+        .unwrap();
+    let response = f.app.clone().oneshot(chat_request()).await.unwrap();
+    assert_eq!(response.status(), 503, "the only prefill refuses push");
+    assert!(f.prefill.captured.lock().unwrap().last_body.is_none());
+
+    let accepting = MockWorker::start(vec![]).await;
+    let accepts = EngineProfile {
+        accepts_push: Some(true),
+        ..EngineProfile::from(sgl_router::workers::WireProtocol::default())
+    };
+    f.registry
+        .add_with_cb(
+            prefill_spec("p2", &accepting.url, WorkerMode::Prefill),
+            None,
+            accepts,
+        )
+        .unwrap();
+    let response = f.app.clone().oneshot(chat_request()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(accepting.captured.lock().unwrap().last_body.is_some());
+    assert!(f.prefill.captured.lock().unwrap().last_body.is_none());
+}
+
+#[tokio::test]
 async fn pull_without_push_fallback_still_refuses_a_chat_it_cannot_serve() {
     let f = Fixture::with_push_fallback(false).await;
     let response = f.app.clone().oneshot(chat_request()).await.unwrap();

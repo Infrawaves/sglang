@@ -81,6 +81,9 @@ pub struct ServerInfo {
     /// arrived, so a prefill without either never starts. `None` when
     /// `/server_info` predates the field or did not answer.
     pub prefill_before_bootstrap: Option<bool>,
+    /// `--prefill-pull-allow-push`: whether a pull prefill also takes push
+    /// dispatches. `None` when `/server_info` predates the field or did not answer.
+    pub accepts_push: Option<bool>,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -212,6 +215,7 @@ impl WorkerIntrospector {
                     || parsed.disaggregation_decode_allocation_policy.as_deref()
                         == Some("prefill_complete")
             }),
+            accepts_push: parsed.prefill_pull_allow_push,
         }
     }
 
@@ -436,6 +440,9 @@ struct ServerInfoBody {
     /// `ServerArgs.disaggregation_decode_allocation_policy`.
     #[serde(default)]
     disaggregation_decode_allocation_policy: Option<String>,
+    /// `ServerArgs.prefill_pull_allow_push`; absent on engines that predate pull.
+    #[serde(default)]
+    prefill_pull_allow_push: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -906,6 +913,19 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.prefill_before_bootstrap, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reports_whether_a_pull_prefill_accepts_push() {
+        // The field name is the engine's `ServerArgs.prefill_pull_allow_push`.
+        for (body, want) in [
+            (json!({"prefill_pull_allow_push": true}), Some(true)),
+            (json!({"prefill_pull_allow_push": false}), Some(false)),
+            (json!({}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            assert_eq!(fast_introspector().fetch(&url).await.accepts_push, want);
         }
     }
 

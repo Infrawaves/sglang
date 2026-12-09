@@ -370,16 +370,17 @@ impl<'a> ModelRouting<'a> {
         mut headers: HeaderMap,
         start: Instant,
     ) -> Result<Response<Body>, ApiError> {
+        let mut excluded = Vec::new();
         if ctx.config.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull {
             match pull::dispatch(ctx, self, request, headers, start).await? {
                 pull::Pulled::Served(response) => return Ok(response),
                 pull::Pulled::Push(unserved, unserved_headers) => {
                     request = *unserved;
                     headers = unserved_headers;
+                    excluded = pull::push_refusing_prefills(ctx, &request.model);
                 }
             }
         }
-        let mut excluded = Vec::new();
         let mut failed = None;
         let mut duration = None;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {

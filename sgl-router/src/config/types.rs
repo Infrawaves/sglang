@@ -36,7 +36,7 @@ pub struct PullConfig {
     /// from claiming younger ones.
     pub starvation_ms: u64,
     /// Dispatch requests pull cannot serve through push instead of refusing
-    /// them with 400. Prefill workers must run `--prefill-pull-allow-push`.
+    /// them with 400, to prefills that run `--prefill-pull-allow-push`.
     pub push_fallback: bool,
 }
 

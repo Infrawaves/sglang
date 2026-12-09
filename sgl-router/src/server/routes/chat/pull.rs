@@ -195,6 +195,20 @@ pub(super) async fn dispatch(
         .map(Pulled::Served)
 }
 
+/// Prefill workers the push fallback must not pick: they reported running
+/// without `--prefill-pull-allow-push`, so they would reject the request.
+pub(super) fn push_refusing_prefills(
+    ctx: &AppContext,
+    model: &crate::discovery::ModelId,
+) -> Vec<crate::discovery::WorkerId> {
+    ctx.registry
+        .workers_for_mode(model, WorkerMode::Prefill)
+        .into_iter()
+        .filter(|p| p.refuses_push())
+        .map(|p| p.id.clone())
+        .collect()
+}
+
 /// Why pull cannot serve `request`, or `None` when it can. Push can serve
 /// every request that fails these checks, which is what the fallback relies on.
 fn unservable(request: &PreparedRequest) -> Result<Option<&'static str>, ApiError> {

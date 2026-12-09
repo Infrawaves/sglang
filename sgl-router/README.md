@@ -49,9 +49,11 @@ bodies over 15 MiB, `n>1`, sessions, adapters and beam search.
 Without `--pull-push-fallback` those requests fail with 400, and the router
 refuses to start with both pull and `--disable-input-ids-forwarding`. With it,
 the router dispatches them through push instead
-(`sgl_router_pull_push_fallback_total` counts them). Prefill workers must then
+(`sgl_router_pull_push_fallback_total` counts them), to prefill workers that
 run `--prefill-pull-allow-push`, which charges push requests to the same
-budget; without it they reject these requests.
+budget. A prefill reporting that flag off in `/server_info` is skipped, with a
+warning when it registers; if no prefill allows push, these requests get 503.
+A prefill whose `/server_info` does not report the flag is assumed to allow it.
 
 A pull router is ready only once a prefill agent has found it. Agents find
 routers by resolving a headless Service, which must set

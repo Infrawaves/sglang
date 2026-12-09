@@ -156,8 +156,9 @@ pub struct ServerArgs {
     /// In pull mode, dispatch requests pull cannot serve (chat the router does
     /// not render to /generate, multimodal, bodies over 15 MiB, n>1, sessions,
     /// adapters, beam search) through push instead of refusing them with 400.
-    /// Prefill workers must run `--prefill-pull-allow-push`, which charges push
-    /// requests to the same budget; without it they reject these requests.
+    /// Only prefill workers running `--prefill-pull-allow-push`, which charges
+    /// push requests to the same budget, receive them: one that reports it off
+    /// in `/server_info` is skipped, so a fleet without it answers 503.
     #[arg(long)]
     pub pull_push_fallback: bool,
 
