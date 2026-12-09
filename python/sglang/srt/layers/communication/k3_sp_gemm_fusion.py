@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import msgspec
 import torch
 
-from sglang.srt.runtime_context import get_disagg, get_exec, get_forward, get_lora
+from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.runtime_context import get_exec, get_forward, get_lora
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.communication import ag_gemm
@@ -47,7 +48,6 @@ def _load_fusion_ops(feature: str, op_names: tuple[str, ...]) -> bool:
     unsupported_runtime_features = [
         name
         for name, enabled in (
-            ("PDMux", get_disagg().enable_pdmux),
             ("two-batch overlap", execution_config.overlap.enable_two_batch_overlap),
             (
                 "single-batch overlap",
@@ -199,7 +199,7 @@ class K3SPGemmFusionManager:
             and not o_proj.skip_bias_add
             and o_proj.bias is None
             and o_proj.scheme is None
-            and o_proj.tp_size == self.group.world_size
+            and get_group_rank_size(o_proj.tp_group)[1] == self.group.world_size
             and o_proj.output_size == self.hidden_size
         )
 
