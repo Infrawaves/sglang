@@ -203,9 +203,6 @@ class PromptTokensDetails(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
-        # Match Kimi K3.1: omit cached_tokens at 0, keep cache_write_tokens at 0.
-        if not data.get("cached_tokens"):
-            data.pop("cached_tokens", None)
         if data.get("cache_write_tokens") is None:
             data.pop("cache_write_tokens", None)
         return data
@@ -268,7 +265,7 @@ class UsageInfo(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
-        if not data.get("prompt_tokens_details"):
+        if data.get("prompt_tokens_details") is None:
             data.pop("prompt_tokens_details", None)
         # Absent unless a surface fills it (K3 does, per its stream spec), so
         # every other model's usage object keeps its historical shape.
