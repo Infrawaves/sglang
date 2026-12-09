@@ -211,10 +211,6 @@ class SchedulePolicy:
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
-        # rid -> prompt tokens a buffer-only staged L3 prefetch already covers,
-        # for waiting requests the last HRRN pass found staged. Read by the
-        # chunk limit of the same scheduling pass; empty outside buffer-only.
-        self._staged_cached_len: Dict[str, int] = {}
 
     def calc_priority(
         self,
@@ -226,8 +222,6 @@ class SchedulePolicy:
         """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
         policy = self._determine_active_policy(waiting_queue)
-        if self._staged_cached_len:
-            self._staged_cached_len = {}
 
         # Cache-agnostic policies sort without matching; match anyway so the load
         # snapshot sees num_matched_prefix_tokens. Decode never prefills.
@@ -245,8 +239,9 @@ class SchedulePolicy:
                     waiting_queue, self.priority_sign
                 )
         elif isinstance(policy, CacheAwarePolicy):
+            staged_cached_len: Dict[str, int] = {}
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy
+                waiting_queue, policy, staged_cached_len
             )
             if policy == CacheAwarePolicy.LPM:
                 SchedulePolicy._sort_by_longest_prefix(
@@ -259,7 +254,7 @@ class SchedulePolicy:
                     waiting_queue,
                     temporary_deprioritized,
                     processed_tokens,
-                    self._staged_cached_len,
+                    staged_cached_len,
                 )
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
                 SchedulePolicy._sort_by_shortest_prefill(
@@ -368,14 +363,16 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown schedule_policy: {policy=}")
 
     def _compute_prefix_matches(
-        self, waiting_queue: List[Req], policy: CacheAwarePolicy
+        self,
+        waiting_queue: List[Req],
+        policy: CacheAwarePolicy,
+        staged_cached_len: Optional[Dict[str, int]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
         # Buffer-only parks finished L3 fetches outside the tree, so the match
         # below cannot see them; HRRN reads the staged span per request.
         staged = self._staged_prefetches() if policy == CacheAwarePolicy.HRRN else None
-        staged_cached_len = self._staged_cached_len
 
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
@@ -386,7 +383,8 @@ class SchedulePolicy:
             if staged:
                 cached = SchedulePolicy._staged_prefetch_cached_len(r, staged)
                 if cached > r.num_matched_prefix_tokens:
-                    staged_cached_len[r.rid] = cached
+                    if staged_cached_len is not None:
+                        staged_cached_len[r.rid] = cached
                     is_staged = True
 
             # NOTE(sang): This logic is for in-batch prefix caching;
@@ -434,7 +432,9 @@ class SchedulePolicy:
 
     def _staged_prefetches(self) -> Optional[dict]:
         """Buffer-only staged L3 fetches, or None when there are none."""
-        pipeline = self.tree_cache.buffer_pipeline
+        if not self.enable_hierarchical_cache:
+            return None
+        pipeline = getattr(self.tree_cache, "buffer_pipeline", None)
         if pipeline is None:
             return None
         return pipeline.staged_prefetches or None
@@ -462,12 +462,14 @@ class SchedulePolicy:
             len(r.origin_input_ids) + len(r.output_ids) - r.num_matched_prefix_tokens,
         )
 
-    def _hrrn_prefill_work(self, r: Req) -> int:
-        """_shortest_prefill_work, crediting the staged span HRRN ranked with."""
-        staged = self._staged_cached_len.get(r.rid)
-        if staged is None:
-            return self._shortest_prefill_work(r)
-        return max(1, len(r.origin_input_ids) + len(r.output_ids) - staged)
+    @staticmethod
+    def _hrrn_prefill_work(r: Req, staged: dict) -> int:
+        """_shortest_prefill_work, crediting r's staged span if it extends the match."""
+        cached = max(
+            r.num_matched_prefix_tokens,
+            SchedulePolicy._staged_prefetch_cached_len(r, staged),
+        )
+        return max(1, len(r.origin_input_ids) + len(r.output_ids) - cached)
 
     @staticmethod
     def _sort_by_shortest_prefill(
@@ -513,15 +515,15 @@ class SchedulePolicy:
             max_reserved = budget // 2 // page_size * page_size
         reserved = 0
         num_reserved = 0
-        prefill_work = (
-            self._hrrn_prefill_work
-            if hrrn_limited and self._staged_cached_len
-            else self._shortest_prefill_work
-        )
+        staged = self._staged_prefetches() if hrrn_limited else None
         for req in waiting_queue:
             if max_reqs is not None and num_reserved >= max_reqs:
                 break
-            work = prefill_work(req)
+            work = (
+                self._hrrn_prefill_work(req, staged)
+                if staged is not None
+                else self._shortest_prefill_work(req)
+            )
             charge = _ceil_div(work, page_size) * page_size
             if work >= remaining or reserved + charge > max_reserved:
                 break
