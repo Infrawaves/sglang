@@ -64,6 +64,9 @@ def moe_layer(*, bank, sp_moe, all_reduce_fusion):
     layer.is_block_write_layer = False
     layer._sp_moe = sp_moe
     layer.all_reduce_fusion = all_reduce_fusion
+    layer._fused_attn_input_gather = None
+    layer._fused_attn_input_gather_axis = None
+    layer._output_projection_fusion = None
     layer.input_layernorm = fixture.Norm()
     layer.post_attention_layernorm = fixture.Norm()
     for name in (
