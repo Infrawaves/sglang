@@ -2304,7 +2304,9 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(response.usage.prompt_tokens, 2072)
         self.assertEqual(response.usage.completion_tokens, 1)
         self.assertEqual(response.usage.total_tokens, 2073)
-        self.assertNotIn("prompt_tokens_details", response.usage.model_dump())
+        dumped_details = response.usage.model_dump()["prompt_tokens_details"]
+        self.assertNotIn("image_tokens", dumped_details)
+        self.assertEqual(dumped_details["cached_tokens"], 0)
 
     def test_kimi_tool_call_keeps_default_reasoning(self):
         self.template_manager.reasoning_config = ReasoningToggleConfig(
@@ -6387,7 +6389,7 @@ class ServingChatTestCase(CustomTestCase):
         return [c["usage"] for c in self._parse_chunks(chunks) if c.get("usage")]
 
     def test_continuous_usage_reports_cached_tokens(self):
-        """continuous_usage_stats chunks include cached tokens only when positive."""
+        """continuous_usage_stats chunks include cached tokens when cache reporting is on."""
         enter_override(
             self, get_context().override_server_args(enable_cache_report=True)
         )
@@ -6395,13 +6397,10 @@ class ServingChatTestCase(CustomTestCase):
             with self.subTest(cached_tokens=cached_tokens):
                 usages = self._collect_continuous_usage(cached_tokens=cached_tokens)
                 self.assertTrue(usages, "continuous_usage_stats attached no usage")
-                if cached_tokens > 0:
-                    self.assertEqual(
-                        usages[0]["prompt_tokens_details"]["cached_tokens"],
-                        cached_tokens,
-                    )
-                else:
-                    self.assertNotIn("prompt_tokens_details", usages[0])
+                self.assertEqual(
+                    usages[0]["prompt_tokens_details"]["cached_tokens"],
+                    cached_tokens,
+                )
 
     def test_continuous_usage_omits_cached_tokens_when_report_disabled(self):
         """With cache reporting off, continuous_usage_stats must not leak cached tokens."""
@@ -8474,18 +8473,37 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         the usage accounting header.
         """
         self.tm.server_args.enable_cache_report = False
-        req = self._req(stream_options={"include_usage": True})
-        frames = self._frames(
-            self._stream([self._event(finish={"type": "stop", "matched": None})], req)
-        )
+        for reasoning_tokens, cached_tokens in ((4, 6), (0, 0)):
+            with self.subTest(
+                reasoning_tokens=reasoning_tokens, cached_tokens=cached_tokens
+            ):
+                req = self._req(stream_options={"include_usage": True})
+                frames = self._frames(
+                    self._stream(
+                        [
+                            self._event(
+                                reasoning_tokens=reasoning_tokens,
+                                cached_tokens=cached_tokens,
+                                finish={"type": "stop", "matched": None},
+                            )
+                        ],
+                        req,
+                    )
+                )
 
-        summary = [f for f in frames if f["choices"] == []]
-        self.assertEqual(len(summary), 1, "expected exactly one summary frame")
-        usage = summary[0]["usage"]
-        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], 4)
-        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 6)
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            self.assertIs(type(usage[key]), int, key)
+                summary = [f for f in frames if f["choices"] == []]
+                self.assertEqual(len(summary), 1, "expected exactly one summary frame")
+                usage = summary[0]["usage"]
+                self.assertEqual(
+                    usage["completion_tokens_details"],
+                    {"reasoning_tokens": reasoning_tokens},
+                )
+                self.assertEqual(
+                    usage["prompt_tokens_details"],
+                    {"cached_tokens": cached_tokens},
+                )
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    self.assertIs(type(usage[key]), int, key)
 
     def test_end_frame_usage_matches_summary_frame(self):
         """Per-choice end-frame usage and the summary agree."""
