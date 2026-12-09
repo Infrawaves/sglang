@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsa.dcp_row_plan import DcpRowPlan
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
 
 
@@ -97,6 +98,13 @@ class BaseIndexerMetadata(ABC):
         """
         Return: max of the batch's CPU seq lens, precomputed once per forward;
                 None where it is not precomputed.
+        """
+        return None
+
+    def get_dcp_row_plan(self) -> Optional[DcpRowPlan]:
+        """
+        Return: the per-forward row maps of the DCP prefill gathers; None where
+                the index-K gather takes the per-request path.
         """
         return None
 
@@ -183,6 +191,9 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
 
     def get_seq_lens_cpu_max(self) -> Optional[int]:
         return self.attn_metadata.seq_lens_cpu_max
+
+    def get_dcp_row_plan(self) -> Optional[DcpRowPlan]:
+        return self.attn_metadata.dcp_row_plan
 
     def topk_transform(
         self,

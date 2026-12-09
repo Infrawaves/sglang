@@ -82,6 +82,11 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     init_dcp_candidate_all_gather,
     init_dcp_topk_merge,
 )
+from sglang.srt.layers.attention.dsa.dcp_row_plan import (
+    DcpRowPlan,
+    build_dcp_row_plan,
+    dcp_gather_kv_rows_planned,
+)
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
     DSAMetadataManagementMixin,
@@ -481,6 +486,9 @@ class DSAMetadata:
     dcp_index_k_local_max: Optional[int] = None
     # max(forward_batch.seq_lens_cpu); None where the host mirror is absent.
     seq_lens_cpu_max: Optional[int] = None
+    # Eager DCP prefill: row maps shared by the KV and index-K gathers of every
+    # layer (SGLANG_OPT_DSA_DCP_BATCHED_GATHER); None keeps the per-request path.
+    dcp_row_plan: Optional[DcpRowPlan] = None
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -824,6 +832,7 @@ class DeepseekSparseAttnBackend(
         self.attn_dcp_size = get_parallel().attn_dcp_size if sharded_dcp else 1
         self.attn_dcp_rank = get_parallel().attn_dcp_rank if sharded_dcp else 0
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
+        self.dcp_batched_gather = envs.SGLANG_OPT_DSA_DCP_BATCHED_GATHER.get()
         self.real_page_span = self.physical_page_size * self.attn_dcp_size
         if self.attn_dcp_size > 1 and self.dsa_index_kpool > 1:
             raise ValueError("DSA index kpool does not support --dcp-size > 1.")
@@ -1490,6 +1499,15 @@ class DeepseekSparseAttnBackend(
         # DCP prefill: the batch's KV rows from all ranks, request after request
         # in position order, padded to whole pages (the ragged top-k layout)
         rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
+        if (
+            metadata.dcp_row_plan is not None
+            # Graph segments keep the per-request path over their static inputs.
+            and not self._is_in_tc_piecewise_cuda_graph()
+            and not self._is_in_breakable_cuda_graph()
+        ):
+            return dcp_gather_kv_rows_planned(
+                rows, metadata.dcp_row_plan, page_size=self.physical_page_size
+            ).view(kv_cache.dtype)
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
         )
@@ -1849,6 +1867,31 @@ class DeepseekSparseAttnBackend(
                 paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
             )
 
+        dcp_local_kv_rows = (
+            dcp_full.local_kv_rows(self.attn_dcp_size)
+            if dcp_full is not None
+            else filter_dcp_local_chunk_kv_indices(
+                page_table_1_flattened,
+                torch.zeros_like(indexer_seq_lens_cpu),
+                indexer_seq_lens_cpu,
+            )
+            // self.attn_dcp_size
+            if self.attn_dcp_size > 1 and page_table_1_flattened is not None
+            else None
+        )
+        eager_dcp_extend = (
+            self.attn_dcp_size > 1
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not use_kpool
+            and not kv_shard_extend
+        )
+        dcp_row_plan = (
+            self._build_dcp_row_plan(forward_batch.seq_lens_cpu, dcp_local_kv_rows)
+            if eager_dcp_extend
+            and self.dcp_batched_gather
+            and dcp_local_kv_rows is not None
+            else None
+        )
         dcp_index_k_local = (
             self._dcp_index_k_local(
                 dcp_full.seq_lens if dcp_full is not None else indexer_seq_lens,
@@ -1858,10 +1901,7 @@ class DeepseekSparseAttnBackend(
                     else indexer_seq_lens_cpu
                 ),
             )
-            if self.attn_dcp_size > 1
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and not use_kpool
-            and not kv_shard_extend
+            if eager_dcp_extend
             else None
         )
         metadata = DSAMetadata(
@@ -1908,18 +1948,8 @@ class DeepseekSparseAttnBackend(
             real_page_table=self._transform_table_1_to_real(page_table),
             dsa_max_seqlen_q=1,
             topk_indices_offset=topk_indices_offset,
-            dcp_local_kv_rows=(
-                dcp_full.local_kv_rows(self.attn_dcp_size)
-                if dcp_full is not None
-                else filter_dcp_local_chunk_kv_indices(
-                    page_table_1_flattened,
-                    torch.zeros_like(indexer_seq_lens_cpu),
-                    indexer_seq_lens_cpu,
-                )
-                // self.attn_dcp_size
-                if self.attn_dcp_size > 1 and page_table_1_flattened is not None
-                else None
-            ),
+            dcp_local_kv_rows=dcp_local_kv_rows,
+            dcp_row_plan=dcp_row_plan,
             dcp_real_page_table=(
                 self._transform_table_1_to_real(dcp_full.page_table)
                 if dcp_full is not None
@@ -1952,6 +1982,24 @@ class DeepseekSparseAttnBackend(
         self.forward_metadata = metadata
         self._reset_per_forward_caches()
         self.init_kernel_metadata(forward_batch)
+
+    def _build_dcp_row_plan(
+        self, seq_lens_cpu: Optional[torch.Tensor], local_kv_rows: torch.Tensor
+    ) -> Optional[DcpRowPlan]:
+        if (
+            seq_lens_cpu is None
+            or seq_lens_cpu.numel() == 0
+            or not dsa_shards_index_k()
+        ):
+            return None
+        assert get_parallel().dcp_size == self.attn_dcp_size
+        return build_dcp_row_plan(
+            seq_lens_cpu=seq_lens_cpu,
+            local_kv_rows=local_kv_rows,
+            dcp_size=self.attn_dcp_size,
+            dcp_rank=self.attn_dcp_rank,
+            device=torch.device(self.device),
+        )
 
     def _dcp_index_k_local(
         self, seq_lens: torch.Tensor, seq_lens_cpu: torch.Tensor

@@ -2414,6 +2414,10 @@ class Envs:
     # so its output depends on the scores only. Covers the ragged and packed
     # prefill entries and the DCP decode merge, not the paged entry without DCP.
     SGLANG_ENABLE_DSA_CANONICAL_TOPK = EnvBool(False)
+    # Opt-in: eager DCP prefill packs and unpacks the KV and index-K gathers
+    # with one per-forward row plan instead of per-request loops; every rank
+    # sends the same collective either way.
+    SGLANG_OPT_DSA_DCP_BATCHED_GATHER = EnvBool(False)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)

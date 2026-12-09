@@ -21,6 +21,11 @@ import torch
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.layers.attention.dsa.dcp_row_plan import (
+    build_dcp_row_plan,
+    dcp_gather_index_k_planned,
+    dcp_gather_kv_rows_planned,
+)
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp.layout import (
@@ -151,6 +156,133 @@ class TestDsaIndexKPageTokens(CustomTestCase):
                     rc.get_parallel().override(attn_dcp_size=dcp_size),
                 ):
                     self.assertEqual(dsa_index_k_page_tokens(64), 64)
+
+
+class _RecordingDcpGroup:
+    """Records each rank's all-gather input; replays them once all are known."""
+
+    def __init__(self, sends):
+        self.sends = sends
+        self.replay = False
+
+    def all_gather_into_tensor(self, out, send):
+        if self.replay:
+            out.copy_(torch.cat(self.sends))
+        else:
+            self.sends.append(send.clone())
+
+
+class TestDcpRowPlanGather(CustomTestCase):
+    """The planned pack/unpack must reproduce position order from token-
+    interleaved shards, with every rank sending the same row count."""
+
+    CASES = [
+        ([1, 7, 9], 4),  # requests shorter than dcp_size: ranks own no rows
+        ([65, 63, 129], 8),
+        ([5], 2),
+        ([3, 1, 2, 64], 3),
+    ]
+
+    def _run(self, lens, dcp_size, run_rank):
+        # Record every rank's send first, then rerun each rank on the gather.
+        group = _RecordingDcpGroup([])
+        outs = []
+        for replay in (False, True):
+            group.replay = replay
+            for rank in range(dcp_size):
+                with rc.get_parallel().override(
+                    dcp_enabled=True,
+                    dcp_size=dcp_size,
+                    dcp_rank=rank,
+                    dcp_group=group,
+                ):
+                    out = run_rank(rank)
+                if replay:
+                    outs.append(out)
+        padded = sum(math.ceil(n / dcp_size) for n in lens)
+        self.assertEqual([send.shape[0] for send in group.sends], [padded] * dcp_size)
+        return outs
+
+    def _layout(self, lens, dcp_size, num_cache_rows, seed):
+        g = torch.Generator().manual_seed(seed)
+        # Cache row of every position, request after request.
+        cache_rows = torch.randperm(num_cache_rows, generator=g)[: sum(lens)]
+        starts = [sum(lens[:i]) for i in range(len(lens))]
+        local_rows = [
+            torch.cat(
+                [cache_rows[s + r : s + n : dcp_size] for s, n in zip(starts, lens)]
+            )
+            for r in range(dcp_size)
+        ]
+        return cache_rows, local_rows
+
+    def test_kv_gather_restores_position_order_and_zero_pads_pages(self):
+        page, width = 64, 656
+        for case, (lens, dcp_size) in enumerate(self.CASES):
+            with self.subTest(lens=lens, dcp_size=dcp_size):
+                cache = torch.randint(
+                    0,
+                    256,
+                    (512, width),
+                    dtype=torch.uint8,
+                    generator=torch.Generator().manual_seed(case),
+                )
+                cache_rows, local_rows = self._layout(lens, dcp_size, 512, case)
+
+                def run_rank(rank):
+                    plan = build_dcp_row_plan(
+                        seq_lens_cpu=torch.tensor(lens),
+                        local_kv_rows=local_rows[rank],
+                        dcp_size=dcp_size,
+                        dcp_rank=rank,
+                        device=torch.device("cpu"),
+                    )
+                    return dcp_gather_kv_rows_planned(cache, plan, page_size=page)
+
+                expected = cache[cache_rows]
+                pad = -expected.shape[0] % page
+                for out in self._run(lens, dcp_size, run_rank):
+                    self.assertTrue(out.is_contiguous())
+                    self.assertEqual(out.shape[0], expected.shape[0] + pad)
+                    self.assertTrue(torch.equal(out[: expected.shape[0]], expected))
+                    self.assertFalse(out[expected.shape[0] :].any())
+
+    def test_index_k_gather_returns_dense_k_and_scale_rows(self):
+        for case, (lens, dcp_size) in enumerate(self.CASES):
+            with self.subTest(lens=lens, dcp_size=dcp_size):
+                g = torch.Generator().manual_seed(case)
+                full_k = torch.randint(
+                    0, 256, (sum(lens), 128), dtype=torch.uint8, generator=g
+                )
+                full_s = torch.randint(
+                    0, 256, (sum(lens), 4), dtype=torch.uint8, generator=g
+                )
+                cache_rows, local_rows = self._layout(lens, dcp_size, sum(lens), case)
+                pos = torch.arange(sum(lens))
+                starts = [sum(lens[:i]) for i in range(len(lens))]
+                local_pos = [
+                    torch.cat(
+                        [pos[s + r : s + n : dcp_size] for s, n in zip(starts, lens)]
+                    )
+                    for r in range(dcp_size)
+                ]
+
+                def run_rank(rank):
+                    plan = build_dcp_row_plan(
+                        seq_lens_cpu=torch.tensor(lens),
+                        local_kv_rows=local_rows[rank],
+                        dcp_size=dcp_size,
+                        dcp_rank=rank,
+                        device=torch.device("cpu"),
+                    )
+                    return dcp_gather_index_k_planned(
+                        full_k[local_pos[rank]], full_s[local_pos[rank]], plan
+                    )
+
+                for k, s in self._run(lens, dcp_size, run_rank):
+                    self.assertTrue(k.is_contiguous() and s.is_contiguous())
+                    self.assertTrue(torch.equal(k, full_k))
+                    self.assertTrue(torch.equal(s, full_s))
 
 
 class TestGetDcpLens(CustomTestCase):

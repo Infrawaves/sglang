@@ -32,6 +32,10 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     dcp_gather_request_rows,
     dcp_global_topk,
 )
+from sglang.srt.layers.attention.dsa.dcp_row_plan import (
+    DcpRowPlan,
+    dcp_gather_index_k_planned,
+)
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
 from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
@@ -1732,13 +1736,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     indexer_seq_lens_cpu,
                 )
             # Graph segments recompute from their own (static) inputs.
-            local = (
-                None
-                if _is_in_piecewise_or_breakable_cuda_graph()
-                else metadata.get_dcp_index_k_local()
-            )
+            in_graph = _is_in_piecewise_or_breakable_cuda_graph()
             k_fp8, k_scale = self._dcp_gather_index_k(
-                layer_id, *whole_batch, local=local
+                layer_id,
+                *whole_batch,
+                local=None if in_graph else metadata.get_dcp_index_k_local(),
+                row_plan=None if in_graph else metadata.get_dcp_row_plan(),
             )
         else:
             seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
@@ -1957,6 +1960,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         seq_lens_cpu: torch.Tensor,
         *,
         local: Optional[Tuple[torch.Tensor, int, int]] = None,
+        row_plan: Optional[DcpRowPlan] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Prefill under DCP: every request's index-K from all ranks, in DCP1's
         # get_index_k_scale_buffer layout, so the ragged indexer runs unchanged.
@@ -1979,6 +1983,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # trailing dims, since view(0, -1) cannot infer the width.
         k_bytes = k_fp8.view(torch.uint8).flatten(1)
         s_bytes = k_scale.view(torch.uint8).flatten(1)
+        if row_plan is not None:
+            # Same request domain as the KV gather: forward_batch.seq_lens_cpu.
+            return dcp_gather_index_k_planned(k_bytes, s_bytes, row_plan)
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )
