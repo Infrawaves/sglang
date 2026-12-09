@@ -1,4 +1,5 @@
-"""CPU contracts for the opt-in K3 fused o_proj adapter (no CUDA smoke test)."""
+"""CPU contracts for the opt-in K3 fused o_proj and qkv_proj adapters (no CUDA
+smoke test)."""
 
 import itertools
 import sys
@@ -157,6 +158,7 @@ def o_proj(monkeypatch, group):
 class FakeOperator:
     def __init__(self, *args):
         self.args = args
+        self.layout = SimpleNamespace(max_m=args[3])
         self.prepare = Mock()
         self.calls = []
 
@@ -173,15 +175,14 @@ def manager(group, dispatch_table, runtime, monkeypatch):
     return manager
 
 
-def test_o_proj_call_is_nested_and_restored_after_exception():
-    assert fusion._CURRENT_O_PROJ_FUSION_CALL.get() is None
-    with fusion.use_o_proj_fusion_call(None, 8192) as outer:
-        with pytest.raises(ValueError):
-            with fusion.use_o_proj_fusion_call(None, 12288) as inner:
-                assert fusion._CURRENT_O_PROJ_FUSION_CALL.get() is inner
-                raise ValueError("attention failed")
-        assert fusion._CURRENT_O_PROJ_FUSION_CALL.get() is outer
-    assert fusion._CURRENT_O_PROJ_FUSION_CALL.get() is None
+def deferred(rows, k=3072):
+    return SimpleNamespace(projection_input=Tensor((rows, k)))
+
+
+def fused(manager, o_proj, rows, residual=None, k=3072):
+    return manager.run_fused_output_projection(
+        o_proj, deferred(rows, k), residual, None
+    )
 
 
 def test_manager_creation_needs_only_registered_ops(group, runtime):
@@ -277,33 +278,35 @@ def test_prepare_below_fused_envelope_allocates_nothing(
     assert manager.gemm_rs_operator is None
 
 
-@pytest.mark.parametrize("prefix_rows", [None, 8192, 2048])
-def test_fused_call_notifies_shard_and_prefix_once(manager, o_proj, prefix_rows):
-    attention_output = Tensor((8192, 3072))
-    prefix_sum = None if prefix_rows is None else Tensor((prefix_rows, 7168))
-    with fusion.use_o_proj_fusion_call(prefix_sum, 8192) as fusion_call:
-        output, bias = manager.try_fused_o_proj(o_proj, attention_output)
-        assert bias is None
-        assert output.shape == (2048, 7168)
-        assert fusion_call.fused_output == fusion.FusedOProjOutput(output, 2048)
-        assert manager.try_fused_o_proj(o_proj, attention_output) is None
+@pytest.mark.parametrize("has_residual", [False, True])
+def test_fused_projection_writes_this_rank_s_shard_with_the_prefix(
+    manager, o_proj, has_residual
+):
+    residual = Tensor((2048, 7168)) if has_residual else None
+    projection = deferred(8192)
+    output = manager.run_fused_output_projection(o_proj, projection, residual, None)
+    assert output.shape == (2048, 7168)
     [(input, weight, prefix, call_output, dispatch)] = manager.gemm_rs_operator.calls
-    assert input is attention_output
+    assert input is projection.projection_input
     assert weight is o_proj.weight
-    if prefix_sum is None:
+    if residual is None:
+        # A block-write layer restarts the running residual empty.
         assert prefix.shape == (2048, 7168)
         assert prefix.data_ptr() == manager.zero_prefix_buffer.data_ptr()
     else:
-        assert prefix is prefix_sum
+        assert prefix is residual
     assert call_output is output
     assert dispatch == PULL
 
 
+def test_a_residual_off_this_rank_s_shard_stays_native(manager, o_proj):
+    # The kernel adds the prefix on this rank's rows only.
+    assert fused(manager, o_proj, 8192, residual=Tensor((8192, 7168))) is None
+    assert manager.gemm_rs_operator.calls == []
+
+
 def test_consecutive_layers_keep_separate_model_outputs(manager, o_proj):
-    outputs = []
-    for _ in range(2):
-        with fusion.use_o_proj_fusion_call(None, 8192):
-            outputs.append(manager.try_fused_o_proj(o_proj, Tensor((8192, 3072)))[0])
+    outputs = [fused(manager, o_proj, 8192) for _ in range(2)]
     assert outputs[0].data_ptr() != outputs[1].data_ptr()
     assert len(manager.gemm_rs_operator.calls) == 2
 
@@ -311,9 +314,7 @@ def test_consecutive_layers_keep_separate_model_outputs(manager, o_proj):
 @pytest.mark.parametrize("m", [8, 512, 1024, 2048, 4096, 6000, 8188])
 def test_baseline_disabled_and_small_shapes_stay_native(manager, o_proj, m):
     # 6000 and 8188 floor onto GB300's disabled 4K push bucket.
-    with fusion.use_o_proj_fusion_call(None, m) as fusion_call:
-        assert manager.try_fused_o_proj(o_proj, Tensor((m, 3072))) is None
-        assert fusion_call.fused_output is None
+    assert fused(manager, o_proj, m) is None
     assert manager.gemm_rs_operator.calls == []
     assert len(manager.gemm_rs_operator.prepare.call_args_list) == 3
 
@@ -323,10 +324,7 @@ def test_unbucketed_m_fuses_with_floor_bucket_prepared_once(manager, o_proj, m, 
     operator = manager.gemm_rs_operator
     eager_prepares = len(operator.prepare.call_args_list)
     for _ in range(2):
-        with fusion.use_o_proj_fusion_call(None, m) as fusion_call:
-            output, _ = manager.try_fused_o_proj(o_proj, Tensor((m, 3072)))
-        assert output.shape == (m // 4, 7168)
-        assert fusion_call.fused_output.shard_start_row == m // 4
+        assert fused(manager, o_proj, m).shape == (m // 4, 7168)
     dispatch = manager.dispatch_table.configs[bucket]
     assert [call[4] for call in operator.calls] == [dispatch, dispatch]
     lazy = operator.prepare.call_args_list[eager_prepares:]
@@ -340,49 +338,32 @@ def test_capture_never_prepares_lazily(manager, o_proj, monkeypatch):
     operator = manager.gemm_rs_operator
     eager_prepares = len(operator.prepare.call_args_list)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with fusion.use_o_proj_fusion_call(None, 13280):
-        assert manager.try_fused_o_proj(o_proj, Tensor((13280, 3072))) is None
+    assert fused(manager, o_proj, 13280) is None
     # A bucket size is prepared up front, so a capture still fuses it.
-    with fusion.use_o_proj_fusion_call(None, 12288):
-        assert manager.try_fused_o_proj(o_proj, Tensor((12288, 3072))) is not None
+    assert fused(manager, o_proj, 12288) is not None
     assert len(operator.prepare.call_args_list) == eager_prepares
     assert len(operator.calls) == 1
 
 
+def test_rows_beyond_the_workspace_stay_native(manager, o_proj):
+    # The 16384 bucket's config floors onto larger M, which the workspace
+    # sized for 16384 rows cannot hold.
+    operator = manager.gemm_rs_operator
+    eager_prepares = len(operator.prepare.call_args_list)
+    assert fused(manager, o_proj, 20480) is None
+    assert len(operator.prepare.call_args_list) == eager_prepares
+    assert operator.calls == []
+
+
 def test_unprepared_manager_stays_native(group, dispatch_table, runtime, o_proj):
     manager = fusion.K3SPGemmFusionManager(group, dispatch_table, 7168)
-    with fusion.use_o_proj_fusion_call(None, 8192):
-        assert manager.try_fused_o_proj(o_proj, Tensor((8192, 3072))) is None
+    assert fused(manager, o_proj, 8192) is None
 
 
-def test_no_scope_excess_rows_and_other_k_stay_native(manager, o_proj):
-    assert manager.try_fused_o_proj(o_proj, Tensor((8192, 3072))) is None
-    with fusion.use_o_proj_fusion_call(None, 8192):
-        assert manager.try_fused_o_proj(o_proj, Tensor((8196, 3072))) is None
-        assert manager.try_fused_o_proj(o_proj, Tensor((8192, 4096))) is None
-    assert manager.gemm_rs_operator.calls == []
-
-
-def test_trimmed_attention_rows_are_zero_padded_into_the_kernel(manager, o_proj):
-    attention_output = Tensor((13277, 3072))
-    with fusion.use_o_proj_fusion_call(None, 13280) as fusion_call:
-        output, _ = manager.try_fused_o_proj(o_proj, attention_output)
-    [(input, _, prefix, call_output, dispatch)] = manager.gemm_rs_operator.calls
-    assert input.shape == (13280, 3072)
-    assert input.writes == [(slice(None, 13277), attention_output)]
-    assert prefix.shape == (3320, 7168)
-    assert output is call_output
-    assert output.shape == (3320, 7168)
-    assert fusion_call.fused_output.shard_start_row == 3320
-    assert dispatch == manager.dispatch_table.configs[12288]
-
-
-def test_trimmed_attention_on_a_native_bucket_does_not_copy(manager, o_proj):
-    attention_output = Tensor((5997, 3072))
-    attention_output.new_zeros = Mock()
-    with fusion.use_o_proj_fusion_call(None, 6000):
-        assert manager.try_fused_o_proj(o_proj, attention_output) is None
-    attention_output.new_zeros.assert_not_called()
+def test_rows_off_the_rank_blocks_and_other_k_stay_native(manager, o_proj):
+    # The reduce-scatter hands each rank one equal rank-major block.
+    assert fused(manager, o_proj, 8194) is None
+    assert fused(manager, o_proj, 8192, k=4096) is None
     assert manager.gemm_rs_operator.calls == []
 
 
@@ -416,62 +397,38 @@ def test_custom_unquantized_method_subclass_is_unsupported(manager, o_proj):
 
 
 @pytest.mark.parametrize(
-    "kwargs",
-    [{"output_tensor": None}, {"skip_all_reduce": True}, {"unexpected_scale": 1.0}],
-)
-def test_explicit_linear_overrides_stay_native(manager, o_proj, kwargs):
-    with fusion.use_o_proj_fusion_call(None, 8192):
-        assert manager.try_fused_o_proj(o_proj, Tensor((8192, 3072)), **kwargs) is None
-    assert manager.gemm_rs_operator.calls == []
-
-
-def test_forward_batch_kwarg_is_accepted(manager, o_proj):
-    with fusion.use_o_proj_fusion_call(None, 8192):
-        assert (
-            manager.try_fused_o_proj(o_proj, Tensor((8192, 3072)), forward_batch=None)
-            is not None
-        )
-
-
-@pytest.mark.parametrize(
     "problem", ["wrong_dtype", "not_contiguous", "prefix_dtype", "prefix_layout"]
 )
 def test_incompatible_dtype_or_layout_stays_native(manager, o_proj, problem):
-    attention_output = Tensor((8192, 3072))
-    prefix_sum = Tensor((2048, 7168))
+    projection = deferred(8192)
+    residual = Tensor((2048, 7168))
     if problem == "wrong_dtype":
-        attention_output.dtype = torch.float16
+        projection.projection_input.dtype = torch.float16
     elif problem == "not_contiguous":
-        attention_output.contiguous = False
+        projection.projection_input.contiguous = False
     elif problem == "prefix_dtype":
-        prefix_sum.dtype = torch.float32
+        residual.dtype = torch.float32
     else:
-        prefix_sum.contiguous = False
-    with fusion.use_o_proj_fusion_call(prefix_sum, 8192):
-        assert manager.try_fused_o_proj(o_proj, attention_output) is None
+        residual.contiguous = False
+    assert (
+        manager.run_fused_output_projection(o_proj, projection, residual, None) is None
+    )
     assert manager.gemm_rs_operator.calls == []
 
 
 def test_megatron_sp_and_decode_attn_tp_stay_native(manager, o_proj, monkeypatch):
-    with fusion.use_o_proj_fusion_call(None, 8192):
-        monkeypatch.setattr(
-            fusion, "get_forward", lambda: SimpleNamespace(sp_active=True)
-        )
-        assert manager.try_fused_o_proj(o_proj, Tensor((8192, 3072))) is None
-        monkeypatch.setattr(
-            fusion, "get_forward", lambda: SimpleNamespace(sp_active=False)
-        )
-        o_proj.use_decode_attn_tp = True
-        assert manager.try_fused_o_proj(o_proj, Tensor((8192, 3072))) is None
+    monkeypatch.setattr(fusion, "get_forward", lambda: SimpleNamespace(sp_active=True))
+    assert fused(manager, o_proj, 8192) is None
+    monkeypatch.setattr(fusion, "get_forward", lambda: SimpleNamespace(sp_active=False))
+    o_proj.use_decode_attn_tp = True
+    assert fused(manager, o_proj, 8192) is None
     assert manager.gemm_rs_operator.calls == []
 
 
-def test_launch_failure_does_not_claim_completion(manager, o_proj):
+def test_launch_failure_propagates(manager, o_proj):
     manager.gemm_rs_operator = Mock(side_effect=RuntimeError("kernel launch failed"))
-    with fusion.use_o_proj_fusion_call(None, 8192) as fusion_call:
-        with pytest.raises(RuntimeError, match="kernel launch failed"):
-            manager.try_fused_o_proj(o_proj, Tensor((8192, 3072)))
-        assert fusion_call.fused_output is None
+    with pytest.raises(RuntimeError, match="kernel launch failed"):
+        fused(manager, o_proj, 8192)
 
 
 def test_one_context_prepares_and_runs_both_modes(group, o_proj, runtime, monkeypatch):
@@ -483,8 +440,7 @@ def test_one_context_prepares_and_runs_both_modes(group, o_proj, runtime, monkey
     assert operator.args[6] == {PUSH.kernel, PULL.kernel}
     assert [call.args[2] for call in operator.prepare.call_args_list] == [PUSH, PULL]
     for m in (4096, 8192, 4096):
-        with fusion.use_o_proj_fusion_call(None, m):
-            assert manager.try_fused_o_proj(o_proj, Tensor((m, 3072))) is not None
+        assert fused(manager, o_proj, m) is not None
     assert [call[4] for call in operator.calls] == [PUSH, PULL, PUSH]
 
 
@@ -696,17 +652,126 @@ def test_ag_non_bf16_weight_or_unmeasured_n_is_not_registered(
     assert caplog.text.count("no table for TP8 N=4096") == 1
 
 
-def test_qkv_proj_returns_the_fused_rows_only_inside_its_scope(ag_manager):
+def test_qkv_proj_returns_the_fused_rows_only_while_the_gather_holds_them(ag_manager):
     manager, kda = ag_manager.manager, ag_manager.kda
-    fused = manager.fused_qkv_proj(kda, manager.local_input_shard(kda, 1024))
-    assert manager.try_fused_qkv_proj(fused.hidden_states) is None
-    with fusion.use_qkv_proj_fusion_output(fused):
-        output, bias = manager.try_fused_qkv_proj(fused.hidden_states)
+    gather = fusion.FusedAttnInputGather(manager, kda)
+    slot = gather.local_input_slot(1024)
+    hidden_states = gather.gather(slot)
+    try:
+        assert fusion.holds_fused_qkv_projection(hidden_states)
+        output, bias = manager.try_fused_qkv_proj(hidden_states)
         assert output.shape == (8192, KDA_N) and bias is None
-        # Attention trims padded rows; the same storage prefix still matches.
-        trimmed, _ = manager.try_fused_qkv_proj(fused.hidden_states[:8189])
+        # A prefix of the same storage still matches.
+        trimmed, _ = manager.try_fused_qkv_proj(hidden_states[:8189])
         assert trimmed.shape == (8189, KDA_N)
         assert trimmed.data_ptr() == output.data_ptr()
         # Any other input was not multiplied by the fused kernel.
-        assert manager.try_fused_qkv_proj(Tensor((8192, 7168))) is None
-    assert manager.try_fused_qkv_proj(fused.hidden_states) is None
+        other = Tensor((8192, 7168))
+        assert manager.try_fused_qkv_proj(other) is None
+        assert not fusion.holds_fused_qkv_projection(other)
+    finally:
+        fusion.clear_fused_qkv_projection()
+    assert manager.try_fused_qkv_proj(hidden_states) is None
+    assert not fusion.holds_fused_qkv_projection(hidden_states)
+
+
+from sglang.srt.layers.communication import k3_sp_collective  # noqa: E402
+from sglang.srt.layers.layer_boundary import SumGroup, TokenAxis  # noqa: E402
+
+
+@pytest.fixture
+def fusion_state(monkeypatch):
+    """get_gemm_fusion_state with fresh caching and the flag and topology given."""
+    from sglang.srt import runtime_context
+    from sglang.srt.environ import envs
+
+    def initialize(*, flag=True, cp_sharing=False, sp_collective=False):
+        monkeypatch.setattr(fusion, "_STATE", None)
+        monkeypatch.setattr(fusion, "_STATE_INITIALIZED", False)
+        groups = SimpleNamespace(attn_cp_group=object(), attn_tp_group=object())
+        parallel = SimpleNamespace(
+            enable_cp_tp_group_sharing=cp_sharing, attn_cp_size=8, **vars(groups)
+        )
+        monkeypatch.setattr(runtime_context, "get_parallel", lambda: parallel)
+        monkeypatch.setattr(k3_sp_collective, "enabled", lambda: sp_collective)
+        created = Mock(side_effect=lambda group, hidden: SimpleNamespace(group=group))
+        monkeypatch.setattr(fusion, "create_gemm_fusion_manager", created)
+        monkeypatch.setattr(fusion, "create_ag_gemm_fusion_manager", created)
+        with envs.SGLANG_K3_SP_GEMM_FUSION.override(flag):
+            state = fusion.get_gemm_fusion_state()
+            assert fusion.get_gemm_fusion_state() is state
+        return SimpleNamespace(state=state, groups=groups, created=created)
+
+    return initialize
+
+
+def test_fusion_state_runs_on_the_cp_group_under_prefill_cp(fusion_state):
+    # CP-TP group sharing takes precedence: SP-MoE does not exist there.
+    run = fusion_state(cp_sharing=True, sp_collective=True)
+    assert run.state.group is run.groups.attn_cp_group
+    assert run.state.sum_group is SumGroup.ATTN_CP
+    assert run.state.token_axis is TokenAxis.ATTN_CP
+    assert run.state.gemm_fusion_manager.group is run.groups.attn_cp_group
+    assert run.state.ag_gemm_fusion_manager.group is run.groups.attn_cp_group
+
+
+def test_fusion_state_runs_on_the_attention_tp_group_under_sp(fusion_state):
+    run = fusion_state(sp_collective=True)
+    assert run.state.group is run.groups.attn_tp_group
+    assert run.state.sum_group is SumGroup.ATTN_TP
+    assert run.state.token_axis is TokenAxis.ATTN_TP
+
+
+def test_fusion_state_is_off_without_the_flag_or_a_sharded_topology(
+    fusion_state, caplog
+):
+    assert fusion_state(flag=False, sp_collective=True).state is None
+    run = fusion_state()
+    assert run.state is None
+    run.created.assert_not_called()
+    assert "neither the K3 SP collective" in caplog.text
+
+
+def test_output_projection_fusion_completes_the_state_s_sum(
+    manager, o_proj, monkeypatch
+):
+    state = SimpleNamespace(
+        sum_group=SumGroup.ATTN_CP,
+        token_axis=TokenAxis.ATTN_CP,
+        gemm_fusion_manager=manager,
+    )
+    monkeypatch.setattr(fusion, "get_gemm_fusion_state", lambda: state)
+    projection_fusion = fusion.fused_output_projection(o_proj)
+    assert projection_fusion.completes is SumGroup.ATTN_CP
+    assert projection_fusion.scatters_over is TokenAxis.ATTN_CP
+    assert projection_fusion.run(deferred(8192), None, None).shape == (2048, 7168)
+    o_proj.bias = object()
+    assert fusion.fused_output_projection(o_proj) is None
+
+
+def test_prepare_allocates_both_workspaces_in_a_fixed_order(monkeypatch):
+    from sglang.srt import runtime_context
+
+    order = []
+    state = SimpleNamespace(
+        gemm_fusion_manager=SimpleNamespace(prepare=lambda m: order.append(("rs", m))),
+        ag_gemm_fusion_manager=SimpleNamespace(
+            prepare=lambda m: order.append(("ag", m))
+        ),
+    )
+    monkeypatch.setattr(fusion, "get_gemm_fusion_state", lambda: state)
+    monkeypatch.setattr(runtime_context, "max_prefill_buffer_tokens", lambda: 16384)
+    fusion.prepare_gemm_fusion()
+    # Symmetric allocation is collective, so the order is fixed on every rank.
+    assert order == [("rs", 16384), ("ag", 16384)]
+
+
+def test_gemm_fusion_turns_the_attention_residual_carry_on():
+    from sglang.srt.environ import envs
+
+    for attn_res, gemm_fusion in itertools.product((False, True), repeat=2):
+        with (
+            envs.SGLANG_K3_SP_ATTN_RES.override(attn_res),
+            envs.SGLANG_K3_SP_GEMM_FUSION.override(gemm_fusion),
+        ):
+            assert k3_sp_collective.attn_res_enabled() is (attn_res or gemm_fusion)

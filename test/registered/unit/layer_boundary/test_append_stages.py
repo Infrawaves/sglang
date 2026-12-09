@@ -22,6 +22,7 @@ from sglang.srt.layers.layer_boundary import (
     layer_stack,
 )
 from sglang.srt.layers.layer_boundary import prepare as boundary_prepare
+from sglang.srt.layers.layer_boundary.contracts import GatheringReadFusion
 from sglang.srt.layers.layer_boundary.facts import facts_of
 from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
 from sglang.srt.layers.layer_boundary.ops import (
@@ -1123,6 +1124,49 @@ class TestRowsTheConsumerReads(CustomTestCase):
                     entry.prepare.keywords["step"].keywords["read_gathers"],
                     (gather_read,) if binds else (),
                 )
+
+    def test_the_stages_own_gathering_reads_come_before_the_reads(self):
+        def read_gather(hidden_states, residual, norm):
+            return None
+
+        def stage_gather(hidden_states, residual, norm):
+            return None
+
+        def cp_gather(hidden_states, residual, norm):
+            return None
+
+        class GatheringRead(NormQuantReadout):
+            gathering_reads = (read_gather,)
+
+        # Only the kernel over attention TP binds where the entry gathers
+        # over attention TP.
+        fusions = (
+            GatheringReadFusion(TokenAxis.ATTN_CP, cp_gather),
+            GatheringReadFusion(TokenAxis.ATTN_TP, stage_gather),
+        )
+        parallel = fixture.parallel_of(attn_dp=1, attn_tp=2, pp_size=1)
+        with (
+            fixture.planning(parallel, a2a=True, boundary_reduction="ar"),
+            layer_stack(final_read=SimpleNamespace(reads_attn_tp_slices=True)),
+        ):
+            stages = [
+                stage
+                for _ in range(2)
+                for stage in append_stages(
+                    (
+                        declare_attn(
+                            read=GatheringRead(), gathering_read_fusions=fusions
+                        ),
+                        fixture.Norm(),
+                    ),
+                    (declare_ffn(sparse=True, next_layer_sparse=True), fixture.Norm()),
+                )
+            ]
+        entry = stages[2].plan.paths[BatchVariant.ORDINARY].entry
+        self.assertEqual(
+            entry.prepare.keywords["step"].keywords["read_gathers"],
+            (stage_gather, read_gather),
+        )
 
 
 class TestReadKernels(CustomTestCase):

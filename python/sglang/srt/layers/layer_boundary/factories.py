@@ -7,7 +7,7 @@ import os
 import sys
 from dataclasses import dataclass, fields, is_dataclass, replace
 from types import MappingProxyType
-from typing import Callable, Mapping, NamedTuple, Optional
+from typing import Callable, Mapping, NamedTuple, Optional, Tuple
 
 import msgspec
 
@@ -339,6 +339,12 @@ class StageDeclaration:
             function, without the declaring layer, so it may use only the
             communication state of the rank it runs on, not that layer's
             weights or buffers.
+        gathering_read_fusions: GatheringReadFusion kernels an attention's
+            input may read and gather in one step, over attention TP or CP,
+            before the read's own gathering reads, at this stage's own entry
+            only.
+        projection_fusions: ProjectionFusion kernels an FFN's input may run on
+            the attention's DeferredProjection, at this stage's own entry only.
         previous: The stage whose output this stage consumes, as the stack
             records it: only the facts binding reads of it (see facts_of),
             on this rank or another.
@@ -365,6 +371,8 @@ class StageDeclaration:
     output_complete: bool = False
     output_on_cp_shards: bool = False
     attn_tp_gather: Optional[Callable] = None
+    gathering_read_fusions: Tuple = ()
+    projection_fusions: Tuple = ()
     sum_impl: Optional[SumImplementation] = None
     row_transport: Optional[RowTransport] = None
     # Only declarations participate in construction, never executable stages.
@@ -474,6 +482,7 @@ def declare_attn(
     tp_group=SumGroup.ATTN_TP,
     ordinary_tp_group=None,
     attn_tp_gather=None,
+    gathering_read_fusions=(),
     in_token_order=False,
     sum_impl=None,
     row_transport=None,
@@ -495,6 +504,8 @@ def declare_attn(
             batches, e.g. replicated prefill attention dispatched to TP decode.
         attn_tp_gather: Implementation of the gather over attention TP into
             this stage, tried before the boundary's own (see StageDeclaration).
+        gathering_read_fusions: Kernels that read and gather the input in one
+            step, tried before the read's own (see StageDeclaration).
         in_token_order: Compute scans the whole sequence in token order. On a
             CP extend its input is gathered into that order, and the next
             stage's input completes the sum and takes this rank's shard back.
@@ -521,6 +532,7 @@ def declare_attn(
         tp_group=tp_group,
         ordinary_tp_group=ordinary_tp_group,
         attn_tp_gather=attn_tp_gather,
+        gathering_read_fusions=gathering_read_fusions,
         in_token_order=in_token_order,
         sum_impl=sum_impl,
         row_transport=row_transport,
@@ -540,6 +552,7 @@ def declare_ffn(
     output_on_cp_shards=False,
     sum_impl=None,
     row_transport=None,
+    projection_fusions=(),
 ):
     """Declare a dense or MoE FFN independently of its compute module.
 
@@ -560,6 +573,8 @@ def declare_ffn(
             rows of a CP extend's gathered input (see StageDeclaration).
         sum_impl: Model-specific implementation and deferral eligibility of
             the output sum. Cannot be combined with output_complete.
+        projection_fusions: Kernels for the attention's deferred output
+            projection at this FFN's input (see StageDeclaration).
 
 
     Returns:
@@ -577,6 +592,7 @@ def declare_ffn(
         output_on_cp_shards=output_on_cp_shards,
         sum_impl=sum_impl,
         row_transport=row_transport,
+        projection_fusions=tuple(projection_fusions),
     )
 
 
