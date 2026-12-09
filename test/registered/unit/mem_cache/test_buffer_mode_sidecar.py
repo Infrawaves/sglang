@@ -556,6 +556,7 @@ class TestBufferModeSidecar(unittest.TestCase):
             id=23,
             pool_transfers=sidecars,
             storage_start=0,
+            query_storage_kv_end=None,
             buffer_host_occupied_units=len(host_indices),
         )
         req_id = CacheRequestHandle("sidecar-prefetch", 0)
