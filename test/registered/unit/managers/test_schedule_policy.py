@@ -1,5 +1,6 @@
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.managers.schedule_batch import Req
@@ -303,6 +304,99 @@ class TestHRRNPrefillChunkLimit(CustomTestCase):
         self.assertIsNone(
             policy.shortest_prefill_chunk_limit(
                 continuation, waiting, 4096, 256, max_reqs=0
+            )
+        )
+
+
+class TestHRRNBufferOnlyStagedPrefetch(CustomTestCase):
+    """Buffer-only parks finished L3 fetches outside the radix tree; HRRN
+    must still count them as cached work."""
+
+    def make_policy(self, staged, *, chunk_limit=False):
+        tree_cache = RadixCache.create_simulated()
+        tree_cache.buffer_pipeline = SimpleNamespace(staged_prefetches=staged)
+        return SchedulePolicy(
+            policy="hrrn",
+            tree_cache=tree_cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            enable_hrrn_prefill_chunk_limit=chunk_limit,
+        )
+
+    @staticmethod
+    def make_req(rid, ids, arrived=0):
+        req = _make_req(rid, "", ids)
+        req.arrival_processed_tokens = arrived
+        return req
+
+    @staticmethod
+    def staged_entry(matched_len, num_tokens):
+        return SimpleNamespace(matched_len=matched_len, num_tokens=num_tokens)
+
+    def test_staged_l3_hit_ranks_by_remaining_work(self):
+        # 32k prompt with 30k staged from L3 has 2k of work and must beat a
+        # 4k cold prompt that arrived at the same time.
+        staged_req = self.make_req("staged", list(range(32768)))
+        cold_req = self.make_req("cold", list(range(100000, 104096)))
+        staged = {
+            staged_req.cache_request_handle: self.staged_entry(0, 30720),
+        }
+        policy = self.make_policy(staged)
+        order = policy.calc_priority([cold_req, staged_req], processed_tokens=1000)
+        self.assertEqual([r.rid for r in order], ["staged", "cold"])
+
+        # Without the staged span the same queue keeps the cold request first.
+        order = self.make_policy({}).calc_priority(
+            [cold_req, staged_req], processed_tokens=1000
+        )
+        self.assertEqual([r.rid for r in order], ["cold", "staged"])
+
+    def test_lost_anchor_gets_no_credit(self):
+        # The fetch was anchored on a 512-token device prefix that is gone, so
+        # admission will refetch; rank it as the cold request it now is.
+        staged_req = self.make_req("staged", list(range(32768)))
+        cold_req = self.make_req("cold", list(range(100000, 104096)))
+        staged = {
+            staged_req.cache_request_handle: self.staged_entry(512, 30208),
+        }
+        policy = self.make_policy(staged)
+        order = policy.calc_priority([cold_req, staged_req], processed_tokens=1000)
+        self.assertEqual([r.rid for r in order], ["cold", "staged"])
+        self.assertEqual(policy._staged_cached_len, {})
+
+    def test_staged_request_is_not_deprioritized_behind_a_sibling(self):
+        # Two requests share a prefix; in-batch prefix caching would push the
+        # second behind everyone, but a staged one loads its own copy.
+        shared = list(range(4096))
+        first = self.make_req("first", shared + [1])
+        second = self.make_req("second", shared + [2])
+        staged = {second.cache_request_handle: self.staged_entry(0, 4096)}
+        order = self.make_policy(staged).calc_priority(
+            [first, second], processed_tokens=1000
+        )
+        self.assertEqual([r.rid for r in order], ["second", "first"])
+
+        order = self.make_policy({}).calc_priority(
+            [first, second], processed_tokens=1000
+        )
+        self.assertEqual([r.rid for r in order], ["first", "second"])
+
+    def test_chunk_limit_reserves_for_staged_work(self):
+        continuation = self.make_req("continuation", list(range(16384)))
+        continuation.full_untruncated_fill_ids = continuation.origin_input_ids[:]
+        staged_req = self.make_req("staged", list(range(100000, 108192)))
+        staged = {staged_req.cache_request_handle: self.staged_entry(0, 7680)}
+        policy = self.make_policy(staged, chunk_limit=True)
+        waiting = policy.calc_priority([staged_req], processed_tokens=1000)
+        # 512 tokens of real work are reserved instead of being skipped as 8k.
+        self.assertEqual(
+            policy.shortest_prefill_chunk_limit(continuation, waiting, 4096, 256),
+            3584,
+        )
+        self.assertIsNone(
+            self.make_policy({}, chunk_limit=True).shortest_prefill_chunk_limit(
+                continuation, waiting, 4096, 256
             )
         )
 
