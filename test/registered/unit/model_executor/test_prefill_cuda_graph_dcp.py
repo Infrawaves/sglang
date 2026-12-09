@@ -61,7 +61,7 @@ def _batch(num_tokens, prefix_lens):
     )
 
 
-def _runner(dcp_active):
+def _runner(dcp_active, replay_prefix_hits=True):
     runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
     runner._capture_req_slots = 4
     runner.enable_lora = False
@@ -77,6 +77,7 @@ def _runner(dcp_active):
     runner._capture_chunked_prefix = False
     runner.use_captured_attn_metadata = False
     runner._dcp_extend_active = dcp_active
+    runner._dcp_replay_prefix_hits = replay_prefix_hits
     return runner
 
 
@@ -85,6 +86,11 @@ class TestDcpAdmission(unittest.TestCase):
         runner = _runner(dcp_active=True)
         self.assertTrue(runner.can_run_graph(_batch(8, [0])))
         self.assertTrue(runner.can_run_graph(_batch(8, [4])))
+
+    def test_prefix_hits_stay_eager_when_replay_is_off(self):
+        runner = _runner(dcp_active=True, replay_prefix_hits=False)
+        self.assertTrue(runner.can_run_graph(_batch(8, [0])))
+        self.assertFalse(runner.can_run_graph(_batch(8, [4])))
 
 
 class TestDcpReplayMetadata(unittest.TestCase):
