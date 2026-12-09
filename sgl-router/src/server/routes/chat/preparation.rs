@@ -688,6 +688,13 @@ impl PreparedRequest {
         Ok(())
     }
 
+    /// Undoes body rewrites such as [`Self::forward_prompt_ids`], given the body
+    /// from before them; the cached parse is dropped and re-read from it.
+    pub(super) fn restore_body(&mut self, body: Bytes) {
+        self.body = body;
+        self.parsed_body = None;
+    }
+
     /// Drops a `sampling_params.n` of null, so the engine applies its default
     /// of one sample: SGLang reads a present `n` as is and rejects null.
     pub(super) fn drop_null_sample_count(&mut self) -> Result<(), ApiError> {

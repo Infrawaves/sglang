@@ -1503,6 +1503,37 @@ async fn pull_refuses_at_ingress_a_prompt_too_large_once_it_is_token_ids() {
 }
 
 #[tokio::test]
+#[ignore = "slow: tokenizes 8 MiB of text in a debug build (~25 s)"]
+async fn pull_push_fallback_takes_a_prompt_too_large_once_it_is_token_ids() {
+    // The fallback checked only the client's body, so a prompt that outgrew
+    // the offer limit as token ids still failed 400. Push must get the body
+    // the client sent, not pull's rewrite.
+    let f = Fixture::build(
+        MockWorker::start(vec![]).await,
+        true,
+        1000,
+        10,
+        None,
+        Some("tests/fixtures/tiny_tokenizer.json"),
+        CircuitBreakerConfig::default(),
+        |cfg| cfg.proxy.pull.push_fallback = true,
+    )
+    .await;
+    let text = "a ".repeat(4 * 1024 * 1024);
+    let response = f
+        .app
+        .clone()
+        .oneshot(request("/generate", json!({"text": text})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = f.prefill.captured.lock().unwrap().last_body.clone().unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["text"].as_str().map(str::len), Some(text.len()));
+    assert!(body.get("input_ids").is_none());
+}
+
+#[tokio::test]
 async fn pull_candidates_refresh_when_a_prefill_gets_its_bootstrap_port() {
     // A prefill registered before its bootstrap port is known is skipped by
     // bucket membership. Filling the port changed nothing the fleet

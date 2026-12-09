@@ -81,8 +81,9 @@ pub struct ServerInfo {
     /// arrived, so a prefill without either never starts. `None` when
     /// `/server_info` predates the field or did not answer.
     pub prefill_before_bootstrap: Option<bool>,
-    /// `--prefill-pull-allow-push`: whether a pull prefill also takes push
-    /// dispatches. `None` when `/server_info` predates the field or did not answer.
+    /// Whether the engine takes push dispatches: always without pull, and with
+    /// pull only under `--prefill-pull-allow-push`. `None` when a pull engine
+    /// does not report that flag.
     pub accepts_push: Option<bool>,
 }
 
@@ -215,7 +216,14 @@ impl WorkerIntrospector {
                     || parsed.disaggregation_decode_allocation_policy.as_deref()
                         == Some("prefill_complete")
             }),
-            accepts_push: parsed.prefill_pull_allow_push,
+            // Mirrors the engine's intake: only with pull on does it read
+            // `prefill_pull_allow_push`; without pull, or on an engine that
+            // predates pull, every push dispatch is accepted.
+            accepts_push: if parsed.prefill_pull_router.is_some() {
+                parsed.prefill_pull_allow_push
+            } else {
+                Some(true)
+            },
         }
     }
 
@@ -440,6 +448,10 @@ struct ServerInfoBody {
     /// `ServerArgs.disaggregation_decode_allocation_policy`.
     #[serde(default)]
     disaggregation_decode_allocation_policy: Option<String>,
+    /// `ServerArgs.prefill_pull_router`: set when the engine claims requests by
+    /// pull. Absent, or null, on engines without pull.
+    #[serde(default)]
+    prefill_pull_router: Option<String>,
     /// `ServerArgs.prefill_pull_allow_push`; absent on engines that predate pull.
     #[serde(default)]
     prefill_pull_allow_push: Option<bool>,
@@ -917,12 +929,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_reports_whether_a_pull_prefill_accepts_push() {
-        // The field name is the engine's `ServerArgs.prefill_pull_allow_push`.
+    async fn fetch_reports_whether_a_prefill_accepts_push() {
+        // Field names are the engine's `ServerArgs`. The allow-push flag
+        // defaults to false and the engine reads it only with pull on, so a
+        // push-only prefill reporting it false must still accept push.
+        let router = "http://router:8000";
         for (body, want) in [
-            (json!({"prefill_pull_allow_push": true}), Some(true)),
-            (json!({"prefill_pull_allow_push": false}), Some(false)),
-            (json!({}), None),
+            (
+                json!({"prefill_pull_router": router, "prefill_pull_allow_push": true}),
+                Some(true),
+            ),
+            (
+                json!({"prefill_pull_router": router, "prefill_pull_allow_push": false}),
+                Some(false),
+            ),
+            (json!({"prefill_pull_router": router}), None),
+            (
+                json!({"prefill_pull_router": null, "prefill_pull_allow_push": false}),
+                Some(true),
+            ),
+            (json!({"prefill_pull_allow_push": false}), Some(true)),
+            (json!({}), Some(true)),
         ] {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             assert_eq!(fast_introspector().fetch(&url).await.accepts_push, want);

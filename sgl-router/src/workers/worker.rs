@@ -52,8 +52,10 @@ pub struct EngineProfile {
     pub openai: Option<Arc<OpenAiSettings>>,
     /// The engine's native gRPC port; `None` means gRPC clients cannot reach it.
     pub grpc_port: Option<u16>,
-    /// `--prefill-pull-allow-push`; `None` if unread. Only `Some(false)` makes
-    /// the pull push fallback skip the worker.
+    /// Whether the engine takes push dispatches ([`ServerInfo::accepts_push`]);
+    /// `None` if unread. Only `Some(false)` makes the pull push fallback skip it.
+    ///
+    /// [`ServerInfo::accepts_push`]: crate::workers::introspect::ServerInfo::accepts_push
     pub accepts_push: Option<bool>,
 }
 
@@ -360,9 +362,9 @@ impl Worker {
         self.openai.as_ref()
     }
 
-    /// Whether the engine reported that it rejects push dispatches
-    /// (`--prefill-pull-allow-push` off). An engine that did not report is
-    /// assumed to accept them, as push-only engines do.
+    /// Whether the engine reported that it rejects push dispatches: pull on,
+    /// `--prefill-pull-allow-push` off. A pull engine that did not report the
+    /// flag is assumed to accept them.
     pub fn refuses_push(&self) -> bool {
         self.accepts_push == Some(false)
     }

@@ -44,16 +44,19 @@ A chat request reaches pull only when the router renders it to `/generate`
 itself, which `--disable-input-ids-forwarding` turns off, as does a model whose
 renderer is unverified or workers whose `default_chat_template_kwargs` differ
 from the router's. Other requests pull cannot serve are multimodal ones,
-bodies over 15 MiB, `n>1`, sessions, adapters and beam search.
+bodies over 15 MiB (as sent, or once the prompt becomes token ids), `n>1`,
+sessions, adapters and beam search.
 
 Without `--pull-push-fallback` those requests fail with 400, and the router
 refuses to start with both pull and `--disable-input-ids-forwarding`. With it,
 the router dispatches them through push instead
-(`sgl_router_pull_push_fallback_total` counts them), to prefill workers that
-run `--prefill-pull-allow-push`, which charges push requests to the same
-budget. A prefill reporting that flag off in `/server_info` is skipped, with a
-warning when it registers; if no prefill allows push, these requests get 503.
-A prefill whose `/server_info` does not report the flag is assumed to allow it.
+(`sgl_router_pull_push_fallback_total` counts them), with the body the client
+sent. A pull prefill takes them only with `--prefill-pull-allow-push`, which
+charges push requests to the same budget: one whose `/server_info` reports pull
+on and that flag off is skipped, with a warning when it registers, and if
+every prefill is like that these requests get 503. Prefills without pull
+always take push requests, and a pull prefill that does not report the flag is
+assumed to allow it.
 
 A pull router is ready only once a prefill agent has found it. Agents find
 routers by resolving a headless Service, which must set

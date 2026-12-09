@@ -156,7 +156,7 @@ pub(super) enum Pulled {
 pub(super) async fn dispatch(
     ctx: &AppContext,
     routing: &ModelRouting<'_>,
-    request: PreparedRequest,
+    mut request: PreparedRequest,
     headers: HeaderMap,
     start: Instant,
 ) -> Result<Pulled, ApiError> {
@@ -166,15 +166,7 @@ pub(super) async fn dispatch(
         ));
     };
     if let Some(reason) = unservable(&request)? {
-        if !ctx.config.proxy.pull.push_fallback {
-            return Err(ApiError::BadRequest(reason.into()));
-        }
-        ctx.pull_queue.record_push_fallback();
-        tracing::debug!(
-            reason,
-            "pull cannot serve this request; dispatching it through push"
-        );
-        return Ok(Pulled::Push(Box::new(request), headers));
+        return fall_back(ctx, request, headers, reason);
     }
     // A byte estimate can prevent a valid prompt from ever fitting a P's token
     // grant (especially for non-ASCII text). Preparation already tokenizes text
@@ -190,9 +182,45 @@ pub(super) async fn dispatch(
             "pull requires a nonempty prompt".into(),
         ));
     }
+    // Bytes is reference counted: the snapshot copies no payload.
+    let client_body = request.body.clone();
+    // Accepted above as one sample; the prefill intake must read it the same way.
+    request.drop_null_sample_count()?;
+    request.forward_prompt_ids()?;
+    // Replacing text with JSON ids can grow the body past what an offer may
+    // carry; decide here rather than after the request was queued and claimed.
+    if request.body.len() + OFFER_BODY_HEADROOM > crate::state::work_pull::MAX_OFFER_BODY_BYTES {
+        // Push gets the request as the client sent it, not pull's rewrite.
+        request.restore_body(client_body);
+        return fall_back(
+            ctx,
+            request,
+            headers,
+            "pull request exceeds 15 MiB once its prompt is token ids",
+        );
+    }
     serve(ctx, resolver, request, headers, start, tokens)
         .await
         .map(Pulled::Served)
+}
+
+/// Hands `request` back to push under `--pull-push-fallback`, or refuses it
+/// with `reason`.
+fn fall_back(
+    ctx: &AppContext,
+    request: PreparedRequest,
+    headers: HeaderMap,
+    reason: &'static str,
+) -> Result<Pulled, ApiError> {
+    if !ctx.config.proxy.pull.push_fallback {
+        return Err(ApiError::BadRequest(reason.into()));
+    }
+    ctx.pull_queue.record_push_fallback();
+    tracing::debug!(
+        reason,
+        "pull cannot serve this request; dispatching it through push"
+    );
+    Ok(Pulled::Push(Box::new(request), headers))
 }
 
 /// Prefill workers the push fallback must not pick: they reported running
@@ -269,16 +297,6 @@ async fn serve(
     start: Instant,
     tokens: usize,
 ) -> Result<Response<Body>, ApiError> {
-    // Accepted above as one sample; the prefill intake must read it the same way.
-    request.drop_null_sample_count()?;
-    request.forward_prompt_ids()?;
-    // Replacing text with JSON ids can grow the body past what an offer may
-    // carry; refuse here rather than after the request was queued and claimed.
-    if request.body.len() + OFFER_BODY_HEADROOM > crate::state::work_pull::MAX_OFFER_BODY_BYTES {
-        return Err(ApiError::BadRequest(
-            "pull request exceeds 15 MiB once its prompt is token ids".into(),
-        ));
-    }
     let mut fleet = worker_fleet(ctx, &request);
     let eligible = eligible_prefills(ctx, resolver, &request, &headers).await?;
     if eligible.is_empty() {

@@ -154,11 +154,13 @@ pub struct ServerArgs {
     #[arg(long, default_value_t = 5_000)]
     pub pull_starvation_ms: u64,
     /// In pull mode, dispatch requests pull cannot serve (chat the router does
-    /// not render to /generate, multimodal, bodies over 15 MiB, n>1, sessions,
-    /// adapters, beam search) through push instead of refusing them with 400.
-    /// Only prefill workers running `--prefill-pull-allow-push`, which charges
-    /// push requests to the same budget, receive them: one that reports it off
-    /// in `/server_info` is skipped, so a fleet without it answers 503.
+    /// not render to /generate, multimodal, bodies over 15 MiB as sent or as
+    /// token ids, n>1, sessions, adapters, beam search) through push instead
+    /// of refusing them with 400.
+    /// A pull prefill receives them only with `--prefill-pull-allow-push`, which
+    /// charges push requests to the same budget: one whose `/server_info`
+    /// reports pull on and that flag off is skipped, so a fleet of such
+    /// prefills answers 503. Prefills without pull always accept push.
     #[arg(long)]
     pub pull_push_fallback: bool,
 
