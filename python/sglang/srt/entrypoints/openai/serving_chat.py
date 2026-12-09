@@ -189,6 +189,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_in_grammar,
     set_request_tool_calls_start,
 )
+from sglang.srt.utils.request_logger import _extract_whitelisted_headers
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
 from sglang.utils import convert_json_schema_to_str
 
@@ -1952,18 +1953,30 @@ class OpenAIServingChat(OpenAIServingBase):
         return None
 
     async def _validate_request_async(
-        self, request: ChatCompletionRequest
+        self, request: ChatCompletionRequest, raw_request: Optional[Request] = None
     ) -> Optional[str]:
-        return await self._resolve_kimi_k3_tool_schemas(request)
+        return await self._resolve_kimi_k3_tool_schemas(request, raw_request)
+
+    @staticmethod
+    def _walle_log_fields(rid, raw_request: Optional[Request]) -> Dict[str, Any]:
+        """Request identity for the per-request Walle rejection log line."""
+        return {"rid": rid, "headers": _extract_whitelisted_headers(raw_request)}
 
     async def _resolve_kimi_k3_tool_schemas(
-        self, request: ChatCompletionRequest
+        self,
+        request: ChatCompletionRequest,
+        raw_request: Optional[Request] = None,
+        *,
+        rid=None,
     ) -> Optional[str]:
         if not self._resolves_kimi_k3_tool_schemas():
             return None
+        log_fields = self._walle_log_fields(
+            request.rid if rid is None else rid, raw_request
+        )
         with _walle_http_errors():
             canonical, error = await resolve_kimi_k3_tool_schemas(
-                tools=self._effective_tools(request),
+                tools=self._effective_tools(request), **log_fields
             )
             if error is not None:
                 return error
@@ -1982,6 +1995,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 ) = await resolve_kimi_k3_response_schema(
                     schema=response_format.json_schema.schema_,
                     strict=response_format.json_schema.strict,
+                    **log_fields,
                 )
                 if response_error is not None:
                     return response_error

@@ -483,7 +483,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                     engine_prompts,
                     processed_messages,
                 ) = await self._make_request(
-                    request, prev_response, tokenizer, tool_adapter=tool_adapter
+                    request,
+                    prev_response,
+                    tokenizer,
+                    tool_adapter=tool_adapter,
+                    raw_request=raw_request,
                 )
                 require_reasoning = processed_messages.require_reasoning
 
@@ -948,6 +952,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         tokenizer: Any,
         *,
         tool_adapter=None,
+        raw_request: Optional[Request] = None,
     ):
         messages = self._construct_input_messages(
             request, prev_response, tool_adapter=tool_adapter
@@ -994,7 +999,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         if media_error:
             raise _MediaInputValidationError(media_error)
         try:
-            schema_error = await self._resolve_kimi_k3_tool_schemas(chat_request)
+            schema_error = await self._resolve_kimi_k3_tool_schemas(
+                chat_request, raw_request, rid=request.request_id
+            )
             if (
                 not schema_error
                 and self._resolves_kimi_k3_tool_schemas()
@@ -1010,6 +1017,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         schema=request.text.format.schema_,
                         strict=True,
                         field_name="text.format",
+                        **self._walle_log_fields(request.request_id, raw_request),
                     )
                 if response_error is not None:
                     schema_error = response_error

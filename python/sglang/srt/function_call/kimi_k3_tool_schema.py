@@ -337,6 +337,30 @@ class WalleWorkerPool:
 _check_walle_worker_starts = functools.cache(run_walle_worker_once)
 
 
+_REJECTION_LOG_MAX_CHARS = 500
+
+
+def _schema_key(schema: object) -> Tuple[bytes, str]:
+    text = json.dumps(schema, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).digest(), text
+
+
+def _log_rejected_request(
+    schema: object, rejection: str, rid: Any, headers: Optional[Dict[str, str]]
+) -> None:
+    # The cold-miss line has no request id; this one ties each 400 to its request.
+    reason = rejection.replace("\n", "\\n").replace("\r", "\\r")
+    if len(reason) > _REJECTION_LOG_MAX_CHARS:
+        reason = f"{reason[:_REJECTION_LOG_MAX_CHARS]}...({len(reason)} chars)"
+    logger.info(
+        "walle tool schema %s rejected request (rid=%s%s): %s",
+        _schema_key(schema)[0].hex()[:16],
+        rid,
+        f", headers={headers}" if headers else "",
+        reason,
+    )
+
+
 def _invalid_schema_message(field_name: str, rejection: str) -> str:
     # Moonshot's official wording, so clients can match it.
     return (
@@ -347,6 +371,9 @@ def _invalid_schema_message(field_name: str, rejection: str) -> str:
 
 async def resolve_kimi_k3_tool_schemas(
     tools: List[Tool],
+    *,
+    rid: Any = None,
+    headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Optional[Dict[str, Any]]], Optional[str]]:
     """Validate all tool parameter schemas; return canonical parameters for
     strict tools (None where non-strict), or a 400 message.
@@ -381,6 +408,7 @@ async def resolve_kimi_k3_tool_schemas(
     verdicts = await _process_walle_resolver().verdicts(schemas)
     for index, (parameters, rejection) in verdicts.items():
         if rejection is not None:
+            _log_rejected_request(schemas[index], rejection, rid, headers)
             return (
                 [],
                 _invalid_schema_message("tools.function.parameters", rejection),
@@ -395,6 +423,8 @@ async def resolve_kimi_k3_response_schema(
     *,
     strict: Optional[bool],
     field_name: str = "response_format.json_schema",
+    rid: Any = None,
+    headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Validate a json_schema response format; return its canonical form when
     strict is not False (None when strict is False), or a 400 message.
@@ -404,6 +434,7 @@ async def resolve_kimi_k3_response_schema(
     verdicts = await _process_walle_resolver().verdicts({0: schema})
     canonical, rejection = verdicts[0]
     if rejection is not None:
+        _log_rejected_request(schema, rejection, rid, headers)
         return None, _invalid_schema_message(field_name, rejection)
     return (canonical if strict is not False else None), None
 
@@ -471,8 +502,7 @@ class _WalleSchemaResolver:
         found = {}
         missing = {}
         for index, parameters in schemas.items():
-            text = json.dumps(parameters, ensure_ascii=False)
-            key = hashlib.sha256(text.encode("utf-8")).digest()
+            key, text = _schema_key(parameters)
             verdict = self.cache.get(key)
             if verdict is None:
                 missing[index] = (key, text)

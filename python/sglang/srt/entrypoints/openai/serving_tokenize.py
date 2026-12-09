@@ -52,7 +52,7 @@ class OpenAIServingTokenize(OpenAIServingBase):
                 max_model_len = self.tokenizer_manager.model_config.context_len
 
             if request.messages is not None:
-                token_ids = await self._tokenize_chat_request(request)
+                token_ids = await self._tokenize_chat_request(request, raw_request)
                 tokens = token_ids
                 count = len(token_ids)
             elif isinstance(request.prompt, str):
@@ -93,7 +93,9 @@ class OpenAIServingTokenize(OpenAIServingBase):
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
 
-    async def _tokenize_chat_request(self, request: TokenizeRequest) -> List[int]:
+    async def _tokenize_chat_request(
+        self, request: TokenizeRequest, raw_request: Optional[Request] = None
+    ) -> List[int]:
         if self.chat_serving is None:
             raise ValueError("Chat template tokenization requires a template manager.")
 
@@ -101,7 +103,7 @@ class OpenAIServingTokenize(OpenAIServingBase):
         validation_error = self.chat_serving._validate_request(chat_request)
         if not validation_error:
             validation_error = await self.chat_serving._resolve_kimi_k3_tool_schemas(
-                chat_request
+                chat_request, raw_request
             )
         if validation_error:
             raise ValueError(validation_error)

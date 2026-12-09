@@ -4,7 +4,9 @@ Full deployment acceptance uses tests/tool_call_json_schema in
 MoonshotAI/Kimi-Vendor-Verifier at 7b938c38bbd89c2404a9ed5e7cb40da8079206b4.
 """
 
+import hashlib
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -49,6 +51,7 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_OPEN,
 )
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.utils import request_logger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kimi_k3_tool_schema_utils import (
     run_on_tool_schema_loop,
@@ -304,6 +307,60 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                 message = json.loads(response.body)["error"]["message"]
                 self.assertIn(_REJECTION, message)
                 self.assertIn("got bool", message)
+
+    def test_oversized_schema_rejection_logs_its_request(self):
+        """Walle's size limit (120000 bytes) is its most common production 400."""
+        schema = {
+            "type": "object",
+            "properties": {
+                f"p{i}": {"type": "string", "description": "x" * 100}
+                for i in range(1200)
+            },
+        }
+        self.assertGreater(len(json.dumps(schema)), 120000)
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Call f."}],
+            tools=[_tool(schema)],
+            rid="rid-big",
+        )
+        headers = {"venus-request-id": "venus-big"}
+        logger = logging.getLogger(kimi_k3_tool_schema.__name__)
+        with (
+            patch.object(
+                request_logger,
+                "WHITELISTED_HEADERS",
+                [*request_logger.WHITELISTED_HEADERS, "venus-request-id"],
+            ),
+            self.assertLogs(logger, logging.INFO) as logs,
+        ):
+            response = _run(self.serving.handle_request(request, Mock(headers=headers)))
+        reason = "At path 'root': schema exceeds maximum allowed size"
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            json.loads(response.body),
+            {
+                "error": {
+                    "message": _REJECTION + reason + ">",
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": 400,
+                }
+            },
+        )
+        self.assertIsNone(self.internal_request)
+        rejected = [
+            r.getMessage()
+            for r in logs.records
+            if " rejected request " in r.getMessage()
+        ]
+        self.assertEqual(
+            rejected,
+            [
+                f"walle tool schema {_schema_hash(schema)} rejected request "
+                f"(rid=rid-big, headers={headers}): {reason}"
+            ],
+        )
 
     def test_chat(self):
         response = self._chat(_tool(_REJECTED))
@@ -1143,6 +1200,211 @@ class TestKimiK3WalleDisabledFallback(_ToolSchemaServingTest):
                 "json_schema"
             ]
             self.assertEqual(embedded, raw_rf_schema)
+
+
+_VENUS = {"venus-request-id": "venus-1"}
+_VENUS_FIELD = ", headers={'venus-request-id': 'venus-1'}): "
+
+
+def _schema_hash(schema):
+    text = json.dumps(schema, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+class TestKimiK3WalleRejectionRequestLog(_ToolSchemaServingTest):
+    """Each request Walle rejects logs one INFO line with its rid and Venus id."""
+
+    def setUp(self):
+        super().setUp()
+        self.pool = self._mock_worker_pool()
+        self.pool.canonical.return_value = WalleReply(error="infinite recursion")
+        self.enterContext(
+            patch.object(
+                request_logger,
+                "WHITELISTED_HEADERS",
+                [*request_logger.WHITELISTED_HEADERS, "venus-request-id"],
+            )
+        )
+
+    def _capture(self, call):
+        """call()'s result, its per-request rejection lines and cold-miss lines."""
+        logger = logging.getLogger(kimi_k3_tool_schema.__name__)
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = records.append
+        old_level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            result = call()
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+        messages = [r.getMessage() for r in records if r.levelno == logging.INFO]
+        rejected = [m for m in messages if " rejected request " in m]
+        cold = [m for m in messages if m not in rejected]
+        return result, rejected, cold
+
+    def _assert_logged(self, call, schema, rid, *, cold):
+        response, rejected, cold_lines = self._capture(call)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("infinite recursion", response.body.decode())
+        self.assertEqual(
+            rejected,
+            [
+                f"walle tool schema {_schema_hash(schema)} rejected request "
+                f"(rid={rid}{_VENUS_FIELD}infinite recursion"
+            ],
+        )
+        self.assertEqual(len(cold_lines), 1 if cold else 0, cold_lines)
+        return response
+
+    def _assert_silent(self, call, status):
+        response, rejected, _ = self._capture(call)
+        # A served chat completion is the response model itself.
+        self.assertEqual(getattr(response, "status_code", 200), status)
+        self.assertEqual(rejected, [])
+
+    def _chat(self, *tools, rid="rid-1", **fields):
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Call f."}],
+            tools=list(tools) or None,
+            rid=rid,
+            **fields,
+        )
+        return _run(self.serving.handle_request(request, Mock(headers=_VENUS)))
+
+    def _responses(self, *, tools=(), request_id="resp_1", **fields):
+        request = ResponsesRequest(
+            model="x",
+            input="Call f.",
+            store=False,
+            tools=[
+                {"type": "function", "name": "f", "parameters": p, "strict": True}
+                for p in tools
+            ],
+            request_id=request_id,
+            **fields,
+        )
+        return _run(self.serving.create_responses(request, Mock(headers=_VENUS)))
+
+    def test_chat_cold_and_cached_rejections(self):
+        schema = _REJECTED
+        self._assert_logged(
+            lambda: self._chat(_tool(schema), rid="rid-1"), schema, "rid-1", cold=True
+        )
+        self._assert_logged(
+            lambda: self._chat(_tool(schema), rid="rid-2"), schema, "rid-2", cold=False
+        )
+        self.assertEqual(self.pool.canonical.call_count, 1)
+
+    def test_chat_response_format_rejection(self):
+        schema = {"type": "object", "title": "answer"}
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": schema, "strict": True},
+        }
+        self._assert_logged(
+            lambda: self._chat(response_format=response_format),
+            schema,
+            "rid-1",
+            cold=True,
+        )
+
+    def test_responses_tool_and_text_format_rejections(self):
+        self._assert_logged(
+            lambda: self._responses(tools=[_REJECTED]), _REJECTED, "resp_1", cold=True
+        )
+        self._assert_logged(
+            lambda: self._responses(tools=[_REJECTED], request_id="resp_2"),
+            _REJECTED,
+            "resp_2",
+            cold=False,
+        )
+        schema = {"type": "object", "title": "answer"}
+        text = {"format": {"type": "json_schema", "name": "a", "schema": schema}}
+        self._assert_logged(
+            lambda: self._responses(text=text, request_id="resp_3"),
+            schema,
+            "resp_3",
+            cold=True,
+        )
+
+    def test_anthropic_messages_rejection(self):
+        anthropic = AnthropicServing(self.serving)
+        for stream, cold in ((False, True), (True, False)):
+            with self.subTest(stream=stream):
+                request = AnthropicMessagesRequest.model_validate(
+                    self._anthropic_body(_REJECTED, stream=stream)
+                )
+                self._assert_logged(
+                    lambda: _run(
+                        anthropic.handle_messages(request, Mock(headers=_VENUS))
+                    ),
+                    _REJECTED,
+                    None,
+                    cold=cold,
+                )
+
+    def test_tokenize_rejection(self):
+        tokenize = OpenAIServingTokenize(self.serving.tokenizer_manager)
+        tokenize.chat_serving = self.serving
+        self.serving.tokenizer_manager.tokenizer.model_max_length = 4096
+        request = TokenizeRequest.model_validate(
+            {
+                "model": "x",
+                "rid": "rid-t",
+                "messages": [{"role": "user", "content": "Call f."}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "f", "parameters": _REJECTED},
+                    }
+                ],
+            }
+        )
+        self._assert_logged(
+            lambda: _run(tokenize.handle_request(request, Mock(headers=_VENUS))),
+            _REJECTED,
+            "rid-t",
+            cold=True,
+        )
+
+    def test_long_rejection_is_truncated_and_escaped(self):
+        self.pool.canonical.return_value = WalleReply(error="line one\n" + "x" * 2000)
+        _, rejected, _ = self._capture(lambda: self._chat(_tool(_REJECTED)))
+        (line,) = rejected
+        reason = line.split(_VENUS_FIELD, 1)[1]
+        self.assertEqual(reason, "line one\\n" + "x" * 490 + "...(2010 chars)")
+
+    def test_other_outcomes_log_no_rejection_line(self):
+        # The root type check runs before Walle.
+        self._assert_silent(lambda: self._chat(_tool({"type": "string"})), 400)
+        self.pool.canonical.assert_not_called()
+
+        self.pool.canonical.return_value = WalleReply(canonical=json.dumps(_SERVED))
+        self._assert_silent(lambda: self._chat(_tool(_SERVED)), 200)
+
+        async def too_long(*_args, **_kwargs):
+            raise ValueError("input is longer than the context length")
+            yield  # pragma: no cover
+
+        self.serving.tokenizer_manager.generate_request = too_long
+        self._assert_silent(lambda: self._chat(_tool(_SERVED)), 400)
+
+        self.pool.canonical.side_effect = WalleCrashError("worker crashed")
+        self._assert_silent(lambda: self._chat(_tool(_object_schema())), 503)
+
+    def test_metaschema_rejection_without_walle_logs_no_line(self):
+        with envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False):
+            self._assert_silent(
+                lambda: self._chat(
+                    _tool({"type": "object", "properties": {"a": {"type": 5}}})
+                ),
+                400,
+            )
+        self.pool.canonical.assert_not_called()
 
 
 if __name__ == "__main__":
