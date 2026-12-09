@@ -145,6 +145,7 @@ class K3SPGemmFusionManager:
         from sglang.kernels.ops.communication.gemm_rs_prefix_add import (
             GemmRSPrefixAdd,
         )
+        from sglang.srt.environ import envs
 
         max_fused_m = max(dispatch_configs)
         k = self.dispatch_table.k
@@ -157,6 +158,7 @@ class K3SPGemmFusionManager:
                 self.hidden_size,
                 self.device,
                 {dispatch.kernel for dispatch in dispatch_configs.values()},
+                reserved_sms=envs.SGLANG_K3_GEMM_RESERVED_SMS.get(),
             )
             for m, dispatch in sorted(dispatch_configs.items()):
                 self.gemm_rs_operator.prepare(m, k, dispatch)
@@ -324,6 +326,7 @@ class K3SPAgGemmFusionManager:
             return
 
         from sglang.kernels.ops.communication.ag_gemm import AgGemm
+        from sglang.srt.environ import envs
 
         max_fused_m = max(m for m, _ in dispatch_configs)
         with torch.inference_mode(False), torch.cuda.device(self.device):
@@ -335,6 +338,7 @@ class K3SPAgGemmFusionManager:
                 self.hidden_size,
                 self.device,
                 {dispatch.kernel for dispatch in dispatch_configs.values()},
+                reserved_sms=envs.SGLANG_K3_GEMM_RESERVED_SMS.get(),
             )
             for (m, n), dispatch in sorted(dispatch_configs.items()):
                 self.ag_gemm_operator.prepare(m, n, dispatch)

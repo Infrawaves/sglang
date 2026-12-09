@@ -406,12 +406,16 @@ class ContextTest(unittest.TestCase):
             "sglang.kernels.ops.communication.sm100_peer_access",
             _ROOT / "python/sglang/kernels/ops/communication/sm100_peer_access.py",
         )
+        _load_module(
+            "sglang.kernels.ops.communication.sm100_residency",
+            _ROOT / "python/sglang/kernels/ops/communication/sm100_residency.py",
+        )
         self.module = _load_module(
             _PACKAGE.__name__ + ".context", _PACKAGE_PATH / "context.py"
         )
         self.group = types.SimpleNamespace(group_name="attn_tp")
 
-    def context(self):
+    def context(self, reserved_sms=0):
         return self.module.GemmRSPrefixAdd(
             self.group,
             0,
@@ -420,7 +424,18 @@ class ContextTest(unittest.TestCase):
             256,
             types.SimpleNamespace(index=0),
             [PULL.kernel, PUSH.kernel],
+            reserved_sms=reserved_sms,
         )
+
+    def test_reserved_sms_shrink_the_cooperative_grid(self):
+        self.torch.cuda.get_device_properties = Mock(
+            return_value=types.SimpleNamespace(multi_processor_count=148)
+        )
+        ctx = self.context(reserved_sms=2)
+        self.capacity.return_value = 3
+        ctx.prepare(1024, 128, PUSH)
+        # 3 clusters over 148 SMs: two reserved SMs cost one cluster.
+        self.assertEqual(ctx._prepared_kernel_grids[1024, 128, PUSH][1], 2)
 
     def test_context_reuses_existing_barrier_sizes_without_compiling(self):
         self.assertIs(self.module.flags_numel, self.inkling.flags_numel)
