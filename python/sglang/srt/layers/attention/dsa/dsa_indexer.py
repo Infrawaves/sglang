@@ -962,13 +962,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             rows=rows,
         )
 
-    def _should_skip_logits_computation(self, forward_batch: ForwardBatch) -> bool:
+    def _should_skip_logits_computation(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: Optional[BaseIndexerMetadata] = None,
+    ) -> bool:
         # topk_transform selects every valid page slot when kv_len <= index_topk;
         # logits are unnecessary in that case.
         fb = forward_batch
 
         # Prefill/extend.
         if fb.forward_mode.is_extend_without_speculative():
+            seq_lens_cpu_max = (
+                metadata.get_seq_lens_cpu_max() if metadata is not None else None
+            )
+            if seq_lens_cpu_max is not None:
+                return seq_lens_cpu_max <= self.index_topk
             if fb.seq_lens_cpu is None or fb.seq_lens_cpu.numel() == 0:
                 return False
             return int(fb.seq_lens_cpu.max().item()) <= self.index_topk
@@ -1714,8 +1723,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ks, ke = metadata.get_indexer_kvcache_range()
 
         indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
-        seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
-        max_seq_len = torch.max(indexer_seq_lens_cpu).item()
         if dsa_shards_index_k():
             whole_batch = metadata.get_dcp_whole_batch()
             if whole_batch is None:
@@ -1724,8 +1731,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     metadata.get_indexer_seq_len(),
                     indexer_seq_lens_cpu,
                 )
-            k_fp8, k_scale = self._dcp_gather_index_k(layer_id, *whole_batch)
+            # Graph segments recompute from their own (static) inputs.
+            local = (
+                None
+                if _is_in_piecewise_or_breakable_cuda_graph()
+                else metadata.get_dcp_index_k_local()
+            )
+            k_fp8, k_scale = self._dcp_gather_index_k(
+                layer_id, *whole_batch, local=local
+            )
         else:
+            seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
+            max_seq_len = torch.max(indexer_seq_lens_cpu).item()
             k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
                 layer_id,
                 metadata.get_indexer_seq_len(),
@@ -1938,20 +1955,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         block_tables: torch.Tensor,
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
+        *,
+        local: Optional[Tuple[torch.Tensor, int, int]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Prefill under DCP: every request's index-K from all ranks, in DCP1's
         # get_index_k_scale_buffer layout, so the ragged indexer runs unchanged.
         # The gather is collective: every rank passes the same request list.
-        parallel = get_parallel()
-        dcp_size, dcp_rank = parallel.attn_dcp_size, parallel.attn_dcp_rank
-        local_lens_cpu = get_dcp_lens(seq_lens_cpu, dcp_size, dcp_rank)
+        if local is None:
+            parallel = get_parallel()
+            dcp_size, dcp_rank = parallel.attn_dcp_size, parallel.attn_dcp_rank
+            local_lens_cpu = get_dcp_lens(seq_lens_cpu, dcp_size, dcp_rank)
+            local = (
+                get_dcp_lens(seq_lens, dcp_size, dcp_rank),
+                int(local_lens_cpu.sum()),
+                max(int(local_lens_cpu.max()), 1),
+            )
+        local_lens, local_rows, local_max = local
         # block_tables holds this rank's page ids of each request
         k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
-            layer_id,
-            get_dcp_lens(seq_lens, dcp_size, dcp_rank),
-            block_tables,
-            int(local_lens_cpu.sum()),
-            max(int(local_lens_cpu.max()), 1),
+            layer_id, local_lens, block_tables, local_rows, local_max
         )
         # A rank owns no rows when the KV is shorter than dcp_size; flatten the
         # trailing dims, since view(0, -1) cannot infer the width.
@@ -2329,7 +2351,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         skip_logits_computation = False
         if not in_piecewise_or_breakable_cuda_graph:
             skip_logits_computation = self._should_skip_logits_computation(
-                forward_batch
+                forward_batch, metadata
             )
 
         # Optimization: fast path when skipping topk computation

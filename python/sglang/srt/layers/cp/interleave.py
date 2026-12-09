@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_device, get_parallel
+from sglang.srt.utils.common import is_pin_memory_available
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -97,6 +98,9 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     # graph_num_tokens at a fixed address. Only the captured sequence
     # reorders read it; eager gathers keep the live gather_index.
     graph_gather_index: Optional[torch.Tensor] = None
+    # Eager only: shard of forward_batch.positions, set by cp_shard_model_inputs
+    # for the duration of the model body so per-layer RoPE reuses it.
+    local_positions: Optional[torch.Tensor] = None
 
 
 def is_interleave_extend(forward_batch):
@@ -214,6 +218,19 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
     )
 
 
+def _packed_h2d(parts: List[torch.Tensor], *, device: torch.device):
+    """Copy int64 host tensors to ``device`` in one pinned, non-blocking copy.
+
+    The returned tensors are views of one device buffer, so consumers must
+    treat them as read-only.
+    """
+    sizes = [part.numel() for part in parts]
+    pin = is_pin_memory_available(device)
+    host = torch.empty(sum(sizes), dtype=torch.int64, pin_memory=pin)
+    torch.cat(parts, out=host)
+    return host.to(device, non_blocking=pin).split(sizes)
+
+
 class InterleaveCPStrategy(ContextParallelStrategy):
     name = "interleave"
     kind = ContextParallelStrategyKind.INTERLEAVE
@@ -227,11 +244,12 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         metadata = forward_batch.attn_cp_metadata
         if metadata.moe_local_token_count is None:
             lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
-            metadata.moe_local_token_count = torch.tensor(
-                lengths[self.cp_rank],
-                dtype=torch.int32,
-                device=forward_batch.input_ids.device,
+            device = forward_batch.input_ids.device
+            pin = is_pin_memory_available(device)
+            host = torch.tensor(
+                lengths[self.cp_rank], dtype=torch.int32, pin_memory=pin
             )
+            metadata.moe_local_token_count = host.to(device, non_blocking=pin)
         return metadata.moe_local_token_count
 
     def can_apply(self, num_tokens: int, forward_batch) -> bool:
@@ -333,15 +351,20 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         slot = torch.empty_like(owner)
         slot[order] = torch.arange(total_seq_lens) - starts[owner[order]]
         device = torch.device(get_device().device)
+        local_rows = (owner == self.cp_rank).nonzero().squeeze(1)
+        gather_index, local_sequence_rows, prefix_lens_dev = _packed_h2d(
+            [owner * stride + slot, local_rows, torch.tensor(prefix_lens)],
+            device=device,
+        )
         return InterleaveContextParallelMetadata(
             per_rank_actual_token=counts.tolist(),
             max_rank_len=[int(counts.max())] * size,
             total_seq_lens=total_seq_lens,
             bs=len(extend_lens),
-            gather_index=(owner * stride + slot).to(device),
-            local_sequence_rows=(owner == self.cp_rank).nonzero().squeeze(1).to(device),
+            gather_index=gather_index,
+            local_sequence_rows=local_sequence_rows,
             prefix_lens_cpu=list(prefix_lens),
-            prefix_lens=torch.tensor(prefix_lens, dtype=torch.int32).to(device),
+            prefix_lens=prefix_lens_dev.to(torch.int32),
         )
 
     def shard_hidden_states(self, x: Any, forward_batch) -> Any:
@@ -718,6 +741,7 @@ class DSAInterleaveCPIndexerOverlap:
                 k_nope,
                 k_pe,
                 defer_materialization=defer_materialization,
+                dsa_enable_prefill_cp=attention.dsa_enable_prefill_cp,
             )
         return q_nope, q_pe, k_nope, k_pe, topk
 

@@ -73,6 +73,7 @@ from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
 from sglang.srt.layers.attention.dsa.utils import (
+    is_dsa_enable_prefill_cp,
     maybe_prefetch_next_full_attention_kv,
 )
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
@@ -2107,6 +2108,7 @@ class DeepseekV2AttentionMLA(
         self.is_nextn = is_nextn
         attn_tp_size = get_parallel().attn_tp_size
         self.use_dsa = is_deepseek_dsa(config)
+        self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
         self.defer_cp_decode_attn_tp = (
             self.use_dsa
             and q_lora_rank is not None

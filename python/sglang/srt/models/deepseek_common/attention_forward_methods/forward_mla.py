@@ -875,6 +875,7 @@ class DeepseekMLAForwardMixin:
                 k_nope,
                 k_pe,
                 defer_materialization=fuse_rope_for_trtllm_mla,
+                dsa_enable_prefill_cp=self.dsa_enable_prefill_cp,
             )
 
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.

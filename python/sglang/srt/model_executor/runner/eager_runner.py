@@ -264,6 +264,8 @@ class EagerRunner(BaseRunner):
         cp_active = is_cp_active(forward_batch)
         if cp_active:
             prepare_cp_forward(forward_batch)
+        # The batch's mode and lengths stay fixed until this forward returns.
+        forward_batch.cp_active = cp_active
 
         # Target verify can arrive with ``forward_metadata_ready`` set by an
         # upstream/speculative planning step.  That mark does not initialize
@@ -351,6 +353,7 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
+        forward_batch.cp_active = None
         return ret
 
     def _execute_extend_cp(

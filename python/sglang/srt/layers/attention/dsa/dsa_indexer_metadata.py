@@ -85,6 +85,21 @@ class BaseIndexerMetadata(ABC):
         """
         return None
 
+    def get_dcp_index_k_local(self) -> Optional[Tuple[torch.Tensor, int, int]]:
+        """
+        Return: (this rank's KV lengths on device, their sum, max(their max, 1))
+                for the DCP index-K gather, precomputed once per forward; None
+                where the indexer must compute them itself.
+        """
+        return None
+
+    def get_seq_lens_cpu_max(self) -> Optional[int]:
+        """
+        Return: max of the batch's CPU seq lens, precomputed once per forward;
+                None where it is not precomputed.
+        """
+        return None
+
     @abstractmethod
     def topk_transform(
         self,
@@ -155,6 +170,19 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
         if attn.dcp_real_page_table is None:
             return None
         return attn.dcp_real_page_table, attn.dcp_seq_lens, attn.dcp_seq_lens_cpu
+
+    def get_dcp_index_k_local(self) -> Optional[Tuple[torch.Tensor, int, int]]:
+        attn = self.attn_metadata
+        if attn.dcp_index_k_local_lens is None:
+            return None
+        return (
+            attn.dcp_index_k_local_lens,
+            attn.dcp_index_k_local_rows,
+            attn.dcp_index_k_local_max,
+        )
+
+    def get_seq_lens_cpu_max(self) -> Optional[int]:
+        return self.attn_metadata.seq_lens_cpu_max
 
     def topk_transform(
         self,
