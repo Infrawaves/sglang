@@ -1,7 +1,7 @@
 """Walle canonicalization worker, run as a standalone script by kimi_k3_tool_schema.py.
 
 Writes ``{"ready": true}`` once walle is loaded, then answers each stdin line
-(one schema JSON) with one stdout line
+(a walle validateLevel, a space, then one schema JSON) with one stdout line
 ``{"canonical": str | null, "warning": str | null, "error": str | null}``,
 ``canonical`` with the properties back in declaration order. Exits at stdin EOF.
 
@@ -463,23 +463,20 @@ def _declared_order(*, canonical: str, original: str) -> str:
     return json.dumps(restored, ensure_ascii=False, separators=(",", ":"))
 
 
-_VALIDATE_CONFIG = {"validateLevel": "lite"}
-
-
 def main() -> None:
     from walle import WalleValidator
 
     validator = WalleValidator()
     # Loads libwalle before the first schema, so its start-up is not billed to it.
-    validator.validate_schema("{}", _VALIDATE_CONFIG)
+    validator.validate_schema("{}", {"validateLevel": "lite"})
     validator.canonical_schema("{}")
     out = sys.stdout.buffer
     out.write(b'{"ready": true}\n')
     out.flush()
     for line in sys.stdin.buffer:
-        schema = line.rstrip(b"\n").decode("utf-8")
+        level, _, schema = line.rstrip(b"\n").decode("utf-8").partition(" ")
         try:
-            validator.validate_schema(schema, _VALIDATE_CONFIG)
+            validator.validate_schema(schema, {"validateLevel": level})
             canonical, warning = validator.canonical_schema(schema)
             canonical = _declared_order(canonical=canonical, original=schema)
             reply = {"canonical": canonical, "warning": warning, "error": None}

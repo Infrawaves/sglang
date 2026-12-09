@@ -194,17 +194,18 @@ class _ToolSchemaServingTest(CustomTestCase):
             )
 
     # Also the gRPC bridge's path.
-    def _chat(self, *tools):
+    def _chat(self, *tools, **fields):
         request = ChatCompletionRequest(
             model="x",
             messages=[{"role": "user", "content": "Call f."}],
             tools=list(tools),
             tool_choice="required",
+            **fields,
         )
         raw_request = Mock(headers={})
         return _run(self.serving.handle_request(request, raw_request))
 
-    def _responses(self, parameters):
+    def _responses(self, parameters, **fields):
         request = ResponsesRequest(
             model="x",
             input="Call f.",
@@ -218,6 +219,7 @@ class _ToolSchemaServingTest(CustomTestCase):
                 }
             ],
             tool_choice="required",
+            **fields,
         )
         return _run(self.serving.create_responses(request))
 
@@ -231,13 +233,16 @@ class _ToolSchemaServingTest(CustomTestCase):
             **fields,
         }
 
-    def _tokenize(self, parameters=None, *, response_format=None, strict=True):
+    def _tokenize(
+        self, parameters=None, *, response_format=None, strict=True, **fields
+    ):
         tokenize = OpenAIServingTokenize(self.serving.tokenizer_manager)
         tokenize.chat_serving = self.serving
         self.serving.tokenizer_manager.tokenizer.model_max_length = 4096
         body = {
             "model": "x",
             "messages": [{"role": "user", "content": "Call f."}],
+            **fields,
         }
         if parameters is not None:
             body["tools"] = [
@@ -255,7 +260,7 @@ class _ToolSchemaServingTest(CustomTestCase):
         request = TokenizeRequest.model_validate(body)
         return _run(tokenize._handle_non_streaming_request(request, request, None))
 
-    def _chat_response_format(self, schema, *, strict=True):
+    def _chat_response_format(self, schema, *, strict=True, **fields):
         js = {"name": "answer", "schema": schema}
         if strict is not None:
             js["strict"] = strict
@@ -263,10 +268,11 @@ class _ToolSchemaServingTest(CustomTestCase):
             model="x",
             messages=[{"role": "user", "content": "Return JSON."}],
             response_format={"type": "json_schema", "json_schema": js},
+            **fields,
         )
         return _run(self.serving.handle_request(request, Mock(headers={})))
 
-    def _responses_text_format(self, schema, *, strict=True):
+    def _responses_text_format(self, schema, *, strict=True, **fields):
         fmt = {"type": "json_schema", "name": "answer", "schema": schema}
         if strict is not None:
             fmt["strict"] = strict
@@ -275,10 +281,11 @@ class _ToolSchemaServingTest(CustomTestCase):
             input="Return JSON.",
             store=False,
             text={"format": fmt},
+            **fields,
         )
         return _run(self.serving.create_responses(request))
 
-    def _anthropic_output_config(self, schema, *, stream=False):
+    def _anthropic_output_config(self, schema, *, stream=False, **fields):
         anthropic = AnthropicServing(self.serving)
         request = AnthropicMessagesRequest.model_validate(
             {
@@ -287,6 +294,7 @@ class _ToolSchemaServingTest(CustomTestCase):
                 "messages": [{"role": "user", "content": "Return JSON."}],
                 "output_config": {"format": {"type": "json_schema", "schema": schema}},
                 "stream": stream,
+                **fields,
             }
         )
         return _run(anthropic.handle_messages(request, Mock(headers={})))
@@ -817,7 +825,7 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
 
     def _mock_walle_canonical(self, canonical):
         pool = self._mock_worker_pool()
-        pool.canonical.side_effect = lambda text: (
+        pool.canonical.side_effect = lambda text, level: (
             WalleReply(error="infinite recursion")
             if "#/$defs/N" in text
             else WalleReply(canonical=json.dumps(canonical))
@@ -1036,6 +1044,65 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
         self.assertEqual(unpickled._kimi_k3_canonical_response_schema, canonical)
 
 
+class TestKimiK3SchemaValidationLevel(_ToolSchemaServingTest):
+    def setUp(self):
+        with patch("sglang.srt.entrypoints.openai.serving_chat.check_walle_installed"):
+            super().setUp()
+
+    def test_every_entry_point_validates_at_the_requested_level(self):
+        """schema_validation_level reaches walle from every route, for tools and
+        response formats alike; a request without it gets the server default."""
+        pool = self._mock_worker_pool()
+        pool.canonical.side_effect = lambda text, level: (
+            WalleReply(canonical=text)
+            if level == "loose"
+            else WalleReply(error=f"rejected at {level}")
+        )
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        anthropic = AnthropicServing(self.serving)
+        routes = {
+            "chat_tools": lambda **fields: self._chat(_tool(schema), **fields),
+            "chat_response_format": lambda **fields: self._chat_response_format(
+                schema, **fields
+            ),
+            "responses_tools": lambda **fields: self._responses(schema, **fields),
+            "responses_text_format": lambda **fields: self._responses_text_format(
+                schema, **fields
+            ),
+            "messages_tools": lambda **fields: _run(
+                anthropic.handle_messages(
+                    AnthropicMessagesRequest.model_validate(
+                        self._anthropic_body(schema, **fields)
+                    ),
+                    Mock(headers={}),
+                )
+            ),
+            "messages_output_config": lambda **fields: self._anthropic_output_config(
+                schema, **fields
+            ),
+            "tokenize": lambda **fields: self._tokenize(schema, **fields),
+        }
+        with envs.SGLANG_KIMI_K3_WALLE_LEVEL.override("ultra"):
+            for route, call in routes.items():
+                for level, rejection in (
+                    (None, "rejected at ultra"),
+                    ("strict", "rejected at strict"),
+                    ("loose", None),
+                ):
+                    with self.subTest(route=route, level=level):
+                        self.internal_request = None
+                        fields = {"schema_validation_level": level} if level else {}
+                        response = call(**fields)
+                        if rejection is not None:
+                            self.assertEqual(response.status_code, 400)
+                            self.assertIn(rejection, response.body.decode())
+                            self.assertIsNone(self.internal_request)
+                        elif route == "tokenize":
+                            self.assertIsInstance(response, TokenizeResponse)
+                        else:
+                            self.assertIsNotNone(self.internal_request)
+
+
 class TestKimiK3WalleStartup(CustomTestCase):
     def test_only_k3_requires_the_pinned_walle_and_native_library(self):
         """Other Walle releases can silently loosen strict tool constraints."""
@@ -1085,6 +1152,25 @@ class TestKimiK3WalleStartup(CustomTestCase):
         ):
             make_serving(tool_call_parser="kimi_k3")
             check_mock.assert_not_called()
+
+    def test_unknown_default_level_stops_k3_from_starting(self):
+        """A typo in SGLANG_KIMI_K3_WALLE_LEVEL must fail startup, not validate
+        every request at a level nobody chose."""
+        reset_context()
+        self.addCleanup(reset_context)
+        with (
+            envs.SGLANG_KIMI_K3_WALLE_LEVEL.override("medium"),
+            patch("sglang.srt.entrypoints.openai.serving_chat.check_walle_installed"),
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                "SGLANG_KIMI_K3_WALLE_LEVEL must be one of loose, lite, strict, "
+                "ultra, got 'medium'",
+            ):
+                make_serving(tool_call_parser="kimi_k3")
+            make_serving()
+            with envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False):
+                make_serving(tool_call_parser="kimi_k3")
 
 
 class TestKimiK3WalleDisabledFallback(_ToolSchemaServingTest):

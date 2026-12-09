@@ -114,6 +114,7 @@ from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimi_k3_tool_schema import (
     KimiK3ToolSchemaInternalError,
     resolve_kimi_k3_response_schema,
+    resolve_walle_level,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -984,6 +985,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request.reasoning.effort if request.reasoning else None
                 ),
                 chat_template_kwargs=request.chat_template_kwargs,
+                schema_validation_level=request.schema_validation_level,
             )
         except ValidationError as e:
             # The broad handler would log a traceback and echo the whole input.
@@ -1009,6 +1011,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     ) = await resolve_kimi_k3_response_schema(
                         schema=request.text.format.schema_,
                         strict=True,
+                        level=resolve_walle_level(request.schema_validation_level),
                         field_name="text.format",
                     )
                 if response_error is not None:

@@ -3,7 +3,9 @@
 The Kimi Vendor Verifier holds vendors to Moonshot walle's verdicts: every tool
 parameter schema and json_schema response format walle rejects gets a 400
 (even when strict=False), and one that is grammar-constrained uses walle's
-canonical form. Worker subprocesses run the official Walle v0.1.19 validator.
+canonical form. Worker subprocesses run the official Walle v0.1.19 validator,
+at the level a request's schema_validation_level names (default
+SGLANG_KIMI_K3_WALLE_LEVEL).
 """
 
 from __future__ import annotations
@@ -29,6 +31,8 @@ from sglang.srt.observability.req_time_stats import monotonic_time
 logger = logging.getLogger(__name__)
 
 _REQUIRED_WALLE_VERSION = "0.1.19"
+# Walle's validateLevel values. Loose checks nothing and only canonicalizes.
+WALLE_LEVELS = ("loose", "lite", "strict", "ultra")
 
 
 class KimiK3ToolSchemaInternalError(Exception):
@@ -68,6 +72,31 @@ def check_walle_installed() -> None:
         f"Kimi K3 tool validation requires Walle v{_REQUIRED_WALLE_VERSION}: {problem}. "
         "Install the Walle wheel built with libwalle.so for this platform."
     )
+
+
+def check_walle_level() -> None:
+    """Require SGLANG_KIMI_K3_WALLE_LEVEL to name a walle level."""
+    level = envs.SGLANG_KIMI_K3_WALLE_LEVEL.get()
+    if level not in WALLE_LEVELS:
+        raise ValueError(
+            f"SGLANG_KIMI_K3_WALLE_LEVEL must be one of {', '.join(WALLE_LEVELS)}, "
+            f"got {level!r}"
+        )
+
+
+def resolve_walle_level(requested: Optional[str]) -> str:
+    """The walle level a request's schema_validation_level names; unset or
+    unknown falls back to SGLANG_KIMI_K3_WALLE_LEVEL."""
+    if requested in WALLE_LEVELS:
+        return requested
+    default = envs.SGLANG_KIMI_K3_WALLE_LEVEL.get()
+    if requested is not None:
+        logger.warning(
+            "Unknown schema_validation_level %r; validating at %s",
+            requested[:64],
+            default,
+        )
+    return default
 
 
 _WORKER_SCRIPT = str(Path(__file__).with_name("walle_worker.py"))
@@ -164,8 +193,9 @@ class _WalleWorker:
             )
         return worker
 
-    async def call(self, schema_text: str) -> WalleReply:
-        self.process.stdin.write(schema_text.encode("utf-8") + b"\n")
+    async def call(self, schema_text: str, *, level: str) -> WalleReply:
+        # walle_worker.py reads the level up to the line's first space.
+        self.process.stdin.write(f"{level} {schema_text}\n".encode("utf-8"))
         await self.process.stdin.drain()
         try:
             line = await self.process.stdout.readline()
@@ -200,8 +230,8 @@ class WalleWorkerPool:
         self._workers: Set[_WalleWorker] = set()
         self._replacements: Set[asyncio.Task] = set()
 
-    async def canonical(self, schema_text: str) -> WalleReply:
-        """Walle's answer for one schema.
+    async def canonical(self, schema_text: str, *, level: str) -> WalleReply:
+        """Walle's answer for one schema at one validateLevel.
 
         Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
         timeout, or WalleCrashError on worker startup or transport failure."""
@@ -222,7 +252,7 @@ class WalleWorkerPool:
                 self._workers.add(worker)
             try:
                 async with asyncio.timeout(self.exec_timeout_s):
-                    reply = await worker.call(schema_text)
+                    reply = await worker.call(schema_text, level=level)
             except TimeoutError:
                 self._replace(worker)
                 raise WalleTimeoutError(
@@ -346,10 +376,10 @@ def _invalid_schema_message(field_name: str, rejection: str) -> str:
 
 
 async def resolve_kimi_k3_tool_schemas(
-    tools: List[Tool],
+    tools: List[Tool], *, level: str
 ) -> Tuple[List[Optional[Dict[str, Any]]], Optional[str]]:
-    """Validate all tool parameter schemas; return canonical parameters for
-    strict tools (None where non-strict), or a 400 message.
+    """Validate all tool parameter schemas at a walle level; return canonical
+    parameters for strict tools (None where non-strict), or a 400 message.
 
     Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
     timeout, or WalleCrashError on worker startup or transport failure."""
@@ -362,23 +392,25 @@ async def resolve_kimi_k3_tool_schemas(
     if not schemas:
         return canonical, None
     # The official API's own check, made before Walle: {} is accepted.
-    for schema in schemas.values():
-        if not isinstance(schema, dict) or not schema:
-            continue
-        root_type = schema.get("type")
-        if root_type is None:
-            return [], (
-                "Invalid request: tools.function.parameters.type is required "
-                'and must be "object"'
-            )
-        if root_type != "object":
-            if isinstance(root_type, list):  # Go %v, as measured: [object null]
-                root_type = "[" + " ".join(map(str, root_type)) + "]"
-            return [], (
-                'Invalid request: tools.function.parameters.type must be "object", '
-                f"got {root_type}"
-            )
-    verdicts = await _process_walle_resolver().verdicts(schemas)
+    # Loose accepts whatever walle can canonicalize, so it skips this check too.
+    if level != "loose":
+        for schema in schemas.values():
+            if not isinstance(schema, dict) or not schema:
+                continue
+            root_type = schema.get("type")
+            if root_type is None:
+                return [], (
+                    "Invalid request: tools.function.parameters.type is required "
+                    'and must be "object"'
+                )
+            if root_type != "object":
+                if isinstance(root_type, list):  # Go %v, as measured: [object null]
+                    root_type = "[" + " ".join(map(str, root_type)) + "]"
+                return [], (
+                    'Invalid request: tools.function.parameters.type must be "object", '
+                    f"got {root_type}"
+                )
+    verdicts = await _process_walle_resolver().verdicts(schemas, level=level)
     for index, (parameters, rejection) in verdicts.items():
         if rejection is not None:
             return (
@@ -394,14 +426,16 @@ async def resolve_kimi_k3_response_schema(
     schema: Dict[str, Any],
     *,
     strict: Optional[bool],
+    level: str,
     field_name: str = "response_format.json_schema",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Validate a json_schema response format; return its canonical form when
-    strict is not False (None when strict is False), or a 400 message.
+    """Validate a json_schema response format at a walle level; return its
+    canonical form when strict is not False (None when strict is False), or a
+    400 message.
 
     Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
     timeout, or WalleCrashError on worker startup or transport failure."""
-    verdicts = await _process_walle_resolver().verdicts({0: schema})
+    verdicts = await _process_walle_resolver().verdicts({0: schema}, level=level)
     canonical, rejection = verdicts[0]
     if rejection is not None:
         return None, _invalid_schema_message(field_name, rejection)
@@ -466,13 +500,14 @@ class _WalleSchemaResolver:
         self._inflight: Dict[bytes, asyncio.Task] = {}
 
     async def verdicts(
-        self, schemas: Dict[int, object]
+        self, schemas: Dict[int, object], *, level: str
     ) -> Dict[int, Tuple[Optional[dict], Optional[str]]]:
         found = {}
         missing = {}
         for index, parameters in schemas.items():
             text = json.dumps(parameters, ensure_ascii=False)
-            key = hashlib.sha256(text.encode("utf-8")).digest()
+            # A verdict holds at its own level only: loose accepts what lite rejects.
+            key = hashlib.sha256(f"{level} {text}".encode("utf-8")).digest()
             verdict = self.cache.get(key)
             if verdict is None:
                 missing[index] = (key, text)
@@ -484,30 +519,33 @@ class _WalleSchemaResolver:
         if missing:
             asked = await asyncio.gather(
                 *(
-                    self._shared_ask(key=key, text=text)
+                    self._shared_ask(key=key, text=text, level=level)
                     for key, text in missing.values()
                 )
             )
             found.update(zip(missing, asked))
         return {index: verdict.result() for index, verdict in found.items()}
 
-    async def _shared_ask(self, *, key: bytes, text: str) -> _WalleVerdict:
+    async def _shared_ask(self, *, key: bytes, text: str, level: str) -> _WalleVerdict:
         task = self._inflight.get(key)
         if task is None:
-            task = self.loop.create_task(self._ask_walle(key=key, text=text))
+            task = self.loop.create_task(
+                self._ask_walle(key=key, text=text, level=level)
+            )
             self._inflight[key] = task
             task.add_done_callback(lambda _: self._inflight.pop(key, None))
         # A cancelled request must not cancel the call others may share.
         return await asyncio.shield(task)
 
-    async def _ask_walle(self, *, key: bytes, text: str) -> _WalleVerdict:
+    async def _ask_walle(self, *, key: bytes, text: str, level: str) -> _WalleVerdict:
         started = monotonic_time()
         try:
-            reply = await self.pool.canonical(text)
+            reply = await self.pool.canonical(text, level=level)
         except (WalleCrashError, WalleTimeoutError) as exc:
             logger.info(
-                "walle tool schema %s: %s in %.1f ms",
+                "walle tool schema %s at %s: %s in %.1f ms",
                 key.hex()[:16],
+                level,
                 exc,
                 (monotonic_time() - started) * 1e3,
             )
@@ -516,8 +554,9 @@ class _WalleSchemaResolver:
         self.cache.put(key=key, verdict=verdict)
         # Prefill and decode each ask walle; the hash lines up their verdicts.
         logger.info(
-            "walle tool schema %s: %s in %.1f ms",
+            "walle tool schema %s at %s: %s in %.1f ms",
             key.hex()[:16],
+            level,
             "accepted" if verdict.rejection is None else verdict.rejection,
             (monotonic_time() - started) * 1e3,
         )

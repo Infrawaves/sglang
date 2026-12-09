@@ -133,9 +133,11 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
     WalleCrashError,
     WalleTimeoutError,
     check_walle_installed,
+    check_walle_level,
     needs_canonical_parameters,
     resolve_kimi_k3_response_schema,
     resolve_kimi_k3_tool_schemas,
+    resolve_walle_level,
 )
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.kimik3_format import (
@@ -735,6 +737,7 @@ class OpenAIServingChat(OpenAIServingBase):
         self.supports_inline_system = self._resolve_inline_system_support()
         self._encoding_adapter = self._build_chat_encoding_adapter()
         if self._resolves_kimi_k3_tool_schemas():
+            check_walle_level()
             check_walle_installed()
 
         # Per-request response parser for custom decoding (set by _encode_messages)
@@ -1961,9 +1964,11 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> Optional[str]:
         if not self._resolves_kimi_k3_tool_schemas():
             return None
+        level = resolve_walle_level(request.schema_validation_level)
         with _walle_http_errors():
             canonical, error = await resolve_kimi_k3_tool_schemas(
                 tools=self._effective_tools(request),
+                level=level,
             )
             if error is not None:
                 return error
@@ -1982,6 +1987,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 ) = await resolve_kimi_k3_response_schema(
                     schema=response_format.json_schema.schema_,
                     strict=response_format.json_schema.strict,
+                    level=level,
                 )
                 if response_error is not None:
                     return response_error

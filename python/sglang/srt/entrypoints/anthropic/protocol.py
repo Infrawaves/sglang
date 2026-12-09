@@ -370,6 +370,11 @@ class AnthropicMessagesRequest(PDRoutingFields):
     top_k: Optional[int] = None
     top_p: Optional[float] = None
     cache_salt: Optional[str] = None
+    schema_validation_level: Optional[str] = Field(
+        default=None,
+        description="Walle level for Kimi K3 tool and response schemas: loose, lite, "
+        "strict or ultra. Unset or unknown uses SGLANG_KIMI_K3_WALLE_LEVEL.",
+    )
     # Claude 4.7 fields. The Anthropic SDK / Claude Code attach these even
     # when targeting non-Anthropic backends, so the schema must accept them.
     output_config: Optional[AnthropicOutputConfig] = None

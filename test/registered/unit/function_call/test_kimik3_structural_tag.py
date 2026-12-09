@@ -1260,7 +1260,7 @@ def _resolve(parameters):
     if not walle_installed():
         pytest.skip("walle is not installed")
     return run_on_tool_schema_loop(
-        resolve_kimi_k3_tool_schemas(tools=[_kvv_tool(parameters)])
+        resolve_kimi_k3_tool_schemas(tools=[_kvv_tool(parameters)], level="lite")
     )
 
 
