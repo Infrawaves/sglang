@@ -360,10 +360,14 @@ class TestHRRNBufferOnlyStagedPrefetch(CustomTestCase):
         staged = {
             staged_req.cache_request_handle: self.staged_entry(512, 30208),
         }
-        policy = self.make_policy(staged)
+        policy = self.make_policy(staged, chunk_limit=True)
         order = policy.calc_priority([cold_req, staged_req], processed_tokens=1000)
         self.assertEqual([r.rid for r in order], ["cold", "staged"])
-        self.assertEqual(policy._staged_cached_len, {})
+        continuation = self.make_req("continuation", list(range(16384)))
+        continuation.full_untruncated_fill_ids = continuation.origin_input_ids[:]
+        self.assertIsNone(
+            policy.shortest_prefill_chunk_limit(continuation, [staged_req], 4096, 256)
+        )
 
     def test_staged_request_is_not_deprioritized_behind_a_sibling(self):
         # Two requests share a prefix; in-batch prefix caching would push the
@@ -398,6 +402,61 @@ class TestHRRNBufferOnlyStagedPrefetch(CustomTestCase):
             self.make_policy({}, chunk_limit=True).shortest_prefill_chunk_limit(
                 continuation, waiting, 4096, 256
             )
+        )
+
+    def test_chunk_limit_reads_live_staged_without_calc_priority(self):
+        continuation = self.make_req("continuation", list(range(16384)))
+        continuation.full_untruncated_fill_ids = continuation.origin_input_ids[:]
+        staged_req = self.make_req("staged", list(range(100000, 108192)))
+        staged = {staged_req.cache_request_handle: self.staged_entry(0, 7680)}
+        policy = self.make_policy(staged, chunk_limit=True)
+        # Calling chunk limit directly (without calc_priority first) sees staged.
+        self.assertEqual(
+            policy.shortest_prefill_chunk_limit(continuation, [staged_req], 4096, 256),
+            3584,
+        )
+        # Once drained from staged_prefetches, no stale credit remains.
+        staged.clear()
+        self.assertIsNone(
+            policy.shortest_prefill_chunk_limit(continuation, [staged_req], 4096, 256)
+        )
+
+    def test_tree_cache_without_buffer_pipeline_attr(self):
+        # Mock or custom tree_cache lacking buffer_pipeline must not raise.
+        real = RadixCache.create_simulated()
+
+        class _MinimalCache:
+            disable = False
+
+            def swa_reprefill_tail_tokens(self, req):
+                return real.swa_reprefill_tail_tokens(req)
+
+            def match_prefix(self, params):
+                return real.match_prefix(params)
+
+            def supports_fast_match_prefix(self):
+                return real.supports_fast_match_prefix()
+
+            def supports_prefix_sharing(self):
+                return real.supports_prefix_sharing()
+
+        cache = _MinimalCache()
+        self.assertFalse(hasattr(cache, "buffer_pipeline"))
+        policy = SchedulePolicy(
+            policy="hrrn",
+            tree_cache=cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            enable_hrrn_prefill_chunk_limit=True,
+        )
+        req = self.make_req("r1", list(range(4096)))
+        order = policy.calc_priority([req], processed_tokens=1000)
+        self.assertEqual([r.rid for r in order], ["r1"])
+        continuation = self.make_req("continuation", list(range(16384)))
+        continuation.full_untruncated_fill_ids = continuation.origin_input_ids[:]
+        self.assertIsNone(
+            policy.shortest_prefill_chunk_limit(continuation, order, 4096, 256)
         )
 
 
