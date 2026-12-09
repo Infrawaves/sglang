@@ -22,8 +22,10 @@ keeping that IO off the rank that already does MLA L3 IO. Only the KDA leader
 registers the full buffers with Mooncake and moves one multi-buffer object per
 checkpoint spanning every rank's slot.
 
-Requires MADV_POPULATE_WRITE (Linux 5.14+). Launch validation rejects Mooncake
-standalone_storage, PD decode and DCP.
+Requires MADV_POPULATE_WRITE (Linux 5.14+). Per-node MLA launch validation
+rejects Mooncake standalone_storage, PD decode and DCP; KDA node aggregation
+allows DCP and PD decode with decode radix cache (no standalone_storage or
+decode KV offload).
 """
 
 from __future__ import annotations

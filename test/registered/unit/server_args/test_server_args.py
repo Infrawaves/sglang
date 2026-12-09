@@ -2868,7 +2868,44 @@ class TestHiCacheArgs(CustomTestCase):
             ),
             ({"hicache_storage_backend": "file"}, "mooncake"),
             ({**mooncake(False), "enable_hierarchical_cache": False}, "hierarchical"),
-            ({**mooncake(False), "disaggregation_mode": "decode"}, "PD decode"),
+            (
+                {
+                    **mooncake(False),
+                    "disaggregation_mode": "decode",
+                    "disaggregation_decode_enable_radix_cache": True,
+                    "hicache_mem_layout": "page_first",
+                },
+                None,
+            ),
+            (
+                {
+                    **mooncake(False),
+                    "disaggregation_mode": "decode",
+                    "disaggregation_decode_enable_radix_cache": False,
+                    "hicache_mem_layout": "page_first",
+                },
+                "disaggregation-decode-enable-radix-cache",
+            ),
+            (
+                {
+                    **mooncake(False),
+                    "disaggregation_mode": "decode",
+                    "disaggregation_decode_enable_radix_cache": True,
+                    "disaggregation_decode_enable_offload_kvcache": True,
+                    "hicache_mem_layout": "page_first",
+                },
+                "disaggregation-decode-enable-offload-kvcache",
+            ),
+            (
+                {
+                    **mooncake(False),
+                    "disaggregation_mode": "decode",
+                    "disaggregation_decode_enable_radix_cache": True,
+                    "disaggregation_decode_host_receive_threshold": 0.5,
+                    "hicache_mem_layout": "page_first",
+                },
+                "mem-layout",
+            ),
         )
         for overrides, error in cases:
             with self.subTest(overrides=overrides):
