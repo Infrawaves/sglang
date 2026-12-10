@@ -509,6 +509,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     storage_page_group = 1
     # Pools stored inside the KV object; set by on_host_pools_registered().
     bundled_pools: tuple = ()
+    refresh_disk_on_put_exists = False
 
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
@@ -578,6 +579,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if storage_config
                 else None
             )
+            self.refresh_disk_on_put_exists = bool(
+                (extra_config or {}).get("refresh_disk_on_put_exists", False)
+            )
+            self._refresh_disk_unsupported_warned = False
+            self._refresh_disk_warning_lock = threading.Lock()
             self.enable_group_semantics = bool(
                 extra_config.get("enable_group_semantics", False)
                 if extra_config
@@ -1606,7 +1612,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self._can_use_group_semantics()
                 else None
             )
-            exist_result = self._batch_exist(key_strs)
+            exist_result = self._batch_exist_for_write(key_strs)
             self._record_io(pool, "exists", objects=num_pages, pages=num_pages)
             io_results = [0 if state == 1 else -1 for state in exist_result]
             missing_idx = [i for i, state in enumerate(exist_result) if state != 1]
@@ -1755,7 +1761,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if not prepared:
             return results
 
-        exist_result = self._batch_exist(all_key_strs) if is_set else None
+        exist_result = self._batch_exist_for_write(all_key_strs) if is_set else None
         if is_set:
             for name, _, start, end, num_pages in prepared:
                 self._record_io(
@@ -1921,7 +1927,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if self._can_use_group_semantics()
             else None
         )
-        exist_result = self._batch_exist(layout.keys)
+        exist_result = self._batch_exist_for_write(layout.keys)
         self._record_io(
             pool,
             "exists",
@@ -2467,7 +2473,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self._can_use_group_semantics()
                 else None
             )
-            exist_result = self._batch_exist(key_strs)
+            exist_result = self._batch_exist_for_write(key_strs)
             self._record_io(
                 str(PoolName.KV), "exists", objects=len(key_strs), pages=len(keys)
             )
@@ -2525,7 +2531,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     ) -> bool:
         # Only support zero copy set for now
         assert target_location is not None and target_sizes is not None
-        exist_result = self._batch_exist([key])
+        exist_result = self._batch_exist_for_write([key])
         if exist_result[0] == 1:
             return True
         put_result = self._put_batch_zero_copy_impl(
@@ -2555,7 +2561,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             ):
                 return False
 
-        exist_result = self._batch_exist(keys)
+        exist_result = self._batch_exist_for_write(keys)
         set_keys = []
         set_target_locations = []
         set_target_sizes = []
@@ -2585,7 +2591,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         success_count = 0
         for i in range(len(keys)):
-            if exist_result[i] == 0:
+            if exist_result[i] != 1:
                 break
             success_count += 1
         # TODO: return the number of consecutive successful operations from the start.
@@ -2768,6 +2774,33 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
         return self.store.batch_is_exist(key_strs)
+
+    def _batch_exist_for_write(self, key_strs: List[str]) -> List[int]:
+        if not key_strs:
+            return []
+        if self.refresh_disk_on_put_exists:
+            try:
+                probe = self.store.batch_probe_key
+            except AttributeError as error:
+                unsupported_reason = str(error)
+            else:
+                try:
+                    return probe(key_strs, "RefreshDisk")
+                except ValueError as error:
+                    if str(error) != "Unknown batch_probe_key policy: RefreshDisk":
+                        raise
+                    unsupported_reason = str(error)
+            if not self._refresh_disk_unsupported_warned:
+                with self._refresh_disk_warning_lock:
+                    if not self._refresh_disk_unsupported_warned:
+                        self._refresh_disk_unsupported_warned = True
+                        logger.warning(
+                            "Mooncake binding does not support RefreshDisk; falling "
+                            "back to ordinary exists for writes. Upgrade Mooncake "
+                            "to enable SSD refresh: %s",
+                            unsupported_reason,
+                        )
+        return self._batch_exist(key_strs)
 
     def get_stats(self):
         storage_metrics = StorageMetrics()
