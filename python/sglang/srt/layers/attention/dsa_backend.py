@@ -769,12 +769,24 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     # get_indexer_metadata result, keyed by the forward_metadata it was built
-    # for: init_forward_metadata assigns a new DSAMetadata every forward.
+    # for. Cleared on every forward_metadata assignment.
     _indexer_metadata_cache: Optional[
         Tuple[DSAMetadata, ForwardMode, DSAIndexerMetadata]
     ] = None
     # Oversized prefill counter shared by the layers of one forward.
     _temp_multi_ctas_kv_counter: Optional[torch.Tensor] = None
+    _forward_metadata: Optional[DSAMetadata] = None
+
+    @property
+    def forward_metadata(self) -> Optional[DSAMetadata]:
+        return self._forward_metadata
+
+    @forward_metadata.setter
+    def forward_metadata(self, metadata: Optional[DSAMetadata]) -> None:
+        # Every assignment starts a new forward, so drop the previous one's
+        # caches; otherwise they pin its metadata and temporary buffers.
+        self._forward_metadata = metadata
+        self._reset_per_forward_caches()
 
     def _call_flash_mla_sparse_fwd(self, **kwargs):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1884,6 +1896,9 @@ class DeepseekSparseAttnBackend(
             and forward_batch.forward_mode.is_extend_without_speculative()
             and not use_kpool
             and not kv_shard_extend
+            # Graph segments gather from their static inputs and drop both plans.
+            and not self._is_in_tc_piecewise_cuda_graph()
+            and not self._is_in_breakable_cuda_graph()
         )
         dcp_row_plan = (
             self._build_dcp_row_plan(forward_batch.seq_lens_cpu, dcp_local_kv_rows)
@@ -1980,7 +1995,6 @@ class DeepseekSparseAttnBackend(
             kpool_inputs=kpool_inputs,
         )
         self.forward_metadata = metadata
-        self._reset_per_forward_caches()
         self.init_kernel_metadata(forward_batch)
 
     def _build_dcp_row_plan(
@@ -1992,7 +2006,14 @@ class DeepseekSparseAttnBackend(
             or not dsa_shards_index_k()
         ):
             return None
-        assert get_parallel().dcp_size == self.attn_dcp_size
+        parallel = get_parallel()
+        assert (
+            parallel.dcp_size == self.attn_dcp_size
+            and parallel.dcp_rank == self.attn_dcp_rank
+        ), (
+            f"DCP row plan: dcp group {parallel.dcp_rank}/{parallel.dcp_size} != "
+            f"attention DCP {self.attn_dcp_rank}/{self.attn_dcp_size}"
+        )
         return build_dcp_row_plan(
             seq_lens_cpu=seq_lens_cpu,
             local_kv_rows=local_kv_rows,
@@ -2208,6 +2229,8 @@ class DeepseekSparseAttnBackend(
             batch_size=num_query_rows,
         )
         persistent = self._multi_ctas_kv_counter_buffer
+        if persistent is None:
+            return None
         if multi_ctas_kv_counter_fits(buffer=persistent, **sizing):
             return persistent
         # Capacity is set before capture, so a grow here is a broken invariant.
@@ -2389,7 +2412,6 @@ class DeepseekSparseAttnBackend(
         metadata = self._init_kpool_metadata_capture(metadata, bs, forward_mode)
         self.decode_cuda_graph_metadata[bs] = metadata
         self.forward_metadata = metadata
-        self._reset_per_forward_caches()
 
     def _apply_cuda_graph_metadata(
         self,
@@ -2712,7 +2734,6 @@ class DeepseekSparseAttnBackend(
             )
 
         self.forward_metadata = metadata
-        self._reset_per_forward_caches()
 
     def init_forward_metadata_replay_cuda_graph_from_precomputed(
         self,
@@ -2761,7 +2782,6 @@ class DeepseekSparseAttnBackend(
         )
 
         self.forward_metadata = metadata
-        self._reset_per_forward_caches()
 
     def forward_extend(
         self,

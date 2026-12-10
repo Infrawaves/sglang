@@ -112,6 +112,19 @@ def _as_words(rows: torch.Tensor, word: Optional[torch.dtype]) -> torch.Tensor:
     return rows if word is None else rows.view(word)
 
 
+def _word_view_ok(rows: torch.Tensor, word: Optional[torch.dtype]) -> bool:
+    """Whether the uint8 ``rows`` can be viewed as ``word`` (offset and row
+    stride aligned to the word); a cache slice may not be."""
+    if word is None:
+        return True
+    size = torch.iinfo(word).bits // 8
+    return (
+        rows.stride(-1) == 1
+        and rows.storage_offset() % size == 0
+        and all(stride % size == 0 for stride in rows.stride()[:-1])
+    )
+
+
 def _all_gather_rank_major(send: torch.Tensor) -> torch.Tensor:
     """[W * rows, width] uint8, rank after rank; the same collective (dtype,
     count) as all_gather_kv_cache_for_dcp, without its reorder."""
@@ -127,11 +140,15 @@ def dcp_gather_kv_rows_planned(
     """``rows``: [cache rows, width] uint8 KV cache. Returns [out_rows + pad,
     width] uint8, request after request in position order, zero-padded to
     whole pages (the dcp_gather_kv_cache layout)."""
-    gathered = _all_gather_rank_major(rows.index_select(0, plan.kv_pack_src))
-    width = gathered.shape[1]
+    width = rows.shape[1]
+    if plan.padded_rows == 0:
+        return rows.new_empty((0, width))
+    word = _word_dtype(width)
+    pack_word = word if _word_view_ok(rows, word) else None
+    send = _as_words(rows, pack_word).index_select(0, plan.kv_pack_src)
+    gathered = _all_gather_rank_major(send.view(torch.uint8))
     pad = -plan.out_rows % page_size
     out = gathered.new_empty((plan.out_rows + pad, width))
-    word = _word_dtype(width)
     torch.index_select(
         _as_words(gathered, word),
         0,
@@ -152,13 +169,24 @@ def dcp_gather_index_k_planned(
         f"DCP row plan: index-K has {k_bytes.shape[0]} rows, planned {plan.local_rows}"
     )
     kw, sw = k_bytes.shape[1], s_bytes.shape[1]
-    send = k_bytes.new_empty((plan.padded_rows, kw + sw))
-    send[:, :kw].index_copy_(0, plan.pack_dst, k_bytes)
-    send[:, kw:].index_copy_(0, plan.pack_dst, s_bytes)
-    gathered = _all_gather_rank_major(send)
+    if plan.padded_rows == 0:
+        return k_bytes.new_empty((0, kw)), s_bytes.new_empty((0, sw))
     word = _word_dtype(kw, sw)
+    pack_word = (
+        word if _word_view_ok(k_bytes, word) and _word_view_ok(s_bytes, word) else None
+    )
+    send = k_bytes.new_empty((plan.padded_rows, kw + sw))
+    send_words = _as_words(send, pack_word)
+    pack_k_cols = kw // send_words.element_size()
+    send_words[:, :pack_k_cols].index_copy_(
+        0, plan.pack_dst, _as_words(k_bytes, pack_word)
+    )
+    send_words[:, pack_k_cols:].index_copy_(
+        0, plan.pack_dst, _as_words(s_bytes, pack_word)
+    )
+    gathered = _all_gather_rank_major(send)
     words = _as_words(gathered, word)
-    k_cols = kw // (words.element_size())
+    k_cols = kw // words.element_size()
     # index_select writes dense rows, so each part keeps its own row stride
     # (DeepGEMM's TMA needs a 16-byte-aligned stride for the K rows).
     k = words[:, :k_cols].index_select(0, plan.unpack_idx)

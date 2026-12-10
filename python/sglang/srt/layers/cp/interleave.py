@@ -353,7 +353,11 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         device = torch.device(get_device().device)
         local_rows = (owner == self.cp_rank).nonzero().squeeze(1)
         gather_index, local_sequence_rows, prefix_lens_dev = _packed_h2d(
-            [owner * stride + slot, local_rows, torch.tensor(prefix_lens)],
+            [
+                owner * stride + slot,
+                local_rows,
+                torch.tensor(prefix_lens, dtype=torch.int64),
+            ],
             device=device,
         )
         return InterleaveContextParallelMetadata(
