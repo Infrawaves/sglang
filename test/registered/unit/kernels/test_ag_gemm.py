@@ -156,5 +156,45 @@ class GatheredInputTest(unittest.TestCase):
         self.assertEqual(args[9:], (3, 8, 256, 2, 77))
 
 
+class ReservedSmsTest(unittest.TestCase):
+    def _prepare_grid(self, reserved_sms, capacity, config, m=8192, n=6144):
+        operator = _operator(max_m=m)
+        operator.layout = WorkspaceLayout(m, operator.k, operator.world_size, (config,))
+        operator.device = torch.device("cpu")
+        operator.reserved_sms = reserved_sms
+        operator._prepared_kernel_grids = {}
+        dispatch = DispatchConfig("pull", config)
+        ops = SimpleNamespace(
+            mega_ops=SimpleNamespace(
+                sm100_ag_gemm_warp_pull_resident_cluster_capacity=Mock(
+                    return_value=capacity
+                )
+            )
+        )
+        with patch.object(context.torch, "ops", ops), patch.object(
+            context.torch.cuda,
+            "get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=148),
+        ):
+            operator.prepare(m, n, dispatch)
+        return operator._prepared_kernel_grids[m, n, dispatch]
+
+    def test_two_sms_drop_one_two_cta_cluster(self):
+        # 148 SMs host 74 two-CTA clusters; two SMs hold one of them.
+        self.assertEqual(self._prepare_grid(2, 74, KernelConfig(256, 2)), 73)
+
+    def test_two_sms_drop_two_single_cta_clusters(self):
+        self.assertEqual(self._prepare_grid(2, 148, KernelConfig(128, 1)), 146)
+
+    def test_zero_keeps_the_measured_capacity(self):
+        self.assertEqual(self._prepare_grid(0, 74, KernelConfig(256, 2)), 74)
+
+    def test_work_below_the_reserved_capacity_is_unaffected(self):
+        config = KernelConfig(256, 2)
+        work = WorkspaceLayout(512, 128, 8, (config,)).cluster_work(512, 256, config)
+        self.assertLess(work, 73)
+        self.assertEqual(self._prepare_grid(2, 74, config, m=512, n=256), work)
+
+
 if __name__ == "__main__":
     unittest.main()

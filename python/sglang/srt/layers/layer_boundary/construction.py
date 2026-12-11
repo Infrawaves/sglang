@@ -132,6 +132,8 @@ class StagePlan:
         qkv_latent_func=None,
         fusions=None,
         attn_tp_gather=None,
+        gathering_read_fusions=(),
+        projection_fusions=(),
         exit_gather=None,
         next_input_rows=None,
         capture_preserves_residual=None,
@@ -179,6 +181,8 @@ class StagePlan:
                     enters_stack=enters_stack,
                     attn_input_adapter=edges.attn_input_adapter,
                     attn_tp_gather=attn_tp_gather,
+                    gathering_read_fusions=gathering_read_fusions,
+                    projection_fusions=projection_fusions,
                 )
                 keeps = (capture_preserves_residual or {}).get(variant)
                 if keeps is not None:
@@ -360,6 +364,8 @@ def _bind_stage(
         writes_at_handoff=declaration.writes_at_handoff,
         row_transport=declaration.row_transport,
         attn_tp_gather=declaration.attn_tp_gather,
+        gathering_read_fusions=declaration.gathering_read_fusions,
+        projection_fusions=declaration.projection_fusions,
         # The exit runs its consumer's gather: the next stage's, or the
         # final read's.
         exit_gather=getattr(

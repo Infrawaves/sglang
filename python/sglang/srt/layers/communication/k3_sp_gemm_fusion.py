@@ -1,29 +1,33 @@
 """Kimi-K3's optional o_proj + reduce-scatter + prefix-add and all-gather +
-qkv_proj adapters."""
+qkv_proj fusions, on the attention-TP group under SP or the attention-CP group
+under prefill CP (CP-TP group sharing)."""
 
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
+import msgspec
 import torch
 
-from sglang.srt.runtime_context import get_disagg, get_exec, get_forward, get_lora
+from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.runtime_context import get_exec, get_forward, get_lora
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.communication import ag_gemm
     from sglang.kernels.ops.communication.gemm_rs_prefix_add import DispatchTable
     from sglang.srt.distributed.parallel_state import GroupCoordinator
+    from sglang.srt.layers.layer_boundary import (
+        DeferredProjection,
+        SumGroup,
+        TokenAxis,
+    )
 
 logger = logging.getLogger(__name__)
 
-
-class FusedOProjOutput(NamedTuple):
-    output: torch.Tensor
-    shard_start_row: int
+_HIDDEN_SIZE = 7168
 
 
 class FusedQKVProjOutput(NamedTuple):
@@ -32,51 +36,11 @@ class FusedQKVProjOutput(NamedTuple):
     hidden_states: torch.Tensor
 
 
-@dataclass
-class OProjFusionCall:
-    prefix_sum: Optional[torch.Tensor]
-    num_global_tokens: int
-    # Filled only when o_proj executes GEMM + RS + prefix; None means native.
-    fused_output: Optional[FusedOProjOutput] = None
-
-
-_CURRENT_O_PROJ_FUSION_CALL: ContextVar[Optional[OProjFusionCall]] = ContextVar(
-    "k3_sp_o_proj_fusion_call", default=None
+# Written by the attention input's fused gather, read by the qkv_proj wrapper
+# during the same layer's attention, cleared after it.
+_FUSED_QKV_PROJECTION: ContextVar[Optional[FusedQKVProjOutput]] = ContextVar(
+    "k3_fused_qkv_projection", default=None
 )
-
-
-@contextmanager
-def use_o_proj_fusion_call(
-    prefix_sum: Optional[torch.Tensor],
-    num_global_tokens: int,
-):
-    """Pass the decoder's prefix to o_proj for the enclosed attention call.
-
-    ``try_fused_o_proj`` fills ``fused_output`` when fusion runs; the decoder
-    reads it after the block to skip the native RS and prefix add.
-    """
-    fusion_call = OProjFusionCall(prefix_sum, num_global_tokens)
-    token = _CURRENT_O_PROJ_FUSION_CALL.set(fusion_call)
-    try:
-        yield fusion_call
-    finally:
-        _CURRENT_O_PROJ_FUSION_CALL.reset(token)
-
-
-_CURRENT_QKV_PROJ_FUSION_OUTPUT: ContextVar[Optional[FusedQKVProjOutput]] = ContextVar(
-    "k3_sp_qkv_proj_fusion_output", default=None
-)
-
-
-@contextmanager
-def use_qkv_proj_fusion_output(fused_output: FusedQKVProjOutput):
-    """Hand the decoder's fused AG + GEMM result to qkv_proj for the enclosed
-    attention call; ``try_fused_qkv_proj`` returns it instead of the GEMM."""
-    token = _CURRENT_QKV_PROJ_FUSION_OUTPUT.set(fused_output)
-    try:
-        yield
-    finally:
-        _CURRENT_QKV_PROJ_FUSION_OUTPUT.reset(token)
 
 
 def _load_fusion_ops(feature: str, op_names: tuple[str, ...]) -> bool:
@@ -84,7 +48,6 @@ def _load_fusion_ops(feature: str, op_names: tuple[str, ...]) -> bool:
     unsupported_runtime_features = [
         name
         for name, enabled in (
-            ("PDMux", get_disagg().enable_pdmux),
             ("two-batch overlap", execution_config.overlap.enable_two_batch_overlap),
             (
                 "single-batch overlap",
@@ -182,6 +145,7 @@ class K3SPGemmFusionManager:
         from sglang.kernels.ops.communication.gemm_rs_prefix_add import (
             GemmRSPrefixAdd,
         )
+        from sglang.srt.environ import envs
 
         max_fused_m = max(dispatch_configs)
         k = self.dispatch_table.k
@@ -194,6 +158,7 @@ class K3SPGemmFusionManager:
                 self.hidden_size,
                 self.device,
                 {dispatch.kernel for dispatch in dispatch_configs.values()},
+                reserved_sms=envs.SGLANG_K3_GEMM_RESERVED_SMS.get(),
             )
             for m, dispatch in sorted(dispatch_configs.items()):
                 self.gemm_rs_operator.prepare(m, k, dispatch)
@@ -214,7 +179,7 @@ class K3SPGemmFusionManager:
         dispatch = self._prepared_dispatch.get(m)
         if dispatch is not None:
             return dispatch
-        if self.gemm_rs_operator is None:
+        if self.gemm_rs_operator is None or m > self.gemm_rs_operator.layout.max_m:
             return None
         dispatch = self.dispatch_table.select(m)
         # Skip stream capture and baseline path.
@@ -236,56 +201,58 @@ class K3SPGemmFusionManager:
             and not o_proj.skip_bias_add
             and o_proj.bias is None
             and o_proj.scheme is None
-            and o_proj.tp_size == self.group.world_size
+            and get_group_rank_size(o_proj.tp_group)[1] == self.group.world_size
             and o_proj.output_size == self.hidden_size
+            and o_proj.weight.dtype == torch.bfloat16
+            and o_proj.weight.shape[1] == self.dispatch_table.k
         )
 
-    def try_fused_o_proj(self, o_proj, attention_output: torch.Tensor, **kwargs):
-        fusion_call = _CURRENT_O_PROJ_FUSION_CALL.get()
-        if (
-            fusion_call is None
-            or fusion_call.fused_output is not None
-            or any(key != "forward_batch" for key in kwargs)
-            or get_forward().sp_active
-            or o_proj.use_decode_attn_tp
-        ):
+    def run_fused_output_projection(
+        self,
+        o_proj,
+        deferred: DeferredProjection,
+        residual: Optional[torch.Tensor],
+        forward_batch,
+    ) -> Optional[torch.Tensor]:
+        if get_forward().sp_active or o_proj.use_decode_attn_tp:
             return None
-        m, k = attention_output.shape
-        num_rows = fusion_call.num_global_tokens
+        attention_output = deferred.projection_input
+        num_rows, k = attention_output.shape
         if (
-            m > num_rows
+            num_rows % self.group.world_size
             or k != self.dispatch_table.k
             or attention_output.dtype != torch.bfloat16
             or not attention_output.is_contiguous()
         ):
             return None
+        num_local_tokens = num_rows // self.group.world_size
+        if residual is not None and (
+            residual.shape
+            not in ((num_local_tokens, self.hidden_size), (num_rows, self.hidden_size))
+            or residual.dtype != torch.bfloat16
+            or not residual.is_contiguous()
+        ):
+            return None
         dispatch = self._dispatch_for(num_rows)
         if dispatch is None:
             return None
-        num_local_tokens = num_rows // self.group.world_size
-        prefix_sum = fusion_call.prefix_sum
-        if prefix_sum is None:
+        # A block-write layer restarts the running residual empty.
+        if residual is None:
             prefix_sum = self.zero_prefix_buffer[:num_local_tokens]
-        elif prefix_sum.dtype != torch.bfloat16 or not prefix_sum.is_contiguous():
-            return None
-        if m < num_rows:
-            # Padded M to the next multiple of world_size for the fused kernel.
-            padded = attention_output.new_zeros(num_rows, k)
-            padded[:m] = attention_output
-            attention_output = padded
+        elif residual.shape[0] == num_rows:
+            start = self.group.rank_in_group * num_local_tokens
+            prefix_sum = residual[start : start + num_local_tokens]
+        else:
+            prefix_sum = residual
         output = torch.empty(
             (num_local_tokens, self.hidden_size),
             device=self.device,
             dtype=attention_output.dtype,
         )
-        # Directly writes the output tensor to avoid redundant copy.
         self.gemm_rs_operator(
             attention_output, o_proj.weight, prefix_sum, output, dispatch
         )
-        fusion_call.fused_output = FusedOProjOutput(
-            output, self.group.rank_in_group * num_local_tokens
-        )
-        return output, None
+        return output
 
 
 def create_ag_gemm_fusion_manager(
@@ -366,6 +333,7 @@ class K3SPAgGemmFusionManager:
             return
 
         from sglang.kernels.ops.communication.ag_gemm import AgGemm
+        from sglang.srt.environ import envs
 
         max_fused_m = max(m for m, _ in dispatch_configs)
         with torch.inference_mode(False), torch.cuda.device(self.device):
@@ -377,6 +345,7 @@ class K3SPAgGemmFusionManager:
                 self.hidden_size,
                 self.device,
                 {dispatch.kernel for dispatch in dispatch_configs.values()},
+                reserved_sms=envs.SGLANG_K3_GEMM_RESERVED_SMS.get(),
             )
             for (m, n), dispatch in sorted(dispatch_configs.items()):
                 self.ag_gemm_operator.prepare(m, n, dispatch)
@@ -423,7 +392,7 @@ class K3SPAgGemmFusionManager:
         return FusedQKVProjOutput(output, self.ag_gemm_operator.gathered_input(m))
 
     def try_fused_qkv_proj(self, hidden_states: torch.Tensor):
-        fused_output = _CURRENT_QKV_PROJ_FUSION_OUTPUT.get()
+        fused_output = _FUSED_QKV_PROJECTION.get()
         # Only the gathered input itself, or the real-row prefix attention
         # trims it to, was multiplied by the fused kernel.
         if (
@@ -433,3 +402,139 @@ class K3SPAgGemmFusionManager:
         ):
             return None
         return fused_output.output[: hidden_states.shape[0]], None
+
+
+class K3GemmFusionState(msgspec.Struct, frozen=True):
+    group: GroupCoordinator
+    sum_group: SumGroup
+    token_axis: TokenAxis
+    gemm_fusion_manager: Optional[K3SPGemmFusionManager]
+    ag_gemm_fusion_manager: Optional[K3SPAgGemmFusionManager]
+
+
+_STATE: Optional[K3GemmFusionState] = None
+_STATE_INITIALIZED = False
+
+
+def get_gemm_fusion_state() -> Optional[K3GemmFusionState]:
+    """The fusions' state, created on first use; None when
+    SGLANG_K3_SP_GEMM_FUSION is off or neither SP nor prefill CP applies."""
+    global _STATE, _STATE_INITIALIZED
+    if _STATE_INITIALIZED:
+        return _STATE
+    _STATE_INITIALIZED = True
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_K3_SP_GEMM_FUSION.get():
+        return None
+    from sglang.srt.layers.communication import k3_sp_collective
+    from sglang.srt.layers.layer_boundary import SumGroup, TokenAxis
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    if parallel.enable_cp_tp_group_sharing and parallel.attn_cp_size > 1:
+        group, sum_group, token_axis = (
+            parallel.attn_cp_group,
+            SumGroup.ATTN_CP,
+            TokenAxis.ATTN_CP,
+        )
+    elif k3_sp_collective.enabled():
+        group, sum_group, token_axis = (
+            parallel.attn_tp_group,
+            SumGroup.ATTN_TP,
+            TokenAxis.ATTN_TP,
+        )
+    else:
+        logger.warning(
+            "SGLANG_K3_SP_GEMM_FUSION is set, but neither the K3 SP collective "
+            "nor prefill CP with CP-TP group sharing is active; using native."
+        )
+        return None
+    gemm_fusion_manager = create_gemm_fusion_manager(group, _HIDDEN_SIZE)
+    if gemm_fusion_manager is not None:
+        logger.info("K3 GEMM fusion enabled (o_proj + RS + prefix addition)")
+    ag_gemm_fusion_manager = create_ag_gemm_fusion_manager(group, _HIDDEN_SIZE)
+    if ag_gemm_fusion_manager is not None:
+        logger.info("K3 GEMM fusion enabled (AG + qkv_proj)")
+    _STATE = K3GemmFusionState(
+        group=group,
+        sum_group=sum_group,
+        token_axis=token_axis,
+        gemm_fusion_manager=gemm_fusion_manager,
+        ag_gemm_fusion_manager=ag_gemm_fusion_manager,
+    )
+    return _STATE
+
+
+def prepare_gemm_fusion() -> None:
+    """Allocate both fusions' symmetric workspaces before any graph capture.
+    Each captured shape's dispatch is prepared lazily in its eager warmup."""
+    state = get_gemm_fusion_state()
+    if state is None:
+        return
+    from sglang.srt.runtime_context import max_prefill_buffer_tokens
+
+    # Both allocate symmetric memory collectively; keep the order on every rank.
+    for manager in (state.gemm_fusion_manager, state.ag_gemm_fusion_manager):
+        if manager is not None:
+            manager.prepare(max_prefill_buffer_tokens())
+
+
+class FusedAttnInputGather:
+    def __init__(self, manager: K3SPAgGemmFusionManager, qkv_proj):
+        self._manager = manager
+        self._qkv_proj = qkv_proj
+
+    def local_input_slot(self, num_shard_tokens: int) -> Optional[torch.Tensor]:
+        return self._manager.local_input_shard(self._qkv_proj, num_shard_tokens)
+
+    def gather(self, local_input: torch.Tensor) -> torch.Tensor:
+        fused_output = self._manager.fused_qkv_proj(self._qkv_proj, local_input)
+        _FUSED_QKV_PROJECTION.set(fused_output)
+        return fused_output.hidden_states
+
+
+def install_qkv_proj_wrapper(qkv_proj) -> Optional[FusedAttnInputGather]:
+    state = get_gemm_fusion_state()
+    manager = None if state is None else state.ag_gemm_fusion_manager
+    if manager is None or not manager.register(qkv_proj):
+        return None
+    native_qkv_proj_forward = qkv_proj.forward
+
+    def forward(x, *args, **kwargs):
+        if not args and not kwargs:
+            fused_output = manager.try_fused_qkv_proj(x)
+            if fused_output is not None:
+                return fused_output
+        return native_qkv_proj_forward(x, *args, **kwargs)
+
+    qkv_proj.forward = forward
+    return FusedAttnInputGather(manager, qkv_proj)
+
+
+def holds_fused_qkv_projection(hidden_states: torch.Tensor) -> bool:
+    fused_output = _FUSED_QKV_PROJECTION.get()
+    return (
+        fused_output is not None
+        and hidden_states.data_ptr() == fused_output.hidden_states.data_ptr()
+    )
+
+
+def clear_fused_qkv_projection() -> None:
+    _FUSED_QKV_PROJECTION.set(None)
+
+
+def fused_output_projection(o_proj):
+    """The ProjectionFusion running ``o_proj`` with its reduce-scatter and the
+    residual add, or None when the fusion does not cover it."""
+    state = get_gemm_fusion_state()
+    manager = None if state is None else state.gemm_fusion_manager
+    if manager is None or not manager.supports(o_proj):
+        return None
+    from sglang.srt.layers.layer_boundary.contracts import ProjectionFusion
+
+    return ProjectionFusion(
+        completes=state.sum_group,
+        scatters_over=state.token_axis,
+        run=partial(manager.run_fused_output_projection, o_proj),
+    )

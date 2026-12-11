@@ -11,6 +11,7 @@ import torch
 
 from sglang.srt.layers import attn_residual
 from sglang.srt.layers.layer_boundary import (
+    PLAIN_ADD,
     BatchVariant,
     ReadoutFusion,
     SumGroup,
@@ -564,6 +565,64 @@ class TestAttnBankOnShards(CustomTestCase):
             ),
         ):
             self.final_read(holder)(self.hidden[2:])
+
+    def fused_read(self, holder, gather):
+        layer = LAYER_LIST[1]
+        return AttnBankState(
+            holder,
+            layer.attn_proj,
+            layer.attn_score_norm,
+            layer.ffn_proj,
+            layer.ffn_score_norm,
+            fused_attn_input_gather=gather,
+        ).read_and_gather_attn_input_into_fused_projection
+
+    @staticmethod
+    def fake_gather(*, has_slot=True):
+        """A fused all-gather + qkv_proj that records the slots it hands out."""
+        gathered = torch.full((4, HIDDEN), 7.0)
+        slots = []
+
+        def local_input_slot(rows):
+            if not has_slot:
+                return None
+            slots.append(torch.empty(rows, HIDDEN))
+            return slots[-1]
+
+        return SimpleNamespace(
+            local_input_slot=local_input_slot,
+            gather=lambda slot: gathered,
+            gathered=gathered,
+            slots=slots,
+        )
+
+    def test_the_fused_projection_read_writes_its_slot_then_gathers(self):
+        holder = self.open()
+        layer = LAYER_LIST[1]
+        contribution, residual = self.hidden[2:] * 0.1, self.hidden[2:]
+        reference, reference_prefix = layer.ops(holder).attn_readout.update_and_read(
+            PLAIN_ADD, contribution, residual, layer.input_norm
+        )
+        gather = self.fake_gather()
+        read = self.fused_read(holder, gather)
+        got, prefix = read(contribution, residual, layer.input_norm)
+        self.assertIs(got, gather.gathered)
+        # The aggregation of this rank's rows lands in its slot of the input.
+        [slot] = gather.slots
+        self.assertEqual(slot.shape, (2, HIDDEN))
+        torch.testing.assert_close(slot, reference, rtol=0, atol=0)
+        torch.testing.assert_close(prefix, reference_prefix, rtol=0, atol=0)
+
+    def test_the_fused_projection_read_declines_without_a_bank_or_a_slot(self):
+        empty = AttnBank()
+        empty.open(self.hidden, 3)
+        layer = LAYER_LIST[1]
+        for holder, gather in (
+            (empty, self.fake_gather()),
+            (self.open(), self.fake_gather(has_slot=False)),
+        ):
+            read = self.fused_read(holder, gather)
+            self.assertIsNone(read(self.hidden[2:], self.hidden[2:], layer.input_norm))
 
     def test_the_fused_reads_are_offered_on_request(self):
         def scatter_add(hidden_states, residual, forward_batch):

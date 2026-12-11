@@ -55,6 +55,7 @@ from sglang.srt.layers.layer_boundary.ops import (
 )
 from sglang.srt.layers.layer_boundary.output import (
     DeferredFinalize,
+    DeferredProjection,
     UnreducedOutput,
     complete_owed,
 )
@@ -89,6 +90,7 @@ __all__ = [
     "FfnInputFusion",
     "ReadoutFusion",
     "DeferredFinalize",
+    "DeferredProjection",
     "GatedResidualState",
     "IHCState",
     "Layout",

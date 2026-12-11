@@ -110,6 +110,9 @@ def facts_of(declaration):
         declaration,
         read=ReadFacts.of(declaration.read),
         update=UpdateFacts.of(declaration.update),
+        # Kernels binding takes only from the stage it binds, as a read's.
+        gathering_read_fusions=(),
+        projection_fusions=(),
         output_transform=TransformFacts.of(declaration.output_transform),
         sum_impl=declaration.sum_impl.facts()
         if declaration.sum_impl is not None
