@@ -3353,6 +3353,14 @@ class Scheduler(
             req, paused=self._engine_paused
         )
 
+    def _maybe_notify_prefill_pull_capacity(self) -> None:
+        if self.prefill_work_admission is None:
+            return
+        self.prefill_work_admission.maybe_notify_capacity_ready(
+            paused=self._engine_paused,
+            send_notification=self.ipc_channels.send_to_tokenizer.send_output,
+        )
+
     def init_batch_result_processor(self) -> None:
         self.batch_result_processor = SchedulerBatchResultProcessor(
             is_generation=self.is_generation,

@@ -1189,6 +1189,137 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.assertGreater(self.peek_calls, peeks_before)
         self.assertEqual(after_bind_poll["max_tokens"], 55)
 
+    async def test_pending_bind_deducts_work_tokens_and_blocks_oversized_across_routers(
+        self,
+    ):
+        """A sibling poll across routers must deduct pending bind tokens from
+        max_work_tokens (not only KV) and drop allow_oversized_work so concurrent
+        routers cannot bypass the compute watermark."""
+        bind_entered = asyncio.Event()
+        bind_release = asyncio.Event()
+
+        async def gated_budget(*, action, reservation_id, **kwargs):
+            if action == "peek":
+                self.peek_calls += 1
+                return {
+                    "success": True,
+                    "data": {
+                        "max_tokens": 10000,
+                        "max_work_tokens": 64,
+                        "allow_oversized_work": True,
+                        "max_requests": 4,
+                    },
+                }
+            if action == "reserve_and_bind":
+                bind_entered.set()
+                await bind_release.wait()
+                return {"success": False, "error": "no_capacity"}
+            return await self._budget(
+                action=action, reservation_id=reservation_id, **kwargs
+            )
+
+        self.agent = PrefillPullAgent(
+            PrefillPullAgentConfig(
+                router_urls=(self.url,),
+                worker_url="http://registered-prefill:30000",
+                local_url=self.url,
+                max_inflight=4,
+                claim_concurrency=1,
+                api_key="local-key",
+                router_api_key="router-key",
+                retry_interval=0.01,
+                no_capacity_retry_interval=5.0,
+                status_interval=0.01,
+                control_timeout=1,
+            ),
+            budget=gated_budget,
+            abort=self._abort,
+            ready=lambda: True,
+        )
+        await self.agent.start()
+        first_poll = await self.agent._next_poll(self.url)
+        self.assertEqual(first_poll["max_tokens"], 10000)
+        self.assertEqual(first_poll["max_work_tokens"], 64)
+        self.assertTrue(first_poll["allow_oversized_work"])
+
+        # Admit a 40-token offer: sibling sees 24 work tokens and cannot claim oversized.
+        await self.agent._admit_offer(
+            self.url,
+            "res-1",
+            {
+                "status": "offer",
+                "assignment_id": "pending-1",
+                "request_id": "rid-1",
+                "path": "/generate",
+                "input_tokens": 40,
+                "body": {"input_ids": [1] * 40, "bootstrap_room": 123},
+                "expires_in_ms": 30000,
+            },
+        )
+        await asyncio.wait_for(bind_entered.wait(), 2)
+        sibling = await self.agent._next_poll("http://other-router:8000")
+        self.assertEqual(sibling["max_work_tokens"], 24)
+        self.assertFalse(sibling["allow_oversized_work"])
+
+        # Admit another 24-token offer: effective work tokens hits 0 -> back off, no poll.
+        self.agent._pending_bind_tokens["pending-2"] = 24
+        exhausted = await self.agent._next_poll("http://other-router:8000")
+        self.assertIsInstance(exhausted, float)
+        self.agent._pending_bind_tokens.pop("pending-2", None)
+        bind_release.set()
+
+    async def test_notify_capacity_ready_wakes_poll_refresh_without_waiting_interval(
+        self,
+    ):
+        """Scheduler capacity recovery wakes both a no-capacity waiter and an
+        open long poll without waiting for poll_refresh_interval (500ms)."""
+        room = {
+            "max_tokens": 1000,
+            "max_work_tokens": 10,
+            "allow_oversized_work": False,
+            "max_requests": 4,
+        }
+
+        async def dynamic_budget(*, action, reservation_id, **kwargs):
+            if action == "peek":
+                self.peek_calls += 1
+                return {"success": True, "data": dict(room)}
+            return await self._budget(
+                action=action, reservation_id=reservation_id, **kwargs
+            )
+
+        self.agent = PrefillPullAgent(
+            PrefillPullAgentConfig(
+                router_urls=(self.url,),
+                worker_url="http://registered-prefill:30000",
+                local_url=self.url,
+                max_inflight=4,
+                claim_concurrency=1,
+                api_key="local-key",
+                router_api_key="router-key",
+                retry_interval=10.0,
+                no_capacity_retry_interval=10.0,
+                poll_refresh_interval=10.0,
+                status_interval=0.01,
+                control_timeout=1,
+            ),
+            budget=dynamic_budget,
+            abort=self._abort,
+            ready=lambda: True,
+        )
+        # Prime cache with busy room, then start _room_grows waiting on 10s interval.
+        await self.agent._peek()
+        grow_task = asyncio.create_task(self.agent._room_grows(1000, 10, False))
+        await asyncio.sleep(0.01)
+        self.assertFalse(grow_task.done())
+
+        # Scheduler frees compute queue (oversized becomes allowed) and notifies.
+        room["max_work_tokens"] = 64
+        room["allow_oversized_work"] = True
+        self.agent.notify_capacity_ready()
+        result = await asyncio.wait_for(grow_task, 1.0)
+        self.assertEqual(result, (1000, 64, True))
+
 
 if __name__ == "__main__":
     unittest.main()

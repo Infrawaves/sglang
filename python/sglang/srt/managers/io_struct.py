@@ -2371,6 +2371,12 @@ class PrefillPullBudgetReqOutput(BaseReq, kw_only=True):
     error: Optional[str] = None
 
 
+class PrefillPullCapacityReadyOutput(BaseReq, kw_only=True):
+    """Advisory scheduler wake-up sent when pull capacity crosses an admission threshold."""
+
+    pass
+
+
 class PdRoleSwitchReqInput(BaseReq, kw_only=True):
     # Target role; "" is an invalid sentinel rejected by the handler.
     new_role: Literal["prefill", "decode", ""] = ""

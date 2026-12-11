@@ -237,6 +237,8 @@ mod tests {
                 dp_rank: 0,
                 poll_id: "heartbeat".into(),
                 max_tokens: 0,
+                max_work_tokens: None,
+                allow_oversized_work: false,
                 max_requests: 1,
                 max_offered: 1,
                 wait_ms: 0,

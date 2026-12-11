@@ -30,6 +30,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.scheduler_components.prefill_work_admission import (
     PULL_WARMUP_HEADER,
     PrefillCapacity,
+    PrefillHeadroom,
     PrefillPullBudgetClient,
     PrefillWorkAdmission,
     SchedulerPrefillWorkAdmission,
@@ -352,6 +353,389 @@ class TestPrefillPullAdmission(CustomTestCase):
             self.ledger.control(**(params | {"reservation_id": "next", "tokens": 1}))[
                 "success"
             ]
+        )
+
+    def test_busy_worker_rejects_oversized_bind_while_idle_worker_accepts_one(self):
+        """With 1 token of compute headroom left and ample KV, a busy worker
+        must reject an oversized request at atomic bind; an idle worker may
+        accept one oversized prompt within KV."""
+        ledger = PrefillWorkAdmission(max_tokens=64, max_requests=4, page_size=4)
+        capacity = PrefillCapacity(tokens=1024, requests=4, metadata=4)
+
+        # Idle peek advertises full work budget and allows an oversized prompt.
+        idle_peek = ledger.control(
+            action="peek", reservation_id="p0", now=0, capacity=capacity
+        )
+        self.assertTrue(idle_peek["success"])
+        self.assertEqual(idle_peek["data"]["max_work_tokens"], 64)
+        self.assertTrue(idle_peek["data"]["allow_oversized_work"])
+
+        # Admit 63 tokens so only 1 token of compute headroom remains.
+        self.assertTrue(
+            ledger.control(
+                action="reserve_and_bind",
+                reservation_id="r1",
+                assignment_id="a1",
+                request_id="rid1",
+                tokens=63,
+                now=0,
+                capacity=capacity,
+            )["success"]
+        )
+        busy_peek = ledger.control(
+            action="peek", reservation_id="p1", now=0, capacity=capacity
+        )
+        self.assertTrue(busy_peek["success"])
+        self.assertEqual(busy_peek["data"]["max_work_tokens"], 1)
+        self.assertFalse(busy_peek["data"]["allow_oversized_work"])
+
+        # Oversized prompt (100 > 1) is rejected while busy, even though KV fits.
+        oversized = ledger.control(
+            action="reserve_and_bind",
+            reservation_id="r2",
+            assignment_id="a2",
+            request_id="rid2",
+            tokens=100,
+            now=0,
+            capacity=capacity,
+        )
+        self.assertFalse(oversized["success"])
+        self.assertEqual(oversized["error"], "no_capacity")
+        self.assertNotIn("r2", ledger.reservations)
+
+        # A fitting 1-token prompt still succeeds.
+        self.assertTrue(
+            ledger.control(
+                action="reserve_and_bind",
+                reservation_id="r3",
+                assignment_id="a3",
+                request_id="rid3",
+                tokens=1,
+                now=0,
+                capacity=capacity,
+            )["success"]
+        )
+
+        # Once both clear, an idle worker accepts the 100-token oversized prompt.
+        ledger.control(action="release", reservation_id="r1", now=1)
+        ledger.control(action="release", reservation_id="r3", now=1)
+        self.assertTrue(
+            ledger.control(
+                action="reserve_and_bind",
+                reservation_id="r4",
+                assignment_id="a4",
+                request_id="rid4",
+                tokens=100,
+                now=1,
+                capacity=capacity,
+            )["success"]
+        )
+
+    def test_capacity_ready_notification_fires_on_threshold_crossings_and_coalesces(
+        self,
+    ):
+        """Scheduler wake-up fires when local capacity transitions from full to
+        claimable or from busy to idle-for-oversized, without spamming steady state."""
+        pending = {}
+        stats = SimpleNamespace(
+            is_hybrid_swa=False,
+            is_hisparse=False,
+            is_hybrid_ssm=False,
+            full_available_size=1024,
+            full_evictable_size=0,
+            mamba_available_size=0,
+            mamba_evictable_size=0,
+        )
+        pool_stats = SimpleNamespace(
+            get_pool_stats=lambda: stats,
+            storage=SimpleNamespace(usage=lambda: [SimpleNamespace(metrics="full")]),
+        )
+        adapter = SchedulerPrefillWorkAdmission(
+            max_tokens=64,
+            max_requests=4,
+            safety_margin_tokens=0,
+            pool_stats=pool_stats,
+            req_pool=SimpleNamespace(available_size=lambda: 4),
+            metadata_allocator=SimpleNamespace(available_size=lambda: 4),
+            page_size=4,
+            cpu_group=None,
+            group_rank=0,
+            group_size=1,
+        )
+        adapter.ledger.pending_work_tokens = lambda req: pending.get(id(req))
+        notifications = []
+        # Initial transition: (False, False) -> (True, True) fires once.
+        self.assertTrue(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        self.assertEqual(len(notifications), 1)
+        # Steady state does not re-notify.
+        self.assertFalse(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        # Fill compute budget -> no notification.
+        self.assertTrue(
+            adapter.handle_control(
+                PrefillPullBudgetReq(
+                    action="reserve_and_bind",
+                    reservation_id="r1",
+                    assignment_id="a1",
+                    request_id="rid1",
+                    tokens=64,
+                ),
+                paused=False,
+            ).success
+        )
+        adapter.ledger.consume(
+            reservation_id="r1", assignment_id="a1", request_id="rid1", tokens=64
+        )
+        req = _request()
+        adapter.ledger.attach_request("r1", req)
+        pending[id(req)] = 64
+        self.assertFalse(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        # Partial chunk completes -> crosses unclaimable -> claimable (work 0 -> 10).
+        pending[id(req)] = 54
+        self.assertTrue(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        self.assertEqual(len(notifications), 2)
+        # Another chunk frees work while still claimable (work 10 -> 30): must notify
+        # so an open long poll advertising 10 tokens refreshes immediately.
+        pending[id(req)] = 34
+        self.assertTrue(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        self.assertEqual(len(notifications), 3)
+        # Positive KV headroom growth (e.g., another transfer retiring) while still
+        # claimable must also notify.
+        stats.full_available_size += 128
+        self.assertTrue(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        self.assertEqual(len(notifications), 4)
+        # Last chunk allocated -> pending drops to 0 -> crosses busy -> oversized_ready.
+        pending[id(req)] = 0
+        self.assertTrue(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        self.assertEqual(len(notifications), 5)
+        # Steady state after growth does not re-notify.
+        self.assertFalse(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        # Coalescing suppresses back-to-back notifications within min_interval,
+        # but preserves the baseline so the next call past min_interval still fires.
+        pending[id(req)] = 64
+        adapter.maybe_notify_capacity_ready(
+            paused=False, send_notification=notifications.append, min_interval=0.0
+        )
+        pending[id(req)] = 0
+        self.assertFalse(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=60.0
+            )
+        )
+        self.assertTrue(
+            adapter.maybe_notify_capacity_ready(
+                paused=False, send_notification=notifications.append, min_interval=0.0
+            )
+        )
+        self.assertEqual(len(notifications), 6)
+
+    def test_tp_min_peek_does_not_overwrite_local_notification_baseline(self):
+        """With TP > 1, a peer rank may have smaller KV headroom than rank 0.
+        peek must still return the TP MIN, while notification tracking stays on
+        rank 0's local headroom so repeated peeks do not trigger wake-up loops."""
+        stats = SimpleNamespace(
+            is_hybrid_swa=False,
+            is_hisparse=False,
+            is_hybrid_ssm=False,
+            full_available_size=1024,
+            full_evictable_size=0,
+            mamba_available_size=0,
+            mamba_evictable_size=0,
+        )
+        pool_stats = SimpleNamespace(
+            get_pool_stats=lambda: stats,
+            storage=SimpleNamespace(usage=lambda: [SimpleNamespace(metrics="full")]),
+        )
+        adapter = SchedulerPrefillWorkAdmission(
+            max_tokens=64,
+            max_requests=4,
+            safety_margin_tokens=0,
+            pool_stats=pool_stats,
+            req_pool=SimpleNamespace(available_size=lambda: 4),
+            metadata_allocator=SimpleNamespace(available_size=lambda: 4),
+            page_size=4,
+            cpu_group=None,
+            group_rank=0,
+            group_size=1,
+        )
+        # Simulate another TP rank having only 100 KV tokens (while rank 0 has ~1016).
+        adapter._reduce = lambda h: PrefillHeadroom(
+            work_tokens=h.work_tokens,
+            kv_tokens=min(h.kv_tokens, 100),
+            requests=h.requests,
+        )
+        notifications = []
+        # Repeated peek + notify checks with unchanged capacity must never notify.
+        for i in range(5):
+            peek = adapter.handle_control(
+                PrefillPullBudgetReq(action="peek", reservation_id=f"p{i}"),
+                paused=False,
+            )
+            self.assertTrue(peek.success)
+            self.assertEqual(peek.data["max_tokens"], 100)
+            self.assertFalse(
+                adapter.maybe_notify_capacity_ready(
+                    paused=False,
+                    send_notification=notifications.append,
+                    min_interval=0.0,
+                )
+            )
+        self.assertEqual(notifications, [])
+        # Actual local growth on rank 0 still fires a notification once.
+        stats.full_available_size += 64
+        self.assertTrue(
+            adapter.maybe_notify_capacity_ready(
+                paused=False,
+                send_notification=notifications.append,
+                min_interval=0.0,
+            )
+        )
+        self.assertEqual(len(notifications), 1)
+
+    def test_disagg_prefill_event_loops_invoke_capacity_ready_notifications(self):
+        """Pull prefill runs event_loop_normal/overlap_disagg_prefill (not the
+        NULL-mode loops); both must invoke capacity notifications after chunk
+        scheduling, transfer retirement, and overlap early-continue transfer polls."""
+        from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+
+        def make_scheduler(*, overlap: bool):
+            events = []
+            scheduler = SimpleNamespace(
+                gracefully_exit=False,
+                _engine_paused=False,
+                running_batch=SimpleNamespace(is_empty=lambda: True),
+                last_batch=None,
+                chunked_req=None,
+                cur_batch_for_debug=None,
+                enable_staging=False,
+                enable_chunked_prefill_round_robin=False,
+                _sched_idled=False,
+                _deferred_input_requests=[],
+                disagg_prefill_transfer_queue=[object()],
+                tp_size=1,
+                _war_barrier_enabled=False,
+                ngram_embedding_manager=SimpleNamespace(
+                    prepare_for_forward=lambda batch, chunked_req=None: batch
+                ),
+                disagg_prefill_bootstrap_queue=SimpleNamespace(
+                    pop_bootstrapped=lambda: []
+                ),
+                increment_scheduler_iterations=lambda: None,
+                ingest_requests=lambda **kwargs: False,
+                reset_prefill_ready_seq_if_idle=lambda: None,
+                enqueue_prefill_ready=lambda reqs: None,
+                on_idle=lambda: None,
+                _apply_war_barrier=lambda: None,
+                launch_batch_sample_if_needed=lambda batch_result, batch: None,
+                _yield_gil_if_needed=lambda: None,
+                _is_continuous_input_polling_enabled=lambda: False,
+                _is_transfer_wait_polling_enabled=lambda: overlap,
+                _war_barrier_is_coarse=lambda: False,
+                _maybe_notify_prefill_pull_capacity=lambda: events.append("notify"),
+            )
+            return scheduler, events
+
+        # 1. Normal disagg prefill loop: chunk allocation + transfer retirement.
+        normal, events = make_scheduler(overlap=False)
+        batch_obj = SimpleNamespace(copy=lambda: None)
+
+        def normal_next(**kwargs):
+            events.append("plan")
+            return SimpleNamespace(batch_to_run=batch_obj, running_batch=normal.running_batch)
+
+        def normal_transfer():
+            events.append("transfer")
+            normal.gracefully_exit = True
+
+        normal.get_next_disagg_prefill_batch_to_run = normal_next
+        normal.run_batch = lambda b: events.append("run")
+        normal.process_batch_result = lambda b, r: events.append("process")
+        normal.process_disagg_prefill_transfer_queue = normal_transfer
+
+        SchedulerDisaggregationPrefillMixin.event_loop_normal_disagg_prefill(normal)
+        self.assertEqual(
+            events, ["plan", "notify", "run", "process", "transfer", "notify"]
+        )
+
+        # 2. Overlap disagg prefill loop: early-continue transfer poll + completion.
+        overlap, oevents = make_scheduler(overlap=True)
+        batch1 = SimpleNamespace(copy=lambda: batch1)
+        planned = {"count": 0}
+        ready_calls = {"count": 0}
+
+        def overlap_next(**kwargs):
+            planned["count"] += 1
+            oevents.append(f"plan{planned['count']}")
+            b = batch1 if planned["count"] == 1 else None
+            return SimpleNamespace(batch_to_run=b, running_batch=overlap.running_batch)
+
+        def is_ready(result, status_buf):
+            ready_calls["count"] += 1
+            # First poll hits the early-continue path while polling transfers.
+            return ready_calls["count"] >= 2
+
+        def overlap_transfer():
+            oevents.append("transfer")
+            if ready_calls["count"] >= 2:
+                overlap.gracefully_exit = True
+
+        overlap.get_next_disagg_prefill_batch_to_run = overlap_next
+        overlap.run_batch = lambda b: (oevents.append("run"), SimpleNamespace())[1]
+        overlap.is_disagg_prefill_batch_result_ready = is_ready
+        overlap.process_batch_result = lambda b, r: oevents.append("process")
+        overlap.process_disagg_prefill_transfer_queue = overlap_transfer
+
+        SchedulerDisaggregationPrefillMixin.event_loop_overlap_disagg_prefill(overlap)
+        # Iter 1: plan1 -> notify -> run -> transfer -> notify
+        # Iter 2: plan2 -> notify -> early-continue transfer -> notify
+        # Iter 3: result ready -> process -> transfer -> notify (exit)
+        self.assertEqual(
+            oevents,
+            [
+                "plan1",
+                "notify",
+                "run",
+                "transfer",
+                "notify",
+                "plan2",
+                "notify",
+                "transfer",
+                "notify",
+                "process",
+                "transfer",
+                "notify",
+            ],
         )
 
     def test_peek_sizes_a_poll_without_holding_a_slot(self):

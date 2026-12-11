@@ -44,11 +44,38 @@ pub struct Acquire {
     pub dp_rank: u32,
     pub poll_id: String,
     pub max_tokens: usize,
+    /// Remaining compute watermark (tokens). When omitted by older agents,
+    /// falls back to `max_tokens` for wire compatibility.
+    #[serde(default)]
+    pub max_work_tokens: Option<usize>,
+    /// True when the worker's pending compute queue is clear, allowing one
+    /// oversized request whose prompt exceeds `max_work_tokens` (within KV).
+    #[serde(default)]
+    pub allow_oversized_work: bool,
     pub max_requests: usize,
     /// Uncommitted offers this worker may hold at once: its concurrent claims.
     #[serde(default = "one")]
     pub max_offered: usize,
     pub wait_ms: u64,
+}
+
+impl Acquire {
+    fn is_heartbeat(&self) -> bool {
+        self.max_tokens == 0 || self.max_work_tokens == Some(0)
+    }
+
+    fn effective_claim_limit(&self) -> usize {
+        if self.allow_oversized_work {
+            self.max_tokens
+        } else {
+            self.max_work_tokens
+                .map_or(self.max_tokens, |work| self.max_tokens.min(work))
+        }
+    }
+
+    fn fits(&self, tokens: usize) -> bool {
+        tokens <= self.effective_claim_limit()
+    }
 }
 
 fn one() -> usize {
@@ -930,7 +957,7 @@ impl PullQueue {
                 continue;
             }
             let waited = now.saturating_duration_since(p.enqueued);
-            if p.tokens > input.max_tokens {
+            if !input.fits(p.tokens) {
                 // Hold this worker back for one more starvation period at
                 // most. Unbounded, it could stall the whole queue: other
                 // routers and push traffic keep using the room this router
@@ -1049,7 +1076,7 @@ impl PullQueue {
         }
         // A heartbeat shares authentication and epoch fencing with acquire but
         // cannot return an existing offer, claim a request, or block for room.
-        if input.max_tokens == 0 {
+        if input.is_heartbeat() {
             return Ok(Err(Unclaimed::Nothing));
         }
         // A retried poll of a live assignment gets it back. Once terminal, a
@@ -1132,7 +1159,7 @@ impl PullQueue {
         input: &Acquire,
         breaker: &CircuitBreaker,
     ) -> Result<Polled, ApiError> {
-        if input.max_tokens == 0 {
+        if input.is_heartbeat() {
             let _ = self.try_claim(input, breaker, Instant::now(), true)?;
             return Ok(Polled::Empty);
         }
@@ -1208,7 +1235,7 @@ impl PullQueue {
                 if let Some(at) = p.not_before.filter(|&at| at > now) {
                     return Some(at);
                 }
-                if p.tokens > input.max_tokens {
+                if !input.fits(p.tokens) {
                     if p.tokens > largest_grant {
                         return None;
                     }
@@ -1336,7 +1363,7 @@ pub fn validate_acquire(input: &Acquire) -> Result<(), ApiError> {
     if input.dp_rank != 0
         || input.max_requests != 1
         || !(1..=MAX_OFFERED_PER_WORKER).contains(&input.max_offered)
-        || (input.max_tokens == 0 && input.wait_ms != 0)
+        || (input.is_heartbeat() && input.wait_ms != 0)
         || input.worker_epoch.is_empty()
         || input.worker_epoch.len() > 128
         || input.poll_id.is_empty()
@@ -1370,6 +1397,8 @@ mod tests {
             dp_rank: 0,
             poll_id: poll.into(),
             max_tokens,
+            max_work_tokens: None,
+            allow_oversized_work: false,
             max_requests: 1,
             max_offered: 1,
             wait_ms: 0,
@@ -2347,6 +2376,71 @@ mod tests {
         let past_ttl = start + TOMBSTONE_TTL + Duration::from_secs(100);
         poll("new", past_ttl).unwrap();
         assert!(poll("old", past_ttl).is_err());
+    }
+
+    #[test]
+    fn busy_worker_respects_work_budget_while_idle_worker_accepts_oversized_prompt() {
+        // With 1 token of compute budget left and ample KV, a busy worker must
+        // not claim an oversized prompt; once its compute queue clears
+        // (allow_oversized_work), it may claim one oversized prompt within KV.
+        let queue = PullQueue::new(PullConfig::default());
+        let p = || HashSet::from(["p".to_string()]);
+        let (_big, mut big_claims) = queue.enqueue(p(), HashMap::new(), 100, 10).unwrap();
+        let (_small, mut small_claims) = queue.enqueue(p(), HashMap::new(), 1, 10).unwrap();
+
+        let mut busy = acquire("p", "e", "busy-1", 1000);
+        busy.max_work_tokens = Some(1);
+        busy.allow_oversized_work = false;
+        let claimed = queue
+            .try_acquire(&busy)
+            .unwrap()
+            .expect("busy worker should still claim the fitting small request");
+        assert_eq!(small_claims.try_recv().unwrap().id, claimed.id);
+        assert!(big_claims.try_recv().is_err());
+        claimed.reject();
+
+        let mut busy_only_big = acquire("p", "e", "busy-2", 1000);
+        busy_only_big.max_work_tokens = Some(1);
+        busy_only_big.allow_oversized_work = false;
+        assert!(queue.try_acquire(&busy_only_big).unwrap().is_none());
+
+        let mut idle = acquire("p", "e", "idle-1", 1000);
+        idle.max_work_tokens = Some(64);
+        idle.allow_oversized_work = true;
+        let claimed_big = queue
+            .try_acquire(&idle)
+            .unwrap()
+            .expect("idle worker must be allowed one oversized prompt within KV");
+        assert_eq!(big_claims.try_recv().unwrap().id, claimed_big.id);
+    }
+
+    #[test]
+    fn oversized_request_holds_busy_worker_until_compute_queue_clears() {
+        // When a worker has ample KV (1000) but only 10 compute tokens left, a
+        // starved 100-token request must hold it back so its compute queue can
+        // clear and claim the oversized prompt.
+        let queue = PullQueue::new(PullConfig {
+            starvation_ms: 1000,
+            ..Default::default()
+        });
+        let p = || HashSet::from(["p".to_string()]);
+        let mut init = acquire("p", "e", "0", 1000);
+        init.max_work_tokens = Some(64);
+        init.allow_oversized_work = true;
+        assert!(queue.try_acquire(&init).unwrap().is_none());
+
+        let (_big, _) = queue.enqueue(p(), HashMap::new(), 100, 10).unwrap();
+        let (_small, mut small_claims) = queue.enqueue(p(), HashMap::new(), 5, 10).unwrap();
+        let inside_hold = Instant::now() + Duration::from_millis(1500);
+        let mut busy = acquire("p", "e", "1", 1000);
+        busy.max_work_tokens = Some(10);
+        busy.allow_oversized_work = false;
+        let breaker = CircuitBreaker::disabled();
+        assert!(matches!(
+            queue.try_claim(&busy, &breaker, inside_hold, true),
+            Ok(Err(Unclaimed::Held))
+        ));
+        assert!(small_claims.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -265,7 +265,15 @@ class PrefillWorkAdmission:
             or headroom.requests <= 0
         ):
             return self._result(False, error="no_capacity")
-        return self._result(True, {"max_tokens": headroom.kv_tokens})
+        return self._result(
+            True,
+            {
+                "max_tokens": headroom.kv_tokens,
+                "max_work_tokens": headroom.work_tokens,
+                "allow_oversized_work": headroom.work_tokens >= self.max_tokens,
+                "max_requests": headroom.requests,
+            },
+        )
 
     def summary(self) -> dict:
         """Counts for the periodic ledger log; all zero on an idle worker."""
@@ -413,10 +421,16 @@ class PrefillWorkAdmission:
                 return self._result(False, error="request exceeds reserved tokens")
         if headroom is None:
             return self._result(False, error="capacity unavailable")
+        # Requests above the remaining compute watermark are admitted only when
+        # the pending compute queue is clear (an oversized prompt still fits KV).
+        work_fits = (
+            tokens <= headroom.work_tokens or headroom.work_tokens >= self.max_tokens
+        )
         if (
             headroom.work_tokens <= 0
             or headroom.requests <= 0
             or tokens > headroom.kv_tokens
+            or not work_fits
         ):
             return self._result(False, error="no_capacity")
         if reservation is None:
@@ -588,6 +602,75 @@ class SchedulerPrefillWorkAdmission:
         # first use, as the process group may not exist yet at construction.
         self._logs_ledger: Optional[bool] = None
         self._logged_at = float("-inf")
+        # Last advertised claimable headroom tracked on the primary rank so the
+        # scheduler wakes the agent whenever claimable capacity appears or grows
+        # (work_tokens, kv_tokens, oversized_ready). Zero tuple means unclaimable.
+        self._last_ready_room: tuple[int, int, bool] = (0, 0, False)
+        self._last_notify_at = float("-inf")
+
+    def _is_primary_rank(self) -> bool:
+        if self._logs_ledger is None:
+            self._logs_ledger = (
+                self.group_size <= 1 or _global_rank() == self.group_rank
+            )
+        return self._logs_ledger
+
+    def _ready_room(self, headroom: PrefillHeadroom) -> tuple[int, int, bool]:
+        if (
+            headroom.work_tokens <= 0
+            or headroom.kv_tokens <= 0
+            or headroom.requests <= 0
+        ):
+            return (0, 0, False)
+        return (
+            headroom.work_tokens,
+            headroom.kv_tokens,
+            headroom.work_tokens >= self.ledger.max_tokens,
+        )
+
+    def _record_ready_state(self, headroom: PrefillHeadroom) -> tuple[int, int, bool]:
+        self._last_ready_room = self._ready_room(headroom)
+        return self._last_ready_room
+
+    def maybe_notify_capacity_ready(
+        self,
+        *,
+        paused: bool,
+        send_notification: Callable[[Any], None],
+        min_interval: float = 0.005,
+    ) -> bool:
+        """Send a coalesced wake-up when local claimable capacity appears or grows."""
+        if not self._is_primary_rank():
+            return False
+        headroom = self.ledger.peek_headroom(
+            self._capacity(paused), now=time.monotonic() + self._clock_offset
+        )
+        prev_work, prev_kv, prev_oversized = self._last_ready_room
+        cur_work, cur_kv, cur_oversized = self._ready_room(headroom)
+        grew = (
+            cur_work > 0
+            and cur_kv > 0
+            and (
+                prev_work == 0
+                or cur_work > prev_work
+                or cur_kv > prev_kv
+                or (cur_oversized and not prev_oversized)
+            )
+        )
+        if not grew:
+            self._last_ready_room = (cur_work, cur_kv, cur_oversized)
+            return False
+        now = time.monotonic()
+        if now - self._last_notify_at < min_interval:
+            # Coalesced: keep `_last_ready_room` at the pre-growth baseline so
+            # the next iteration past `min_interval` still delivers the wake-up.
+            return False
+        self._last_ready_room = (cur_work, cur_kv, cur_oversized)
+        self._last_notify_at = now
+        from sglang.srt.managers.io_struct import PrefillPullCapacityReadyOutput
+
+        send_notification(PrefillPullCapacityReadyOutput())
+        return True
 
     def _now(self) -> float:
         now = time.monotonic()
@@ -644,11 +727,13 @@ class SchedulerPrefillWorkAdmission:
             # Translate into the clock used by expires_at without another
             # broadcast. Peek changes nothing; reserve and bind recheck expiry
             # on the current shared clock before changing the ledger.
-            headroom = self._reduce(
-                self.ledger.peek_headroom(
-                    self._capacity(paused), now=time.monotonic() + self._clock_offset
-                )
+            local_headroom = self.ledger.peek_headroom(
+                self._capacity(paused), now=time.monotonic() + self._clock_offset
             )
+            headroom = self._reduce(local_headroom)
+            # Keep the notification baseline strictly on local headroom so a
+            # smaller peer rank's MIN does not trigger endless false wake-ups.
+            self._record_ready_state(local_headroom)
             self._log_ledger(headroom)
             return PrefillPullBudgetReqOutput(rid=req.rid, **self.ledger.peek(headroom))
         now = self._now()
@@ -673,6 +758,8 @@ class SchedulerPrefillWorkAdmission:
             capacity=capacity,
             capacity_limit=capacity_limit,
         )
+        if capacity is not None:
+            self._record_ready_state(self.ledger._headroom(capacity))
         return PrefillPullBudgetReqOutput(rid=req.rid, **result)
 
     def _log_ledger(self, headroom: PrefillHeadroom) -> None:
@@ -682,11 +769,7 @@ class SchedulerPrefillWorkAdmission:
         if now - self._logged_at < _LEDGER_LOG_INTERVAL:
             return
         self._logged_at = now
-        if self._logs_ledger is None:
-            self._logs_ledger = (
-                self.group_size <= 1 or _global_rank() == self.group_rank
-            )
-        if not self._logs_ledger:
+        if not self._is_primary_rank():
             return
         logger.info(
             "Prefill pull ledger: %s, max_tokens=%d, max_requests=%d, headroom=%s",

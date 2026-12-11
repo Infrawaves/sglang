@@ -90,7 +90,36 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             stdout=self.log,
             stderr=self.log,
         )
+        # Presence is separate from capacity: in pull mode /readyz waits for a
+        # live agent session, so send the fixture heartbeat once discovery has
+        # registered the prefill worker, then wait for /readyz to return 200.
+        heartbeat_body = {
+            "worker_url": self.p_url,
+            "worker_epoch": "fixture-ready",
+            "dp_rank": 0,
+            "poll_id": "fixture-heartbeat",
+            "max_tokens": 0,
+            "max_requests": 1,
+            "max_offered": 1,
+            "wait_ms": 0,
+        }
         async with asyncio.timeout(15):
+            while True:
+                if self.router.returncode is not None:
+                    self.log.seek(0)
+                    self.fail(self.log.read())
+                try:
+                    async with self.http.post(
+                        self.router_url + "/internal/pull/acquire",
+                        headers={"Authorization": "Bearer pull-test-secret"},
+                        json=heartbeat_body,
+                    ) as response:
+                        if response.status == 200:
+                            self.assertEqual(await response.json(), {"status": "empty"})
+                            break
+                except aiohttp.ClientError:
+                    pass
+                await asyncio.sleep(0.02)
             while True:
                 if self.router.returncode is not None:
                     self.log.seek(0)
@@ -102,24 +131,6 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 except aiohttp.ClientError:
                     pass
                 await asyncio.sleep(0.02)
-        # Presence is separate from capacity: register a ready agent session,
-        # then let each case decide when the agent may start claiming work.
-        async with self.http.post(
-            self.router_url + "/internal/pull/acquire",
-            headers={"Authorization": "Bearer pull-test-secret"},
-            json={
-                "worker_url": self.p_url,
-                "worker_epoch": "fixture-ready",
-                "dp_rank": 0,
-                "poll_id": "fixture-heartbeat",
-                "max_tokens": 0,
-                "max_requests": 1,
-                "max_offered": 1,
-                "wait_ms": 0,
-            },
-        ) as response:
-            self.assertEqual(response.status, 200)
-            self.assertEqual(await response.json(), {"status": "empty"})
 
     async def cleanup(self):
         self.allow_finish.set()

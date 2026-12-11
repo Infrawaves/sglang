@@ -758,6 +758,7 @@ class SchedulerDisaggregationPrefillMixin:
                 batch, chunked_req=self.chunked_req
             )
             self.cur_batch_for_debug = batch
+            self._maybe_notify_prefill_pull_capacity()
 
             # Launch the current batch
             if batch:
@@ -770,6 +771,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_transfer_queue()
+            self._maybe_notify_prefill_pull_capacity()
 
             # Update last_batch
             self.last_batch = batch
@@ -900,6 +902,7 @@ class SchedulerDisaggregationPrefillMixin:
                     batch, chunked_req=self.chunked_req
                 )
                 self.cur_batch_for_debug = batch
+                self._maybe_notify_prefill_pull_capacity()
                 # Skip batch creation next round to avoid repeated preparation failures.
                 skip_batch_creation = batch is None
 
@@ -935,6 +938,7 @@ class SchedulerDisaggregationPrefillMixin:
                         waiting_for_batch_result = True
                         if poll_transfers_while_waiting:
                             self.process_disagg_prefill_transfer_queue()
+                            self._maybe_notify_prefill_pull_capacity()
                         if war_barrier_pending:
                             self._apply_war_barrier()
                             war_barrier_pending = False
@@ -950,6 +954,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_transfer_queue()
+            self._maybe_notify_prefill_pull_capacity()
 
             if war_barrier_pending:
                 self._apply_war_barrier()

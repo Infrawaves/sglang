@@ -186,7 +186,10 @@ class TokenizerControlMixin:
     """
 
     def init_communicators(self: TokenizerManager):
-        from sglang.srt.managers.io_struct import PrefillPullBudgetReqOutput
+        from sglang.srt.managers.io_struct import (
+            PrefillPullBudgetReqOutput,
+            PrefillPullCapacityReadyOutput,
+        )
         from sglang.srt.managers.scheduler_components.prefill_work_admission import (
             PrefillPullBudgetClient,
         )
@@ -208,7 +211,17 @@ class TokenizerControlMixin:
         dispatch_pairs.append(
             (PrefillPullBudgetReqOutput, self._prefill_pull_budget_client.handle_recv)
         )
+        dispatch_pairs.append(
+            (
+                PrefillPullCapacityReadyOutput,
+                self._handle_prefill_pull_capacity_ready,
+            )
+        )
         self._result_dispatcher += TypeBasedDispatcher(dispatch_pairs)
+
+    def _handle_prefill_pull_capacity_ready(self: TokenizerManager, _output) -> None:
+        if self.prefill_pull_agent is not None:
+            self.prefill_pull_agent.notify_capacity_ready()
 
     async def prefill_pull_budget(
         self: TokenizerManager,

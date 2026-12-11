@@ -601,11 +601,36 @@ class PrefillPullAgent:
             if other != router
         )
 
-    def _effective_max_tokens(self, grant: dict[str, Any]) -> int:
+    def notify_capacity_ready(self):
+        """Wake claim loops and invalidate the cached peek on scheduler notice."""
+        self._bind_generation += 1
+        self._wake_claims()
+
+    def _effective_room(self, grant: dict[str, Any]) -> tuple[int, int, bool]:
         if not grant.get("success"):
-            return 0
+            return 0, 0, False
+        data = grant["data"]
         pending_tokens = sum(self._pending_bind_tokens.values())
-        return max(0, grant["data"]["max_tokens"] - pending_tokens)
+        pending_count = len(self._pending_bind_tokens)
+        max_requests = data.get("max_requests")
+        if max_requests is not None and max_requests - pending_count <= 0:
+            return 0, 0, False
+        max_tokens = max(0, data["max_tokens"] - pending_tokens)
+        if max_tokens <= 0:
+            return 0, 0, False
+        raw_work = data.get("max_work_tokens")
+        if raw_work is None:
+            return max_tokens, max_tokens, bool(
+                data.get("allow_oversized_work", True)
+            )
+        max_work_tokens = max(0, raw_work - pending_tokens)
+        if max_work_tokens <= 0:
+            return 0, 0, False
+        allow_oversized = bool(data.get("allow_oversized_work")) and pending_count == 0
+        return max_tokens, max_work_tokens, allow_oversized
+
+    def _effective_max_tokens(self, grant: dict[str, Any]) -> int:
+        return self._effective_room(grant)[0]
 
     async def _next_poll(self, router: str) -> dict[str, Any] | float:
         """The next acquire request, or how long to wait for room."""
@@ -614,8 +639,8 @@ class PrefillPullAgent:
         grant = await self._peek()
         if not self._can_claim():
             return self.config.no_capacity_retry_interval
-        max_tokens = self._effective_max_tokens(grant)
-        if max_tokens <= 0:
+        max_tokens, max_work_tokens, allow_oversized = self._effective_room(grant)
+        if max_tokens <= 0 or max_work_tokens <= 0:
             return self.config.no_capacity_retry_interval
         return {
             "worker_url": self.config.worker_url,
@@ -623,6 +648,8 @@ class PrefillPullAgent:
             "dp_rank": 0,
             "poll_id": uuid.uuid4().hex,
             "max_tokens": max_tokens,
+            "max_work_tokens": max_work_tokens,
+            "allow_oversized_work": allow_oversized,
             "max_requests": 1,
             # Lets the router hold one uncommitted offer per claim loop.
             "max_offered": self.config.claim_concurrency,
@@ -733,7 +760,13 @@ class PrefillPullAgent:
             request = asyncio.ensure_future(self._acquire_once(router, poll))
             # Retrieved here too, for when this loop is cancelled meanwhile.
             request.add_done_callback(lambda t: t.cancelled() or t.exception())
-            grown = asyncio.ensure_future(self._room_grows(poll["max_tokens"]))
+            grown = asyncio.ensure_future(
+                self._room_grows(
+                    poll["max_tokens"],
+                    poll["max_work_tokens"],
+                    poll["allow_oversized_work"],
+                )
+            )
             try:
                 await asyncio.wait(
                     {request, grown}, return_when=asyncio.FIRST_COMPLETED
@@ -745,9 +778,17 @@ class PrefillPullAgent:
                 await asyncio.wait({request, grown})
             if not request.cancelled():
                 return request.result()
-            poll = {**poll, "max_tokens": grown.result()}
+            max_tokens, max_work_tokens, allow_oversized = grown.result()
+            poll = {
+                **poll,
+                "max_tokens": max_tokens,
+                "max_work_tokens": max_work_tokens,
+                "allow_oversized_work": allow_oversized,
+            }
 
-    async def _room_grows(self, max_tokens: int) -> int:
+    async def _room_grows(
+        self, max_tokens: int, max_work_tokens: int, allow_oversized: bool
+    ) -> tuple[int, int, bool]:
         """The larger grant once one is available."""
         while True:
             await self._wait_for_capacity(self.config.poll_refresh_interval)
@@ -760,9 +801,15 @@ class PrefillPullAgent:
                 raise
             except Exception:
                 continue
-            effective = self._effective_max_tokens(grant)
-            if effective > max_tokens:
-                return effective
+            new_kv, new_work, new_oversized = self._effective_room(grant)
+            if new_kv <= 0 or new_work <= 0:
+                continue
+            if (
+                new_kv > max_tokens
+                or new_work > max_work_tokens
+                or (new_oversized and not allow_oversized)
+            ):
+                return new_kv, new_work, new_oversized
 
     async def _acquire_once(self, router: str, poll: dict[str, Any]) -> dict[str, Any]:
         # Retry the same poll, so a lost offer cannot create another
