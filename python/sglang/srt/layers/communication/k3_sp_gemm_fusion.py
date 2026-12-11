@@ -203,6 +203,8 @@ class K3SPGemmFusionManager:
             and o_proj.scheme is None
             and get_group_rank_size(o_proj.tp_group)[1] == self.group.world_size
             and o_proj.output_size == self.hidden_size
+            and o_proj.weight.dtype == torch.bfloat16
+            and o_proj.weight.shape[1] == self.dispatch_table.k
         )
 
     def run_fused_output_projection(
@@ -225,7 +227,8 @@ class K3SPGemmFusionManager:
             return None
         num_local_tokens = num_rows // self.group.world_size
         if residual is not None and (
-            residual.shape != (num_local_tokens, self.hidden_size)
+            residual.shape
+            not in ((num_local_tokens, self.hidden_size), (num_rows, self.hidden_size))
             or residual.dtype != torch.bfloat16
             or not residual.is_contiguous()
         ):
@@ -234,9 +237,13 @@ class K3SPGemmFusionManager:
         if dispatch is None:
             return None
         # A block-write layer restarts the running residual empty.
-        prefix_sum = (
-            self.zero_prefix_buffer[:num_local_tokens] if residual is None else residual
-        )
+        if residual is None:
+            prefix_sum = self.zero_prefix_buffer[:num_local_tokens]
+        elif residual.shape[0] == num_rows:
+            start = self.group.rank_in_group * num_local_tokens
+            prefix_sum = residual[start : start + num_local_tokens]
+        else:
+            prefix_sum = residual
         output = torch.empty(
             (num_local_tokens, self.hidden_size),
             device=self.device,

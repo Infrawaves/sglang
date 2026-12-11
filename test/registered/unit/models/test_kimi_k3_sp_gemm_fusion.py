@@ -296,9 +296,20 @@ def test_fused_projection_writes_this_rank_s_shard_with_the_prefix(
     assert dispatch == PULL
 
 
-def test_a_residual_off_this_rank_s_shard_stays_native(manager, o_proj):
-    # The kernel adds the prefix on this rank's rows only.
-    assert fused(manager, o_proj, 8192, residual=Tensor((8192, 7168))) is None
+def test_full_batch_residual_slices_to_this_rank_s_shard(manager, o_proj):
+    # Layer 1 (after dense Layer 0) and PP>=2 / EAGLE3 / DFLASH hand over the
+    # full [M, H] residual; the fused kernel consumes this rank's local slice.
+    residual = Tensor((8192, 7168))
+    output = fused(manager, o_proj, 8192, residual=residual)
+    assert output.shape == (2048, 7168)
+    [(_, _, prefix, call_output, _)] = manager.gemm_rs_operator.calls
+    assert call_output is output
+    assert prefix.shape == (2048, 7168)
+    assert prefix.data_ptr() == residual[2048:4096].data_ptr()
+
+
+def test_unexpected_residual_shape_stays_native(manager, o_proj):
+    assert fused(manager, o_proj, 8192, residual=Tensor((1024, 7168))) is None
     assert manager.gemm_rs_operator.calls == []
 
 
@@ -378,6 +389,8 @@ def test_supported_o_proj(manager, o_proj):
         ("tp_group", SimpleNamespace(rank_in_group=1, world_size=8)),
         ("output_size", 4096),
         ("quant_method", object()),
+        ("weight", Tensor((7168, 3072), dtype=torch.float32)),
+        ("weight", Tensor((7168, 1536))),
     ],
 )
 def test_extra_linear_semantics_are_unsupported(manager, o_proj, name, value):
