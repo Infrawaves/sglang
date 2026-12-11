@@ -3083,10 +3083,10 @@ def _carries_bank_slices(config: KimiLinearConfig) -> bool:
     """Whether consecutive SP-MoE layers keep the stream and the
     attention-residual bank on each rank's attention-TP shard of the rows
     (SGLANG_K3_SP_ATTN_RES): each layer reads its attention input there, then
-    gathers what it read. DSpark gathers the pre-norm mixture at its capture
-    layers, but other aux-capture and pipeline paths need the whole bank;
-    this is decided at construction. Nor can a dense layer after an SP-MoE
-    one, whose FFN reads every row of the bank:
+    gathers what it read. DSpark and DFlash gather the pre-norm mixture at
+    their capture layers, but other aux-capture and pipeline paths need the
+    whole bank; this is decided at construction. Nor can a dense layer after
+    an SP-MoE one, whose FFN reads every row of the bank:
     every layer from the first MoE layer on must be one. This layout also
     works with NCCL: custom collective kernels only fuse the local bank
     read with the gather, and are not required to keep the bank sharded."""
@@ -3101,7 +3101,7 @@ def _carries_bank_slices(config: KimiLinearConfig) -> bool:
     if True not in moe or not all(moe[moe.index(True) :]):
         return False
     spec = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
-    return spec.is_dspark() or not (spec.is_eagle3() or spec.is_dflash_family())
+    return not spec.is_eagle3()
 
 
 def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
@@ -3559,8 +3559,7 @@ class KimiK3LinearModel(nn.Module):
                 logger.warning(
                     "K3 GEMM fusion (AG + qkv_proj) will not engage under "
                     "TokenAxis.ATTN_TP because SP attention-residual slice "
-                    "carry is disabled (requires pp_size == 1 and no "
-                    "EAGLE3/DFLASH)."
+                    "carry is disabled (requires pp_size == 1 and no EAGLE3)."
                 )
 
         if self.pp_group.is_first_rank:

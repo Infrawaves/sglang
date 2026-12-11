@@ -306,14 +306,16 @@ class TestKimiK3BankOnShards(CustomTestCase):
 
     def test_the_shard_mode_is_decided_at_construction(self):
         # A rank holds only its own rows of the bank: no pipeline rank after
-        # it and no dense layer after an MoE layer. DSpark can capture by
-        # gathering the mixture; other aux-capture paths need the whole bank.
+        # it and no dense layer after an MoE layer. DSpark and DFlash can
+        # capture by gathering the mixture; other aux-capture paths need the
+        # whole bank.
         cases = {
             (None, 1, 1): True,
             ("EAGLE", 1, 1): True,
             (None, 2, 1): False,
             ("EAGLE3", 1, 1): False,
-            ("DFLASH", 1, 1): False,
+            ("DFLASH", 1, 1): True,
+            ("DFLASH", 2, 1): False,
             ("DSPARK", 1, 1): True,
             ("DSPARK", 2, 1): False,
             ("DSPARK", 1, 2): False,
