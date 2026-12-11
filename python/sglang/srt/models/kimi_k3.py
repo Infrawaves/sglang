@@ -3337,7 +3337,9 @@ class KimiK3DecoderLayer(nn.Module):
             self._project_output = lambda x: self.self_attn._o_proj_after_gate(x)[0]
             # MLA stops before o_proj only through its output-gate wrapper.
             defers_projection = self.self_attn.use_output_gate
-        if qkv_projection is not None:
+        if qkv_projection is not None and (
+            state.token_axis is not TokenAxis.ATTN_TP or _carries_bank_slices(config)
+        ):
             self._fused_attn_input_gather = k3_sp_gemm_fusion.install_qkv_proj_wrapper(
                 qkv_projection
             )
@@ -3430,6 +3432,8 @@ class KimiK3DecoderLayer(nn.Module):
         # attention metadata; pass hidden_states through shape-preserving
         # (matching the idle skip in other DP-attention models).
         if forward_batch.forward_mode.is_idle():
+            if self._fused_attn_input_gather is not None:
+                k3_sp_gemm_fusion.clear_fused_qkv_projection()
             return hidden_states
         self._prefetch_shared_weights(num_rows=hidden_states.shape[0])
 
@@ -3545,6 +3549,19 @@ class KimiK3LinearModel(nn.Module):
         # stage declarations depend on: settled once, before any is built.
         sp_collective = k3_sp_collective.enabled()
         self.carries_bank_slices = _carries_bank_slices(config)
+        if config.attn_res_block_size is not None and not self.carries_bank_slices:
+            gemm_fusion = k3_sp_gemm_fusion.get_gemm_fusion_state()
+            if (
+                gemm_fusion is not None
+                and gemm_fusion.token_axis is TokenAxis.ATTN_TP
+                and gemm_fusion.ag_gemm_fusion_manager is not None
+            ):
+                logger.warning(
+                    "K3 GEMM fusion (AG + qkv_proj) will not engage under "
+                    "TokenAxis.ATTN_TP because SP attention-residual slice "
+                    "carry is disabled (requires pp_size == 1 and no "
+                    "EAGLE3/DFLASH)."
+                )
 
         if self.pp_group.is_first_rank:
             embedding_quant_config = (

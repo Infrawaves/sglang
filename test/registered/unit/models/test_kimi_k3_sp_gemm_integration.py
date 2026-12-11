@@ -161,9 +161,10 @@ class TestKimiK3DeferredOutputProjection(unittest.TestCase):
                 )
 
     def test_an_idle_rank_does_not_enter_attention(self):
-        run = self._run(fusion=True, idle=True)
+        run = self._run(fusion=True, idle=True, gather=True)
         self.assertIs(run.result, run.hidden)
         run.owner.self_attn.forward_pre_o_proj.assert_not_called()
+        run.gemm_fusion.clear_fused_qkv_projection.assert_called_once_with()
 
 
 class TestKimiK3MlaOutputGateOrdering(unittest.TestCase):
