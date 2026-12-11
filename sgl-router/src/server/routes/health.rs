@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::buckets_reorg::BucketResolver;
+use crate::config::PrefillDispatchMode;
 use crate::discovery::ModelId;
 use crate::policies::registry::PdPoolResolver;
 use crate::server::app_context::{AppContext, ChatRouting};
@@ -24,6 +26,12 @@ pub async fn healthz() -> StatusCode {
 ///    "gave up"; with `--kv-bootstrap-seed-required` this holds a failed seed
 ///    out of the Service for up to max(3x --kv-bootstrap-timeout-ms, 60s).
 ///
+/// 5. In pull mode, condition 2 must hold for a prefill worker that also has a
+///    live pull agent: only such a worker can claim. Until one finds this
+///    router, every request fails `no_prefill_workers_available`. Agents find
+///    routers through DNS, so the headless Service they resolve must set
+///    `publishNotReadyAddresses: true`, or neither side gets ready.
+///
 /// Conditions 3 and 4 latch on the first 200 (`BootstrapTracker::admit_ready`),
 /// so a later scale-up cannot drag a serving replica back to 503.
 pub async fn readyz(State(ctx): State<Arc<AppContext>>) -> StatusCode {
@@ -31,10 +39,14 @@ pub async fn readyz(State(ctx): State<Arc<AppContext>>) -> StatusCode {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     let model = ModelId(ctx.config.model.id.clone());
+    let pull = ctx.config.proxy.pull.mode == PrefillDispatchMode::Pull;
     let pool_ready = match &ctx.chat_routing {
         ChatRouting::Legacy => PdPoolResolver::new(Arc::clone(&ctx.registry))
             .prefill_candidates(&model)
             .is_ok_and(|workers| !workers.is_empty()),
+        ChatRouting::Reorg(resolvers) if pull => resolvers
+            .get(&model)
+            .is_some_and(|resolver| pull_claimant_ready(&ctx, resolver, &model)),
         ChatRouting::Reorg(resolvers) => resolvers.get(&model).is_some_and(|resolver| {
             resolver
                 .buckets
@@ -47,6 +59,18 @@ pub async fn readyz(State(ctx): State<Arc<AppContext>>) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+/// Whether one prefill worker is a ready bucket member, paired with a decode
+/// and polled by a live agent: what pull's eligibility check requires of it.
+fn pull_claimant_ready(ctx: &AppContext, resolver: &BucketResolver, model: &ModelId) -> bool {
+    let active = ctx.pull_queue.active_workers();
+    resolver.buckets.iter().any(|bucket| {
+        bucket
+            .ready_prefills(&ctx.registry, model)
+            .iter()
+            .any(|p| p.dp_ranks() == 1 && active.contains(p.url.trim_end_matches('/')))
+    })
 }
 
 #[cfg(test)]
@@ -153,6 +177,87 @@ mod tests {
             }
             assert_eq!(readyz(State(ctx)).await == StatusCode::OK, ready);
         }
+    }
+
+    #[tokio::test]
+    async fn pull_readiness_needs_one_prefill_that_is_both_healthy_and_polled() {
+        // Pool health and agent liveness were checked over all prefills
+        // separately: with P1 healthy but unpolled and P2 polled but its
+        // breaker open, /readyz said 200 while every request failed 503.
+        use crate::buckets_reorg::{Bucket, BucketGroups, EngineGroup};
+        use crate::discovery::{WorkerId, WorkerMode, WorkerSpec};
+        use crate::health::circuit_breaker::CircuitBreakerConfig;
+        use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
+        use crate::state::work_pull::Acquire;
+        use std::collections::HashMap;
+        use std::num::NonZeroU32;
+
+        let mut ctx = AppContext::stub();
+        ctx.config.proxy.pull.mode = PrefillDispatchMode::Pull;
+        let model = ModelId(ctx.config.model.id.clone());
+        let breaker = CircuitBreakerConfig {
+            threshold: NonZeroU32::new(1).unwrap(),
+            cool_down: std::time::Duration::from_secs(300),
+        };
+        for (id, mode) in [
+            ("p1", WorkerMode::Prefill),
+            ("p2", WorkerMode::Prefill),
+            ("d", WorkerMode::Decode),
+        ] {
+            let spec = WorkerSpec {
+                id: WorkerId(id.into()),
+                url: format!("http://{id}:30000"),
+                mode,
+                model_ids: vec![model.clone()],
+                bootstrap_port: (mode == WorkerMode::Prefill).then_some(8997),
+                ..Default::default()
+            };
+            ctx.registry
+                .add_with_cb(
+                    spec,
+                    Some(breaker.clone()),
+                    crate::workers::WireProtocol::default(),
+                )
+                .unwrap();
+        }
+        let policy = Arc::new(PowerOfTwoPolicy::new(ctx.engine_reported_load.clone()));
+        let groups = BucketGroups::Pd {
+            prefill: EngineGroup::new(policy.clone()),
+            decode: EngineGroup::new(policy),
+        };
+        let resolver = BucketResolver::new(vec![Bucket::new("pd", groups)]).unwrap();
+        ctx.chat_routing = ChatRouting::Reorg(HashMap::from([(model, resolver)]));
+        ctx.mark_ready();
+        let ctx = Arc::new(ctx);
+        let heartbeat = |worker: &str| {
+            let worker = ctx.registry.get(&WorkerId(worker.into())).unwrap();
+            let acquire = Acquire {
+                worker_url: worker.url.clone(),
+                worker_epoch: format!("{}-epoch", worker.id.0),
+                dp_rank: 0,
+                poll_id: "heartbeat".into(),
+                max_tokens: 0,
+                max_work_tokens: None,
+                allow_oversized_work: false,
+                max_requests: 1,
+                max_offered: 1,
+                wait_ms: 0,
+            };
+            let queue = Arc::clone(&ctx.pull_queue);
+            async move { queue.acquire(&acquire, &worker.breaker).await.unwrap() }
+        };
+        ctx.registry
+            .get(&WorkerId("p2".into()))
+            .unwrap()
+            .breaker
+            .record_failure();
+        heartbeat("p2").await;
+        assert_eq!(
+            readyz(State(Arc::clone(&ctx))).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        heartbeat("p1").await;
+        assert_eq!(readyz(State(ctx)).await, StatusCode::OK);
     }
 
     #[tokio::test]

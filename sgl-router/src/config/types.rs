@@ -15,9 +15,50 @@ pub struct Config {
     pub router_inflight_load: InflightLoadConfig,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PrefillDispatchMode {
+    #[default]
+    Push,
+    Pull,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PullConfig {
+    pub mode: PrefillDispatchMode,
+    pub max_requests: usize,
+    pub max_bytes: usize,
+    pub max_tokens: usize,
+    pub offer_timeout_ms: u64,
+    /// How long a request waits for the worker holding its longest prefix
+    /// before any eligible worker may claim it.
+    pub affinity_max_wait_ms: u64,
+    /// Queue age after which a request that does not fit stops its workers
+    /// from claiming younger ones.
+    pub starvation_ms: u64,
+    /// Dispatch requests pull cannot serve through push instead of refusing
+    /// them with 400, to prefills that run `--prefill-pull-allow-push`.
+    pub push_fallback: bool,
+}
+
+impl Default for PullConfig {
+    fn default() -> Self {
+        Self {
+            mode: PrefillDispatchMode::Push,
+            max_requests: 1024,
+            max_bytes: 64 * 1024 * 1024,
+            max_tokens: 4 * 1024 * 1024,
+            offer_timeout_ms: 30_000,
+            affinity_max_wait_ms: 500,
+            starvation_ms: 5_000,
+            push_fallback: false,
+        }
+    }
+}
+
 /// Outbound request timeout and retry settings.
 #[derive(Debug, Clone, Copy)]
 pub struct ProxyConfig {
+    pub pull: PullConfig,
     /// Timeout for upstream response headers, and for a non-streaming body.
     /// SGLang's chat endpoint sends streaming headers with the first token.
     /// Counts as a circuit-breaker failure.
@@ -68,6 +109,7 @@ pub const fn default_max_chat_body_bytes() -> usize {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
+            pull: PullConfig::default(),
             request_timeout_secs: default_proxy_request_timeout_secs(),
             stream_idle_timeout_secs: 180,
             max_attempts: NonZeroU32::MIN,
@@ -358,6 +400,11 @@ pub struct ServerConfig {
     pub worker_auth: Option<HeaderValue>,
     /// Sampling behind `GET /prefill_pressure`.
     pub cold_pressure: ColdPressureConfig,
+    /// `Authorization` prefill pull agents must present on `/internal/pull/*`,
+    /// from `--pull-control-api-key`. Kept apart from the engine key: anyone
+    /// holding that key (every caller of an engine) could otherwise claim
+    /// other clients' requests from the queue.
+    pub pull_control_auth: Option<HeaderValue>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +456,7 @@ impl Default for ServerConfig {
             termination_grace_secs: None,
             worker_auth: None,
             cold_pressure: ColdPressureConfig::default(),
+            pull_control_auth: None,
         }
     }
 }

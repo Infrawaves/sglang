@@ -216,16 +216,40 @@ impl Bucket {
                 .any(|group| group.policy.needs_request_tokens())
     }
 
+    fn groups(&self) -> Vec<&EngineGroup> {
+        match &self.groups {
+            BucketGroups::Plain(group) => vec![group],
+            BucketGroups::Pd { prefill, decode } => vec![prefill, decode],
+        }
+    }
+
+    /// Whether a dispatch routed through this bucket must be timestamped.
+    pub fn needs_dispatch_timestamps(&self) -> bool {
+        (self.groups().iter()).any(|group| group.policy.needs_dispatch_timestamps())
+    }
+
+    pub fn needs_token_count(&self) -> bool {
+        (self.groups().iter()).any(|group| group.policy.needs_token_count())
+    }
+
     /// Readiness uses this bucket's actual membership and pairing constraints.
     pub fn has_ready_workers(&self, workers: &WorkerRegistry, model: &ModelId) -> bool {
         match &self.groups {
             BucketGroups::Plain(group) => !group.members(workers, model, Stage::Plain).is_empty(),
-            BucketGroups::Pd { prefill, decode } => !paired_prefills(
-                prefill.members(workers, model, Stage::Prefill),
-                &decode.members(workers, model, Stage::Decode),
-            )
-            .is_empty(),
+            BucketGroups::Pd { .. } => !self.ready_prefills(workers, model).is_empty(),
         }
+    }
+
+    /// Healthy prefill members with a healthy decode peer of their version;
+    /// empty for a plain bucket.
+    pub fn ready_prefills(&self, workers: &WorkerRegistry, model: &ModelId) -> Vec<Arc<Worker>> {
+        let BucketGroups::Pd { prefill, decode } = &self.groups else {
+            return Vec::new();
+        };
+        paired_prefills(
+            prefill.members(workers, model, Stage::Prefill),
+            &decode.members(workers, model, Stage::Decode),
+        )
     }
 
     /// Select this bucket's plain engine or complete P/D pair, without dispatching.
@@ -284,6 +308,53 @@ impl Bucket {
             }
         };
         Ok(BucketPick { prefill, decode })
+    }
+
+    /// Pull admission is owned by the claiming P; preserve bucket membership and
+    /// version pairing, then run the normal decode policy on that P's peers.
+    pub async fn pick_for_prefill(
+        &self,
+        workers: &WorkerRegistry,
+        request: &BucketRequest<'_>,
+        claimed: &Arc<Worker>,
+        select_decode: bool,
+    ) -> Result<BucketPick, (Stage, PickError)> {
+        let BucketGroups::Pd { prefill, decode } = &self.groups else {
+            return Err((Stage::Prefill, PickError::NoCandidates));
+        };
+        if !prefill
+            .candidates(workers, request, Stage::Prefill)
+            .iter()
+            .any(|p| p.id == claimed.id)
+        {
+            return Err((Stage::Prefill, PickError::NoCandidates));
+        }
+        let peers: Vec<_> = decode
+            .candidates(workers, request, Stage::Decode)
+            .into_iter()
+            .filter(|d| d.version_group() == claimed.version_group())
+            .collect();
+        let decode = if select_decode {
+            self.pick_from_group(decode, Stage::Decode, peers, request)
+                .await?
+        } else {
+            // Queue eligibility must not run a stateful D policy or reject a
+            // request just because D is temporarily at its admission limit.
+            Pick {
+                engine: peers
+                    .into_iter()
+                    .next()
+                    .ok_or((Stage::Decode, PickError::NoCandidates))?,
+                reason: "compatible decode peer",
+            }
+        };
+        Ok(BucketPick {
+            prefill: Pick {
+                engine: claimed.clone(),
+                reason: "worker pull reservation",
+            },
+            decode: Some(decode),
+        })
     }
 
     /// Scope the request to this bucket and role, then ask the group for one engine.
@@ -370,6 +441,10 @@ impl BucketResolver {
     /// Whether any bucket reads request tokens; startup rejects this under `--no-tokenizer`.
     pub fn needs_request_tokens(&self) -> bool {
         self.buckets.iter().any(Bucket::needs_request_tokens)
+    }
+
+    pub fn needs_token_count(&self) -> bool {
+        self.buckets.iter().any(Bucket::needs_token_count)
     }
 
     /// Return all length-compatible buckets, ordered by unmet SLO preferences,
