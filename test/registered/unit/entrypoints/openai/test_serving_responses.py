@@ -3072,6 +3072,59 @@ class PhysicalCacheHeadersTestCase(CustomTestCase):
     def tearDown(self):
         reset_context()
 
+    def test_k3_stream_cache_write_header_matches_final_usage(self):
+        self.serving.chat_encoding_spec = "kimi_k3"
+
+        async def run(prompt_tokens, stop_excluded, expected_write):
+            async def generate(*args, **kwargs):
+                if stop_excluded:
+                    first = engine_chunk("", completion_tokens=0, finish=True)
+                    first["meta_info"]["finish_reason"]["stop_excluded"] = True
+                else:
+                    first = engine_chunk("a", completion_tokens=1)
+                first["meta_info"].update(
+                    prompt_tokens=prompt_tokens,
+                    cache_usage={
+                        "ttl_seconds": 300,
+                        "read_tokens": 256,
+                        "write_tokens": 68608,
+                    },
+                )
+                yield first
+                if not stop_excluded:
+                    last = engine_chunk("answer", completion_tokens=255, finish=True)
+                    last["meta_info"]["prompt_tokens"] = prompt_tokens
+                    yield last
+
+            self.serving.tokenizer_manager.generate_request = generate
+            request = ResponsesRequest(
+                model="x", input="hi", stream=True, store=False, cache_user_id="test"
+            )
+            result = await self.serving.create_responses(request)
+            self.assertIsInstance(result, StreamingResponse)
+            self.assertEqual(
+                result.headers["Msh-Usage-Cache-Write-Tokens-5m"], str(expected_write)
+            )
+            events = event_payloads(await collect_stream_events(result.body_iterator))
+            self.assertEqual(events[-1]["type"], "response.completed")
+            usage = events[-1]["response"]["usage"]
+            self.assertEqual(usage["input_tokens"], prompt_tokens - 3)
+            self.assertEqual(usage["input_tokens_details"]["cached_tokens"], 256)
+            self.assertEqual(
+                usage["input_tokens_details"]["cache_write_tokens"], expected_write
+            )
+
+        with get_serving().override(enable_cache_accounting=True):
+            for prompt_tokens, stop_excluded, expected_write in (
+                (68864, False, 68605),  # The template suffix falls in a billed page.
+                (68864, True, 68605),  # The first generated token was a stop.
+                (68867, False, 68608),  # The suffix falls after the billed pages.
+            ):
+                with self.subTest(
+                    prompt_tokens=prompt_tokens, stop_excluded=stop_excluded
+                ):
+                    asyncio.run(run(prompt_tokens, stop_excluded, expected_write))
+
     def test_physical_usage_preserves_models_and_is_independent_of_accounting(self):
         """HTTP metadata must not turn the internal response into serialized JSON."""
         for streaming in (False, True):
@@ -3268,7 +3321,7 @@ class PhysicalCacheHeadersTestCase(CustomTestCase):
                 Mock(),
                 {},
                 SimpleContext(),
-                physical_usage_headers=headers,
+                engine_usage_headers=headers,
             ):
                 outputs.append(context.last_output)
             self.assertEqual(len(outputs), 2)
