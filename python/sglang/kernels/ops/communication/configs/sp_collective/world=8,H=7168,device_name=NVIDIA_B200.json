@@ -1,0 +1,222 @@
+{
+  "source": {
+    "date": "2026-12-07",
+    "device": "NVIDIA B200",
+    "nodes": 1,
+    "gpus_per_node": 8,
+    "push_slot_bytes": 33554432,
+    "raw_results": [
+      "sm100-b200-nvlink5-seed-from-world8-gb300"
+    ]
+  },
+  "selection": {
+    "rule": "nearest global-token bucket at or below the workload",
+    "fallback": "nccl",
+    "note": "SM100 8xB200 NVLink-5 seed table (H=7168, num_blocks <= 128 for 148 SMs). Standalone RS uses push through T=1024 and NVLS pull at T=2048/4096 (falling back to pull automatically if CustomAllReduceV2 push workspace is smaller). Standalone AG uses push through T=512 and direct multicast at T=1024..4096. Fused pull RS+attn_res covers T=8..512; fused direct attn_res+AG covers T=8..4096. Replace via SGLANG_K3_SP_COLLECTIVE_CONFIG_DIR after running bench_b200_sp_collective.py on live B200."
+  },
+  "configs": {
+    "reduce_scatter": {
+      "8": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 512
+      },
+      "16": {
+        "strategy": "push",
+        "num_blocks": 4,
+        "block_size": 512
+      },
+      "32": {
+        "strategy": "push",
+        "num_blocks": 96,
+        "block_size": 512
+      },
+      "64": {
+        "strategy": "push",
+        "num_blocks": 16,
+        "block_size": 512
+      },
+      "128": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 512
+      },
+      "256": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 512
+      },
+      "512": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 512
+      },
+      "1024": {
+        "strategy": "push",
+        "num_blocks": 96,
+        "block_size": 512
+      },
+      "2048": {
+        "strategy": "pull",
+        "num_blocks": 96,
+        "block_size": 1024
+      },
+      "4096": {
+        "strategy": "pull",
+        "num_blocks": 96,
+        "block_size": 1024
+      },
+      "8192": {
+        "strategy": "nccl"
+      },
+      "16384": {
+        "strategy": "nccl"
+      }
+    },
+    "all_gather": {
+      "8": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 128
+      },
+      "16": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 512
+      },
+      "32": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 512
+      },
+      "64": {
+        "strategy": "push",
+        "num_blocks": 32,
+        "block_size": 256
+      },
+      "128": {
+        "strategy": "push",
+        "num_blocks": 64,
+        "block_size": 512
+      },
+      "256": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 512
+      },
+      "512": {
+        "strategy": "push",
+        "num_blocks": 128,
+        "block_size": 512
+      },
+      "1024": {
+        "strategy": "direct",
+        "num_blocks": 2,
+        "block_size": 1024
+      },
+      "2048": {
+        "strategy": "direct",
+        "num_blocks": 2,
+        "block_size": 1024
+      },
+      "4096": {
+        "strategy": "direct",
+        "num_blocks": 2,
+        "block_size": 1024
+      },
+      "8192": {
+        "strategy": "nccl"
+      },
+      "16384": {
+        "strategy": "nccl"
+      }
+    },
+    "reduce_scatter_attn_res": {
+      "8": {
+        "strategy": "fused_pull",
+        "max_blocks": 64
+      },
+      "16": {
+        "strategy": "fused_pull",
+        "max_blocks": 64
+      },
+      "32": {
+        "strategy": "fused_pull",
+        "max_blocks": 64
+      },
+      "64": {
+        "strategy": "fused_pull",
+        "max_blocks": 64
+      },
+      "128": {
+        "strategy": "fused_pull",
+        "max_blocks": 64
+      },
+      "256": {
+        "strategy": "fused_pull",
+        "max_blocks": 64
+      },
+      "512": {
+        "strategy": "fused_pull",
+        "max_blocks": 64
+      },
+      "1024": {
+        "strategy": "separate"
+      },
+      "2048": {
+        "strategy": "separate"
+      },
+      "4096": {
+        "strategy": "separate"
+      },
+      "8192": {
+        "strategy": "separate"
+      }
+    },
+    "attn_res_all_gather": {
+      "8": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "16": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "32": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "64": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "128": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "256": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "512": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "1024": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "2048": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "4096": {
+        "strategy": "fused_direct",
+        "max_blocks": 64
+      },
+      "8192": {
+        "strategy": "separate"
+      }
+    }
+  }
+}

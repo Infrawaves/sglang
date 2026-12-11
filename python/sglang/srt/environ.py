@@ -1652,6 +1652,10 @@ class Envs:
     SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # 0 lets ElasticBuffer select its theoretical communication SM/QP counts.
     SGLANG_DEEPEP_V2_NUM_SMS = EnvInt(0)
+    # Forward prefer_overlap_with_compute to DeepEP v2 ElasticBuffer so
+    # communication SMs yield to concurrent side-stream compute (e.g. K3 shared
+    # experts running on alt_stream).
+    SGLANG_DEEPEP_V2_PREFER_OVERLAP_WITH_COMPUTE = EnvBool(False)
     SGLANG_DEEPEP_V2_ENABLE_PREFILL_EXPAND = EnvBool(None)
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
@@ -2547,6 +2551,9 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
+    # Optional directory override for K3 SP collective per-GPU tuning JSONs
+    # (world=<W>,H=<H>,device_name=<NAME>.json). Empty uses the checked-in dir.
+    SGLANG_K3_SP_COLLECTIVE_CONFIG_DIR = EnvStr("")
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).
@@ -2578,6 +2585,10 @@ class Envs:
     # dense GEMMs, the side-stream [f_a | b] TGV, and attention side streams up
     # to 288 rows (kimi_k3._k31_gb300_tuning). 0 restores the generic picks.
     SGLANG_K31_DECODE_GEMM_TACTICS = EnvBool(True)
+    # Override the max graphed decode/verify row count for K3 attention side-
+    # stream GEMMs (MLA g_proj, KDA [f_a | b] -> f_b). 0 keeps the built-in
+    # default (288 on GB300 K3.1, 128 on other Blackwell/B200, 64 on Hopper).
+    SGLANG_K3_SIDE_STREAM_MAX_TOKENS = EnvInt(0)
     # Stream the TP-sharded shared-expert weights instead of the activations:
     # peers' shards are copied (copy engine, CUDA IPC, no NCCL) into a
     # full-width staging buffer and the shared MLP runs on local rows as in
@@ -2589,6 +2600,11 @@ class Envs:
     # the weight bytes are fixed per layer while the activation bytes scale
     # with rows, so re-tune from a prefill-length sweep.
     SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS = EnvInt(1024)
+    # Run the entire K3 shared-expert AG -> MLP -> RS chain on alt_stream while
+    # non-MegaMoE EP all-to-all (e.g. DeepEP v2) executes on the current stream.
+    # Requires a dedicated shared-expert subgroup (--shared-experts-tp-size <
+    # attn_tp_size); MegaMoE ignores this and keeps its fenced path.
+    SGLANG_K3_SHARED_EXPERTS_OVERLAP_EP_COMM = EnvBool(False)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)

@@ -237,6 +237,9 @@ def _k3_side_stream_max_tokens(config) -> int:
     attention core fills the SMs and the overlap only adds sync overhead; on
     K3.1 GB300 the TGV picks above keep the gate and [f_a | b] cheap enough to
     hide up to 288 verify rows."""
+    override = envs.SGLANG_K3_SIDE_STREAM_MAX_TOKENS.get()
+    if override > 0:
+        return override
     if not get_platform().is_blackwell:
         return 64
     return 288 if _k31_gb300_tuning(config) else 128
@@ -557,6 +560,7 @@ def _uses_ep_a2a() -> bool:
         _a2a_backend.is_megamoe()
         or _a2a_backend.is_flashinfer_megamoe()
         or _a2a_backend.is_deepep()
+        or _a2a_backend.is_deepep_v2()
         or _a2a_backend.is_mooncake()
         or _a2a_backend.is_ascend_fuseep()
         or _a2a_backend.is_mori()
@@ -795,6 +799,15 @@ class KimiK3MoE(nn.Module):
                 self._shared_experts_tp_group,
                 (parallel.attn_tp_group, parallel.tp_group),
             )
+        )
+        # Non-MegaMoE routed paths (e.g. DeepEP v2) do not launch a persistent
+        # cross-rank MegaMoE kernel, so a dedicated shared-expert subgroup can
+        # run AG -> Shared MLP -> RS as one uninterrupted chain on alt_stream
+        # while routed EP dispatch/GEMM/combine runs on the current stream.
+        self._shared_experts_full_side_overlap = (
+            self._shared_experts_side_comm
+            and not self._use_mega_moe
+            and envs.SGLANG_K3_SHARED_EXPERTS_OVERLAP_EP_COMM.get()
         )
         # Set after weight loading by KimiK3LinearForCausalLM on prefill (see
         # weight_stream_policy); None keeps the activation AG/RS path.
@@ -1510,6 +1523,26 @@ class KimiK3MoE(nn.Module):
                         self.shared_experts, hidden_states
                     )
                     shared_event = self.alt_stream.record_event()
+            elif self._shared_experts_full_side_overlap:
+                # Non-MegaMoE routed path with a dedicated subgroup comm: run
+                # AG -> Shared MLP -> RS as one chain on alt_stream, overlapping
+                # EP dispatch/GEMM/combine on the current stream. Keeping
+                # (gathered, mlp_output, local_output) alive until the tail
+                # shared_event join preserves the no-record_stream contract for
+                # --enable-symm-mem safety.
+                gathered = self._alloc_shared_gather_output(hidden_states)
+                local_output = torch.empty_like(hidden_states)
+                self.alt_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(self.alt_stream):
+                    shared_input = self._gather_shared_expert_inputs_into(
+                        gathered, hidden_states
+                    )
+                    mlp_output = self.shared_experts(shared_input)
+                    shared_output = self._reduce_scatter_shared_experts(
+                        mlp_output, hidden_states, local_output
+                    )
+                    shared_event = self.alt_stream.record_event()
+                shared_comm_buffers = (gathered, mlp_output, local_output)
             elif self._shared_experts_side_comm:
                 # AG -> MLP on the side stream; RS follows in
                 # issue_shared_reduce_scatter once the routed experts are in.
