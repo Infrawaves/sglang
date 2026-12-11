@@ -546,7 +546,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Responses does not pass through OpenAIServingBase.handle_request.
             raw_request.state.cache_identity = cache_params.get("cache_user_id")
         cache_context: Optional[dict[str, Any]] = {} if cache_params else None
-        physical_usage_headers: dict[str, str] = {}
+        engine_usage_headers: dict[str, str] = {}
 
         request_metadata = RequestResponseMetadata(request_id=request.request_id)
         if raw_request:
@@ -753,7 +753,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         raw_request=raw_request,
                         priority=request.priority,
                         cache_context=cache_context,
-                        physical_usage_headers=physical_usage_headers,
+                        engine_usage_headers=engine_usage_headers,
                     )
                     generators.append(generator)
             except ValueError as e:
@@ -898,15 +898,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         await result_generator.aclose()
 
                 headers = {"Cache-Control": "no-cache", "Connection": "keep-alive"}
-                if cache_context is not None and cache_context.get("usage") is not None:
-                    snapshot = self._reported_cache_usage(
-                        {
-                            "prompt_tokens": cache_context.get("prompt_tokens", 0),
-                            "cache_usage": cache_context["usage"],
-                        }
-                    )
-                    headers.update(snapshot.response_headers())
-                headers.update(physical_usage_headers)
+                headers.update(engine_usage_headers)
                 try:
                     return StreamingResponse(
                         close_stream(),
@@ -936,8 +928,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     tool_adapter=tool_adapter,
                     cache_context=cache_context,
                 )
-                if isinstance(result, ResponsesResponse) and physical_usage_headers:
-                    result._response_headers.update(physical_usage_headers)
+                if isinstance(result, ResponsesResponse) and engine_usage_headers:
+                    result._response_headers.update(engine_usage_headers)
                 return result
             except HTTPException as e:
                 return self.create_error_response(
@@ -3502,7 +3494,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         raw_request: Optional[Request] = None,
         priority: Optional[int] = None,
         cache_context: Optional[dict[str, Any]] = None,
-        physical_usage_headers: Optional[dict[str, str]] = None,
+        engine_usage_headers: Optional[dict[str, str]] = None,
         **kwargs,
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
@@ -3515,7 +3507,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             else None
         )
         completed_usage = None
-        capture_physical_usage = physical_usage_headers is not None
 
         while True:
             # Generate using SGLang's tokenizer manager
@@ -3528,19 +3519,25 @@ class OpenAIServingResponses(OpenAIServingChat):
             turn_usage = None
             try:
                 async for res in generator:
-                    if physical_usage_headers is not None and capture_physical_usage:
+                    if engine_usage_headers is not None:
                         # Even a failed or malformed first event freezes the
                         # snapshot; later tool turns cannot supply HTTP headers.
-                        capture_physical_usage = False
                         meta_info = (
                             res.get("meta_info") if isinstance(res, dict) else None
                         )
                         if isinstance(meta_info, dict):
-                            # HTTP headers describe the initial engine turn;
-                            # built-in tool continuations cannot replace them.
-                            physical_usage_headers.update(
+                            engine_usage_headers.update(
                                 self._physical_cache_headers(meta_info)
                             )
+                            if cache_context is not None and adapted_request.stream:
+                                # K3's public prompt boundary depends on whether
+                                # generation started (including an excluded stop).
+                                usage = self._reported_cache_usage(meta_info)
+                                if usage is not None:
+                                    engine_usage_headers.update(
+                                        usage.response_headers()
+                                    )
+                        engine_usage_headers = None
                     if cache_context is not None and isinstance(res, dict):
                         meta = res.get("meta_info") or {}
                         for name in turn_counts:
