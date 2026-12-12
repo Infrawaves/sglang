@@ -48,7 +48,8 @@ impl LoadBasedPolicy {
     /// `tokens` ranking: workers whose request count exceeds the minimum by
     /// more than `token_slack` are ineligible; among the rest the fewest
     /// pending tokens wins, and loads within `token_tie_band` tie and rank by
-    /// request count.
+    /// request count. Workers still tied after that are picked at random (see
+    /// `selector`).
     fn token_scores(&self, counts: &[u64], tokens: &[u64]) -> Vec<f32> {
         let min_count = counts.iter().copied().min().unwrap_or(0);
         let eligible: Vec<bool> = (counts.iter())
@@ -99,6 +100,12 @@ impl ScoringPolicy for LoadBasedPolicy {
     }
 
     fn needs_token_count(&self) -> bool {
+        self.metric == LoadBasedMetric::Tokens
+    }
+
+    /// `tokens` breaks ties at random: router replicas see the same stale
+    /// engine load, and a shared rotation order sent their bursts to one worker.
+    fn random_tie_break(&self) -> bool {
         self.metric == LoadBasedMetric::Tokens
     }
 
@@ -678,6 +685,43 @@ mod tests {
             pick_gated(8, 0, &ws, &ctx),
             ws[0].id,
             "no band: fewest tokens win"
+        );
+    }
+
+    /// `tokens` must break ties at random; the shared `ARGMAX` rotor makes
+    /// router replicas walk a tie in the same order.
+    #[test]
+    fn only_the_tokens_metric_breaks_ties_at_random() {
+        let tokens = LoadBasedPolicy::with_metric(LoadBasedMetric::Tokens);
+        let requests = LoadBasedPolicy::with_metric(LoadBasedMetric::Requests);
+        assert_eq!(
+            format!("{:?}", ScoringPolicy::selector(&tokens)),
+            "RandomTie"
+        );
+        assert!(format!("{:?}", ScoringPolicy::selector(&requests)).starts_with("Argmax"));
+    }
+
+    /// Randomness stays inside the band: a worker with a clearly larger
+    /// backlog is never picked while a lighter one is eligible.
+    #[test]
+    fn a_worker_outside_the_tie_band_is_never_picked() {
+        let model = ModelId("tiny".into());
+        let ws = vec![worker("w0"), worker("w1"), worker("w2")];
+        let at = Instant::now();
+        let snapshot = EngineReportedLoadSnapshot::from_native_cache_workers(
+            69,
+            HashMap::from([
+                (ws[0].url.clone(), native(2, 2_000, at)),
+                (ws[1].url.clone(), native(2, 10_000, at)),
+                (ws[2].url.clone(), native(2, 120_000, at)),
+            ]),
+        );
+        let ctx = SelectionContext::new(&model, None).with_load_snapshot(&snapshot);
+        let picked: std::collections::HashSet<_> =
+            (0..200).map(|_| pick_gated(8, 16_384, &ws, &ctx)).collect();
+        assert_eq!(
+            picked,
+            std::collections::HashSet::from([ws[0].id.clone(), ws[1].id.clone()])
         );
     }
 

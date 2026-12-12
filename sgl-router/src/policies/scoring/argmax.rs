@@ -30,39 +30,65 @@ pub static ARGMAX: Argmax = Argmax {
 
 impl Selector for Argmax {
     fn pick(&self, workers: &[Arc<Worker>], scores: &[f32]) -> Option<usize> {
-        if workers.is_empty() {
-            return None;
-        }
-        let n = workers.len().min(scores.len());
-        let best = (0..n)
-            .map(|i| scores[i])
-            .filter(|s| !s.is_nan())
-            .fold(None::<f32>, |acc, s| Some(acc.map_or(s, |b| b.max(s))));
-        let mut band: Vec<usize> = match best {
-            Some(b) => (0..n)
-                .filter(|&i| !scores[i].is_nan() && scores[i] >= b - TIE_EPSILON)
-                .collect(),
-            None => Vec::new(),
-        };
-        if band.is_empty() {
-            tracing::debug!(
-                n_workers = workers.len(),
-                n_scores = scores.len(),
-                "no usable score; falling back to load + rotation",
-            );
-            band = (0..workers.len()).collect();
-        }
-        let min_load = band
-            .iter()
-            .map(|&i| workers[i].router_inflight_load())
-            .min()?;
-        let tied: Vec<usize> = band
-            .into_iter()
-            .filter(|&i| workers[i].router_inflight_load() == min_load)
-            .collect();
+        let tied = tied_least_loaded(workers, scores)?;
         let k = self.rotor.fetch_add(1, Ordering::Relaxed) % tied.len();
         Some(tied[k])
     }
+}
+
+/// Like [`Argmax`], but picks uniformly at random among the tied candidates.
+///
+/// Every router replica starts its [`Argmax`] rotor at 0, so replicas reading
+/// the same load snapshot can walk the tie in the same order and send their
+/// bursts to the same worker. Independent random picks spread them instead.
+#[derive(Debug, Default)]
+pub struct RandomTie;
+
+pub static RANDOM_TIE: RandomTie = RandomTie;
+
+impl Selector for RandomTie {
+    fn pick(&self, workers: &[Arc<Worker>], scores: &[f32]) -> Option<usize> {
+        use rand::seq::SliceRandom;
+
+        let tied = tied_least_loaded(workers, scores)?;
+        tied.choose(&mut rand::thread_rng()).copied()
+    }
+}
+
+/// Highest-scoring candidates (within [`TIE_EPSILON`]) with the least router
+/// in-flight load; every candidate when no score is usable.
+fn tied_least_loaded(workers: &[Arc<Worker>], scores: &[f32]) -> Option<Vec<usize>> {
+    if workers.is_empty() {
+        return None;
+    }
+    let n = workers.len().min(scores.len());
+    let best = (0..n)
+        .map(|i| scores[i])
+        .filter(|s| !s.is_nan())
+        .fold(None::<f32>, |acc, s| Some(acc.map_or(s, |b| b.max(s))));
+    let mut band: Vec<usize> = match best {
+        Some(b) => (0..n)
+            .filter(|&i| !scores[i].is_nan() && scores[i] >= b - TIE_EPSILON)
+            .collect(),
+        None => Vec::new(),
+    };
+    if band.is_empty() {
+        tracing::debug!(
+            n_workers = workers.len(),
+            n_scores = scores.len(),
+            "no usable score; falling back to load + tie-break",
+        );
+        band = (0..workers.len()).collect();
+    }
+    let min_load = band
+        .iter()
+        .map(|&i| workers[i].router_inflight_load())
+        .min()?;
+    Some(
+        band.into_iter()
+            .filter(|&i| workers[i].router_inflight_load() == min_load)
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -112,5 +138,21 @@ mod tests {
             3,
             "three tied picks must cover all three: {picks:?}"
         );
+    }
+
+    /// Each router replica is its own process with its own selector. Fresh
+    /// `Argmax` rotors all start at 0, so replicas seeing the same tie pick
+    /// the same worker; independent random picks must disagree some of the time.
+    #[test]
+    fn independent_random_tie_selectors_do_not_follow_one_order() {
+        let ws: Vec<_> = (0..3).map(|i| worker(&format!("w{i}"))).collect();
+        let scores = [1.0, 1.0, 1.0];
+        let rotor_picks: HashSet<_> = (0..50)
+            .map(|_| Argmax::default().pick(&ws, &scores))
+            .collect();
+        assert_eq!(rotor_picks.len(), 1, "fresh rotors agree on every pick");
+        let disagreed =
+            (0..200).any(|_| RandomTie.pick(&ws, &scores) != RandomTie.pick(&ws, &scores));
+        assert!(disagreed, "independent replicas must not pick in lockstep");
     }
 }
