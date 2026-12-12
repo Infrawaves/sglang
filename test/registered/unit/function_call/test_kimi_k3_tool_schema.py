@@ -410,13 +410,43 @@ class _CountingPool:
     def __init__(self):
         self.calls = 0
 
-    async def canonical(self, schema_text, *, level):
+    async def canonical(self, schema_text, *, level, for_response=False):
         self.calls += 1
         await asyncio.sleep(0)
         return WalleReply(canonical=schema_text)
 
 
 class TestWalleVerdictCache(CustomTestCase):
+    @unittest.skipUnless(walle_installed(), "walle is not installed")
+    def test_tool_and_answer_use_distinct_verdicts_for_the_same_schema(self):
+        child = _object("z", "a")
+        nullable = {**child, "type": ["null", "object"]}
+        schema = {"type": "object", "properties": {"item": nullable}}
+        tool = Tool(function=Function(name="f", parameters=schema, strict=True))
+        tool_schema = _worker_canonical(schema)
+
+        async def resolve():
+            return await asyncio.gather(
+                resolve_kimi_k3_tool_schemas([tool], level="lite"),
+                resolve_kimi_k3_response_schema(schema, strict=True, level="lite"),
+            )
+
+        for state in ("in flight", "cached"):
+            with self.subTest(state=state):
+                (tools, tool_error), (answer, answer_error) = run_on_tool_schema_loop(
+                    resolve()
+                )
+                self.assertIsNone(tool_error)
+                self.assertIsNone(answer_error)
+                self.assertEqual(tools, [tool_schema])
+                branches = answer["properties"]["item"].get("anyOf", [])
+                self.assertCountEqual(branches, [child, {"type": "null"}])
+                obj = next(b for b in branches if b["type"] == "object")
+                self.assertEqual(list(obj["properties"]), ["z", "a"])
+                self.assertEqual(
+                    schema["properties"]["item"]["type"], ["null", "object"]
+                )
+
     def test_cache_is_lru_and_bounded_by_bytes(self):
         small = _WalleVerdict(canonical_text="{}")
         cache = _WalleVerdictCache(max_bytes=2 * small.size_bytes())
@@ -812,7 +842,7 @@ class _StubWallePool:
         self.calls = 0
         self.levels = []
 
-    async def canonical(self, schema_text, *, level):
+    async def canonical(self, schema_text, *, level, for_response=False):
         self.calls += 1
         self.levels.append(level)
         return self.handler(schema_text, level)

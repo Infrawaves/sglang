@@ -278,7 +278,12 @@ class _ToolSchemaServingTest(CustomTestCase):
     def _responses_text_format(
         self, schema, *, strict=True, raw_request=None, **fields
     ):
-        fmt = {"type": "json_schema", "name": "answer", "schema": schema}
+        fmt = {
+            "type": "json_schema",
+            "name": "answer",
+            "description": "Structured answer",
+            "schema": schema,
+        }
         if strict is not None:
             fmt["strict"] = strict
         request = ResponsesRequest(
@@ -338,6 +343,69 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
 
         self._responses(_SERVED)
         self._assert_grammar()
+
+    def test_nullable_containers_in_json_answers(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "record": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "values": {
+                            "type": ["null", "array"],
+                            "items": {"type": ["string", "null"]},
+                        }
+                    },
+                    "required": ["values"],
+                    "additionalProperties": False,
+                }
+            },
+            "required": ["record"],
+            "additionalProperties": False,
+        }
+        for call in (self._responses_text_format, self._chat_response_format):
+            for level in ("lite", "loose"):
+                with self.subTest(route=call.__name__, level=level):
+                    self.internal_request = None
+                    call(schema, schema_validation_level=level)
+                    self.assertIsNotNone(self.internal_request)
+                    self._assert_grammar(
+                        accepts=(
+                            '{"record":null}' + RESPONSE_CLOSE,
+                            '{"record":{"values":null}}' + RESPONSE_CLOSE,
+                            '{"record":{"values":["a",null]}}' + RESPONSE_CLOSE,
+                        ),
+                        rejects=(
+                            '{"record":"wrong"}' + RESPONSE_CLOSE,
+                            '{"record":{}}' + RESPONSE_CLOSE,
+                            '{"record":{"values":null,"extra":0}}' + RESPONSE_CLOSE,
+                            '{"record":{"values":"wrong"}}' + RESPONSE_CLOSE,
+                            '{"record":{"values":[1]}}' + RESPONSE_CLOSE,
+                        ),
+                    )
+            for level in ("strict", "ultra"):
+                with self.subTest(route=call.__name__, level=level):
+                    self.internal_request = None
+                    response = call(schema, schema_validation_level=level)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("multiple types", response.body.decode())
+                    self.assertIsNone(self.internal_request)
+
+    def test_reference_into_a_nullable_container_keeps_its_target(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "a/b": {"type": ["null", "array"], "items": {"type": "integer"}},
+                "n": {"$ref": "#/properties/a~1b/items"},
+            },
+            "required": ["a/b", "n"],
+            "additionalProperties": False,
+        }
+        self._responses_text_format(schema)
+        self._assert_grammar(
+            accepts=('{"a/b":null,"n":1}' + RESPONSE_CLOSE,),
+            rejects=('{"a/b":null,"n":"wrong"}' + RESPONSE_CLOSE,),
+        )
 
     def test_anthropic_messages(self):
         anthropic = AnthropicServing(self.serving)
@@ -833,7 +901,7 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
 
     def _mock_walle_canonical(self, canonical):
         pool = self._mock_worker_pool()
-        pool.canonical.side_effect = lambda text, level: (
+        pool.canonical.side_effect = lambda text, level, for_response: (
             WalleReply(error="infinite recursion")
             if "#/$defs/N" in text
             else WalleReply(canonical=json.dumps(canonical))
@@ -871,11 +939,8 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
                 )
 
     def test_response_format_validated_for_chat_and_responses_across_strict_modes(self):
-        """Chat response_format validates all strict modes, forwards the raw
-        schema to the prompt, and installs the canonical K3 grammar only when
-        strict is not False. Responses text.format validates all strict modes,
-        does not forward response_format into the prompt, and always installs
-        the canonical K3 grammar."""
+        """Both routes render the raw schema and validate all strict modes.
+        Only Chat permits strict=False to disable the answer grammar."""
         self._mock_walle_canonical(self._CANONICAL_RF)
         routes = (
             ("chat", self._chat_response_format, "response_format.json_schema"),
@@ -901,13 +966,15 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
                     params = self.internal_request.sampling_params
                     self.assertIsNone(params.get("json_schema"))
                     template_kwargs = self.serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.kwargs
+                    expected = {"name": "answer", "schema": self._RAW_RF}
                     if route == "responses":
-                        self.assertNotIn("response_format", template_kwargs)
-                    else:
-                        self.assertEqual(
-                            template_kwargs["response_format"]["json_schema"]["schema"],
-                            self._RAW_RF,
-                        )
+                        expected["description"] = "Structured answer"
+                    if strict is not None:
+                        expected["strict"] = strict
+                    self.assertEqual(
+                        template_kwargs.get("response_format"),
+                        {"type": "json_schema", "json_schema": expected},
+                    )
                     if route == "chat" and strict is False:
                         self.assertIsNone(params.get("structural_tag"))
                     else:
@@ -1061,7 +1128,7 @@ class TestKimiK3SchemaValidationLevel(_ToolSchemaServingTest):
         """schema_validation_level reaches walle from every route, for tools and
         response formats alike; a request without it gets the server default."""
         pool = self._mock_worker_pool()
-        pool.canonical.side_effect = lambda text, level: (
+        pool.canonical.side_effect = lambda text, level, for_response: (
             WalleReply(canonical=text)
             if level == "loose"
             else WalleReply(error=f"rejected at {level}")
@@ -1115,7 +1182,7 @@ class TestKimiK3SchemaValidationLevel(_ToolSchemaServingTest):
         request or the server default chose it, and the whitelisted request
         headers, so a 400 can be traced to its caller; an accepted one logs none."""
         pool = self._mock_worker_pool()
-        pool.canonical.side_effect = lambda text, level: (
+        pool.canonical.side_effect = lambda text, level, for_response: (
             WalleReply(canonical=text)
             if level == "loose"
             else WalleReply(error=f"rejected at {level}")

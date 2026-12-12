@@ -1,7 +1,8 @@
 """Walle canonicalization worker, run as a standalone script by kimi_k3_tool_schema.py.
 
 Writes ``{"ready": true}`` once walle is loaded, then answers each stdin line
-(a walle validateLevel, a space, then one schema JSON) with one stdout line
+(a walle validateLevel prefixed with ``response:`` for answer schemas, a
+space, then one schema JSON) with one stdout line
 ``{"canonical": str | null, "warning": str | null, "error": str | null}``,
 ``canonical`` with the properties back in declaration order. Exits at stdin EOF.
 
@@ -16,7 +17,17 @@ import sys
 import traceback
 from collections import deque
 from functools import partial
-from typing import Any, Callable, Deque, Dict, FrozenSet, List, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Deque,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+)
 
 # The subschema keywords walle keeps below a schema's root. A schema with none
 # of them declares nothing a canonical object could take its order from.
@@ -25,6 +36,11 @@ _STRUCTURE_KEYWORDS = frozenset(
 )
 _DEFS_REF_PREFIX = "#/$defs/"
 _NO_TYPES = object()
+_OBJECT_KEYWORDS = frozenset({"properties", "required", "additionalProperties"})
+_ARRAY_KEYWORDS = frozenset({"items", "minItems", "maxItems"})
+_CONTAINER_METADATA = frozenset(
+    {"title", "description", "default", "examples", "example", "$defs", "definitions"}
+)
 
 _Sources = List[dict]
 
@@ -383,8 +399,8 @@ class _PropertyOrderRestorer:
         )
 
 
-def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
-    order: Dict[str, int] = {}
+def _schema_nodes(root: Dict[str, Any]) -> Iterator[dict]:
+    """Collect children before yielding so a caller can move them into a branch."""
     stack: List[Any] = [root]
     while stack:
         node = stack.pop()
@@ -392,18 +408,85 @@ def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
             continue
         children: List[Any] = []
         for key, value in node.items():
-            if key == "properties" and isinstance(value, dict):
-                for name in value:
-                    order.setdefault(name, len(order))
-                children.extend(value.values())
-            elif key in ("$defs", "definitions") and isinstance(value, dict):
+            if key in ("properties", "$defs", "definitions") and isinstance(
+                value, dict
+            ):
                 children.extend(value.values())
             elif key in ("items", "additionalProperties"):
                 children.append(value)
             elif key == "anyOf" and isinstance(value, list):
                 children.extend(value)
         stack.extend(reversed(children))
+        yield node
+
+
+def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
+    order: Dict[str, int] = {}
+    for node in _schema_nodes(root):
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for name in properties:
+                order.setdefault(name, len(order))
     return order
+
+
+def _response_grammar_schema(schema: str) -> str:
+    """Keep nullable containers intact when Walle canonicalizes an accepted answer.
+
+    Walle clears a multi-type node with structural keywords to {}. Split
+    only simple nullable pairs, keeping all constraints in the non-null
+    branch. A sibling enum, ref or combinator may also constrain null.
+    """
+    if '"null"' not in schema:
+        return schema
+    root = json.loads(schema)
+    moved: Dict[int, int] = {}
+    refs = []
+    for node in _schema_nodes(root):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            refs.append(node)
+        types = node.get("type")
+        if types in (["object", "null"], ["null", "object"]):
+            kind = "object"
+            keywords = _OBJECT_KEYWORDS
+        elif types in (["array", "null"], ["null", "array"]):
+            kind = "array"
+            keywords = _ARRAY_KEYWORDS
+        else:
+            continue
+        if keywords.isdisjoint(node):
+            continue
+        if node.keys() - keywords - _CONTAINER_METADATA - {"type"}:
+            continue
+        branch = {"type": kind}
+        for key in list(node):
+            if key in keywords:
+                branch[key] = node.pop(key)
+        del node["type"]
+        node["anyOf"] = [branch if t == kind else {"type": "null"} for t in types]
+        moved[id(node)] = types.index(kind)
+    if not moved:
+        return schema
+
+    # References to a container still name the union. A pointer through
+    # properties or items must now descend through its non-null branch.
+    for node in refs:
+        target = root
+        path = []
+        for part in node["$ref"][2:].split("/"):
+            index = moved.get(id(target))
+            if index is not None and part in (
+                "properties",
+                "items",
+                "additionalProperties",
+            ):
+                target = target["anyOf"][index]
+                path.extend(("anyOf", str(index)))
+            path.append(part)
+            target = _pointer_child(target, part)
+        node["$ref"] = "#/" + "/".join(path)
+    return json.dumps(root, ensure_ascii=False)
 
 
 def _type_set(value: Any) -> Optional[FrozenSet[str]]:
@@ -432,6 +515,14 @@ def _anyof(schema: dict) -> list:
     return branches if isinstance(branches, list) else []
 
 
+def _pointer_child(node: Any, part: str) -> Any:
+    if isinstance(node, dict):
+        return node.get(part.replace("~1", "/").replace("~0", "~"))
+    if isinstance(node, list) and part.isdigit() and int(part) < len(node):
+        return node[int(part)]
+    return None
+
+
 def _resolve_pointer(*, ref: str, root: Dict[str, Any]) -> Any:
     if ref == "#":
         return root
@@ -439,12 +530,8 @@ def _resolve_pointer(*, ref: str, root: Dict[str, Any]) -> Any:
         return None
     node: Any = root
     for part in ref[2:].split("/"):
-        key = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(node, dict) and key in node:
-            node = node[key]
-        elif isinstance(node, list) and key.isdigit() and int(key) < len(node):
-            node = node[int(key)]
-        else:
+        node = _pointer_child(node, part)
+        if node is None:
             return None
     return node
 
@@ -474,9 +561,12 @@ def main() -> None:
     out.write(b'{"ready": true}\n')
     out.flush()
     for line in sys.stdin.buffer:
-        level, _, schema = line.rstrip(b"\n").decode("utf-8").partition(" ")
+        header, _, schema = line.rstrip(b"\n").decode("utf-8").partition(" ")
+        level = header.removeprefix("response:")
         try:
             validator.validate_schema(schema, {"validateLevel": level})
+            if header.startswith("response:"):
+                schema = _response_grammar_schema(schema)
             canonical, warning = validator.canonical_schema(schema)
             canonical = _declared_order(canonical=canonical, original=schema)
             reply = {"canonical": canonical, "warning": warning, "error": None}

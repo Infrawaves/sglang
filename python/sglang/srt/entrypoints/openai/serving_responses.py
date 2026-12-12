@@ -70,9 +70,11 @@ from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     CompletionTokensDetails,
     Function,
+    JsonSchemaResponseFormat,
     MessageProcessingResult,
     PromptTokensDetails,
     RequestResponseMetadata,
+    ResponseFormat,
     ResponseOutputMessage,
     ResponsesLifecycleEvent,
     ResponsesRequest,
@@ -993,6 +995,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         media_error = self._validate_media_content(chat_request)
         if media_error:
             raise _MediaInputValidationError(media_error)
+        text_format = request.text.format if request.text is not None else None
         try:
             schema_error = await self._resolve_kimi_k3_tool_schemas(
                 chat_request, raw_request
@@ -1000,9 +1003,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             if (
                 not schema_error
                 and self._resolves_kimi_k3_tool_schemas()
-                and request.text is not None
-                and isinstance(request.text.format, ResponseFormatTextJSONSchemaConfig)
-                and isinstance(request.text.format.schema_, dict)
+                and isinstance(text_format, ResponseFormatTextJSONSchemaConfig)
+                and isinstance(text_format.schema_, dict)
             ):
                 level = resolve_walle_level(request.schema_validation_level)
                 with _walle_http_errors():
@@ -1010,7 +1012,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         canonical_response,
                         response_error,
                     ) = await resolve_kimi_k3_response_schema(
-                        schema=request.text.format.schema_,
+                        schema=text_format.schema_,
                         strict=True,
                         level=level,
                         field_name="text.format",
@@ -1032,6 +1034,20 @@ class OpenAIServingResponses(OpenAIServingChat):
             raise KimiK3ToolSchemaInternalError(str(exc)) from exc
         if schema_error:
             raise _ToolSchemaValidationError(schema_error)
+
+        # Render the original format only after validation. Passing it to the
+        # Chat resolver would validate it twice and report the wrong field.
+        if self.chat_encoding_spec == "kimi_k3" and isinstance(
+            text_format, ResponseFormatTextJSONSchemaConfig
+        ):
+            chat_request.response_format = ResponseFormat(
+                type="json_schema",
+                json_schema=JsonSchemaResponseFormat.model_validate(
+                    text_format.model_dump(
+                        by_alias=True, exclude_unset=True, exclude={"type"}
+                    )
+                ),
+            )
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
         processed_messages = self._process_messages(
@@ -2718,7 +2734,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             usage=None,
             cache_usage=(cache_context or {}).get("usage"),
         )
-        response_cache_options = initial_response.model_dump().get("prompt_cache_options")
+        response_cache_options = initial_response.model_dump().get(
+            "prompt_cache_options"
+        )
         for event_type in ("response.created", "response.in_progress"):
             yield _send_event(
                 ResponsesLifecycleEvent(type=event_type, response=initial_response)
@@ -3500,9 +3518,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         """Generate with builtin tool support for harmony-based models."""
         orig_priority = priority or 0
         completed_counts = (
-            dict.fromkeys(
-                ("prompt_tokens", "completion_tokens", "reasoning_tokens"), 0
-            )
+            dict.fromkeys(("prompt_tokens", "completion_tokens", "reasoning_tokens"), 0)
             if cache_context is not None
             else None
         )

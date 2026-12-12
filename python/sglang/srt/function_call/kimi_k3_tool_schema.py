@@ -167,6 +167,11 @@ class WalleReply(msgspec.Struct, frozen=True):
     error: Optional[str] = None
 
 
+def _worker_header(level: str, *, for_response: bool) -> str:
+    """Identify the validation level and grammar in both the cache and the pipe."""
+    return f"response:{level}" if for_response else level
+
+
 class _WalleWorker:
     def __init__(self, process: asyncio.subprocess.Process):
         self.process = process
@@ -193,9 +198,11 @@ class _WalleWorker:
             )
         return worker
 
-    async def call(self, schema_text: str, *, level: str) -> WalleReply:
-        # walle_worker.py reads the level up to the line's first space.
-        self.process.stdin.write(f"{level} {schema_text}\n".encode("utf-8"))
+    async def call(
+        self, schema_text: str, *, level: str, for_response: bool
+    ) -> WalleReply:
+        header = _worker_header(level, for_response=for_response)
+        self.process.stdin.write(f"{header} {schema_text}\n".encode("utf-8"))
         await self.process.stdin.drain()
         try:
             line = await self.process.stdout.readline()
@@ -230,7 +237,9 @@ class WalleWorkerPool:
         self._workers: Set[_WalleWorker] = set()
         self._replacements: Set[asyncio.Task] = set()
 
-    async def canonical(self, schema_text: str, *, level: str) -> WalleReply:
+    async def canonical(
+        self, schema_text: str, *, level: str, for_response: bool = False
+    ) -> WalleReply:
         """Walle's answer for one schema at one validateLevel.
 
         Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
@@ -252,7 +261,9 @@ class WalleWorkerPool:
                 self._workers.add(worker)
             try:
                 async with asyncio.timeout(self.exec_timeout_s):
-                    reply = await worker.call(schema_text, level=level)
+                    reply = await worker.call(
+                        schema_text, level=level, for_response=for_response
+                    )
             except TimeoutError:
                 self._replace(worker)
                 raise WalleTimeoutError(
@@ -435,7 +446,9 @@ async def resolve_kimi_k3_response_schema(
 
     Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
     timeout, or WalleCrashError on worker startup or transport failure."""
-    verdicts = await _process_walle_resolver().verdicts({0: schema}, level=level)
+    verdicts = await _process_walle_resolver().verdicts(
+        {0: schema}, level=level, for_response=True
+    )
     canonical, rejection = verdicts[0]
     if rejection is not None:
         return None, _invalid_schema_message(field_name, rejection)
@@ -500,14 +513,15 @@ class _WalleSchemaResolver:
         self._inflight: Dict[bytes, asyncio.Task] = {}
 
     async def verdicts(
-        self, schemas: Dict[int, object], *, level: str
+        self, schemas: Dict[int, object], *, level: str, for_response: bool = False
     ) -> Dict[int, Tuple[Optional[dict], Optional[str]]]:
         found = {}
         missing = {}
+        # The same input can have different tool and answer grammars.
+        header = _worker_header(level, for_response=for_response)
         for index, parameters in schemas.items():
             text = json.dumps(parameters, ensure_ascii=False)
-            # A verdict holds at its own level only: loose accepts what lite rejects.
-            key = hashlib.sha256(f"{level} {text}".encode("utf-8")).digest()
+            key = hashlib.sha256(f"{header} {text}".encode("utf-8")).digest()
             verdict = self.cache.get(key)
             if verdict is None:
                 missing[index] = (key, text)
@@ -519,28 +533,38 @@ class _WalleSchemaResolver:
         if missing:
             asked = await asyncio.gather(
                 *(
-                    self._shared_ask(key=key, text=text, level=level)
+                    self._shared_ask(
+                        key=key, text=text, level=level, for_response=for_response
+                    )
                     for key, text in missing.values()
                 )
             )
             found.update(zip(missing, asked))
         return {index: verdict.result() for index, verdict in found.items()}
 
-    async def _shared_ask(self, *, key: bytes, text: str, level: str) -> _WalleVerdict:
+    async def _shared_ask(
+        self, *, key: bytes, text: str, level: str, for_response: bool
+    ) -> _WalleVerdict:
         task = self._inflight.get(key)
         if task is None:
             task = self.loop.create_task(
-                self._ask_walle(key=key, text=text, level=level)
+                self._ask_walle(
+                    key=key, text=text, level=level, for_response=for_response
+                )
             )
             self._inflight[key] = task
             task.add_done_callback(lambda _: self._inflight.pop(key, None))
         # A cancelled request must not cancel the call others may share.
         return await asyncio.shield(task)
 
-    async def _ask_walle(self, *, key: bytes, text: str, level: str) -> _WalleVerdict:
+    async def _ask_walle(
+        self, *, key: bytes, text: str, level: str, for_response: bool
+    ) -> _WalleVerdict:
         started = monotonic_time()
         try:
-            reply = await self.pool.canonical(text, level=level)
+            reply = await self.pool.canonical(
+                text, level=level, for_response=for_response
+            )
         except (WalleCrashError, WalleTimeoutError) as exc:
             logger.info(
                 "walle tool schema %s at %s: %s in %.1f ms",
