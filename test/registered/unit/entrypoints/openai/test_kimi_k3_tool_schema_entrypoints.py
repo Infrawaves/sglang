@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from utils import engine_chunk, make_serving
+from utils import collect_stream_events, engine_chunk, event_payloads, make_serving
 from xgrammar import GrammarCompiler, GrammarMatcher, TokenizerInfo
 
 from sglang.srt.entrypoints.anthropic.protocol import (
@@ -29,6 +29,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     TokenizeResponse,
     Tool,
 )
+from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingResponses
 from sglang.srt.entrypoints.openai.serving_tokenize import OpenAIServingTokenize
 from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call import kimi_k3_tool_schema
@@ -46,10 +47,13 @@ from sglang.srt.function_call.kimik3_format import (
     ARGUMENT_CLOSE,
     CALL_CLOSE,
     RESPONSE_CLOSE,
+    RESPONSE_OPEN,
+    THINK_CLOSE,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.sampling.sampling_params import get_request_reasoning_in_grammar
 from sglang.srt.utils import request_logger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kimi_k3_tool_schema_utils import (
@@ -390,6 +394,162 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                     self.assertEqual(response.status_code, 400)
                     self.assertIn("multiple types", response.body.decode())
                     self.assertIsNone(self.internal_request)
+
+    def test_answer_schema_expansion_at_the_walle_size_limit(self):
+        # The nullable array adds 19 bytes. Walle measures compact JSON.
+        schema = {
+            "type": "object",
+            "properties": {
+                "v": {"type": ["array", "null"], "items": {"type": "integer"}}
+            },
+            "required": ["v"],
+            "additionalProperties": False,
+            "description": "",
+        }
+        size = len(json.dumps(schema, separators=(",", ":")))
+        for original_size in (119980, 119981, 119982):
+            schema["description"] = "x" * (original_size - size)
+            with self.subTest(original_size=original_size):
+                self.internal_request = None
+                self._responses_text_format(schema)
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=(
+                        '{"v":null}' + RESPONSE_CLOSE,
+                        '{"v":[1]}' + RESPONSE_CLOSE,
+                    ),
+                    rejects=("{}" + RESPONSE_CLOSE, '{"v":["x"]}' + RESPONSE_CLOSE),
+                )
+                kwargs = self.serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.kwargs
+                self.assertEqual(
+                    kwargs["response_format"]["json_schema"]["schema"], schema
+                )
+
+    def test_answer_too_large_after_expansion_fails_before_generation(self):
+        # Both enum values are constraints, so dropping metadata cannot help.
+        values = ["a" * 60000, ""]
+        schema = {
+            "type": "object",
+            "properties": {
+                "v": {"type": ["array", "null"], "items": {"type": "integer"}},
+                "s": {"type": "string", "enum": values},
+            },
+            "required": ["v", "s"],
+        }
+        values[1] = "b" * (119990 - len(json.dumps(schema, separators=(",", ":"))))
+        for call, field in (
+            (self._chat_response_format, "response_format.json_schema"),
+            (self._responses_text_format, "text.format"),
+        ):
+            for stream in (False, True):
+                with self.subTest(field=field, stream=stream):
+                    self.internal_request = None
+                    response = call(schema, stream=stream)
+                    self.assertIsNone(self.internal_request)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn(field, response.body.decode())
+                    self.assertIn("size", response.body.decode())
+
+        # Chat's prompt-only mode validates the original even after a cached
+        # rejection for the same grammar. Responses still constrains strict=False.
+        self._chat_response_format(schema, strict=False)
+        self.assertIsNone(self.internal_request.sampling_params.get("structural_tag"))
+        self.internal_request = None
+        response = self._responses_text_format(schema, strict=False)
+        self.assertIsNone(self.internal_request)
+        self.assertEqual(response.status_code, 400)
+
+    def test_annotated_nullable_containers_keep_their_constraints(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "record": {
+                    "type": ["null", "object"],
+                    "readOnly": True,
+                    "$comment": "optional record",
+                    "properties": {
+                        "values": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "deprecated": True,
+                            "writeOnly": False,
+                        }
+                    },
+                    "required": ["values"],
+                    "additionalProperties": False,
+                }
+            },
+            "required": ["record"],
+        }
+        self._responses_text_format(schema)
+        self._assert_grammar(
+            accepts=(
+                '{"record":null}' + RESPONSE_CLOSE,
+                '{"record":{"values":["x"]}}' + RESPONSE_CLOSE,
+            ),
+            rejects=(
+                '{"record":"wrong"}' + RESPONSE_CLOSE,
+                '{"record":{}}' + RESPONSE_CLOSE,
+                '{"record":{"values":[1]}}' + RESPONSE_CLOSE,
+            ),
+        )
+        kwargs = self.serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.kwargs
+        self.assertEqual(kwargs["response_format"]["json_schema"]["schema"], schema)
+
+    def test_json_answer_grammar_covers_thinking_and_streamed_content(self):
+        manager = self.serving.tokenizer_manager
+        manager.server_args.reasoning_parser = "kimi_k3"
+        self.serving = OpenAIServingResponses(manager, self.serving.template_manager)
+        answer = '{"n":1}'
+        output = "plan" + THINK_CLOSE + RESPONSE_OPEN + answer + RESPONSE_CLOSE
+
+        async def generate(request, raw_request=None):
+            self.internal_request = request
+            for i in range(1, len(output) + 1):
+                chunk = engine_chunk(
+                    output[:i], completion_tokens=i, finish=i == len(output)
+                )
+                chunk["meta_info"]["weight_version"] = "default"
+                yield chunk
+
+        manager.generate_request = generate
+        schema = {
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "required": ["n"],
+        }
+        response = self._responses_text_format(schema, stream=True)
+        events = event_payloads(_run(collect_stream_events(response.body_iterator)))
+        self.assertEqual(events[-1]["type"], "response.completed")
+        message = next(
+            item
+            for item in events[-1]["response"]["output"]
+            if item["type"] == "message"
+        )
+        self.assertEqual(message["content"][0]["text"], answer)
+        self.assertEqual(
+            "".join(
+                e["delta"] for e in events if e["type"] == "response.output_text.delta"
+            ),
+            answer,
+        )
+        self.assertEqual(
+            [e["text"] for e in events if e["type"] == "response.output_text.done"],
+            [answer],
+        )
+        self.assertTrue(self.internal_request.require_reasoning)
+        params = self.internal_request.sampling_params
+        self.assertTrue(get_request_reasoning_in_grammar(params.get("custom_params")))
+        compiled = _COMPILER.compile_structural_tag(params["structural_tag"])
+        self.assertTrue(_token_accepts(compiled, output))
+        self.assertFalse(
+            _token_accepts(
+                compiled, THINK_CLOSE + RESPONSE_OPEN + '{"n":false}' + RESPONSE_CLOSE
+            )
+        )
+        self.assertFalse(
+            GrammarMatcher(compiled).accept_string('{"n":"bad"}' + RESPONSE_CLOSE)
+        )
 
     def test_reference_into_a_nullable_container_keeps_its_target(self):
         schema = {

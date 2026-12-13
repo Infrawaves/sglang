@@ -72,8 +72,8 @@ from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     parallel_prompt_encode,
 )
 from sglang.srt.entrypoints.openai.protocol import (
-    CacheUsage,
     AllowedToolChoice,
+    CacheUsage,
     ChatCompletionMessageContentTextPart,
     ChatCompletionMessageContentVideoPart,
     ChatCompletionMessageGenericParam,
@@ -2532,9 +2532,13 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         # The structural tag compiles the schema without this check.
         validate_xgrammar_json_schema(schema)
+        # The K3 parser can replay unclosed reasoning as an answer. Apply
+        # the channel grammar before it can switch to unconstrained content.
+        frame_think = require_reasoning and self.reasoning_parser in (None, "kimi_k3")
+        set_request_reasoning_in_grammar(sampling_params, frame_think)
         tag = KimiK3Detector().get_json_response_structural_tag(
             schema,
-            thinking_mode=require_reasoning and self.reasoning_parser is None,
+            thinking_mode=frame_think,
             max_whitespace_cnt=get_serving().constrained_json_max_whitespace_cnt,
         )
         sampling_params["structural_tag"] = convert_json_schema_to_str(
@@ -3817,9 +3821,7 @@ class OpenAIServingChat(OpenAIServingBase):
             ):
                 index = content.get("index", 0)
                 if internal_content_on:
-                    content = self._hold_event_until_scored(
-                        content, index, held_events
-                    )
+                    content = self._hold_event_until_scored(content, index, held_events)
                     if content is None:
                         continue
 
@@ -4194,7 +4196,8 @@ class OpenAIServingChat(OpenAIServingBase):
                             created=created,
                             choices=[
                                 ChatCompletionResponseStreamChoice(
-                                    omit_null_logprobs=self.chat_encoding_spec == "kimi_k3",
+                                    omit_null_logprobs=self.chat_encoding_spec
+                                    == "kimi_k3",
                                     index=index,
                                     delta=DeltaMessage(
                                         hidden_states=response_hidden_states

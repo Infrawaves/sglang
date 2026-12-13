@@ -38,8 +38,18 @@ _DEFS_REF_PREFIX = "#/$defs/"
 _NO_TYPES = object()
 _OBJECT_KEYWORDS = frozenset({"properties", "required", "additionalProperties"})
 _ARRAY_KEYWORDS = frozenset({"items", "minItems", "maxItems"})
-_CONTAINER_METADATA = frozenset(
-    {"title", "description", "default", "examples", "example", "$defs", "definitions"}
+_ANNOTATIONS = frozenset(
+    {
+        "title",
+        "description",
+        "default",
+        "examples",
+        "example",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
+        "$comment",
+    }
 )
 
 _Sources = List[dict]
@@ -457,12 +467,15 @@ def _response_grammar_schema(schema: str) -> str:
             continue
         if keywords.isdisjoint(node):
             continue
-        if node.keys() - keywords - _CONTAINER_METADATA - {"type"}:
+        if node.keys() - keywords - _ANNOTATIONS - {"type", "$defs", "definitions"}:
             continue
         branch = {"type": kind}
         for key in list(node):
             if key in keywords:
                 branch[key] = node.pop(key)
+            elif key in _ANNOTATIONS:
+                # These describe the value to the model, not its allowed shape.
+                del node[key]
         del node["type"]
         node["anyOf"] = [branch if t == kind else {"type": "null"} for t in types]
         moved[id(node)] = types.index(kind)
@@ -565,10 +578,25 @@ def main() -> None:
         level = header.removeprefix("response:")
         try:
             validator.validate_schema(schema, {"validateLevel": level})
-            if header.startswith("response:"):
-                schema = _response_grammar_schema(schema)
-            canonical, warning = validator.canonical_schema(schema)
-            canonical = _declared_order(canonical=canonical, original=schema)
+            grammar = (
+                _response_grammar_schema(schema)
+                if header.startswith("response:")
+                else schema
+            )
+            canonical, warning = validator.canonical_schema(grammar)
+            if canonical == "{}" and grammar != schema:
+                # Expansion can push a valid input over Walle's size limit.
+                # Retry without annotations, never with an unconstrained root.
+                root = json.loads(grammar)
+                for node in _schema_nodes(root):
+                    for key in _ANNOTATIONS.intersection(node):
+                        del node[key]
+                stripped = json.dumps(root, ensure_ascii=False)
+                if stripped != grammar:
+                    canonical, warning = validator.canonical_schema(stripped)
+                if canonical == "{}":
+                    raise ValueError(warning or "empty grammar after schema expansion")
+            canonical = _declared_order(canonical=canonical, original=grammar)
             reply = {"canonical": canonical, "warning": warning, "error": None}
         except ValueError as exc:
             reply = {"canonical": None, "warning": None, "error": str(exc)}

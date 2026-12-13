@@ -446,8 +446,10 @@ async def resolve_kimi_k3_response_schema(
 
     Raises WalleBusyError on queue timeout, WalleTimeoutError on execution
     timeout, or WalleCrashError on worker startup or transport failure."""
+    # Prompt-only requests need the original verdict, even when expanding
+    # the answer grammar for the same schema would exceed Walle's limits.
     verdicts = await _process_walle_resolver().verdicts(
-        {0: schema}, level=level, for_response=True
+        {0: schema}, level=level, for_response=strict is not False
     )
     canonical, rejection = verdicts[0]
     if rejection is not None:

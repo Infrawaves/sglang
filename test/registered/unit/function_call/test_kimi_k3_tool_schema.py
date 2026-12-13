@@ -977,8 +977,15 @@ class TestResolveToolAndResponseSchemas(CustomTestCase):
                     "moonshot flavored json schema, details: <infinite recursion>",
                     error,
                 )
-        # Same valid and bad schemas hit the SHA-256 LRU cache after first ask.
-        self.assertEqual(pool.calls, 2)
+        # True and None share the answer grammar. Prompt-only requests
+        # share the original verdict with tool schemas.
+        tool = Tool(function=Function(name="f", parameters=valid, strict=True))
+        parameters, error = run_on_tool_schema_loop(
+            resolve_kimi_k3_tool_schemas([tool], level="lite")
+        )
+        self.assertIsNone(error)
+        self.assertEqual(parameters, [repaired])
+        self.assertEqual(pool.calls, 4)
 
     def test_only_loose_skips_the_root_type_check(self):
         """The official API's root type check runs before walle at lite, strict

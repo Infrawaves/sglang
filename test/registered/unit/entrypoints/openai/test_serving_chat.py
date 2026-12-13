@@ -25,22 +25,21 @@ from unittest.mock import Mock, patch
 import xgrammar as xgr
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
+from jsonschema import Draft202012Validator, SchemaError
 from tokenizers import Tokenizer as BackendTokenizer
 from tokenizers import models as tokenizer_models
 from tokenizers import pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from transformers.utils.chat_template_utils import _compile_jinja_template
-from fastapi.responses import StreamingResponse
 from xgrammar import Grammar
-from jsonschema import Draft202012Validator, SchemaError
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import encode_prompt_segments
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
-    Function,
     ChatCompletionResponse,
+    Function,
     MessageProcessingResult,
     StreamOptions,
     Tool,
@@ -727,7 +726,9 @@ class ServingChatTestCase(CustomTestCase):
                 ("decode", "X-Sgl"),
                 ("decode", "x-SGL"),
             ):
-                with self.subTest(finish_reason=finish_reason, prefix=prefix, mode=mode):
+                with self.subTest(
+                    finish_reason=finish_reason, prefix=prefix, mode=mode
+                ):
                     with (
                         get_disagg().override(disaggregation_mode=mode),
                         envs.SGLANG_USAGE_HEADER_PREFIX.override(prefix),
@@ -8310,9 +8311,9 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
         self.tm.process_request_preprocessor = None
         schema = {"type": "object", "properties": {"lat": {"type": "number"}}}
         answer = {"content": '{"lat":'}
-        framed = get_kimik3_json_response_structural_tag(schema).model_dump(
-            by_alias=True
-        )
+        framed = get_kimik3_json_response_structural_tag(
+            schema, thinking_mode=True
+        ).model_dump(by_alias=True)
         for last, strict, expected in (
             (answer, {}, HTTPStatus.BAD_REQUEST),
             (answer, {"strict": True}, HTTPStatus.BAD_REQUEST),
@@ -8350,6 +8351,10 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
                 tag = params.get("structural_tag")
                 self.assertEqual(json.loads(tag) if tag is not None else None, expected)
                 self.assertEqual(adapted.require_reasoning, "reasoning_content" in last)
+                self.assertEqual(
+                    get_request_reasoning_in_grammar(params.get("custom_params")),
+                    "reasoning_content" in last,
+                )
 
     def test_partial_usage_reports_the_reopened_channel_as_input(self):
         """Moonshot counts the whole rendered prompt as input and only the
@@ -9479,9 +9484,7 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
 
         end = [c for c in choices if self._is_end_frame(c)]
         self.assertEqual(len(end), 1)
-        self.assertEqual(
-            [e["token"] for e in end[0]["logprobs"]["content"]], ["t2"]
-        )
+        self.assertEqual([e["token"] for e in end[0]["logprobs"]["content"]], ["t2"])
         self._assert_no_logprobs_only_frame(frames)
 
     def test_end_frame_carries_an_empty_logprobs_object_when_nothing_is_left(self):
