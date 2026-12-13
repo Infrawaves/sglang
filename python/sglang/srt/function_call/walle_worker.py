@@ -36,8 +36,22 @@ _STRUCTURE_KEYWORDS = frozenset(
 )
 _DEFS_REF_PREFIX = "#/$defs/"
 _NO_TYPES = object()
-_OBJECT_KEYWORDS = frozenset({"properties", "required", "additionalProperties"})
-_ARRAY_KEYWORDS = frozenset({"items", "minItems", "maxItems"})
+_NULLABLE_KEYWORDS = {
+    "object": frozenset(
+        {
+            "properties",
+            "required",
+            "additionalProperties",
+            "minProperties",
+            "maxProperties",
+        }
+    ),
+    "array": frozenset({"items", "minItems", "maxItems", "uniqueItems"}),
+    "string": frozenset({"minLength", "maxLength", "pattern"}),
+    "integer": frozenset({"minimum", "maximum"}),
+    "number": frozenset({"minimum", "maximum"}),
+    "boolean": frozenset(),
+}
 _ANNOTATIONS = frozenset(
     {
         "title",
@@ -440,46 +454,100 @@ def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
     return order
 
 
-def _response_grammar_schema(schema: str) -> str:
-    """Keep nullable containers intact when Walle canonicalizes an accepted answer.
+def _remove_redundant_bounds(branch: dict) -> None:
+    """Walle drops these keywords. Only remove bounds already implied by the shape."""
+    if "uniqueItems" in branch:
+        if branch["uniqueItems"] is not False:
+            raise ValueError("cannot enforce uniqueItems on a nullable array")
+        del branch["uniqueItems"]
+    properties = branch.get("properties", {})
+    if "minProperties" in branch:
+        lower = branch.pop("minProperties")
+        required = branch.get("required", [])
+        if not (
+            type(lower) is int
+            and isinstance(properties, dict)
+            and isinstance(required, list)
+            and all(isinstance(key, str) for key in required)
+            and 0 <= lower <= len(properties.keys() & required)
+        ):
+            raise ValueError("cannot enforce minProperties on a nullable object")
+    if "maxProperties" in branch:
+        upper = branch.pop("maxProperties")
+        if not (
+            type(upper) is int
+            and branch.get("additionalProperties") is False
+            and isinstance(properties, dict)
+            and len(properties) <= upper
+        ):
+            raise ValueError("cannot enforce maxProperties on a nullable object")
 
-    Walle clears a multi-type node with structural keywords to {}. Split
-    only simple nullable pairs, keeping all constraints in the non-null
-    branch. A sibling enum, ref or combinator may also constrain null.
+
+def _response_grammar_schema(schema: str) -> str:
+    """Preserve simple nullable pairs when Walle canonicalizes an accepted answer.
+
+    Only type-specific assertions belong on the non-null branch. An enum,
+    reference or combinator can also constrain null and must stay intact.
     """
     if '"null"' not in schema:
         return schema
     root = json.loads(schema)
     moved: Dict[int, int] = {}
+    changed = False
     refs = []
     for node in _schema_nodes(root):
         ref = node.get("$ref")
         if isinstance(ref, str) and ref.startswith("#/"):
             refs.append(node)
         types = node.get("type")
-        if types in (["object", "null"], ["null", "object"]):
-            kind = "object"
-            keywords = _OBJECT_KEYWORDS
-        elif types in (["array", "null"], ["null", "array"]):
-            kind = "array"
-            keywords = _ARRAY_KEYWORDS
-        else:
+        if not isinstance(types, list) or len(types) != 2 or "null" not in types:
             continue
+        kind = types[1] if types[0] == "null" else types[0]
+        if not isinstance(kind, str) or kind not in _NULLABLE_KEYWORDS:
+            continue
+
+        # Walle 0.1.19 errors on a null enum member before trying the
+        # second type if the first one is numeric. Keep the enum intact.
+        enum = node.get("enum")
+        if (
+            kind in ("integer", "number")
+            and types[0] == kind
+            and isinstance(enum, list)
+            and None in enum
+        ):
+            node["type"] = ["null", kind]
+            changed = True
+
+        keywords = _NULLABLE_KEYWORDS[kind]
+        # Leave identifiers and declarations at their original scope.
+        extra = (
+            node.keys()
+            - keywords
+            - _ANNOTATIONS
+            - {"type", "$defs", "definitions", "$id", "$schema"}
+        )
+        # The type already permits null. OpenAPI metadata adds no constraint.
+        if any(
+            not key.startswith("x-") and not (key == "nullable" and node[key] is True)
+            for key in extra
+        ):
+            continue
+        # Even a default of null can cause Walle to erase a scalar's type.
+        for key in _ANNOTATIONS.intersection(node) | extra:
+            del node[key]
+            changed = True
         if keywords.isdisjoint(node):
             continue
-        if node.keys() - keywords - _ANNOTATIONS - {"type", "$defs", "definitions"}:
-            continue
+
         branch = {"type": kind}
         for key in list(node):
             if key in keywords:
                 branch[key] = node.pop(key)
-            elif key in _ANNOTATIONS:
-                # These describe the value to the model, not its allowed shape.
-                del node[key]
+        _remove_redundant_bounds(branch)
         del node["type"]
         node["anyOf"] = [branch if t == kind else {"type": "null"} for t in types]
         moved[id(node)] = types.index(kind)
-    if not moved:
+    if not moved and not changed:
         return schema
 
     # References to a container still name the union. A pointer through

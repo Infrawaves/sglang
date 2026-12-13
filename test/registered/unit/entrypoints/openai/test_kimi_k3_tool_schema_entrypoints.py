@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -394,6 +395,137 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                     self.assertEqual(response.status_code, 400)
                     self.assertIn("multiple types", response.body.decode())
                     self.assertIsNone(self.internal_request)
+
+    def test_nullable_numeric_enum_in_answers(self):
+        for call, kind, null_first, nullable in product(
+            (self._chat_response_format, self._responses_text_format),
+            ("integer", "number"),
+            (False, True),
+            (False, True),
+        ):
+            types = ["null", kind] if null_first else [kind, "null"]
+            values = [1, 2] if kind == "integer" else [1.5, 2]
+            enum = values + [None] if nullable else values
+            schema = {
+                "type": "object",
+                "properties": {
+                    "v": {
+                        "type": ["array", "null"],
+                        "items": {"type": types, "enum": enum},
+                    }
+                },
+                "required": ["v"],
+            }
+            with self.subTest(route=call.__name__, types=types, enum=enum):
+                self.internal_request = None
+                call(schema)
+                self.assertIsNotNone(self.internal_request)
+                good = ['{"v":null}', '{"v":[2]}']
+                bad = ['{"v":[9]}', '{"v":["x"]}']
+                (good if nullable else bad).append('{"v":[null]}')
+                self._assert_grammar(
+                    accepts=[x + RESPONSE_CLOSE for x in good],
+                    rejects=[x + RESPONSE_CLOSE for x in bad],
+                )
+                kwargs = self.serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.kwargs
+                self.assertEqual(
+                    kwargs["response_format"]["json_schema"]["schema"],
+                    schema,
+                )
+
+    def test_nullable_scalar_constraints_survive_canonicalization(self):
+        fields = {
+            "active": {"type": ["boolean", "null"], "default": None},
+            "score": {"type": ["null", "integer"], "minimum": 0},
+            "tags": {
+                "type": ["array", "null"],
+                "uniqueItems": False,
+                "items": {"type": ["string", "null"], "minLength": 1, "default": None},
+            },
+        }
+        schema = {
+            "type": ["object", "null"],
+            "properties": fields,
+            "required": list(fields),
+            "additionalProperties": False,
+            "minProperties": 1,
+            "maxProperties": 3,
+        }
+        valid = {"active": True, "score": 0, "tags": ["ok", None]}
+        invalid = (
+            {"active": 1},
+            {"score": -1},
+            {"tags": [""]},
+            {"tags": [1]},
+            {"tags": "x"},
+            {"other": 1},
+        )
+        for level in ("lite", "loose"):
+            with self.subTest(level=level):
+                self.internal_request = None
+                self._responses_text_format(schema, schema_validation_level=level)
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=(
+                        "null" + RESPONSE_CLOSE,
+                        json.dumps(valid) + RESPONSE_CLOSE,
+                        json.dumps(dict.fromkeys(fields)) + RESPONSE_CLOSE,
+                    ),
+                    rejects=["{}" + RESPONSE_CLOSE]
+                    + [
+                        json.dumps({**valid, **bad}) + RESPONSE_CLOSE for bad in invalid
+                    ],
+                )
+
+    def test_nullable_record_metadata_stays_out_of_the_grammar(self):
+        for metadata in (
+            {"$id": "record"},
+            {"$schema": "https://json-schema.org/draft/2020-12/schema"},
+            {"x-display": "record"},
+            {"nullable": True},
+        ):
+            with self.subTest(metadata=metadata):
+                record = {
+                    **metadata,
+                    "type": ["object", "null"],
+                    "properties": {"n": {"type": "integer"}},
+                    "required": ["n"],
+                }
+                schema = {
+                    "type": "object",
+                    "properties": {"v": record},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                self._responses_text_format(schema)
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=(
+                        '{"v":null}' + RESPONSE_CLOSE,
+                        '{"v":{"n":1}}' + RESPONSE_CLOSE,
+                    ),
+                    rejects=(
+                        '{"v":"bad"}' + RESPONSE_CLOSE,
+                        '{"v":{}}' + RESPONSE_CLOSE,
+                    ),
+                )
+
+    def test_nullable_containers_cannot_drop_effective_constraints(self):
+        for field, keyword in (
+            ({"type": ["array", "null"], "items": {"type": "string"}}, "uniqueItems"),
+            ({"type": ["object", "null"], "properties": {}}, "minProperties"),
+            ({"type": ["null", "object"], "properties": {}}, "maxProperties"),
+        ):
+            with self.subTest(keyword=keyword):
+                field[keyword] = True if keyword == "uniqueItems" else 1
+                schema = {"type": "object", "properties": {"v": field}}
+                self.internal_request = None
+                response = self._responses_text_format(schema)
+                self.assertIsNone(self.internal_request)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(keyword, response.body.decode())
+                self._chat_response_format(schema, strict=False)
+                self.assertIsNotNone(self.internal_request)
 
     def test_answer_schema_expansion_at_the_walle_size_limit(self):
         # The nullable array adds 19 bytes. Walle measures compact JSON.
