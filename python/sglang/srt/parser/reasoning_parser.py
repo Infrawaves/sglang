@@ -645,6 +645,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        json_answer: bool = False,
     ):
         # strict-thinking flattens these to single token ids, so the full marker
         # "<|open|>response<|sep|>" is inexpressible. The bare name works: it
@@ -673,12 +674,66 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         # Unlike the base class, K3 cannot use `normal_text == ""` alone:
         # skipped-think and truncated marker-free reasoning end up identical.
         self._force_nonempty_content = force_nonempty_content
+        self._json_answer = json_answer
+        self._json_in_string = False
+        self._json_escaped = False
+        self._json_closed = False
         self._reasoning_done = False
         self._tools_passthrough = False
         self._stream_text = ""
         self._streamed_reasoning: list[str] = []
         self.replayed_reasoning_chars = 0
         self._discard_delayed_think_close = False
+
+    def _parse_json_channels(self, text: str, *, final: bool) -> StreamingParseResult:
+        """Follow the JSON grammar's pre-opened think and optional response opener.
+
+        Only a '<' outside a JSON string can start the closing frame. Keep
+        quote and escape state across chunks, including a truncated string.
+        """
+        if self._json_closed:
+            return StreamingParseResult()
+
+        text, self._buffer = self._buffer + text, ""
+        reasoning = ""
+        if self._in_reasoning:
+            reasoning, end, text = text.partition(THINK_CLOSE)
+            if not end and "<" in reasoning:
+                hold = partial_suffix_len(reasoning, [THINK_CLOSE])
+                if hold:
+                    if not final:
+                        self._buffer = reasoning[-hold:]
+                    reasoning = reasoning[:-hold]
+            if not self.stream_reasoning:
+                self._streamed_reasoning.append(reasoning)
+                if not end and not final:
+                    return StreamingParseResult()
+                reasoning = "".join(self._streamed_reasoning)
+                self._streamed_reasoning.clear()
+            if not end:
+                return StreamingParseResult(reasoning_text=reasoning)
+            self._in_reasoning = False
+
+        if not self._reasoning_done:
+            if len(text) < len(RESPONSE_OPEN) and RESPONSE_OPEN.startswith(text):
+                if not final:
+                    self._buffer = text
+                return StreamingParseResult(reasoning_text=reasoning)
+            text = text.removeprefix(RESPONSE_OPEN)
+            self._reasoning_done = True
+
+        for i, char in enumerate(text):
+            if self._json_escaped:
+                self._json_escaped = False
+            elif char == "\\":
+                self._json_escaped = True
+            elif char == '"':
+                self._json_in_string = not self._json_in_string
+            elif char == "<" and not self._json_in_string:
+                self._json_closed = True
+                text = text[:i]
+                break
+        return StreamingParseResult(reasoning_text=reasoning, normal_text=text)
 
     def _clean_content(self, text: str) -> str:
         tools_idx = text.find(TOOLS_OPEN)
@@ -711,6 +766,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         return self._clean_content(text.replace(self.think_end_token, ""))
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
+        if self._json_answer:
+            return self._parse_json_channels(text, final=True)
         in_reasoning = self._in_reasoning or self.think_start_token in text
         if not in_reasoning and self.think_end_token not in text:
             return StreamingParseResult(normal_text=self._clean_content(text))
@@ -757,6 +814,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         )
 
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+        if self._json_answer:
+            return self._parse_json_channels(new_text, final=False)
         self.replayed_reasoning_chars = 0
         self._buffer += new_text
         if self._force_nonempty_content:
@@ -846,6 +905,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=self._drain_content())
 
     def finish(self) -> StreamingParseResult:
+        if self._json_answer:
+            return self._parse_json_channels("", final=True)
         streamed_chars = sum(map(len, self._streamed_reasoning))
         self._streamed_reasoning.clear()
         if not self._force_nonempty_content:
@@ -2448,6 +2509,10 @@ class ReasoningParser:
 
         if prefix is None:
             prefix = getattr(request, "_response_parser_prefix", "")
+        if detector_class is KimiK3Detector and isinstance(
+            request, (ChatCompletionRequest, ResponsesRequest)
+        ):
+            kwargs["json_answer"] = request._response_parser_json_response_format
         if issubclass(detector_class, ResponseTemplateReasoningDetector):
             if prefix:
                 kwargs["prefix"] = prefix

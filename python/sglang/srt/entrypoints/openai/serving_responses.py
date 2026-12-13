@@ -627,7 +627,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         text_format = (
                             request.text.format if request.text is not None else None
                         )
-                        self._frame_kimi_k3_json_response(
+                        framed_json = self._frame_kimi_k3_json_response(
                             sampling_params,
                             processed_messages.tool_call_constraint,
                             processed_messages.require_reasoning,
@@ -639,6 +639,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 )
                             ),
                         )
+                        request._response_parser_json_response_format = framed_json
                         # Same predicate as the parsers' tool_call_parser_active.
                         tool_call_parsing_active = bool(
                             self.tool_call_parser
@@ -647,10 +648,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 self._response_tools_to_chat_tools(request),
                             )
                         )
-                        self._stop_kimi_k3_undeclared_tool_calls(
-                            sampling_params=sampling_params,
-                            tool_call_parsing_active=tool_call_parsing_active,
-                        )
+                        if not framed_json:
+                            self._stop_kimi_k3_undeclared_tool_calls(
+                                sampling_params=sampling_params,
+                                tool_call_parsing_active=tool_call_parsing_active,
+                            )
                         self._keep_kimi_k3_tool_calls_from_client_stops(
                             sampling_params=sampling_params,
                             tool_call_parsing_active=tool_call_parsing_active,

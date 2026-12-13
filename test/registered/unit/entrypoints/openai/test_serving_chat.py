@@ -59,6 +59,7 @@ from sglang.srt.function_call.kimik3_format import (
     MESSAGE_CLOSE,
     RESPONSE_CLOSE,
     THINK_CLOSE,
+    THINK_OPEN,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
@@ -3760,6 +3761,52 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual(
                     kwargs["response_format"]["type"], response_format["type"]
                 )
+
+    def test_kimi_k3_prefilled_json_keeps_marker_literals(self):
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.chat.tool_call_parser = "kimi_k3"
+        self.chat.reasoning_parser = "kimi_k3"
+        schema = {"type": "string"}
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Return JSON"}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": schema, "strict": True},
+            },
+            thinking={"type": "disabled"},
+            stop=["END"],
+        )
+        request._kimi_k3_canonical_response_schema = schema
+        ids = {
+            THINK_OPEN: [900, 910, 902],
+            THINK_CLOSE: [901, 910, 902],
+            TOOLS_OPEN: [900, 911, 902],
+            MESSAGE_CLOSE: [901, 912, 902],
+        }
+        with patch.object(self.chat, "_kimi_k3_marker_stop_ids", side_effect=ids.get):
+            adapted, _ = self.chat._convert_to_internal_request(
+                request, self.fastapi_request
+            )
+        custom = adapted.sampling_params["custom_params"]
+        self.assertIsNone(get_request_conditional_token_ban(custom))
+        self.assertEqual(
+            list(get_request_stop_token_sequences(custom)), [tuple(ids[MESSAGE_CLOSE])]
+        )
+        self.assertFalse(adapted.require_reasoning)
+        self.assertIn("END", adapted.sampling_params["stop"])
+        answer = json.dumps("literal " + THINK_CLOSE + RESPONSE_CLOSE + TOOLS_OPEN)
+        output = answer + RESPONSE_CLOSE + MESSAGE_CLOSE
+        parser = ReasoningParser("kimi_k3", request=request, force_reasoning=False)
+        self.assertEqual(parser.parse_non_stream(output), ("", answer))
+        parser = ReasoningParser("kimi_k3", request=request, force_reasoning=False)
+        pieces = [parser.parse_stream_chunk(c) for c in output]
+        pieces.append(parser.parse_stream_end())
+        self.assertEqual("".join(s for _, s in pieces), answer)
+        self.assertFalse(any(r for r, _ in pieces))
+        self.assertNotIn(TOOLS_OPEN, adapted.sampling_params["stop"])
 
     def test_kimi_k3_stops_reasoning_written_without_thinking(self):
         """Only a prompt that opens the response channel stops on a think close,

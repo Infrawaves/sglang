@@ -47,9 +47,11 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
 from sglang.srt.function_call.kimik3_format import (
     ARGUMENT_CLOSE,
     CALL_CLOSE,
+    MESSAGE_CLOSE,
     RESPONSE_CLOSE,
     RESPONSE_OPEN,
     THINK_CLOSE,
+    THINK_OPEN,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
@@ -682,6 +684,79 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
         self.assertFalse(
             GrammarMatcher(compiled).accept_string('{"n":"bad"}' + RESPONSE_CLOSE)
         )
+
+    def test_channel_markers_in_json_strings_are_data(self):
+        manager = self.serving.tokenizer_manager
+        manager.server_args.reasoning_parser = "kimi_k3"
+        self.serving = OpenAIServingResponses(manager, self.serving.template_manager)
+        schema = {
+            "type": "object",
+            "properties": {"s": {"type": "string"}},
+            "required": ["s"],
+        }
+        literal = (
+            'a"\\'
+            + RESPONSE_CLOSE
+            + RESPONSE_OPEN
+            + THINK_OPEN
+            + THINK_CLOSE
+            + TOOLS_OPEN
+            + RESPONSE_CLOSE
+            + MESSAGE_CLOSE
+            + "b"
+        )
+        answer = json.dumps({"s": literal})
+        output = "plan" + THINK_CLOSE + RESPONSE_OPEN + answer + RESPONSE_CLOSE
+
+        async def generate(request, raw_request=None):
+            self.internal_request = request
+            for end in ends:
+                chunk = engine_chunk(
+                    output[:end], completion_tokens=end, finish=end == len(output)
+                )
+                chunk["meta_info"]["weight_version"] = "default"
+                yield chunk
+
+        manager.generate_request = generate
+        for stream, ends in (
+            (False, [len(output)]),
+            (True, [len(output)]),
+            (True, range(1, len(output) + 1)),
+        ):
+            with self.subTest(stream=stream, chunks=len(ends)):
+                response = self._responses_text_format(schema, stream=stream)
+                if stream:
+                    events = event_payloads(
+                        _run(collect_stream_events(response.body_iterator))
+                    )
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    self.assertEqual(
+                        "".join(
+                            e["delta"]
+                            for e in events
+                            if e["type"] == "response.output_text.delta"
+                        ),
+                        answer,
+                    )
+                    self.assertEqual(
+                        [
+                            e["text"]
+                            for e in events
+                            if e["type"] == "response.output_text.done"
+                        ],
+                        [answer],
+                    )
+                    final = events[-1]["response"]
+                else:
+                    final = response.model_dump()
+                msg = next(
+                    item for item in final["output"] if item["type"] == "message"
+                )
+                self.assertEqual(msg["content"][0]["text"], answer)
+                params = self.internal_request.sampling_params
+                self.assertNotIn(TOOLS_OPEN, params.get("stop") or [])
+                compiled = _COMPILER.compile_structural_tag(params["structural_tag"])
+                self.assertTrue(_token_accepts(compiled, output))
 
     def test_reference_into_a_nullable_container_keeps_its_target(self):
         schema = {
