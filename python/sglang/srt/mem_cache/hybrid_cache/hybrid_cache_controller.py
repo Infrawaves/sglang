@@ -780,11 +780,14 @@ class HybridCacheController(BaseHiCacheController):
                 )
             return allocation
 
-        host_indices = self.mem_pool_host.alloc(
-            len(device_indices), reclaim=reclaim, start_owner=start_owner
-        )
-        if host_indices is None:
-            return None
+        if len(device_indices) == 0:
+            host_indices = torch.empty((0,), dtype=torch.int64)
+        else:
+            host_indices = self.mem_pool_host.alloc(
+                len(device_indices), reclaim=reclaim, start_owner=start_owner
+            )
+            if host_indices is None:
+                return None
         try:
             pool_transfers = self.mem_pool_host.resolve_host_transfers(
                 extra_pools,
@@ -794,13 +797,15 @@ class HybridCacheController(BaseHiCacheController):
         except BaseException as error:
             # No operation or DMA owns these slots until all pools resolve.
             # The side-pool resolver rolls back its own allocations.
-            try:
-                self.mem_pool_host.free(host_indices)
-            except BaseException as cleanup_error:
-                raise error from cleanup_error
+            if host_indices.numel() > 0:
+                try:
+                    self.mem_pool_host.free(host_indices)
+                except BaseException as cleanup_error:
+                    raise error from cleanup_error
             raise
         if pool_transfers is None and extra_pools:
-            self.mem_pool_host.free(host_indices)
+            if host_indices.numel() > 0:
+                self.mem_pool_host.free(host_indices)
             return None
         return host_indices, pool_transfers
 

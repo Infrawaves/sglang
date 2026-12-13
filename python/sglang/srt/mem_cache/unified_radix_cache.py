@@ -239,6 +239,10 @@ class UnifiedRadixCache(BasePrefixCache):
     uocr_doc_reuse: Optional[DocReuse] = None
     # SGLANG_KDA_L3_STATS: class of each Mamba state from insert to L3 write.
     kda_l3_stats: Optional[KdaL3StatsTracker] = None
+    # SGLANG_HICACHE_MAMBA_REQUEST_END_ONLY: omit intermediate Mamba backups in cache mode.
+    _mamba_request_end_only: bool = False
+    _insert_is_request_end: Optional[bool] = None
+    _insert_key_len: int = 0
 
     def __init__(
         self,
@@ -512,6 +516,11 @@ class UnifiedRadixCache(BasePrefixCache):
         # Reset Controller.
         self.session.slots.clear()
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
+        self._insert_is_request_end = None
+        self._insert_key_len = 0
+        # Formerly-intermediate nodes promoted to request endpoints while their
+        # KV-only write-through D2H was still in flight: node_id -> expected path_end.
+        self._deferred_mamba_endpoint_retries: dict[NodeId, int] = {}
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
         ] = {}
@@ -547,6 +556,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """Initialize HiCache infrastructure."""
         if kda_l3_stats.enabled() and ComponentType.MAMBA in self.components:
             self.kda_l3_stats = KdaL3StatsTracker()
+        self._mamba_request_end_only = envs.SGLANG_HICACHE_MAMBA_REQUEST_END_ONLY.get()
         self.host_memory_mode = get_memory().hicache_host_memory_mode
         if self.host_memory_mode == "buffer_only":
             supported = {
@@ -807,6 +817,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self.buffer_pipeline.begin_insert_walk(
                 is_request_end=params.is_request_end, key_len=len(params.key)
             )
+        else:
+            self._insert_is_request_end = params.is_request_end
+            self._insert_key_len = len(params.key)
         # External linker offloads (BackupKV) issued by this insert carry its session.
         self.insert_session_id = params.session_id
         # Pump the resumable insert, applying each step's actions at its barrier.
@@ -819,6 +832,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     assert not step.result.cache_actions
                     if self.buffer_pipeline is not None:
                         self.buffer_pipeline.on_insert_complete(step.result)
+                    else:
+                        self._on_cache_insert_complete(step.result)
                     return step.result
                 step = self.tree_core.resume_insert()
         finally:
@@ -827,6 +842,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._apply_cache_actions(self.tree_core.end_insert())
             finally:
                 self.insert_session_id = None
+                if self.buffer_pipeline is None:
+                    self._insert_is_request_end = None
+                    self._insert_key_len = 0
             if self.buffer_pipeline is not None:
                 self.buffer_pipeline.end_insert_walk()
 
@@ -1661,10 +1679,18 @@ class UnifiedRadixCache(BasePrefixCache):
         if (
             self.kda_l3_stats is not None
             and insert_params.mamba_value is not None
-            and not result.mamba_exist
+            and (
+                not result.mamba_exist
+                or (
+                    self._mamba_request_end_only
+                    and insert_params.is_request_end is True
+                )
+            )
         ):
             # The new state sits at the end of the inserted key, on the node
-            # the insert ended on.
+            # the insert ended on. When SGLANG_HICACHE_MAMBA_REQUEST_END_ONLY
+            # promotes a formerly intermediate device state to an endpoint,
+            # refresh its class so the upcoming L3 write logs cls=tail.
             self.kda_l3_stats.on_insert(
                 result.last_device_node,
                 rid=req.rid,
@@ -2142,6 +2168,118 @@ class UnifiedRadixCache(BasePrefixCache):
             self.tree_core.build_backup_kv_action(node_id)
         )
 
+    def _should_backup_mamba(self, node_id: NodeId) -> bool:
+        """Whether cache-mode backup should include Mamba for ``node_id``."""
+        if not self._mamba_request_end_only:
+            return True
+        if self._insert_is_request_end is None:
+            return True  # Preserve direct/manual/write_back backups without request context.
+        if not self._insert_is_request_end:
+            return False
+        # BackupKV also visits ancestors; only the actual endpoint qualifies.
+        (path,) = self.tree_core.collect_path_info([node_id])
+        return bool(path) and path[-1].path_end == self._insert_key_len
+
+    def _filter_backup_comp_xfers(
+        self, node_id: NodeId, comp_xfers: dict[ComponentType, list[PoolTransfer]]
+    ) -> dict[ComponentType, list[PoolTransfer]]:
+        if not comp_xfers or self._should_backup_mamba(node_id):
+            return comp_xfers
+        filtered: dict[ComponentType, list[PoolTransfer]] = {}
+        for ct, xfers in comp_xfers.items():
+            kept = [t for t in xfers if t.name != PoolName.MAMBA]
+            if kept:
+                filtered[ct] = kept
+        return filtered
+
+    def _is_node_write_through_pending(self, node_id: NodeId) -> bool:
+        ongoing = getattr(self, "ongoing_write_through", None)
+        if not ongoing:
+            return False
+        if node_id in ongoing:
+            return True
+        return any(node_id in entry.publish_node_ids for entry in ongoing.values())
+
+    @staticmethod
+    def _has_mamba_transfer(
+        comp_xfers: dict[ComponentType, list[PoolTransfer]],
+    ) -> bool:
+        return any(
+            t.name == PoolName.MAMBA for xfers in comp_xfers.values() for t in xfers
+        )
+
+    def _on_cache_insert_complete(self, result: InsertResult) -> None:
+        """Retry a formerly intermediate checkpoint when it becomes an endpoint."""
+        if (
+            not self._mamba_request_end_only
+            or self._insert_is_request_end is not True
+            or result.rotation_tail_declined
+            or self.cache_controller is None
+            or self.is_write_back
+        ):
+            return
+        node_id = result.last_device_node
+        if node_id is None or self.tree_core.is_root(node_id):
+            return
+        if self.tree_core.node_hit_count(node_id) < self.write_through_threshold:
+            return
+        if not self.tree_core.is_backuped(node_id):
+            return
+        if (
+            self.tree_core.get_component_device_value(node_id, BASE_COMPONENT_TYPE)
+            is None
+        ):
+            return
+        device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+        if device_value.numel() > 0 or not self._has_mamba_transfer(comp_xfers):
+            return
+        if self._is_node_write_through_pending(node_id):
+            # An earlier KV-only D2H for this node is still in flight; defer
+            # the Mamba-only backup until its ACK clears write_through_pending_id.
+            deferred = getattr(self, "_deferred_mamba_endpoint_retries", None)
+            if deferred is None:
+                deferred = {}
+                self._deferred_mamba_endpoint_retries = deferred
+            deferred[node_id] = self._insert_key_len
+            return
+        self._execute_and_commit_kv_backup(BackupKV(node_ids=[node_id]))
+
+    def _drain_deferred_mamba_endpoint_retries(self) -> None:
+        """Submit deferred Mamba-only backups once their KV-only D2H has ACKed."""
+        deferred = getattr(self, "_deferred_mamba_endpoint_retries", None)
+        if not deferred or self.cache_controller is None or self.is_write_back:
+            return
+        ready = [
+            (nid, expected_end)
+            for nid, expected_end in list(deferred.items())
+            if not self._is_node_write_through_pending(nid)
+        ]
+        if not ready:
+            return
+        queued = False
+        for nid, expected_end in ready:
+            deferred.pop(nid, None)
+            try:
+                (path,) = self.tree_core.collect_path_info([nid])
+            except KeyError:
+                continue
+            if not path or path[-1].path_end != expected_end:
+                continue
+            if not self.tree_core.is_backuped(nid):
+                continue
+            if (
+                self.tree_core.get_component_device_value(nid, BASE_COMPONENT_TYPE)
+                is None
+            ):
+                continue
+            device_value, comp_xfers = self.tree_core.build_backup_spec(nid)
+            if device_value.numel() > 0 or not self._has_mamba_transfer(comp_xfers):
+                continue
+            self._execute_and_commit_kv_backup(BackupKV(node_ids=[nid]))
+            queued = True
+        if queued:
+            self.flush_pending_backups()
+
     def _execute_and_commit_kv_backup(
         self, action: BackupKV, write_back: bool = False
     ) -> int:
@@ -2157,6 +2295,7 @@ class UnifiedRadixCache(BasePrefixCache):
         written = 0
         for node_id in action.node_ids:
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+            comp_xfers = self._filter_backup_comp_xfers(node_id, comp_xfers)
             # Overlapping chain actions may revisit nodes with Full KV already
             # backed up. Skip only when no transfer remains.
             if device_value.numel() == 0 and not comp_xfers:
@@ -4345,6 +4484,7 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_pool_names,
         ) = self._sync_hicache_ready_counts()
         self.writing_check(finish_count=write_finish_count)
+        self._drain_deferred_mamba_endpoint_retries()
         self.loading_check(finish_count=load_finish_count)
 
         if self.enable_storage and storage_queue_sizes:
