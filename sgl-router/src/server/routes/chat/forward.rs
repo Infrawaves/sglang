@@ -49,6 +49,10 @@ pub(super) struct SelectedWorkers {
     pub(super) prefill: Arc<Worker>,
     pub(super) decode: Option<Arc<Worker>>,
     pub(super) track_dispatch_timestamps: bool,
+    /// Variance-wall heavy-request slot claimed atomically during selection
+    /// (before prefix-route recording or duration guard creation), moved into
+    /// the prefill leg so it releases as soon as prefill finishes.
+    pub(super) heavy_guard: Option<HeavyRequestGuard>,
 }
 
 /// PD sends to both workers and returns the decode response.
@@ -133,7 +137,13 @@ pub(super) async fn forward_request_grpc<R: EngineRpc>(
             .await
         {
             Ok(workers) => workers,
-            Err(error) => return failed.unwrap_or((Err(error), None)),
+            Err(error) => {
+                let final_result = failed.unwrap_or((Err(error), None));
+                if let (Err(ApiError::PoolOverloaded { model, reason, .. }), _) = &final_result {
+                    ctx.metrics.record_overload_rejection(model, reason);
+                }
+                return final_result;
+            }
         };
         if failed.is_some() {
             ctx.metrics.record_retry(&request.model.0);
@@ -153,10 +163,18 @@ pub(super) async fn forward_request_grpc<R: EngineRpc>(
         .await
         {
             Ok(dispatched) => dispatched,
-            Err(error) => return (Err(error), None),
+            Err(error) => {
+                if let ApiError::PoolOverloaded { model, reason, .. } = &error {
+                    ctx.metrics.record_overload_rejection(model, reason);
+                }
+                return (Err(error), None);
+            }
         };
         let result = (dispatched.result, Some(dispatched.log_context));
         if dispatched.retry_excluding.is_empty() {
+            if let (Err(ApiError::PoolOverloaded { model, reason, .. }), _) = &result {
+                ctx.metrics.record_overload_rejection(model, reason);
+            }
             return result;
         }
         excluded.extend(dispatched.retry_excluding);
@@ -187,26 +205,8 @@ async fn dispatch<T: Transport>(
         prefill,
         decode,
         track_dispatch_timestamps,
+        heavy_guard,
     } = workers;
-    // Atomically claim a variance-wall heavy slot before allocating worker load or
-    // starting PD decode prealloc. In PD mode this guard is moved into the prefill
-    // task so it releases as soon as prefill finishes (not held during decode).
-    let limits = &ctx.config.model.reorg_admission;
-    let heavy_guard = if request.is_heavy(limits) {
-        match ctx.heavy_gate.try_acquire(&prefill) {
-            Ok(guard) => guard,
-            Err(rejection) => {
-                return Err(ApiError::PoolOverloaded {
-                    model: request.model.0.clone(),
-                    reason: rejection.as_str().into(),
-                    retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
-                    upstream_status: None,
-                });
-            }
-        }
-    } else {
-        None
-    };
     let decode_url_header = decode
         .as_ref()
         .and_then(|worker| parse_decode_url_header(&worker.url));

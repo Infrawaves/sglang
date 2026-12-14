@@ -124,6 +124,11 @@ pub struct EngineReportedLoadSnapshot {
     /// Least pending prefill work on any one DP rank, for the workers in `workers`.
     min_rank_pending: HashMap<String, u64>,
     native_cache_workers: HashMap<String, EngineReportedSchedulingLoad>,
+    /// Last-known native cache loads for workers that have reported before but
+    /// are no longer fresh/rank-complete (> 5s stale or missing a rank). Kept
+    /// separately so load-ranking policies stay fresh-only while overload
+    /// admission never fails open to 0 load on a stalled worker.
+    stale_native_cache_workers: HashMap<String, EngineReportedSchedulingLoad>,
 }
 
 impl EngineReportedLoadSnapshot {
@@ -177,6 +182,22 @@ impl EngineReportedLoadSnapshot {
         self.native_cache_workers.get(worker_url)
     }
 
+    /// Returns last-known native monitor data for a worker whose report went
+    /// stale or lost a rank after previously reporting.
+    pub fn stale_native_cache_load_for_url(
+        &self,
+        worker_url: &str,
+    ) -> Option<&EngineReportedSchedulingLoad> {
+        self.stale_native_cache_workers.get(worker_url)
+    }
+
+    /// True when at least one worker in this snapshot has ever reported native
+    /// monitor data (fresh or stale). Used to distinguish an overdue silent
+    /// worker from a cluster that never publishes ZMQ LoadStat.
+    pub fn has_any_native_cache_reports(&self) -> bool {
+        !self.native_cache_workers.is_empty() || !self.stale_native_cache_workers.is_empty()
+    }
+
     /// Builds a view from worker data that already passed freshness and rank checks.
     /// Production requests should use [`EngineReportedLoadTable::capture_snapshot`].
     pub fn from_workers(version: u64, workers: HashMap<String, EngineReportedWorkerLoad>) -> Self {
@@ -185,6 +206,7 @@ impl EngineReportedLoadSnapshot {
             workers,
             min_rank_pending: HashMap::new(),
             native_cache_workers: HashMap::new(),
+            stale_native_cache_workers: HashMap::new(),
         }
     }
 
@@ -214,6 +236,7 @@ impl EngineReportedLoadSnapshot {
             workers: basic,
             min_rank_pending: HashMap::new(),
             native_cache_workers: workers,
+            stale_native_cache_workers: HashMap::new(),
         }
     }
 }
@@ -320,14 +343,19 @@ pub fn decode_load_stat(payload: &[u8]) -> Result<LoadStat, rmp_serde::decode::E
 /// pinning a worker at its last reported value.
 const DEFAULT_FRESHNESS: Duration = Duration::from_secs(5);
 
+/// Exponential moving average smoothing factor for per-rank prefill throughput
+/// (uncached tokens/sec). Smooths ~1s short-prompt spikes over ~4–7 busy ticks
+/// while staying responsive to genuine long-context / ViT regime shifts.
+const PREFILL_THROUGHPUT_EMA_ALPHA: f64 = 0.25;
+
 #[derive(Debug, Clone)]
 struct LoadEntry {
     load: LoadStat,
-    previous_native_cache: Option<NativeCacheRankLoad>,
+    smoothed_prefill_tps: Option<f64>,
     at: Instant,
 }
 
-type NativeRankObservation = (LoadStat, Option<NativeCacheRankLoad>, bool, Instant);
+type NativeRankObservation = (LoadStat, Option<f64>, bool, Instant);
 type NativeWorkerObservations = HashMap<u32, NativeRankObservation>;
 
 /// Per-`(worker_url, dp_rank)` engine-reported load, written by the load
@@ -366,15 +394,48 @@ impl EngineReportedLoadTable {
     /// Record the latest load for one `(worker_url, dp_rank)`.
     pub fn set(&self, url: &str, dp_rank: u32, load: LoadStat, at: Instant) {
         let key = (url.to_string(), dp_rank);
-        let previous_native_cache = self
-            .by_rank
-            .get(&key)
-            .and_then(|entry| entry.load.native_cache.clone());
+        let smoothed_prefill_tps = {
+            let prev = self.by_rank.get(&key);
+            let prev_native = prev.as_deref().and_then(|e| e.load.native_cache.as_ref());
+            let prev_ema = prev.as_deref().and_then(|e| e.smoothed_prefill_tps);
+            match (prev_native, load.native_cache.as_ref()) {
+                (Some(prev_n), Some(curr_n)) => {
+                    if curr_n.total_prefill_uncached_tokens < prev_n.total_prefill_uncached_tokens
+                        || curr_n.total_prefill_busy_us < prev_n.total_prefill_busy_us
+                    {
+                        // Counters went backwards (engine restarted); reset EMA.
+                        None
+                    } else if curr_n.total_prefill_uncached_tokens
+                        > prev_n.total_prefill_uncached_tokens
+                        && curr_n.total_prefill_busy_us > prev_n.total_prefill_busy_us
+                    {
+                        let tokens = curr_n.total_prefill_uncached_tokens
+                            - prev_n.total_prefill_uncached_tokens;
+                        let busy_us =
+                            curr_n.total_prefill_busy_us - prev_n.total_prefill_busy_us;
+                        let rate = 1_000_000.0 * tokens as f64 / busy_us as f64;
+                        if rate.is_finite() && rate > 0.0 {
+                            Some(prev_ema.map_or(rate, |ema| {
+                                PREFILL_THROUGHPUT_EMA_ALPHA * rate
+                                    + (1.0 - PREFILL_THROUGHPUT_EMA_ALPHA) * ema
+                            }))
+                        } else {
+                            prev_ema
+                        }
+                    } else {
+                        // Idle tick (no new busy time); retain prior smoothed rate.
+                        prev_ema
+                    }
+                }
+                (_, Some(_)) => None,
+                _ => None,
+            }
+        };
         self.by_rank.insert(
             key,
             LoadEntry {
                 load,
-                previous_native_cache,
+                smoothed_prefill_tps,
                 at,
             },
         );
@@ -476,14 +537,20 @@ impl EngineReportedLoadTable {
             .collect()
     }
 
-    /// Aggregates complete native Cache-Aware monitor data.
+    /// Aggregates native Cache-Aware monitor data into `(fresh, stale)` maps.
     ///
-    /// Every rank must be fresh, capacity-valid, and include the #34608
-    /// extension. Otherwise the worker is omitted from monitor-backed guards.
-    fn fresh_native_cache_worker_loads(
+    /// A worker enters `fresh` only when every required rank is fresh,
+    /// capacity-valid, and carries the #34608 extension. A worker that has
+    /// previously reported valid native data but now has at least one stale
+    /// rank (> `self.freshness`) enters `stale` with its last-known summed
+    /// snapshot so overload admission never degrades a stalled worker to 0 load.
+    fn partition_native_cache_worker_loads(
         &self,
         now: Instant,
-    ) -> HashMap<String, EngineReportedSchedulingLoad> {
+    ) -> (
+        HashMap<String, EngineReportedSchedulingLoad>,
+        HashMap<String, EngineReportedSchedulingLoad>,
+    ) {
         let mut observed: HashMap<String, NativeWorkerObservations> = HashMap::new();
         for entry in self.by_rank.iter() {
             let at = entry.value().at;
@@ -492,7 +559,7 @@ impl EngineReportedLoadTable {
                 entry.key().1,
                 (
                     entry.value().load.clone(),
-                    entry.value().previous_native_cache.clone(),
+                    entry.value().smoothed_prefill_tps,
                     fresh,
                     at,
                 ),
@@ -506,107 +573,115 @@ impl EngineReportedLoadTable {
                 .insert(entry.key().1);
         }
         let workers: HashSet<String> = observed.keys().chain(expected.keys()).cloned().collect();
-        workers
-            .into_iter()
-            .filter_map(|url| {
-                let ranks = observed.get(&url)?;
-                let required: Vec<u32> = match expected.get(&url) {
-                    Some(expected_ranks) => expected_ranks.iter().copied().collect(),
-                    None => ranks.keys().copied().collect(),
+        let mut fresh_workers = HashMap::new();
+        let mut stale_workers = HashMap::new();
+
+        for url in workers {
+            let Some(ranks) = observed.get(&url) else {
+                continue;
+            };
+            let required: Vec<u32> = match expected.get(&url) {
+                Some(expected_ranks) => expected_ranks.iter().copied().collect(),
+                None => ranks.keys().copied().collect(),
+            };
+            let mut num_running_reqs = 0u64;
+            let mut num_waiting_reqs = 0u64;
+            let mut num_waiting_uncached_tokens = 0u64;
+            let mut num_used_tokens = 0u64;
+            let mut num_total_tokens = 0u64;
+            let mut max_total_num_tokens = 0u64;
+            let mut max_running_requests = 0u64;
+            let mut total_prefill_uncached_tokens = 0u64;
+            let mut total_prefill_input_tokens = Some(0u64);
+            let mut oldest_at = None;
+            let mut prefill_throughput_tokens_per_s = 0.0f64;
+            let mut complete_prefill_sample = !required.is_empty();
+            let mut any_stale = false;
+            let mut any_incomplete = false;
+
+            for rank in required {
+                let Some((load, smoothed_tps, fresh, at)) = ranks.get(&rank) else {
+                    any_incomplete = true;
+                    complete_prefill_sample = false;
+                    continue;
                 };
-                let mut num_running_reqs = 0u64;
-                let mut num_waiting_reqs = 0u64;
-                let mut num_waiting_uncached_tokens = 0u64;
-                let mut num_used_tokens = 0u64;
-                let mut num_total_tokens = 0u64;
-                let mut max_total_num_tokens = 0u64;
-                let mut max_running_requests = 0u64;
-                let mut total_prefill_uncached_tokens = 0u64;
-                let mut total_prefill_input_tokens = Some(0u64);
-                let mut oldest_at = None;
-                let mut prefill_throughput_tokens_per_s = 0.0f64;
-                let mut complete_prefill_sample = !required.is_empty();
-
-                for rank in required {
-                    let (load, previous, fresh, at) = ranks.get(&rank)?;
-                    let native = load.native_cache.as_ref()?;
-                    if !fresh || load.max_total_num_tokens == 0 || native.max_running_requests == 0
-                    {
-                        return None;
-                    }
-                    num_running_reqs = num_running_reqs.saturating_add(load.num_running_reqs);
-                    num_waiting_reqs = num_waiting_reqs.saturating_add(load.num_waiting_reqs);
-                    num_waiting_uncached_tokens = num_waiting_uncached_tokens
-                        .saturating_add(native.num_waiting_uncached_tokens);
-                    num_used_tokens = num_used_tokens.saturating_add(load.num_tokens);
-                    num_total_tokens = num_total_tokens.saturating_add(native.num_total_tokens);
-                    max_total_num_tokens =
-                        max_total_num_tokens.saturating_add(load.max_total_num_tokens);
-                    max_running_requests =
-                        max_running_requests.saturating_add(native.max_running_requests);
-                    total_prefill_uncached_tokens = total_prefill_uncached_tokens
-                        .saturating_add(native.total_prefill_uncached_tokens);
-                    total_prefill_input_tokens = total_prefill_input_tokens
-                        .zip(native.total_prefill_input_tokens)
-                        .map(|(sum, rank)| sum.saturating_add(rank));
-                    oldest_at = Some(oldest_at.map_or(*at, |oldest: Instant| oldest.min(*at)));
-
-                    match previous {
-                        Some(previous)
-                            if native.total_prefill_uncached_tokens
-                                > previous.total_prefill_uncached_tokens
-                                && native.total_prefill_busy_us
-                                    > previous.total_prefill_busy_us =>
-                        {
-                            let tokens = native.total_prefill_uncached_tokens
-                                - previous.total_prefill_uncached_tokens;
-                            let busy_us =
-                                native.total_prefill_busy_us - previous.total_prefill_busy_us;
-                            let rate = 1_000_000.0 * tokens as f64 / busy_us as f64;
-                            if rate.is_finite() && rate > 0.0 {
-                                prefill_throughput_tokens_per_s += rate;
-                            } else {
-                                complete_prefill_sample = false;
-                            }
-                        }
-                        _ => complete_prefill_sample = false,
-                    }
+                let Some(native) = load.native_cache.as_ref() else {
+                    any_incomplete = true;
+                    complete_prefill_sample = false;
+                    continue;
+                };
+                if load.max_total_num_tokens == 0 || native.max_running_requests == 0 {
+                    any_incomplete = true;
+                    complete_prefill_sample = false;
+                    continue;
                 }
-                let prefill_throughput_tokens_per_s =
-                    complete_prefill_sample.then_some(prefill_throughput_tokens_per_s);
-                let estimated_prefill_queue_ms = prefill_throughput_tokens_per_s
-                    .map(|rate| 1_000.0 * num_waiting_uncached_tokens as f64 / rate);
-                oldest_at.map(|captured_at| {
-                    (
-                        url,
-                        EngineReportedSchedulingLoad {
-                            num_running_reqs,
-                            num_waiting_reqs,
-                            num_waiting_uncached_tokens,
-                            num_used_tokens,
-                            num_total_tokens,
-                            max_total_num_tokens,
-                            max_running_requests,
-                            prefill_throughput_tokens_per_s,
-                            estimated_prefill_queue_ms,
-                            total_prefill_uncached_tokens,
-                            total_prefill_input_tokens,
-                            captured_at,
-                        },
-                    )
-                })
-            })
-            .collect()
+                any_stale |= !*fresh;
+                num_running_reqs = num_running_reqs.saturating_add(load.num_running_reqs);
+                num_waiting_reqs = num_waiting_reqs.saturating_add(load.num_waiting_reqs);
+                num_waiting_uncached_tokens = num_waiting_uncached_tokens
+                    .saturating_add(native.num_waiting_uncached_tokens);
+                num_used_tokens = num_used_tokens.saturating_add(load.num_tokens);
+                num_total_tokens = num_total_tokens.saturating_add(native.num_total_tokens);
+                max_total_num_tokens =
+                    max_total_num_tokens.saturating_add(load.max_total_num_tokens);
+                max_running_requests =
+                    max_running_requests.saturating_add(native.max_running_requests);
+                total_prefill_uncached_tokens = total_prefill_uncached_tokens
+                    .saturating_add(native.total_prefill_uncached_tokens);
+                total_prefill_input_tokens = total_prefill_input_tokens
+                    .zip(native.total_prefill_input_tokens)
+                    .map(|(sum, rank)| sum.saturating_add(rank));
+                oldest_at = Some(oldest_at.map_or(*at, |oldest: Instant| oldest.min(*at)));
+
+                match smoothed_tps {
+                    Some(rate) if rate.is_finite() && *rate > 0.0 => {
+                        prefill_throughput_tokens_per_s += rate;
+                    }
+                    _ => complete_prefill_sample = false,
+                }
+            }
+
+            let Some(captured_at) = oldest_at else {
+                continue;
+            };
+            let prefill_throughput_tokens_per_s =
+                complete_prefill_sample.then_some(prefill_throughput_tokens_per_s);
+            let estimated_prefill_queue_ms = prefill_throughput_tokens_per_s
+                .map(|rate| 1_000.0 * num_waiting_uncached_tokens as f64 / rate);
+            let aggregate = EngineReportedSchedulingLoad {
+                num_running_reqs,
+                num_waiting_reqs,
+                num_waiting_uncached_tokens,
+                num_used_tokens,
+                num_total_tokens,
+                max_total_num_tokens,
+                max_running_requests,
+                prefill_throughput_tokens_per_s,
+                estimated_prefill_queue_ms,
+                total_prefill_uncached_tokens,
+                total_prefill_input_tokens,
+                captured_at,
+            };
+            if !any_stale && !any_incomplete {
+                fresh_workers.insert(url, aggregate);
+            } else if any_stale {
+                stale_workers.insert(url, aggregate);
+            }
+        }
+        (fresh_workers, stale_workers)
     }
 
     /// Captures one immutable view for all routing decisions in a request.
     pub fn capture_snapshot(&self, now: Instant) -> EngineReportedLoadSnapshot {
         let mut min_rank_pending = HashMap::new();
+        let (native_cache_workers, stale_native_cache_workers) =
+            self.partition_native_cache_worker_loads(now);
         EngineReportedLoadSnapshot {
             version: self.version.load(Ordering::Acquire),
             workers: self.fresh_worker_loads(now, &mut min_rank_pending),
             min_rank_pending,
-            native_cache_workers: self.fresh_native_cache_worker_loads(now),
+            native_cache_workers,
+            stale_native_cache_workers,
         }
     }
 
@@ -956,5 +1031,82 @@ mod tests {
         );
         assert_eq!(readings.get("http://legacy"), None, "no native extension");
         assert_eq!(readings.get("http://warming"), None, "zero KV capacity");
+    }
+
+    #[test]
+    fn ema_smooths_prefill_throughput_retains_on_idle_and_resets_on_restart() {
+        let t = EngineReportedLoadTable::new();
+        let t0 = Instant::now();
+        let make = |tokens: u64, busy_us: u64| {
+            let mut s = native(50_000);
+            let n = s.native_cache.as_mut().unwrap();
+            n.total_prefill_uncached_tokens = tokens;
+            n.total_prefill_busy_us = busy_us;
+            s
+        };
+        t.mark_expected_rank("http://w:30000", 0);
+        // Sample 0: baseline counters (no delta yet).
+        t.set("http://w:30000", 0, make(10_000, 1_000_000), t0);
+        assert!(t
+            .capture_snapshot(t0)
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .unwrap()
+            .prefill_throughput_tokens_per_s
+            .is_none());
+
+        // Sample 1: +20,000 tok / 1.0s => seeds EMA at 20,000 tok/s.
+        let t1 = t0 + Duration::from_secs(1);
+        t.set("http://w:30000", 0, make(30_000, 2_000_000), t1);
+        let r1 = t
+            .capture_snapshot(t1)
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .unwrap()
+            .prefill_throughput_tokens_per_s
+            .unwrap();
+        assert!((r1 - 20_000.0).abs() < 1e-6, "got {r1}");
+
+        // Sample 2: 1s short-prompt spike +60,000 tok / 1.0s => EMA = 0.25*60k + 0.75*20k = 30k.
+        let t2 = t1 + Duration::from_secs(1);
+        t.set("http://w:30000", 0, make(90_000, 3_000_000), t2);
+        let r2 = t
+            .capture_snapshot(t2)
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .unwrap()
+            .prefill_throughput_tokens_per_s
+            .unwrap();
+        assert!((r2 - 30_000.0).abs() < 1e-6, "got {r2}");
+
+        // Sample 3: idle tick (counters unchanged) retains EMA 30k instead of dropping to None.
+        let t3 = t2 + Duration::from_secs(1);
+        t.set("http://w:30000", 0, make(90_000, 3_000_000), t3);
+        let r3 = t
+            .capture_snapshot(t3)
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .unwrap()
+            .prefill_throughput_tokens_per_s
+            .unwrap();
+        assert!((r3 - 30_000.0).abs() < 1e-6, "got {r3}");
+
+        // Sample 4: stale snapshot (>5s later) moves worker to stale_native_cache_workers.
+        let t_stale = t3 + Duration::from_secs(10);
+        let snap_stale = t.capture_snapshot(t_stale);
+        assert!(snap_stale
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .is_none());
+        let stale_load = snap_stale
+            .stale_native_cache_load_for_url("http://w:30000")
+            .expect("stale worker snapshot must be preserved for overload admission");
+        assert_eq!(stale_load.num_waiting_uncached_tokens, 50_000);
+        assert_eq!(stale_load.captured_at, t3);
+
+        // Sample 5: counters reset (engine restarted) clears stale EMA cleanly.
+        let t5 = t_stale + Duration::from_secs(1);
+        t.set("http://w:30000", 0, make(1_000, 50_000), t5);
+        assert!(t
+            .capture_snapshot(t5)
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .unwrap()
+            .prefill_throughput_tokens_per_s
+            .is_none());
     }
 }

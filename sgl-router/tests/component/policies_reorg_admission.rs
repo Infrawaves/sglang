@@ -129,6 +129,8 @@ async fn metrics_come_from_the_selection_snapshot_and_live_inflight_count() {
             pending_prefill_tokens: Some(5),
             effective_pending_prefill_tokens: Some(5),
             prefill_throughput_tps: None,
+            effective_kv_usage: Some(0.08),
+            load_stale: false,
             inflight_requests: 1,
             heavy_inflight: 0,
         }
@@ -279,14 +281,14 @@ fn prefill_queue_ms_uses_measured_throughput_or_cold_floor_and_inflight_overlay(
 
     // Without any fresh LoadStat, queue time is unknown (fails open).
     let empty_metrics = EngineMetrics::observe(&engine, &table.capture_snapshot(Instant::now()));
-    assert_eq!(empty_metrics.effective_prefill_queue_ms(23_000.0), None);
+    assert_eq!(empty_metrics.effective_prefill_queue_ms(23_000.0, None), None);
 
     // Cold state (no measured throughput yet): 69_000 waiting tokens / 23_000 tok/s = 3000 ms.
     let t0 = Instant::now();
     table.set(&engine.url, 0, report(1, 2, 100, 69_000), t0);
     let cold_metrics = EngineMetrics::observe(&engine, &table.capture_snapshot(t0));
     assert_eq!(
-        cold_metrics.effective_prefill_queue_ms(23_000.0),
+        cold_metrics.effective_prefill_queue_ms(23_000.0, None),
         Some(3_000.0)
     );
 
@@ -301,7 +303,10 @@ fn prefill_queue_ms_uses_measured_throughput_or_cold_floor_and_inflight_overlay(
     table.set(&engine.url, 0, s1, t1);
     let measured = EngineMetrics::observe(&engine, &table.capture_snapshot(t1));
     assert_eq!(measured.prefill_throughput_tps, Some(46_000.0));
-    assert_eq!(measured.effective_prefill_queue_ms(23_000.0), Some(1_500.0));
+    assert_eq!(
+        measured.effective_prefill_queue_ms(23_000.0, None),
+        Some(1_500.0)
+    );
 }
 
 #[test]

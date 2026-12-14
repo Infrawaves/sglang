@@ -208,4 +208,51 @@ mod tests {
         assert_eq!(w2.heavy_inflight(), 0);
         assert_eq!(w3.heavy_inflight(), 0);
     }
+
+    #[test]
+    fn multithreaded_cas_contention_never_leaks_pool_or_worker_slots() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let gate = Arc::new(HeavyRequestGate::new(Some(3), Some(1)));
+        let w1 = Arc::new(prefill_worker("p1"));
+        let w2 = Arc::new(prefill_worker("p2"));
+
+        // Hold w1 already at cap=1 so every thread targeting w1 must lose the
+        // per-worker CAS and roll back its tentatively claimed pool slot.
+        let held_w1 = gate.try_acquire(&w1).unwrap().unwrap();
+        assert_eq!(gate.pool_inflight(), 1);
+
+        let threads = 16;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for i in 0..threads {
+            let gate = Arc::clone(&gate);
+            let target = if i % 2 == 0 {
+                Arc::clone(&w1)
+            } else {
+                Arc::clone(&w2)
+            };
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..200 {
+                    if let Ok(Some(guard)) = gate.try_acquire(&target) {
+                        assert!(gate.pool_inflight() <= 3);
+                        assert!(target.heavy_inflight() <= 1);
+                        drop(guard);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(gate.pool_inflight(), 1, "no pool slot leak on CAS rollback");
+        assert_eq!(w1.heavy_inflight(), 1);
+        assert_eq!(w2.heavy_inflight(), 0, "no worker slot leak");
+        drop(held_w1);
+        assert_eq!(gate.pool_inflight(), 0);
+        assert_eq!(w1.heavy_inflight(), 0);
+    }
 }

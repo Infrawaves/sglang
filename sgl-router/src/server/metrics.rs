@@ -33,6 +33,10 @@
 //! | `sgl_router_worker_engine_load_age_seconds` | Gauge | `worker_url` (prefill) |
 //! | `sgl_router_worker_pending_prefill_tokens` | Gauge | `worker_url` (prefill) |
 //! | `sgl_router_worker_prefill_cold_ratio` | Gauge | `worker_url` (prefill) |
+//! | `sgl_router_worker_effective_prefill_queue_ms` | Gauge | `worker_url` (prefill) |
+//! | `sgl_router_worker_prefill_throughput_tps` | Gauge | `worker_url` (prefill) |
+//! | `sgl_router_heavy_pool_inflight` | Gauge | — |
+//! | `sgl_router_overload_rejections_total` | Counter | `model_id`, `reason` |
 //! | `sgl_router_stale_requests_total` | Counter | `outcome` |
 //! | `sgl_router_retries_total` | Counter | `model_id` |
 //! | `sgl_router_decode_affinity_total` | Counter | `outcome` |
@@ -491,6 +495,7 @@ pub struct MetricsRegistry {
     input_ids_forwarding_total: Mutex<HashMap<ModelOutcomeKey, Arc<AtomicU64>>>,
     openai_route_total: Mutex<HashMap<ModelOutcomeKey, Arc<AtomicU64>>>,
     sampling_contract_rejections_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
+    overload_rejections_total: Mutex<HashMap<OverloadRejectionKey, Arc<AtomicU64>>>,
 }
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
@@ -556,6 +561,17 @@ pub struct PrefillLoadView {
     pub pending_source: &'static str,
     /// `None` until the cold-ratio estimator closes its first window.
     pub cold_ratio: Option<f64>,
+    /// Effective prefill queue wait in ms as admission computes it (including
+    /// in-flight blind-window overlay and clamped smoothed throughput).
+    pub effective_prefill_queue_ms: Option<f64>,
+    /// Smoothed engine-reported prefill throughput in uncached tokens/sec.
+    pub prefill_throughput_tps: Option<f64>,
+}
+
+#[derive(Debug, Hash, Eq, PartialEq, Clone)]
+struct OverloadRejectionKey {
+    model_id: String,
+    reason: String,
 }
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
@@ -968,6 +984,23 @@ impl MetricsRegistry {
         let mut guard = self.sampling_contract_rejections_total.lock();
         let counter = guard
             .entry(param)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        drop(guard);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bump `sgl_router_overload_rejections_total{model_id, reason}` whenever
+    /// overload admission or prefill-worker 503 backpressure rejects a request
+    /// with HTTP 429.
+    pub fn record_overload_rejection(&self, model_id: &str, reason: &str) {
+        let key = OverloadRejectionKey {
+            model_id: model_id.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let mut guard = self.overload_rejections_total.lock();
+        let counter = guard
+            .entry(key)
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
             .clone();
         drop(guard);
@@ -1472,6 +1505,27 @@ impl MetricsRegistry {
         }
         drop(guard);
 
+        // overload_rejections_total
+        out.push_str(
+            "# HELP sgl_router_overload_rejections_total Requests rejected with HTTP 429 by overload admission or prefill backpressure, by model and reason.\n",
+        );
+        out.push_str("# TYPE sgl_router_overload_rejections_total counter\n");
+        let guard = self.overload_rejections_total.lock();
+        let mut entries: Vec<(&OverloadRejectionKey, u64)> = guard
+            .iter()
+            .map(|(k, v)| (k, v.load(Ordering::Relaxed)))
+            .collect();
+        entries.sort_by(|a, b| (&a.0.model_id, &a.0.reason).cmp(&(&b.0.model_id, &b.0.reason)));
+        for (key, value) in entries {
+            out.push_str(&format!(
+                "sgl_router_overload_rejections_total{{model_id=\"{}\",reason=\"{}\"}} {}\n",
+                escape_label(&key.model_id),
+                escape_label(&key.reason),
+                value,
+            ));
+        }
+        drop(guard);
+
         out
     }
 }
@@ -1524,6 +1578,22 @@ fn render_prefill_load_gauges(out: &mut String, sorted: &[&WorkerSnapshot]) {
         "sgl_router_worker_prefill_cold_ratio",
         "Measured fraction of this prefill worker's prompt tokens that miss every cache tier.",
         &|v| v.cold_ratio.map(|r| (String::new(), format!("{r:.4}"))),
+    );
+    gauge(
+        "sgl_router_worker_effective_prefill_queue_ms",
+        "Estimated prefill queue wait in milliseconds used by overload admission (engine waiting uncached tokens plus in-flight overlay divided by clamped smoothed throughput).",
+        &|v| {
+            v.effective_prefill_queue_ms
+                .map(|ms| (String::new(), format!("{ms:.1}")))
+        },
+    );
+    gauge(
+        "sgl_router_worker_prefill_throughput_tps",
+        "EMA-smoothed engine-reported prefill throughput in uncached tokens/sec across DP ranks.",
+        &|v| {
+            v.prefill_throughput_tps
+                .map(|tps| (String::new(), format!("{tps:.1}")))
+        },
     );
 }
 
@@ -1895,6 +1965,8 @@ mod tests {
                     pending_prefill_tokens: 12_345,
                     pending_source: "engine",
                     cold_ratio: Some(0.31),
+                    effective_prefill_queue_ms: Some(540.2),
+                    prefill_throughput_tps: Some(22_850.0),
                 }),
             ),
             worker(
@@ -1905,6 +1977,8 @@ mod tests {
                     pending_prefill_tokens: 700,
                     pending_source: "local",
                     cold_ratio: None,
+                    effective_prefill_queue_ms: None,
+                    prefill_throughput_tps: None,
                 }),
             ),
             worker("http://d0:30000", "decode", None),
@@ -1914,6 +1988,8 @@ mod tests {
             r#"sgl_router_worker_engine_load_age_seconds{worker_url="http://p0:30000"} 0.250"#,
             r#"sgl_router_worker_pending_prefill_tokens{worker_url="http://p0:30000",source="engine"} 12345"#,
             r#"sgl_router_worker_prefill_cold_ratio{worker_url="http://p0:30000"} 0.3100"#,
+            r#"sgl_router_worker_effective_prefill_queue_ms{worker_url="http://p0:30000"} 540.2"#,
+            r#"sgl_router_worker_prefill_throughput_tps{worker_url="http://p0:30000"} 22850.0"#,
             r#"sgl_router_worker_engine_load_fresh{worker_url="http://p1:30000"} 0"#,
             r#"sgl_router_worker_pending_prefill_tokens{worker_url="http://p1:30000",source="local"} 700"#,
         ] {
@@ -1924,11 +2000,15 @@ mod tests {
             "sgl_router_worker_engine_load_age_seconds{",
             "sgl_router_worker_pending_prefill_tokens{",
             "sgl_router_worker_prefill_cold_ratio{",
+            "sgl_router_worker_effective_prefill_queue_ms{",
+            "sgl_router_worker_prefill_throughput_tps{",
         ];
         // p1 has no sample and no measured ratio; d0 is not a prefill worker.
         let p1_absent = [
             "sgl_router_worker_engine_load_age_seconds{",
             "sgl_router_worker_prefill_cold_ratio{",
+            "sgl_router_worker_effective_prefill_queue_ms{",
+            "sgl_router_worker_prefill_throughput_tps{",
         ];
         let unexpected: Vec<_> = out
             .lines()
@@ -2211,6 +2291,31 @@ mod tests {
         );
         assert!(
             out.contains(r#"sgl_router_sampling_contract_rejections_total{param="top_p"} 1"#),
+            "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn overload_rejections_are_keyed_by_model_and_reason() {
+        let reg = MetricsRegistry::new();
+        let out = reg.render();
+        assert!(out.contains("# TYPE sgl_router_overload_rejections_total counter"));
+        assert!(!out.contains("sgl_router_overload_rejections_total{"));
+
+        reg.record_overload_rejection("kimi-k31", "prefill_queue_hard");
+        reg.record_overload_rejection("kimi-k31", "prefill_queue_hard");
+        reg.record_overload_rejection("kimi-k31", "decode_kv_usage");
+        let out = reg.render();
+        assert!(
+            out.contains(
+                r#"sgl_router_overload_rejections_total{model_id="kimi-k31",reason="prefill_queue_hard"} 2"#
+            ),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"sgl_router_overload_rejections_total{model_id="kimi-k31",reason="decode_kv_usage"} 1"#
+            ),
             "got:\n{out}"
         );
     }

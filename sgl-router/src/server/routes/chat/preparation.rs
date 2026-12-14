@@ -116,6 +116,9 @@ pub(super) struct PreparedRequest {
     forwarding_booked: bool,
     /// Prefill work charged to the prefill dispatch slot; `None` means `input_token_count`.
     prefill_token_override: Option<usize>,
+    /// Text-only prompt token estimate (base64 media payloads stripped, without
+    /// synthetic `MEDIA_PART_TOKEN_ESTIMATE` padding) for `heavy_req_min_tokens`.
+    text_token_estimate: Option<usize>,
     /// Number of image/video/audio parts in the request (for heavy-request gating).
     pub(super) media_part_count: usize,
     parsed_body: Option<Value>,
@@ -240,17 +243,18 @@ impl PreparedRequest {
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         // Responses may carry instructions, tool items and stored history that the
-        // chat encoder cannot reproduce; route those on load and the size estimate.
-        let is_chat = path == CHAT_PATH;
+        // chat encoder cannot reproduce; route those on load and the size estimate,
+        // but still parse when token counting / multimodal stripping is needed so
+        // base64 payloads do not inflate token estimates or hide media part counts.
+        let is_chat_or_responses = matches!(path, CHAT_PATH | RESPONSES_PATH);
         let needs_tokens = path != RESPONSES_PATH
             && should_tokenize_request(
                 can_forward_input_ids,
                 policy_needs_request_tokens,
                 ctx.bucket_selector.is_enabled(),
             );
-        // A token count alone is served by a text estimate, not a full encode;
-        // the estimate reads chat `messages`, so Responses keep the size estimate.
-        let count_only = is_chat && !needs_tokens && policy_needs_token_count;
+        // A token count alone is served by a text estimate, not a full encode.
+        let count_only = is_chat_or_responses && !needs_tokens && policy_needs_token_count;
         // Parse the full body only when rendering or routing needs tokens.
         let parsed_body = (needs_tokens || count_only)
             .then(|| serde_json::from_slice(&body))
@@ -272,12 +276,13 @@ impl PreparedRequest {
                 .filter(|_| count_only)
                 .map(estimate_text_tokens)
         });
-        let prefill_token_override = Some(estimate_prefill_work(
+        let (prefill_work, stripped_text_tokens) = estimate_prefill_work_and_text(
             parsed_body.as_ref(),
             text_tokens,
             body.len(),
             text_tokens.map_or(input_tokens, |n| n.max(1)),
-        ));
+        );
+        let prefill_token_override = Some(prefill_work);
         let media_part_count = parsed_body
             .as_ref()
             .map_or(0, |value| media_parts(value).count());
@@ -297,6 +302,7 @@ impl PreparedRequest {
                 .map(|body| cache_namespace(path, body))
                 .unwrap_or_default(),
             prefill_token_override,
+            text_token_estimate: Some(stripped_text_tokens),
             media_part_count,
             caller_set_rid: fields.caller_set_rid,
             // The Responses API has no `n`; one request is one engine generation.
@@ -362,6 +368,7 @@ impl PreparedRequest {
             expected_peak_sequence_tokens: output
                 .map(|output| (sequence_tokens as u64).saturating_add(output)),
             prefill_token_override: None,
+            text_token_estimate: None,
             media_part_count: 0,
             caller_set_rid: fields.caller_set_rid,
             fans_out: batch.is_some() || requests_multiple_samples(&fields, &sampling_defaults),
@@ -458,6 +465,7 @@ impl PreparedRequest {
             tokens,
             cache_namespace: cache_namespace(GENERATE_PATH, &value),
             prefill_token_override: None,
+            text_token_estimate: None,
             media_part_count: count_generate_media_items(&value),
             caller_set_rid: !value["rid"].is_null(),
             fans_out,
@@ -588,6 +596,7 @@ impl PreparedRequest {
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
             prefill_token_override: None,
+            text_token_estimate: None,
             media_part_count: 0,
             sampling_defaults,
         })
@@ -617,6 +626,7 @@ impl PreparedRequest {
             tokens: None,
             cache_namespace: CacheNamespace::default(),
             prefill_token_override: None,
+            text_token_estimate: None,
             media_part_count: 0,
             caller_set_rid: false,
             fans_out: false,
@@ -634,13 +644,47 @@ impl PreparedRequest {
             .unwrap_or(self.input_token_count)
     }
 
+    /// Token estimate used for `heavy_req_min_tokens`. When `heavy_req_min_images`
+    /// is also configured, uses stripped text tokens so images are not double-counted
+    /// with the synthetic `MEDIA_PART_TOKEN_ESTIMATE` (8192 tok/part) weight.
+    pub(super) fn heavy_token_estimate(
+        &self,
+        limits: &crate::policies_reorg::admission::AdmissionLimits,
+    ) -> u64 {
+        if limits.heavy_req_min_images.is_some() {
+            self.text_token_estimate
+                .unwrap_or(self.input_token_count) as u64
+        } else {
+            self.prefill_token_estimate() as u64
+        }
+    }
+
     /// True when the request trips the heavy-request variance wall (`>= min_tokens`
-    /// or `>= min_images`).
+    /// or `>= min_images`), after optionally deducting prefix-cache hits.
+    pub(super) fn is_heavy_with_cached_tokens(
+        &self,
+        limits: &crate::policies_reorg::admission::AdmissionLimits,
+        cached_tokens: u64,
+        strong_cache_hit: bool,
+    ) -> bool {
+        if !limits.has_heavy_gate() {
+            return false;
+        }
+        let uncached_tokens = self.heavy_token_estimate(limits).saturating_sub(cached_tokens);
+        let media_parts = if strong_cache_hit {
+            0
+        } else {
+            self.media_part_count
+        };
+        limits.is_heavy_request(uncached_tokens, media_parts)
+    }
+
+    /// True when the request trips the heavy-request variance wall without cache deduction.
     pub(super) fn is_heavy(
         &self,
         limits: &crate::policies_reorg::admission::AdmissionLimits,
     ) -> bool {
-        limits.is_heavy_request(self.prefill_token_estimate() as u64, self.media_part_count)
+        self.is_heavy_with_cached_tokens(limits, 0, false)
     }
 
     /// Whether the engine endpoint honors a routed DP rank; embeddings, classify
@@ -1363,18 +1407,19 @@ fn input_token_count(tokens: Option<&RequestTokens>, body: &Bytes) -> usize {
         .unwrap_or_else(|| estimate_prefill_tokens(body.len()))
 }
 
-/// Prefill work of a multimodal chat: text tokens plus
-/// [`MEDIA_PART_TOKEN_ESTIMATE`] per media part; other requests keep `input_token_count`.
-fn estimate_prefill_work(
+/// Prefill work of a multimodal chat/responses request: text tokens plus
+/// [`MEDIA_PART_TOKEN_ESTIMATE`] per media part, alongside the stripped text-only
+/// token estimate; non-multimodal requests return `(input_token_count, input_token_count)`.
+fn estimate_prefill_work_and_text(
     parsed_body: Option<&Value>,
     text_tokens: Option<usize>,
     body_len: usize,
     input_token_count: usize,
-) -> usize {
+) -> (usize, usize) {
     let Some(value) =
         parsed_body.filter(|v| !has_caller_input_ids(v) && request_has_multimodal_content(v))
     else {
-        return input_token_count;
+        return (input_token_count, text_tokens.unwrap_or(input_token_count));
     };
     let (mut parts, mut payload_bytes) = (0usize, 0usize);
     for part in media_parts(value) {
@@ -1383,13 +1428,25 @@ fn estimate_prefill_work(
     }
     let text_tokens = text_tokens
         .unwrap_or_else(|| body_len.saturating_sub(payload_bytes) / BYTES_PER_TOKEN_ESTIMATE);
-    text_tokens
+    let total_work = text_tokens
         .saturating_add(parts.saturating_mul(MEDIA_PART_TOKEN_ESTIMATE))
-        .max(1)
+        .max(1);
+    (total_work, text_tokens.max(1))
 }
 
-/// Token count of a chat body without rendering it: ASCII text at
+#[cfg(test)]
+fn estimate_prefill_work(
+    parsed_body: Option<&Value>,
+    text_tokens: Option<usize>,
+    body_len: usize,
+    input_token_count: usize,
+) -> usize {
+    estimate_prefill_work_and_text(parsed_body, text_tokens, body_len, input_token_count).0
+}
+
+/// Token count of a chat or Responses body without rendering it: ASCII text at
 /// [`BYTES_PER_TOKEN_ESTIMATE`] bytes per token, non-ASCII at 2/3 token per char.
+/// Base64/media content parts are excluded so image payloads do not inflate counts.
 fn estimate_text_tokens(value: &Value) -> usize {
     if has_caller_input_ids(value) {
         if let Some(ids) = value.get("input_ids").and_then(|v| v.as_array()) {
@@ -1398,22 +1455,41 @@ fn estimate_text_tokens(value: &Value) -> usize {
     }
     let (mut ascii, mut wide) = (0usize, 0usize);
     let mut count = |v: &Value| count_text(v, &mut ascii, &mut wide);
-    if let Some(messages) = value.get("messages").and_then(|m| m.as_array()) {
-        for message in messages {
-            match message.get("content").and_then(|c| c.as_array()) {
-                Some(parts) => {
-                    for part in parts.iter().filter(|p| !is_media_part(p)) {
-                        count(part);
-                    }
-                    for (key, field) in message.as_object().into_iter().flatten() {
-                        if key != "content" {
-                            count(field);
-                        }
+    let mut count_message_item = |item: &Value| {
+        if is_media_part(item) {
+            return;
+        }
+        match item.get("content").and_then(|c| c.as_array()) {
+            Some(parts) => {
+                for part in parts.iter().filter(|p| !is_media_part(p)) {
+                    count(part);
+                }
+                for (key, field) in item.as_object().into_iter().flatten() {
+                    if key != "content" {
+                        count(field);
                     }
                 }
-                None => count(message),
             }
+            None => count(item),
         }
+    };
+    if let Some(messages) = value.get("messages").and_then(|m| m.as_array()) {
+        for message in messages {
+            count_message_item(message);
+        }
+    }
+    if let Some(input) = value.get("input") {
+        match input.as_array() {
+            Some(items) => {
+                for item in items {
+                    count_message_item(item);
+                }
+            }
+            None => count(input),
+        }
+    }
+    if let Some(instructions) = value.get("instructions") {
+        count(instructions);
     }
     if let Some(tools) = value.get("tools") {
         count(tools);
@@ -1442,22 +1518,44 @@ fn count_text(value: &Value, ascii: &mut usize, wide: &mut usize) {
     }
 }
 
-/// Image, video, and audio content parts of every message.
+/// Image, video, and audio content parts of chat `messages` and Responses `input`.
 fn media_parts(value: &Value) -> impl Iterator<Item = &Value> {
-    value
+    let chat_parts = value
         .get("messages")
         .and_then(|m| m.as_array())
         .into_iter()
         .flatten()
         .filter_map(|m| m.get("content").and_then(|c| c.as_array()))
         .flatten()
-        .filter(|p| is_media_part(p))
+        .filter(|p| is_media_part(p));
+    let responses_nested = value
+        .get("input")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("content").and_then(|c| c.as_array()))
+        .flatten()
+        .filter(|p| is_media_part(p));
+    let responses_top = value
+        .get("input")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| is_media_part(item));
+    chat_parts.chain(responses_nested).chain(responses_top)
 }
 
 fn is_media_part(part: &Value) -> bool {
     matches!(
         part.get("type").and_then(|t| t.as_str()),
-        Some("image_url" | "video_url" | "audio_url" | "input_audio")
+        Some(
+            "image_url"
+                | "video_url"
+                | "audio_url"
+                | "input_audio"
+                | "input_image"
+                | "input_video"
+        )
     )
 }
 
@@ -1779,16 +1877,7 @@ fn request_has_non_text_content(value: &Value) -> bool {
 /// processor, so such chats can never carry `input_ids`. Other non-string
 /// parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
 fn request_has_multimodal_content(value: &Value) -> bool {
-    value
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .is_some_and(|msgs| {
-            msgs.iter().any(|m| {
-                m.get("content")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|parts| parts.iter().any(is_media_part))
-            })
-        })
+    media_parts(value).next().is_some()
 }
 
 /// Validate supplied values and return exact defaults for missing or null parameters.
@@ -3261,5 +3350,67 @@ mod tests {
         assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
         let mixed = json!({"lora_path": ["a", "b"]});
         assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+    }
+
+    #[test]
+    fn responses_multimodal_strips_base64_and_counts_media_without_double_counting_heavy_tokens() {
+        let ctx = AppContext::stub();
+        let huge_base64 = "A".repeat(1_200_000);
+        let body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "stub-model",
+                "instructions": "be concise",
+                "input": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "describe this screenshot"},
+                        {"type": "input_image", "image_url": format!("data:image/png;base64,{huge_base64}")}
+                    ]
+                }]
+            }))
+            .unwrap(),
+        );
+        let fields = parse_request_fields(&body, RESPONSES_PATH).unwrap();
+        let req = PreparedRequest::openai(
+            &ctx,
+            RESPONSES_PATH,
+            ModelId("stub-model".into()),
+            fields,
+            &HeaderMap::new(),
+            body,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(req.media_part_count, 1);
+        // Base64 payload must NOT turn into 300K fake tokens!
+        assert!(
+            req.prefill_token_estimate() < 15_000,
+            "prefill estimate inflated by base64: {}",
+            req.prefill_token_estimate()
+        );
+        // When heavy_req_min_images is configured, heavy_token_estimate uses text-only tokens
+        // (no 8192/image synthetic double counting).
+        let limits = crate::policies_reorg::admission::AdmissionLimits {
+            heavy_req_min_tokens: Some(300_000),
+            heavy_req_min_images: Some(30),
+            heavy_req_max_per_worker: Some(1),
+            ..Default::default()
+        };
+        assert!(
+            req.heavy_token_estimate(&limits) < 200,
+            "heavy text estimate inflated: {}",
+            req.heavy_token_estimate(&limits)
+        );
+        assert!(!req.is_heavy(&limits));
+        // Cached prefix deduction exempts warm 350K sessions from heavy gate.
+        let warm_limits = crate::policies_reorg::admission::AdmissionLimits {
+            heavy_req_min_tokens: Some(50),
+            heavy_req_min_images: Some(1),
+            heavy_req_max_per_worker: Some(1),
+            ..Default::default()
+        };
+        assert!(req.is_heavy(&warm_limits));
+        assert!(!req.is_heavy_with_cached_tokens(&warm_limits, 100, true));
     }
 }

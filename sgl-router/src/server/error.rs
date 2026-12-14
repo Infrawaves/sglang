@@ -340,13 +340,14 @@ impl IntoResponse for ApiError {
             s if s.is_client_error() => "invalid_request_error",
             _ => "server_error",
         };
-        let (overload_reason, retry_after_secs) = match &self {
+        let (overload_model, overload_reason, retry_after_secs) = match &self {
             ApiError::PoolOverloaded {
+                model,
                 reason,
                 retry_after_secs,
                 ..
-            } => (Some(reason.clone()), *retry_after_secs),
-            _ => (None, None),
+            } => (Some(model.clone()), Some(reason.clone()), *retry_after_secs),
+            _ => (None, None, None),
         };
         let upstream_status = self.upstream_status();
         let message = self.client_message();
@@ -363,6 +364,16 @@ impl IntoResponse for ApiError {
             if let Ok(value) = HeaderValue::from_str(&reason) {
                 resp.headers_mut().insert(X_ROUTER_OVERLOAD_REASON, value);
             }
+        }
+        if let Some(model_id) = overload_model {
+            resp.extensions_mut()
+                .insert(crate::server::metrics::RequestLogContext {
+                    worker_url: String::new(),
+                    model_id,
+                    streaming: false,
+                    outcome: crate::server::metrics::RequestOutcome::Backpressure,
+                    engine_rid: None,
+                });
         }
         if let Some(secs) = retry_after_secs {
             resp.headers_mut()

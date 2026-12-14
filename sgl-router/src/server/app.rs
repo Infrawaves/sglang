@@ -142,6 +142,14 @@ async fn access_log_and_record(
         // them empty and falls back to the status for its outcome, which is all
         // the status can say.
         let log_ctx = resp.extensions().get::<RequestLogContext>();
+        let overload_reason = resp
+            .headers()
+            .get(&crate::server::error::X_ROUTER_OVERLOAD_REASON)
+            .and_then(|v| v.to_str().ok());
+        if let Some(reason) = overload_reason {
+            let model = log_ctx.map(|c| c.model_id.as_str()).unwrap_or("");
+            ctx.metrics.record_overload_rejection(model, reason);
+        }
         tracing::info!(
             pod_id = %pod_id(),
             request_id = %request_id,
@@ -157,6 +165,7 @@ async fn access_log_and_record(
                 .and_then(|c| c.engine_rid.as_deref())
                 .unwrap_or(""),
             model = log_ctx.map(|c| c.model_id.as_str()).unwrap_or(""),
+            overload_reason = overload_reason.unwrap_or(""),
             stream = log_ctx.is_some_and(|c| c.streaming),
             latency_ms,
             "http_request",

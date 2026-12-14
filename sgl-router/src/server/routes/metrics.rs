@@ -11,6 +11,7 @@
 
 use crate::discovery::{ModelId, WorkerMode};
 use crate::policies::admission::engine_pending_prefill_tokens;
+use crate::policies_reorg::admission::{AdmissionLimits, EngineMetrics};
 use crate::server::app_context::AppContext;
 use crate::server::metrics::{escape_label, PrefillLoadView, WorkerSnapshot};
 use crate::state::kv_events::bootstrap::{
@@ -41,11 +42,12 @@ pub async fn metrics(State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
         .any(|w| w.mode() == WorkerMode::Prefill)
         .then(|| ctx.engine_reported_load.capture_snapshot(Instant::now()));
     let engine_models = engine_comparable_models(&all_workers, engine_load.as_ref());
+    let limits = &ctx.config.model.reorg_admission;
     let workers: Vec<WorkerSnapshot> = all_workers
         .into_iter()
         .map(|w| {
             let prefill_load = (w.mode() == WorkerMode::Prefill)
-                .then(|| prefill_load_view(&w, engine_load.as_ref(), &engine_models));
+                .then(|| prefill_load_view(&w, engine_load.as_ref(), &engine_models, limits));
             // One lock acquisition for both health + state so the two gauges
             // can't report a torn (self-contradictory) pair for one scrape.
             let cb = w.breaker.snapshot();
@@ -68,6 +70,12 @@ pub async fn metrics(State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
         .collect();
     let mut body = ctx.metrics.render_with_workers(&workers);
     body.push_str(&ctx.tokenizers.stats().render());
+    push_gauge(
+        &mut body,
+        "sgl_router_heavy_pool_inflight",
+        "Current pool-wide in-flight heavy requests held by the variance-wall concurrency gate.",
+        ctx.heavy_gate.pool_inflight(),
+    );
     // A stale sample is dropped, as GET /prefill_pressure does: Prometheus
     // would stamp a frozen value with each scrape's time.
     let interval_secs = ctx.config.server.cold_pressure.sample_interval_secs;
@@ -296,6 +304,7 @@ fn prefill_load_view(
     worker: &Worker,
     engine_load: Option<&EngineReportedLoadSnapshot>,
     engine_models: &HashSet<ModelId>,
+    limits: &AdmissionLimits,
 ) -> PrefillLoadView {
     let cold_ratio = worker.measured_prefill_cold_ratio();
     let load = engine_load.and_then(|s| s.fresh_native_cache_load_for_url(&worker.url));
@@ -313,11 +322,21 @@ fn prefill_load_view(
         ),
         None => (worker.router_inflight_prefill_tokens(), "local"),
     };
+    let observed = engine_load.map(|snap| EngineMetrics::observe(worker, snap));
+    let effective_prefill_queue_ms = observed.and_then(|m| {
+        m.effective_prefill_queue_ms(
+            limits.effective_min_prefill_throughput_tps(),
+            Some(limits.effective_max_prefill_throughput_tps()),
+        )
+    });
+    let prefill_throughput_tps = observed.and_then(|m| m.prefill_throughput_tps);
     PrefillLoadView {
         sample_age_seconds: load.map(|l| l.captured_at.elapsed().as_secs_f64()),
         pending_prefill_tokens,
         pending_source,
         cold_ratio,
+        effective_prefill_queue_ms,
+        prefill_throughput_tps,
     }
 }
 

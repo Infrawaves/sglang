@@ -375,8 +375,14 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub min_prefill_throughput_tps: Option<f64>,
 
+    /// Overload admission (legacy and reorg): upper clamp for measured prefill throughput
+    /// (uncached tokens/sec) so short-prompt micro-bursts cannot deflate queue wait estimates.
+    /// Defaults to 40000.
+    #[arg(long)]
+    pub max_prefill_throughput_tps: Option<f64>,
+
     /// Heavy-request variance wall: classify a request as heavy when its estimated
-    /// prefill tokens reach at least this threshold (e.g. 300000).
+    /// uncached prompt tokens reach at least this threshold (e.g. 300000).
     #[arg(long)]
     pub heavy_req_min_tokens: Option<u64>,
 
@@ -394,6 +400,12 @@ pub struct RoutingArgs {
     /// across the whole pool (e.g. 2).
     #[arg(long)]
     pub heavy_req_max_pool: Option<u64>,
+
+    /// Heavy-request variance wall: optional minimum estimated prefill queue wait (ms)
+    /// before heavy concurrency caps activate (e.g. 2000). Avoids rejecting warm/long
+    /// requests while the pool is idle; unset enforces unconditionally.
+    #[arg(long)]
+    pub heavy_req_min_queue_ms: Option<f64>,
 
     /// `Retry-After` header value (seconds) returned on HTTP 429 overload responses.
     /// Defaults to 2.
@@ -986,11 +998,13 @@ impl RoutingArgs {
             spillover_prefill_queue_ms: self.spillover_prefill_queue_ms,
             max_prefill_queue_ms: self.max_prefill_queue_ms,
             min_prefill_throughput_tps: self.min_prefill_throughput_tps,
+            max_prefill_throughput_tps: self.max_prefill_throughput_tps,
             max_inflight_requests: self.max_inflight_requests.map(|n| n as u64),
             heavy_req_min_tokens: self.heavy_req_min_tokens,
             heavy_req_min_images: self.heavy_req_min_images,
             heavy_req_max_per_worker: self.heavy_req_max_per_worker,
             heavy_req_max_pool: self.heavy_req_max_pool,
+            heavy_req_min_queue_ms: self.heavy_req_min_queue_ms,
             overload_retry_after_secs: self.overload_retry_after_secs,
         };
         limits
@@ -2301,6 +2315,8 @@ mod tests {
             "6000",
             "--min-prefill-throughput-tps",
             "23000",
+            "--max-prefill-throughput-tps",
+            "38000",
             "--heavy-req-min-tokens",
             "300000",
             "--heavy-req-min-images",
@@ -2309,6 +2325,8 @@ mod tests {
             "1",
             "--heavy-req-max-pool",
             "2",
+            "--heavy-req-min-queue-ms",
+            "2000",
             "--overload-retry-after-secs",
             "3",
             "--cb-fail-closed",
@@ -2319,12 +2337,25 @@ mod tests {
         assert_eq!(adm.spillover_prefill_queue_ms, Some(2500.0));
         assert_eq!(adm.max_prefill_queue_ms, Some(6000.0));
         assert_eq!(adm.min_prefill_throughput_tps, Some(23_000.0));
+        assert_eq!(adm.max_prefill_throughput_tps, Some(38_000.0));
         assert_eq!(adm.heavy_req_min_tokens, Some(300_000));
         assert_eq!(adm.heavy_req_min_images, Some(30));
         assert_eq!(adm.heavy_req_max_per_worker, Some(1));
         assert_eq!(adm.heavy_req_max_pool, Some(2));
+        assert_eq!(adm.heavy_req_min_queue_ms, Some(2000.0));
         assert_eq!(adm.overload_retry_after_secs, Some(3));
         assert!(cfg.model.circuit_breaker.as_ref().unwrap().fail_closed);
+
+        // Inverted throughput bounds (min > max) must be rejected.
+        assert!(into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--min-prefill-throughput-tps",
+            "40000",
+            "--max-prefill-throughput-tps",
+            "20000",
+        ]))
+        .is_err());
 
         // Inverted spillover/hard queue thresholds must be rejected.
         assert!(into_config_owned(with_model(&[

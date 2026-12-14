@@ -1457,3 +1457,309 @@ async fn legacy_load_based_pd_enforces_prefill_queue_ms_and_decode_kv_429() {
     let recovered = app.clone().oneshot(request(body("hi"))).await.unwrap();
     assert_eq!(recovered.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn legacy_pd_heavy_gate_releases_on_prefill_done_while_decode_slow_and_on_disconnect() {
+    use sgl_router::config::LoadBasedMetric;
+    use sgl_router::policies::factory::build_registry_with_defaults;
+    use sgl_router::workers::HeavyRequestGate;
+    use std::time::Duration;
+
+    // Fast prefill (10ms) + slow decode (400ms): heavy slot MUST be released as
+    // soon as prefill completes even while decode is still serving the response!
+    let fast_p = MockWorker::start_hanging(Duration::from_millis(10)).await;
+    let slow_d = MockWorker::start_hanging(Duration::from_millis(400)).await;
+
+    let mut ctx = Arc::try_unwrap(context(
+        &[
+            ("p1", Stage::Prefill, &fast_p),
+            ("d1", Stage::Decode, &slow_d),
+        ],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is shared"));
+    ctx.chat_routing = ChatRouting::Legacy;
+    ctx.config.model.policy = PolicyKind::LoadBased;
+    ctx.config.model.load_based_metric = LoadBasedMetric::Tokens;
+    ctx.config.model.reorg_admission.heavy_req_min_images = Some(2);
+    ctx.config.model.reorg_admission.heavy_req_max_per_worker = Some(1);
+    ctx.config.model.reorg_admission.heavy_req_max_pool = Some(1);
+    ctx.heavy_gate = HeavyRequestGate::new(Some(1), Some(1));
+    ctx.policies = Arc::new(build_registry_with_defaults(&ctx.config).unwrap());
+    let ctx = Arc::new(ctx);
+    let app = build_router(ctx.clone());
+
+    let heavy_body = || {
+        serde_json::json!({
+            "model": "tiny",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "analyze"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/1.png"}},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/2.png"}}
+                ]
+            }]
+        })
+    };
+
+    // Kick off heavy #1. Decode takes 400ms, prefill finishes in ~10ms.
+    let app1 = app.clone();
+    let h1 = tokio::spawn(async move { app1.oneshot(request(heavy_body())).await.unwrap() });
+    // Wait for prefill to receive & complete, releasing the heavy slot while decode is still in flight.
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while fast_p.captured.lock().unwrap().last_body.is_none() {
+            tokio::task::yield_now().await;
+        }
+        while ctx.heavy_gate.pool_inflight() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !h1.is_finished(),
+        "decode must still be running when heavy prefill slot is released"
+    );
+    // Heavy #2 must now succeed immediately even while h1's decode is still running!
+    let r2 = app.clone().oneshot(request(heavy_body())).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(h1.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(ctx.heavy_gate.pool_inflight(), 0);
+
+    // Plain mode: client disconnect immediately aborts the future and releases heavy_gate.
+    let hanging_plain = MockWorker::start_hanging(Duration::from_secs(5)).await;
+    let mut ctx_plain = Arc::try_unwrap(context(
+        &[("plain-slow", Stage::Plain, &hanging_plain)],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is shared"));
+    ctx_plain.chat_routing = ChatRouting::Legacy;
+    ctx_plain.config.model.policy = PolicyKind::LoadBased;
+    ctx_plain.config.model.reorg_admission.heavy_req_min_images = Some(2);
+    ctx_plain
+        .config
+        .model
+        .reorg_admission
+        .heavy_req_max_per_worker = Some(1);
+    ctx_plain.config.model.reorg_admission.heavy_req_max_pool = Some(1);
+    ctx_plain.heavy_gate = HeavyRequestGate::new(Some(1), Some(1));
+    ctx_plain.policies = Arc::new(build_registry_with_defaults(&ctx_plain.config).unwrap());
+    let ctx_plain = Arc::new(ctx_plain);
+    let app_plain = build_router(ctx_plain.clone());
+
+    let app_plain_clone = app_plain.clone();
+    let aborted_plain = tokio::spawn(async move {
+        let _ = app_plain_clone.oneshot(request(heavy_body())).await;
+    });
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while ctx_plain.heavy_gate.pool_inflight() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    aborted_plain.abort();
+    let _ = aborted_plain.await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while ctx_plain.heavy_gate.pool_inflight() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ctx_plain
+            .registry
+            .get(&WorkerId("plain-slow".into()))
+            .unwrap()
+            .heavy_inflight(),
+        0
+    );
+
+    // PD mode: when a client disconnects while chunked prefill is still running on
+    // the prefill worker, the detached prefill task holds the heavy slot until the
+    // engine actually finishes prefill (preventing retry storms from stacking onto a
+    // still-busy GPU) and then releases cleanly without leaking.
+    let slow_p = MockWorker::start_hanging(Duration::from_millis(150)).await;
+    let fast_d = MockWorker::start(vec![]).await;
+    let mut ctx2 = Arc::try_unwrap(context(
+        &[
+            ("p-slow", Stage::Prefill, &slow_p),
+            ("d-fast", Stage::Decode, &fast_d),
+        ],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is shared"));
+    ctx2.chat_routing = ChatRouting::Legacy;
+    ctx2.config.model.policy = PolicyKind::LoadBased;
+    ctx2.config.model.reorg_admission.heavy_req_min_images = Some(2);
+    ctx2.config.model.reorg_admission.heavy_req_max_per_worker = Some(1);
+    ctx2.config.model.reorg_admission.heavy_req_max_pool = Some(1);
+    ctx2.heavy_gate = HeavyRequestGate::new(Some(1), Some(1));
+    ctx2.policies = Arc::new(build_registry_with_defaults(&ctx2.config).unwrap());
+    let ctx2 = Arc::new(ctx2);
+    let app2 = build_router(ctx2.clone());
+
+    let app2_clone = app2.clone();
+    let aborted = tokio::spawn(async move {
+        let _ = app2_clone.oneshot(request(heavy_body())).await;
+    });
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while ctx2.heavy_gate.pool_inflight() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    aborted.abort();
+    let _ = aborted.await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while ctx2.heavy_gate.pool_inflight() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ctx2.registry
+            .get(&WorkerId("p-slow".into()))
+            .unwrap()
+            .heavy_inflight(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn stale_load_stat_mixed_pool_never_siphons_traffic_and_records_metrics() {
+    use sgl_router::config::LoadBasedMetric;
+    use sgl_router::policies::factory::build_registry_with_defaults;
+    use sgl_router::state::load_monitor::engine_reported_load::{LoadStat, NativeCacheRankLoad};
+    use std::time::{Duration, Instant};
+
+    let p_fresh_busy = MockWorker::start(vec![]).await;
+    let p_stale_stuck = MockWorker::start(vec![]).await;
+    let decode = MockWorker::start(vec![]).await;
+
+    let mut ctx = Arc::try_unwrap(context(
+        &[
+            ("p-fresh", Stage::Prefill, &p_fresh_busy),
+            ("p-stale", Stage::Prefill, &p_stale_stuck),
+            ("d", Stage::Decode, &decode),
+        ],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is shared"));
+    ctx.chat_routing = ChatRouting::Legacy;
+    ctx.config.model.policy = PolicyKind::LoadBased;
+    ctx.config.model.load_based_metric = LoadBasedMetric::Tokens;
+    ctx.config.model.reorg_admission.max_prefill_queue_ms = Some(15_000.0);
+    ctx.config.model.reorg_admission.min_prefill_throughput_tps = Some(15_000.0);
+    ctx.config.model.reorg_admission.max_decode_kv_usage = Some(0.80);
+    ctx.policies = Arc::new(build_registry_with_defaults(&ctx.config).unwrap());
+    let ctx = Arc::new(ctx);
+    let app = build_router(ctx.clone());
+
+    let make_stat = |waiting: u64, kv: u64, cum_tok: u64, cum_us: u64| LoadStat {
+        num_running_reqs: 1,
+        num_waiting_reqs: usize::from(waiting > 0) as u64,
+        num_tokens: kv,
+        max_total_num_tokens: 1_000,
+        native_cache: Some(NativeCacheRankLoad {
+            num_waiting_uncached_tokens: waiting,
+            num_total_tokens: kv,
+            max_running_requests: 64,
+            total_prefill_uncached_tokens: cum_tok,
+            total_prefill_busy_us: cum_us,
+            total_prefill_input_tokens: None,
+        }),
+    };
+
+    let now = Instant::now();
+    // p-fresh reports two samples (20,000 tok/s throughput) and 350,000 waiting -> 17.5s >= 15s.
+    ctx.engine_reported_load.set(
+        &p_fresh_busy.url,
+        0,
+        make_stat(350_000, 100, 10_000, 1_000_000),
+        now - Duration::from_secs(1),
+    );
+    ctx.engine_reported_load.set(
+        &p_fresh_busy.url,
+        0,
+        make_stat(350_000, 100, 30_000, 2_000_000),
+        now,
+    );
+    // p-stale last reported 0 waiting 12 seconds ago and then stopped publishing (frozen).
+    ctx.engine_reported_load.set(
+        &p_stale_stuck.url,
+        0,
+        make_stat(0, 100, 0, 0),
+        now - Duration::from_secs(12),
+    );
+    ctx.engine_reported_load
+        .set(&decode.url, 0, make_stat(0, 400, 0, 0), now);
+
+    // Must return 429 and NEVER route to the stale stuck worker!
+    let resp = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers()["x-router-error-code"], "pool_overloaded");
+    let reason = resp.headers()["x-router-overload-reason"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.contains("prefill_queue_hard") && reason.contains("prefill_load_stale"),
+        "expected both reasons, got {reason}"
+    );
+    assert!(p_fresh_busy.captured.lock().unwrap().last_body.is_none());
+    assert!(p_stale_stuck.captured.lock().unwrap().last_body.is_none());
+    assert!(decode.captured.lock().unwrap().last_body.is_none());
+
+    // Scrape /metrics and assert all new P1-4 metrics are present and accurate.
+    let metrics_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_body = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let expected_counter = format!(
+        "sgl_router_overload_rejections_total{{model_id=\"tiny\",reason=\"{reason}\"}} 1"
+    );
+    assert!(
+        metrics_body.contains(&expected_counter),
+        "missing {expected_counter} in:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("sgl_router_heavy_pool_inflight 0"),
+        "missing sgl_router_heavy_pool_inflight"
+    );
+    assert!(
+        metrics_body.contains(&format!(
+            "sgl_router_worker_effective_prefill_queue_ms{{worker_url=\"{}\"}} 17500.0",
+            p_fresh_busy.url
+        )),
+        "missing effective_prefill_queue_ms for p-fresh in:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains(&format!(
+            "sgl_router_worker_prefill_throughput_tps{{worker_url=\"{}\"}} 20000.0",
+            p_fresh_busy.url
+        )),
+        "missing prefill_throughput_tps for p-fresh in:\n{metrics_body}"
+    );
+}

@@ -22,7 +22,7 @@ use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
 use crate::server::metrics::{PolicySelectionFailureReason, RequestLogContext};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
-use crate::workers::Worker;
+use crate::workers::{HeavyGateRejection, Worker};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, Response};
@@ -33,7 +33,7 @@ use preparation::{
     CHAT_PATH, CLASSIFY_PATH, COMPLETIONS_PATH, EMBEDDINGS_PATH, GENERATE_PATH, RERANK_PATH,
     RESPONSES_PATH,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -354,7 +354,8 @@ impl<'a> ModelRouting<'a> {
 
     /// Whether routing weighs requests by a prompt-length estimate or multimodal part count.
     fn needs_token_count(&self, ctx: &AppContext) -> bool {
-        if ctx.config.model.reorg_admission.has_heavy_gate() {
+        let limits = &ctx.config.model.reorg_admission;
+        if limits.has_heavy_gate() || limits.has_prefill_queue_admission() {
             return true;
         }
         match self {
@@ -426,32 +427,11 @@ impl<'a> ModelRouting<'a> {
     ) -> Result<SelectedWorkers, ApiError> {
         match self {
             Self::Legacy(policy) => {
-                let limits = &ctx.config.model.reorg_admission;
-                let is_heavy = request.is_heavy(limits);
-                if is_heavy && ctx.heavy_gate.pool_saturated() {
-                    return Err(ApiError::PoolOverloaded {
-                        model: request.model.0.clone(),
-                        reason: "heavy_req_pool_limit".into(),
-                        retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
-                        upstream_status: None,
-                    });
-                }
                 // Find healthy workers: the prefill pool in PD mode, otherwise the plain pool.
                 let resolver = PdPoolResolver::new(Arc::clone(&ctx.registry)).excluding(excluded);
-                let mut candidates = resolver
+                let candidates = resolver
                     .prefill_candidates(&request.model)
                     .map_err(|error| pool_error(error, &request.model))?;
-                if is_heavy {
-                    candidates.retain(|worker| !ctx.heavy_gate.worker_saturated(worker));
-                    if candidates.is_empty() {
-                        return Err(ApiError::PoolOverloaded {
-                            model: request.model.0.clone(),
-                            reason: "heavy_req_worker_limit".into(),
-                            retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
-                            upstream_status: None,
-                        });
-                    }
-                }
                 select_workers(
                     ctx,
                     request,
@@ -495,47 +475,111 @@ async fn select_workers(
 
     let limits = &ctx.config.model.reorg_admission;
     let mut candidates = prefills_with_decode(ctx, request, candidates, resolver, &routing_context);
-    if limits.has_prefill_queue_admission() {
-        if let Some(snapshot) = routing_context.load_snapshot.as_ref() {
-            let warm_urls = matched_prefix_urls(routing_context.prefix_matches.as_ref());
-            let is_heavy = request.is_heavy(limits);
-            let mut admitted = Vec::with_capacity(candidates.len());
-            let mut reasons = BTreeSet::new();
-            for worker in candidates {
-                let metrics = EngineMetrics::observe(&worker, snapshot);
+    let prefix_stats = prefix_match_stats(ctx, routing_context.prefix_matches.as_ref());
+    let mut heavy_active_by_id: HashMap<WorkerId, bool> = HashMap::with_capacity(candidates.len());
+
+    if limits.has_prefill_queue_admission() || limits.has_heavy_gate() {
+        let mut admitted = Vec::with_capacity(candidates.len());
+        let mut reasons = BTreeSet::new();
+        for worker in candidates {
+            let stats = prefix_stats
+                .get(worker.url.as_str())
+                .copied()
+                .unwrap_or_default();
+            let is_heavy = request.is_heavy_with_cached_tokens(
+                limits,
+                stats.cached_tokens,
+                stats.strong_cache_hit,
+            );
+            let metrics = routing_context
+                .load_snapshot
+                .as_ref()
+                .map(|snapshot| EngineMetrics::observe(&worker, snapshot));
+            let heavy_active = is_heavy
+                && metrics.as_ref().map_or(
+                    limits.heavy_req_min_queue_ms.is_none(),
+                    |m| limits.heavy_gate_active_on(m),
+                );
+            if heavy_active && ctx.heavy_gate.pool_saturated() {
+                reasons.insert("heavy_req_pool_limit".to_owned());
+                continue;
+            }
+            if let Some(metrics) = metrics.as_ref() {
                 let req_ctx = RequestAdmissionContext {
-                    is_warm_cache_hit: warm_urls.contains(worker.url.as_str()),
+                    is_warm_cache_hit: stats.is_warm,
                     is_heavy,
                 };
-                match limits.check_overload(&metrics, req_ctx) {
-                    Decision::Allow => admitted.push(worker),
+                match limits.check_overload(metrics, req_ctx) {
+                    Decision::Allow => {
+                        heavy_active_by_id.insert(worker.id.clone(), heavy_active);
+                        admitted.push(worker);
+                    }
                     Decision::Reject(reason) => {
                         reasons.insert(reason);
                     }
                 }
+            } else if heavy_active && ctx.heavy_gate.worker_saturated(&worker) {
+                reasons.insert("heavy_req_worker_limit".to_owned());
+            } else {
+                heavy_active_by_id.insert(worker.id.clone(), heavy_active);
+                admitted.push(worker);
             }
-            if admitted.is_empty() {
-                let reason = if reasons.is_empty() {
-                    "pool_overloaded".to_owned()
-                } else {
-                    reasons.into_iter().collect::<Vec<_>>().join(",")
-                };
-                tracing::warn!(
-                    model = %request.model,
-                    %reason,
-                    "legacy selection rejected by prefill overload admission",
-                );
-                return Err(ApiError::PoolOverloaded {
-                    model: request.model.0.clone(),
-                    reason,
-                    retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
-                    upstream_status: None,
-                });
-            }
-            candidates = admitted;
         }
+        if admitted.is_empty() {
+            let reason = if reasons.is_empty() {
+                "pool_overloaded".to_owned()
+            } else {
+                reasons.into_iter().collect::<Vec<_>>().join(",")
+            };
+            tracing::debug!(
+                model = %request.model,
+                %reason,
+                "legacy selection rejected by prefill overload admission",
+            );
+            return Err(ApiError::PoolOverloaded {
+                model: request.model.0.clone(),
+                reason,
+                retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
+                upstream_status: None,
+            });
+        }
+        candidates = admitted;
     }
-    let prefill = pick_prefill_worker(ctx, request, policy, &candidates, &routing_context)?;
+
+    // Atomically acquire the variance-wall heavy slot BEFORE recording the prefix
+    // route or returning to dispatch. If a concurrent request fills the chosen
+    // worker's per-worker slot in the CAS race, exclude that worker and fall back
+    // to another admissible prefill candidate instead of returning 429 immediately.
+    let (prefill, heavy_guard) = loop {
+        let prefill = pick_prefill_worker(ctx, request, policy, &candidates, &routing_context)?;
+        if heavy_active_by_id.get(&prefill.id).copied().unwrap_or(false) {
+            match ctx.heavy_gate.try_acquire(&prefill) {
+                Ok(guard) => break (prefill, guard),
+                Err(HeavyGateRejection::WorkerLimit) => {
+                    candidates.retain(|w| w.id != prefill.id);
+                    if candidates.is_empty() {
+                        return Err(ApiError::PoolOverloaded {
+                            model: request.model.0.clone(),
+                            reason: HeavyGateRejection::WorkerLimit.as_str().into(),
+                            retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
+                            upstream_status: None,
+                        });
+                    }
+                    continue;
+                }
+                Err(HeavyGateRejection::PoolLimit) => {
+                    return Err(ApiError::PoolOverloaded {
+                        model: request.model.0.clone(),
+                        reason: HeavyGateRejection::PoolLimit.as_str().into(),
+                        retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
+                        upstream_status: None,
+                    });
+                }
+            }
+        }
+        break (prefill, None);
+    };
+
     let decode = pick_decode_worker(ctx, request, &prefill, resolver, &routing_context, true)?;
     record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &prefill.url);
     Ok(SelectedWorkers {
@@ -543,21 +587,57 @@ async fn select_workers(
         decode,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps()
             || limits.has_prefill_queue_admission(),
+        heavy_guard,
     })
 }
 
-fn matched_prefix_urls(signal: Option<&PrefixLookupResult>) -> HashSet<&str> {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PrefixMatchStats {
+    pub(super) is_warm: bool,
+    pub(super) strong_cache_hit: bool,
+    pub(super) cached_tokens: u64,
+}
+
+/// Minimum prefix overlap to treat a request as a warm cache hit for spillover
+/// bypass: avoids letting a 1-block shared system prompt bypass spillover on a
+/// long cold request.
+pub(super) fn is_warm_prefix_match(matched_blocks: usize, query_blocks: usize) -> bool {
+    if query_blocks == 0 || matched_blocks == 0 {
+        return false;
+    }
+    if query_blocks < 4 {
+        matched_blocks >= query_blocks
+    } else {
+        matched_blocks >= 4 && matched_blocks.saturating_mul(4) >= query_blocks
+    }
+}
+
+pub(super) fn prefix_match_stats<'a>(
+    ctx: &AppContext,
+    signal: Option<&'a PrefixLookupResult>,
+) -> HashMap<&'a str, PrefixMatchStats> {
     let Some(PrefixLookupResult {
         outcome: sgl_kv_indexer::PrefixOutcome::Matched { matches, .. },
+        query_blocks,
         ..
     }) = signal.filter(|signal| signal.query_blocks > 0)
     else {
-        return HashSet::new();
+        return HashMap::new();
     };
+    let block_size = ctx.block_size_oracle.get().unwrap_or(0) as u64;
     matches
         .iter()
-        .filter(|entry| entry.matched_prefix_blocks > 0)
-        .map(|entry| entry.address.as_str())
+        .map(|entry| {
+            let matched = entry.matched_prefix_blocks as usize;
+            (
+                entry.address.as_str(),
+                PrefixMatchStats {
+                    is_warm: is_warm_prefix_match(matched, *query_blocks),
+                    strong_cache_hit: matched.saturating_mul(2) >= *query_blocks,
+                    cached_tokens: (matched as u64).saturating_mul(block_size),
+                },
+            )
+        })
         .collect()
 }
 
@@ -726,21 +806,33 @@ fn pick_decode_worker(
     let limits = &ctx.config.model.reorg_admission;
     if limits.max_decode_kv_usage.is_some() {
         if let Some(snapshot) = routing.load_snapshot.as_ref() {
+            let mut reasons = BTreeSet::new();
             candidates.retain(|worker| {
-                limits.check_overload(
+                match limits.check_overload(
                     &EngineMetrics::observe(worker, snapshot),
                     RequestAdmissionContext::default(),
-                ) == Decision::Allow
+                ) {
+                    Decision::Allow => true,
+                    Decision::Reject(reason) => {
+                        reasons.insert(reason);
+                        false
+                    }
+                }
             });
             if candidates.is_empty() {
-                tracing::warn!(
+                let reason = if reasons.is_empty() {
+                    "decode_kv_usage".to_owned()
+                } else {
+                    reasons.into_iter().collect::<Vec<_>>().join(",")
+                };
+                tracing::debug!(
                     model = %request.model,
-                    reason = "decode_kv_usage",
+                    %reason,
                     "legacy selection rejected by decode KV overload interlock",
                 );
                 return Err(ApiError::PoolOverloaded {
                     model: request.model.0.clone(),
-                    reason: "decode_kv_usage".into(),
+                    reason,
                     retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
                     upstream_status: None,
                 });
@@ -991,5 +1083,20 @@ mod tests {
             ),
             Err(ApiError::PolicySelectionFailed { .. })
         ));
+    }
+
+    #[test]
+    fn warm_prefix_match_rejects_trivial_single_block_overlap() {
+        // 1 shared system-prompt block out of 1000 blocks is NOT a warm cache hit.
+        assert!(!is_warm_prefix_match(1, 1000));
+        assert!(!is_warm_prefix_match(3, 12));
+        // >= 4 blocks AND >= 25% of query blocks counts as warm.
+        assert!(is_warm_prefix_match(4, 16));
+        assert!(is_warm_prefix_match(250, 1000));
+        assert!(!is_warm_prefix_match(249, 1000));
+        // Short prompts (< 4 blocks) require a full match.
+        assert!(!is_warm_prefix_match(1, 3));
+        assert!(is_warm_prefix_match(3, 3));
+        assert!(!is_warm_prefix_match(0, 0));
     }
 }
