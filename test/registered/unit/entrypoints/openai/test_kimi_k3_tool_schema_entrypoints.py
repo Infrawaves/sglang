@@ -370,7 +370,11 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
             "required": ["record"],
             "additionalProperties": False,
         }
-        for call in (self._responses_text_format, self._chat_response_format):
+        for call in (
+            self._responses_text_format,
+            self._chat_response_format,
+            self._anthropic_output_config,
+        ):
             for level in ("lite", "loose"):
                 with self.subTest(route=call.__name__, level=level):
                     self.internal_request = None
@@ -512,22 +516,122 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                     ),
                 )
 
-    def test_nullable_containers_cannot_drop_effective_constraints(self):
-        for field, keyword in (
-            ({"type": ["array", "null"], "items": {"type": "string"}}, "uniqueItems"),
-            ({"type": ["object", "null"], "properties": {}}, "minProperties"),
-            ({"type": ["null", "object"], "properties": {}}, "maxProperties"),
+    def test_nullable_array_bounds_preserve_item_policy(self):
+        cases = (
+            ({"type": ["array", "null"], "minItems": 1}, ([1], ["x"]), ([],)),
+            ({"type": ["null", "array"], "maxItems": 2}, ([], [1, "x"]), ([1, 2, 3],)),
+            (
+                {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "items": {"type": "integer"},
+                },
+                ([1],),
+                ([], ["x"]),
+            ),
+        )
+        for (field, valid, invalid), call in product(
+            cases,
+            (
+                self._responses_text_format,
+                self._chat_response_format,
+                self._anthropic_output_config,
+            ),
         ):
-            with self.subTest(keyword=keyword):
-                field[keyword] = True if keyword == "uniqueItems" else 1
-                schema = {"type": "object", "properties": {"v": field}}
+            with self.subTest(route=call.__name__, field=field):
+                schema = {
+                    "type": "object",
+                    "properties": {"v": field},
+                    "required": ["v"],
+                }
                 self.internal_request = None
-                response = self._responses_text_format(schema)
-                self.assertIsNone(self.internal_request)
-                self.assertEqual(response.status_code, 400)
-                self.assertIn(keyword, response.body.decode())
-                self._chat_response_format(schema, strict=False)
+                call(schema)
                 self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=[
+                        json.dumps({"v": value}) + RESPONSE_CLOSE
+                        for value in (None, *valid)
+                    ],
+                    rejects=[
+                        json.dumps({"v": value}) + RESPONSE_CLOSE
+                        for value in ("x", *invalid)
+                    ],
+                )
+
+    def test_nullable_containers_keep_shape_with_unsupported_keywords(self):
+        cases = (
+            (
+                {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                    "uniqueItems": True,
+                },
+                ["a", "b"],
+                [1],
+            ),
+            (
+                {"type": ["object", "null"], "properties": {}, "minProperties": 1},
+                {"x": 1},
+                [],
+            ),
+            (
+                {"type": ["null", "object"], "properties": {}, "maxProperties": 0},
+                {},
+                {"x": 1},
+            ),
+            (
+                {
+                    "type": ["null", "object"],
+                    "properties": {"n": {"type": "integer"}},
+                    "required": ["n"],
+                    "maxProperties": 1,
+                },
+                {"n": 1},
+                {},
+            ),
+        )
+        for (field, valid, invalid), (call, kwargs) in product(
+            cases,
+            (
+                (self._responses_text_format, {}),
+                (self._responses_text_format, {"strict": False}),
+                (self._chat_response_format, {}),
+                (self._chat_response_format, {"strict": None}),
+                (self._chat_response_format, {"strict": False}),
+                (self._anthropic_output_config, {}),
+            ),
+        ):
+            with self.subTest(route=call.__name__, field=field, **kwargs):
+                schema = {
+                    "type": "object",
+                    "properties": {"v": field},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                call(schema, **kwargs)
+                self.assertIsNotNone(self.internal_request)
+                if call == self._chat_response_format and kwargs.get("strict") is False:
+                    self.assertIsNone(
+                        self.internal_request.sampling_params.get("structural_tag")
+                    )
+                    continue
+                self._assert_grammar(
+                    accepts=(
+                        '{"v":null}' + RESPONSE_CLOSE,
+                        json.dumps({"v": valid}) + RESPONSE_CLOSE,
+                    ),
+                    rejects=(
+                        '{"v":"x"}' + RESPONSE_CLOSE,
+                        json.dumps({"v": invalid}) + RESPONSE_CLOSE,
+                    ),
+                )
+                template = self.serving.tokenizer_manager.tokenizer.apply_chat_template
+                self.assertEqual(
+                    template.call_args.kwargs["response_format"]["json_schema"][
+                        "schema"
+                    ],
+                    schema,
+                )
 
     def test_answer_schema_expansion_at_the_walle_size_limit(self):
         # The nullable array adds 19 bytes. Walle measures compact JSON.
@@ -559,39 +663,63 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                     kwargs["response_format"]["json_schema"]["schema"], schema
                 )
 
-    def test_answer_too_large_after_expansion_fails_before_generation(self):
-        # Both enum values are constraints, so dropping metadata cannot help.
-        values = ["a" * 60000, ""]
+    def test_expansion_over_size_limit_preserves_both_fields(self):
+        # No annotations to strip. Reverting to the original would erase v.
+        values = ["a" * 60000, "", "ok"]
+        numbers = [1, 10**16, 2 * 10**16, 3 * 10**16, 4 * 10**16]
         schema = {
             "type": "object",
             "properties": {
-                "v": {"type": ["array", "null"], "items": {"type": "integer"}},
+                "v": {
+                    "type": ["array", "null"],
+                    "items": {"type": "number", "enum": numbers},
+                },
                 "s": {"type": "string", "enum": values},
             },
             "required": ["v", "s"],
         }
-        values[1] = "b" * (119990 - len(json.dumps(schema, separators=(",", ":"))))
-        for call, field in (
-            (self._chat_response_format, "response_format.json_schema"),
-            (self._responses_text_format, "text.format"),
+        # Go marshals each of these characters as a six-byte escape.
+        escaped = "<>&\u2028\u2029" * 4
+        remaining = 119990 - len(json.dumps(schema, separators=(",", ":")))
+        values[1] = escaped + "b" * (remaining - 6 * len(escaped))
+        # Python uses exponents here. Go still counts the full decimal digits.
+        numbers[1:] = [float(n) for n in numbers[1:]]
+        for call, strict in (
+            (self._chat_response_format, True),
+            (self._responses_text_format, True),
+            (self._responses_text_format, False),
         ):
             for stream in (False, True):
-                with self.subTest(field=field, stream=stream):
+                with self.subTest(route=call.__name__, strict=strict, stream=stream):
                     self.internal_request = None
-                    response = call(schema, stream=stream)
-                    self.assertIsNone(self.internal_request)
-                    self.assertEqual(response.status_code, 400)
-                    self.assertIn(field, response.body.decode())
-                    self.assertIn("size", response.body.decode())
-
-        # Chat's prompt-only mode validates the original even after a cached
-        # rejection for the same grammar. Responses still constrains strict=False.
+                    call(schema, strict=strict, stream=stream)
+                    self.assertIsNotNone(self.internal_request)
+                    self._assert_grammar(
+                        accepts=(
+                            '{"v":null,"s":"ok"}' + RESPONSE_CLOSE,
+                            '{"v":[1],"s":"ok"}' + RESPONSE_CLOSE,
+                        ),
+                        rejects=(
+                            '{"v":"x","s":"ok"}' + RESPONSE_CLOSE,
+                            '{"v":[2],"s":"ok"}' + RESPONSE_CLOSE,
+                            '{"v":["x"],"s":"ok"}' + RESPONSE_CLOSE,
+                            '{"v":null,"s":"wrong"}' + RESPONSE_CLOSE,
+                        ),
+                    )
         self._chat_response_format(schema, strict=False)
         self.assertIsNone(self.internal_request.sampling_params.get("structural_tag"))
-        self.internal_request = None
-        response = self._responses_text_format(schema, strict=False)
-        self.assertIsNone(self.internal_request)
-        self.assertEqual(response.status_code, 400)
+
+        # The original input must still fit Walle's normal size limit.
+        values[1] += "b" * 11
+        for level in ("lite", "loose"):
+            with self.subTest(level=level):
+                self.internal_request = None
+                response = self._responses_text_format(
+                    schema, schema_validation_level=level
+                )
+                self.assertIsNone(self.internal_request)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("size", response.body.decode())
 
     def test_annotated_nullable_containers_keep_their_constraints(self):
         schema = {

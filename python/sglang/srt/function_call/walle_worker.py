@@ -454,35 +454,6 @@ def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
     return order
 
 
-def _remove_redundant_bounds(branch: dict) -> None:
-    """Walle drops these keywords. Only remove bounds already implied by the shape."""
-    if "uniqueItems" in branch:
-        if branch["uniqueItems"] is not False:
-            raise ValueError("cannot enforce uniqueItems on a nullable array")
-        del branch["uniqueItems"]
-    properties = branch.get("properties", {})
-    if "minProperties" in branch:
-        lower = branch.pop("minProperties")
-        required = branch.get("required", [])
-        if not (
-            type(lower) is int
-            and isinstance(properties, dict)
-            and isinstance(required, list)
-            and all(isinstance(key, str) for key in required)
-            and 0 <= lower <= len(properties.keys() & required)
-        ):
-            raise ValueError("cannot enforce minProperties on a nullable object")
-    if "maxProperties" in branch:
-        upper = branch.pop("maxProperties")
-        if not (
-            type(upper) is int
-            and branch.get("additionalProperties") is False
-            and isinstance(properties, dict)
-            and len(properties) <= upper
-        ):
-            raise ValueError("cannot enforce maxProperties on a nullable object")
-
-
 def _response_grammar_schema(schema: str) -> str:
     """Preserve simple nullable pairs when Walle canonicalizes an accepted answer.
 
@@ -543,7 +514,20 @@ def _response_grammar_schema(schema: str) -> str:
         for key in list(node):
             if key in keywords:
                 branch[key] = node.pop(key)
-        _remove_redundant_bounds(branch)
+        if "minItems" in branch or "maxItems" in branch:
+            # XGrammar's strict mode closes arrays without an items schema.
+            # A length bound alone still permits elements of any type.
+            branch.setdefault("items", {})
+        # Match Walle's handling of ordinary containers. These assertions
+        # stay in the prompt, but Walle drops them from the grammar. Remove
+        # them together so they cannot exhaust its repair attempts.
+        branch.pop("uniqueItems", None)
+        if "minProperties" in branch or "maxProperties" in branch:
+            branch.pop("minProperties", None)
+            upper = branch.pop("maxProperties", None)
+            if branch.get("properties") == {} and upper != 0:
+                # Without an explicit flag XGrammar permits only {} here.
+                branch.setdefault("additionalProperties", True)
         del node["type"]
         node["anyOf"] = [branch if t == kind else {"type": "null"} for t in types]
         moved[id(node)] = types.index(kind)
@@ -662,6 +646,27 @@ def main() -> None:
                 stripped = json.dumps(root, ensure_ascii=False)
                 if stripped != grammar:
                     canonical, warning = validator.canonical_schema(stripped)
+                if (
+                    canonical == "{}"
+                    and warning
+                    and "exceeds maximum allowed size" in warning
+                ):
+                    # Canonicalization has a fixed size budget. Only use the
+                    # expanded grammar verbatim if it passes Walle's strictest
+                    # checks. Loose validation skips the original size check.
+                    if level == "loose":
+                        validator.validate_schema(schema, {"validateLevel": "lite"})
+                    # Go re-encodes numbers and may emit a six-byte escape
+                    # per character (e.g. &). Use that upper bound only for
+                    # the expansion of the size-checked original.
+                    validator.validate_schema(
+                        stripped,
+                        {
+                            "validateLevel": "ultra",
+                            "maxSchemaSize": 6 * len(stripped),
+                        },
+                    )
+                    canonical, warning = stripped, None
                 if canonical == "{}":
                     raise ValueError(warning or "empty grammar after schema expansion")
             canonical = _declared_order(canonical=canonical, original=grammar)
