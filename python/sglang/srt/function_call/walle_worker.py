@@ -477,8 +477,10 @@ def _bounded_string_pattern(
         )
         if not integer or bound < 0:
             raise ValueError("minLength and maxLength must be non-negative integers")
-        if bound > 2**31 - 1:
-            return pattern  # Do not emit an out-of-range repeat count.
+    if maximum is not None and maximum < minimum:
+        return None  # No string can satisfy these bounds, even for a complex pattern.
+    if max(bounds) > 2**31 - 1:
+        return pattern  # Do not emit an out-of-range repeat count.
     match = re.fullmatch(
         r"\^([A-Za-z0-9_-]*)(\[[A-Za-z0-9_-]+\])([+*])([A-Za-z0-9_-]*)\$", pattern
     )

@@ -1101,14 +1101,15 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _build_response(
         request, sampling_params, *, output, status, tool_adapter=None, **kwargs
     ):
-        if (
+        stopped_in_json_string = (
             status == "completed"
             and request._response_parser_json_response_format
             and any(
                 item.type == "message" and item.status == "incomplete"
                 for item in output
             )
-        ):
+        )
+        if stopped_in_json_string:
             status = "incomplete"
         error = None
         if tool_adapter is not None and tool_adapter.builtins:
@@ -1123,6 +1124,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         response = ResponsesResponse.from_request(
             request, sampling_params, output=output, status=status, **kwargs
         )
+        if stopped_in_json_string:
+            # from_request assumes incomplete responses hit the token limit.
+            response.incomplete_details = None
         response.error = error
         return response
 

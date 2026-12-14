@@ -563,12 +563,41 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                 )
 
     def test_nullable_string_invalid_length_is_a_request_error(self):
-        response = self._responses_text_format(
-            {"type": ["string", "null"], "pattern": "^[A-Z]+$", "minLength": "2"},
-            schema_validation_level="loose",
-        )
-        self.assertIsNone(self.internal_request)
-        self.assertEqual(response.status_code, 400)
+        for level, bounds in product(
+            ("lite", "loose"),
+            (
+                {"minLength": "2"},
+                {"minLength": 2**32, "maxLength": "2"},
+                {"minLength": 2**32, "maxLength": -1},
+            ),
+        ):
+            with self.subTest(level=level, bounds=bounds):
+                self.internal_request = None
+                response = self._responses_text_format(
+                    {"type": ["string", "null"], "pattern": "^[A-Z]+$", **bounds},
+                    schema_validation_level=level,
+                )
+                self.assertIsNone(self.internal_request)
+                self.assertEqual(response.status_code, 400)
+
+    def test_nullable_pattern_with_contradictory_bounds_only_accepts_null(self):
+        for pattern, minimum in (("^(AB|XY)$", 3), ("^[A-Z]+$", 2**32)):
+            with self.subTest(pattern=pattern, minimum=minimum):
+                field = {
+                    "type": ["string", "null"],
+                    "pattern": pattern,
+                    "minLength": minimum,
+                    "maxLength": 2,
+                }
+                self.internal_request = None
+                self._responses_text_format(
+                    {"type": "object", "properties": {"v": field}, "required": ["v"]}
+                )
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=('{"v":null}' + RESPONSE_CLOSE,),
+                    rejects=('{"v":"AB"}' + RESPONSE_CLOSE,),
+                )
 
     def test_non_nullable_string_rejects_incompatible_constraints(self):
         response = self._responses_text_format(
@@ -940,6 +969,8 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
         # same marker spelled with ordinary tokens survives as literal text.
         partial = '{"v":"A' + RESPONSE_CLOSE
         answer = partial + MESSAGE_CLOSE + 'B"}'
+        stop = {"type": "stop", "matched": MESSAGE_CLOSE, "stop_excluded": True}
+        length_details = {"reason": "max_output_tokens"}
 
         async def generate(request, raw_request=None):
             output = "plan" + THINK_CLOSE + RESPONSE_OPEN + body
@@ -948,22 +979,19 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                 chunk = engine_chunk(output[:end], completion_tokens=end, finish=final)
                 chunk["meta_info"]["weight_version"] = "default"
                 if final:
-                    chunk["meta_info"]["finish_reason"] = {
-                        "type": "stop",
-                        "matched": MESSAGE_CLOSE,
-                        "stop_excluded": True,
-                    }
+                    chunk["meta_info"]["finish_reason"] = finish_reason
                 yield chunk
 
         manager.generate_request = generate
-        for stream, (body, expected, status) in product(
+        for stream, (body, finish_reason, expected, status, details) in product(
             (True, False),
             (
-                (partial, partial, "incomplete"),
-                (answer + RESPONSE_CLOSE, answer, "completed"),
+                (partial, stop, partial, "incomplete", None),
+                (partial, {"type": "length"}, partial, "incomplete", length_details),
+                (answer + RESPONSE_CLOSE, stop, answer, "completed", None),
             ),
         ):
-            with self.subTest(stream=stream, status=status):
+            with self.subTest(stream=stream, status=status, reason=finish_reason):
                 result = self._responses_text_format(schema, stream=stream)
                 if stream:
                     events = event_payloads(
@@ -983,6 +1011,7 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                 else:
                     final = result.model_dump()
                 self.assertEqual(final["status"], status)
+                self.assertEqual(final.get("incomplete_details"), details)
                 message = next(i for i in final["output"] if i["type"] == "message")
                 self.assertEqual(message["status"], status)
                 self.assertEqual(message["content"][0]["text"], expected)
