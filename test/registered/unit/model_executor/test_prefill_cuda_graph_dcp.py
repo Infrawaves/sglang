@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
@@ -20,6 +21,10 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
+from sglang.srt.model_executor.runner_backend import (
+    BreakableCudaGraphBackend,
+    FullCudaGraphBackend,
+)
 from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -61,7 +66,7 @@ def _batch(num_tokens, prefix_lens):
     )
 
 
-def _runner(dcp_active):
+def _runner(dcp_active, *, is_full_backend=False, dcp_extend_active=None):
     runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
     runner._capture_req_slots = 4
     runner.enable_lora = False
@@ -71,12 +76,15 @@ def _runner(dcp_active):
     runner.max_context_size = None
     runner.max_seq_len = None
     runner.backend = SimpleNamespace()
-    runner.prefill_backend_name = Backend.BREAKABLE
+    runner.prefill_backend_name = Backend.FULL if is_full_backend else Backend.BREAKABLE
     runner.has_mha_companion_layers = False
-    runner._is_full_backend = False
+    runner._is_full_backend = is_full_backend
     runner._capture_chunked_prefix = False
     runner.use_captured_attn_metadata = False
-    runner._dcp_extend_active = dcp_active
+    runner._dcp_active = dcp_active
+    runner._dcp_extend_active = (
+        dcp_active if dcp_extend_active is None else dcp_extend_active
+    )
     return runner
 
 
@@ -85,6 +93,65 @@ class TestDcpAdmission(unittest.TestCase):
         runner = _runner(dcp_active=True)
         self.assertTrue(runner.can_run_graph(_batch(8, [0])))
         self.assertTrue(runner.can_run_graph(_batch(8, [4])))
+
+    def test_full_backend_rejects_dcp(self):
+        self.assertTrue(
+            _runner(dcp_active=False, is_full_backend=True).can_run_graph(
+                _batch(8, [0])
+            )
+        )
+        for runner in (
+            _runner(dcp_active=True, is_full_backend=True, dcp_extend_active=False),
+            _runner(dcp_active=False, is_full_backend=True, dcp_extend_active=True),
+        ):
+            self.assertFalse(runner.can_run_graph(_batch(8, [0])))
+            self.assertFalse(runner.can_run_graph(_batch(8, [4])))
+
+
+class TestDcpExtendActiveResolution(unittest.TestCase):
+    def _runner_with(self, *, dcp_active, backend, attn_backend, has_dcp_hook=True):
+        runner = _runner(dcp_active=dcp_active, dcp_extend_active=False)
+        runner.backend = backend
+        model = (
+            SimpleNamespace(prepare_context_parallel_metadata_for_dcp=lambda *a: None)
+            if has_dcp_hook
+            else SimpleNamespace()
+        )
+        runner.model_runner = SimpleNamespace(attn_backend=attn_backend, model=model)
+        return runner
+
+    def test_active_for_breakable_non_dsa_mla(self):
+        runner = self._runner_with(
+            dcp_active=True,
+            backend=BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend),
+            attn_backend=SimpleNamespace(),
+        )
+        self.assertTrue(runner._resolve_dcp_extend_active())
+
+    def test_inactive_for_full_backend(self):
+        runner = self._runner_with(
+            dcp_active=True,
+            backend=FullCudaGraphBackend.__new__(FullCudaGraphBackend),
+            attn_backend=SimpleNamespace(),
+        )
+        self.assertFalse(runner._resolve_dcp_extend_active())
+
+    def test_inactive_for_dsa_and_hybrid_wrapped_dsa(self):
+        dsa = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+        bcg = BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
+        for attn_backend in (
+            dsa,
+            SimpleNamespace(full_attn_backend=dsa),
+            SimpleNamespace(prefill_backend=dsa),
+            SimpleNamespace(full_attn_backend=SimpleNamespace(prefill_backend=dsa)),
+        ):
+            runner = self._runner_with(
+                dcp_active=True,
+                backend=bcg,
+                attn_backend=attn_backend,
+            )
+            self.assertTrue(runner._attn_backend_is_dsa)
+            self.assertFalse(runner._resolve_dcp_extend_active())
 
 
 class TestDcpReplayMetadata(unittest.TestCase):
@@ -118,6 +185,30 @@ class TestDcpReplayMetadata(unittest.TestCase):
         self.assertEqual(len(planned), 1)
         self.assertIs(static.attn_dcp_metadata, live.attn_dcp_metadata)
         self.assertIs(static.attn_dcp_metadata, planned[0])
+
+    def test_replay_skips_plan_when_dcp_extend_inactive(self):
+        runner = _runner(dcp_active=True, dcp_extend_active=False)
+        planned = []
+        attn_backend = SimpleNamespace(
+            skips_prefill_metadata_on_idle_dp_rank=False,
+            init_forward_metadata=lambda batch: None,
+            resolve_prefill_shared_read_ends=lambda batch, **kwargs: None,
+        )
+        runner.model_runner = SimpleNamespace(
+            attn_backend=attn_backend,
+            model=SimpleNamespace(
+                prepare_context_parallel_metadata_for_dcp=lambda *a: planned.append(a)
+            ),
+            kv_cache_dtype=torch.float32,
+            device="cpu",
+        )
+        live = _batch(5, [4])
+        static = _batch(8, [4])
+        runner._prepare_forward_metadata_for_replay(live, static, ShapeKey(size=8))
+
+        self.assertEqual(planned, [])
+        self.assertIsNone(live.attn_dcp_metadata)
+        self.assertIsNone(static.attn_dcp_metadata)
 
 
 class TestDcpExtendGatherBreak(unittest.TestCase):
