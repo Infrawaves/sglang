@@ -675,7 +675,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         # skipped-think and truncated marker-free reasoning end up identical.
         self._force_nonempty_content = force_nonempty_content
         self._json_answer = json_answer
-        self._json_in_string = False
+        self.json_in_string = False
         self._json_escaped = False
         self._json_closed = False
         self._reasoning_done = False
@@ -728,8 +728,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             elif char == "\\":
                 self._json_escaped = True
             elif char == '"':
-                self._json_in_string = not self._json_in_string
-            elif char == "<" and not self._json_in_string:
+                self.json_in_string = not self.json_in_string
+            elif char == "<" and not self.json_in_string:
                 self._json_closed = True
                 text = text[:i]
                 break
@@ -2525,6 +2525,13 @@ class ReasoningParser:
                 )
 
         self.detector = detector_class(**kwargs)
+
+    @property
+    def incomplete_json_string(self) -> bool:
+        """A message stop may cut a framed K3 answer inside a JSON string."""
+        return (
+            isinstance(self.detector, KimiK3Detector) and self.detector.json_in_string
+        )
 
     def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
         """Non-streaming call: one-time parsing"""

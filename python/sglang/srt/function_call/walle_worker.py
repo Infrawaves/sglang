@@ -13,6 +13,7 @@ import ``restore_property_order`` without loading libwalle.
 """
 
 import json
+import re
 import sys
 import traceback
 from collections import deque
@@ -423,11 +424,11 @@ class _PropertyOrderRestorer:
         )
 
 
-def _schema_nodes(root: Dict[str, Any]) -> Iterator[dict]:
-    """Collect children before yielding so a caller can move them into a branch."""
-    stack: List[Any] = [root]
+def _schema_nodes(root: Dict[str, Any]) -> Iterator[Tuple[dict, str]]:
+    """Yield nodes and original JSON pointers before a caller moves children."""
+    stack: List[Tuple[Any, str]] = [(root, "#")]
     while stack:
-        node = stack.pop()
+        node, path = stack.pop()
         if not isinstance(node, dict):
             continue
         children: List[Any] = []
@@ -435,23 +436,63 @@ def _schema_nodes(root: Dict[str, Any]) -> Iterator[dict]:
             if key in ("properties", "$defs", "definitions") and isinstance(
                 value, dict
             ):
-                children.extend(value.values())
+                for name, child in value.items():
+                    escaped = name.replace("~", "~0").replace("/", "~1")
+                    children.append((child, f"{path}/{key}/{escaped}"))
             elif key in ("items", "additionalProperties"):
-                children.append(value)
+                children.append((value, f"{path}/{key}"))
             elif key == "anyOf" and isinstance(value, list):
-                children.extend(value)
+                children.extend(
+                    (child, f"{path}/{key}/{i}") for i, child in enumerate(value)
+                )
         stack.extend(reversed(children))
-        yield node
+        yield node, path
 
 
 def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
     order: Dict[str, int] = {}
-    for node in _schema_nodes(root):
+    for node, _ in _schema_nodes(root):
         properties = node.get("properties")
         if isinstance(properties, dict):
             for name in properties:
                 order.setdefault(name, len(order))
     return order
+
+
+def _bounded_string_pattern(
+    pattern: str, minimum: int, maximum: Optional[int]
+) -> Optional[str]:
+    """Intersect one repeated ASCII class and fixed literals with length bounds.
+
+    XGrammar cannot enforce both keywords. For other regexes, keep the
+    pattern in the grammar and both constraints in the original prompt.
+    """
+    # Loose Walle validation may pass non-numeric bounds to this worker.
+    if not isinstance(pattern, str):
+        raise ValueError("pattern must be a string")
+    bounds = (minimum,) if maximum is None else (minimum, maximum)
+    for bound in bounds:
+        integer = type(bound) is int or (
+            isinstance(bound, float) and bound.is_integer()
+        )
+        if not integer or bound < 0:
+            raise ValueError("minLength and maxLength must be non-negative integers")
+        if bound > 2**31 - 1:
+            return pattern  # Do not emit an out-of-range repeat count.
+    match = re.fullmatch(
+        r"\^([A-Za-z0-9_-]*)(\[[A-Za-z0-9_-]+\])([+*])([A-Za-z0-9_-]*)\$", pattern
+    )
+    if not match:
+        return pattern
+    prefix, atom, quantifier, suffix = match.groups()
+    fixed = len(prefix) + len(suffix)
+    lower = max(1 if quantifier == "+" else 0, int(minimum) - fixed)
+    upper = int(maximum) - fixed if maximum is not None else None
+    if upper is not None and upper < lower:
+        return None  # Only the null branch can satisfy the schema.
+    if upper == 0:
+        return f"^{prefix}{suffix}$"
+    return f"^{prefix}{atom}{{{lower},{upper if upper is not None else ''}}}{suffix}$"
 
 
 def _response_grammar_schema(schema: str) -> str:
@@ -466,7 +507,7 @@ def _response_grammar_schema(schema: str) -> str:
     moved: Dict[int, int] = {}
     changed = False
     refs = []
-    for node in _schema_nodes(root):
+    for node, path in _schema_nodes(root):
         ref = node.get("$ref")
         if isinstance(ref, str) and ref.startswith("#/"):
             refs.append(node)
@@ -514,6 +555,21 @@ def _response_grammar_schema(schema: str) -> str:
         for key in list(node):
             if key in keywords:
                 branch[key] = node.pop(key)
+        if (
+            kind == "string"
+            and "pattern" in branch
+            and ("minLength" in branch or "maxLength" in branch)
+        ):
+            pattern = _bounded_string_pattern(
+                branch["pattern"],
+                branch.pop("minLength", 0),
+                branch.pop("maxLength", None),
+            )
+            if pattern is None:
+                node["type"] = "null"
+                changed = True
+                continue
+            branch["pattern"] = pattern
         if "minItems" in branch or "maxItems" in branch:
             # XGrammar's strict mode closes arrays without an items schema.
             # A length bound alone still permits elements of any type.
@@ -525,9 +581,33 @@ def _response_grammar_schema(schema: str) -> str:
         if kind == "object":
             branch.pop("minProperties", None)
             max_properties = branch.pop("maxProperties", None)
-            # XGrammar closes an empty properties map by default. Keep it
-            # open unless the client restricts extra keys or forbids all keys.
-            if branch.get("properties") == {} and max_properties != 0:
+            # Walle removes required names not listed in properties. Give
+            # them the policy that already applies to undeclared keys.
+            properties = branch.get("properties", {})
+            required = branch.get("required", [])
+            missing = []
+            if isinstance(required, list) and isinstance(properties, dict):
+                missing = [
+                    name
+                    for name in required
+                    if isinstance(name, str) and name not in properties
+                ]
+            if missing:
+                policy = branch.setdefault("additionalProperties", True)
+                if policy is False or max_properties == 0:
+                    node["type"] = "null"
+                    changed = True
+                    continue
+                field = {}
+                if isinstance(policy, dict):
+                    # Share a large or nested policy via the same local
+                    # pointer rewrite as references from the client.
+                    field["$ref"] = f"{path}/additionalProperties"
+                    refs.append(field)
+                properties.update(dict.fromkeys(missing, field))
+                branch["properties"] = properties
+            elif branch.get("properties") == {} and max_properties != 0:
+                # XGrammar closes an empty properties map by default.
                 branch.setdefault("additionalProperties", True)
         del node["type"]
         node["anyOf"] = [branch if t == kind else {"type": "null"} for t in types]
@@ -641,7 +721,7 @@ def main() -> None:
                 # Expansion can push a valid input over Walle's size limit.
                 # Retry without annotations, never with an unconstrained root.
                 root = json.loads(grammar)
-                for node in _schema_nodes(root):
+                for node, _ in _schema_nodes(root):
                     for key in _ANNOTATIONS.intersection(node):
                         del node[key]
                 stripped = json.dumps(root, ensure_ascii=False)

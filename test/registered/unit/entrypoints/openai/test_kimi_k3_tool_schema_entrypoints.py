@@ -516,24 +516,110 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                     ),
                 )
 
-    def test_nullable_string_rejects_incompatible_constraints(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "v": {"type": ["string", "null"], "pattern": "^[A-Z]+$", "minLength": 2}
-            },
-            "required": ["v"],
-        }
-        for call in (
-            self._responses_text_format,
-            self._chat_response_format,
-            self._anthropic_output_config,
+    def test_nullable_patterns_preserve_compatible_length_bounds(self):
+        cases = (
+            ({"minLength": 2}, "^[A-Z]+$", "AB", ("A", "ab")),
+            ({"maxLength": 2}, "^[A-Z]+$", "AB", ("ABC", "ab")),
+            (
+                {"minLength": 6, "maxLength": 7},
+                "^ABC-[0-9]+$",
+                "ABC-12",
+                ("ABC-1", "ABC-1234", "abc-12"),
+            ),
+            ({"minLength": 3}, "^(ab|c)+$", "abc", ("xyz",)),
+        )
+        for (bounds, pattern, good, bad), types, call in product(
+            cases,
+            (["string", "null"], ["null", "string"]),
+            (
+                self._responses_text_format,
+                self._chat_response_format,
+                self._anthropic_output_config,
+            ),
         ):
-            with self.subTest(route=call.__name__):
-                response = call(schema)
-                self.assertIsNone(self.internal_request)
-                self.assertEqual(response.status_code, 400)
-                self.assertIn("cannot be enforced together", response.body.decode())
+            with self.subTest(
+                route=call.__name__, pattern=pattern, bounds=bounds, types=types
+            ):
+                schema = {
+                    "type": "object",
+                    "properties": {"v": {"type": types, "pattern": pattern, **bounds}},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                call(schema)
+                self.assertIsNotNone(self.internal_request)
+                template = self.serving.tokenizer_manager.tokenizer.apply_chat_template
+                self.assertEqual(
+                    template.call_args.kwargs["response_format"]["json_schema"][
+                        "schema"
+                    ],
+                    schema,
+                )
+                self._assert_grammar(
+                    accepts=[
+                        json.dumps({"v": v}) + RESPONSE_CLOSE for v in (None, good)
+                    ],
+                    rejects=[json.dumps({"v": v}) + RESPONSE_CLOSE for v in (1, *bad)],
+                )
+
+    def test_nullable_string_invalid_length_is_a_request_error(self):
+        response = self._responses_text_format(
+            {"type": ["string", "null"], "pattern": "^[A-Z]+$", "minLength": "2"},
+            schema_validation_level="loose",
+        )
+        self.assertIsNone(self.internal_request)
+        self.assertEqual(response.status_code, 400)
+
+    def test_non_nullable_string_rejects_incompatible_constraints(self):
+        response = self._responses_text_format(
+            {"type": "string", "pattern": "^[A-Z]+$", "minLength": 2}
+        )
+        self.assertIsNone(self.internal_request)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("cannot be enforced together", response.body.decode())
+
+    def test_nullable_object_requires_dynamic_keys(self):
+        for policy, call in product(
+            (
+                {},
+                {"additionalProperties": True},
+                {"additionalProperties": {"type": "integer"}},
+                {"additionalProperties": False},
+            ),
+            (
+                self._responses_text_format,
+                self._chat_response_format,
+                self._anthropic_output_config,
+            ),
+        ):
+            with self.subTest(route=call.__name__, policy=policy):
+                field = {
+                    "type": ["object", "null"],
+                    "properties": {},
+                    "required": ["n"],
+                    **policy,
+                }
+                schema = {
+                    "type": "object",
+                    "properties": {"v": field},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                call(schema)
+                self.assertIsNotNone(self.internal_request)
+                valid, invalid = [None], [{}, {"m": 1}, 1]
+                if policy.get("additionalProperties") is False:
+                    invalid.append({"n": 1})
+                else:
+                    valid.extend([{"n": 1}, {"n": 1, "m": 2}])
+                    if isinstance(policy.get("additionalProperties"), dict):
+                        invalid.extend([{"n": "x"}, {"n": 1, "m": "x"}])
+                    else:
+                        valid.append({"n": "x", "m": []})
+                self._assert_grammar(
+                    accepts=[json.dumps({"v": v}) + RESPONSE_CLOSE for v in valid],
+                    rejects=[json.dumps({"v": v}) + RESPONSE_CLOSE for v in invalid],
+                )
 
     def test_nullable_containers_preserve_item_and_property_policies(self):
         empty_object = {"type": ["object", "null"], "properties": {}}
@@ -840,6 +926,66 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
         self.assertFalse(
             GrammarMatcher(compiled).accept_string('{"n":"bad"}' + RESPONSE_CLOSE)
         )
+
+    def test_json_message_stop_inside_string_is_incomplete(self):
+        manager = self.serving.tokenizer_manager
+        manager.server_args.reasoning_parser = "kimi_k3"
+        self.serving = OpenAIServingResponses(manager, self.serving.template_manager)
+        schema = {
+            "type": "object",
+            "properties": {"v": {"type": "string"}},
+            "required": ["v"],
+        }
+        # The scheduler removes a matched stop sequence before parsing. The
+        # same marker spelled with ordinary tokens survives as literal text.
+        partial = '{"v":"A' + RESPONSE_CLOSE
+        answer = partial + MESSAGE_CLOSE + 'B"}'
+
+        async def generate(request, raw_request=None):
+            output = "plan" + THINK_CLOSE + RESPONSE_OPEN + body
+            for end in (len(output) - 1, len(output)):
+                final = end == len(output)
+                chunk = engine_chunk(output[:end], completion_tokens=end, finish=final)
+                chunk["meta_info"]["weight_version"] = "default"
+                if final:
+                    chunk["meta_info"]["finish_reason"] = {
+                        "type": "stop",
+                        "matched": MESSAGE_CLOSE,
+                        "stop_excluded": True,
+                    }
+                yield chunk
+
+        manager.generate_request = generate
+        for stream, (body, expected, status) in product(
+            (True, False),
+            (
+                (partial, partial, "incomplete"),
+                (answer + RESPONSE_CLOSE, answer, "completed"),
+            ),
+        ):
+            with self.subTest(stream=stream, status=status):
+                result = self._responses_text_format(schema, stream=stream)
+                if stream:
+                    events = event_payloads(
+                        _run(collect_stream_events(result.body_iterator))
+                    )
+                    self.assertEqual(events[-1]["type"], f"response.{status}")
+                    final = events[-1]["response"]
+                    self.assertEqual(
+                        [
+                            e["item"]["status"]
+                            for e in events
+                            if e["type"] == "response.output_item.done"
+                            and e["item"]["type"] == "message"
+                        ],
+                        [status],
+                    )
+                else:
+                    final = result.model_dump()
+                self.assertEqual(final["status"], status)
+                message = next(i for i in final["output"] if i["type"] == "message")
+                self.assertEqual(message["status"], status)
+                self.assertEqual(message["content"][0]["text"], expected)
 
     def test_channel_markers_in_json_strings_are_data(self):
         manager = self.serving.tokenizer_manager

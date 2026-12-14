@@ -1101,6 +1101,15 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _build_response(
         request, sampling_params, *, output, status, tool_adapter=None, **kwargs
     ):
+        if (
+            status == "completed"
+            and request._response_parser_json_response_format
+            and any(
+                item.type == "message" and item.status == "incomplete"
+                for item in output
+            )
+        ):
+            status = "incomplete"
         error = None
         if tool_adapter is not None and tool_adapter.builtins:
             fields = tool_adapter.response(
@@ -1487,8 +1496,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if required_json and content:
                 content, calls = self._parse_required_tool_json(content)
             incomplete_calls = set()
+            incomplete_json = False
         else:
-            reasoning_content, content, calls, incomplete_calls = (
+            reasoning_content, content, calls, incomplete_calls, incomplete_json = (
                 self._parse_text_output(
                     request,
                     final_output,
@@ -1503,6 +1513,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             calls,
             incomplete_calls,
             output_logprobs,
+            incomplete_json=incomplete_json,
         )
 
     def _parse_text_output(
@@ -1512,10 +1523,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools: list[Tool],
         *,
         require_reasoning: bool,
-    ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int]]:
-        """The reasoning, content and calls, and the indices of calls the
-        output cut off."""
+    ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int], bool]:
+        """Parse text and track truncated tool calls and JSON answers."""
         tool_parsing = self._tool_parsing_active(request, chat_tools)
+        incomplete_json = False
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
                 model_type=self.reasoning_parser,
@@ -1530,6 +1541,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_call_parser_active=bool(self.tool_call_parser and tool_parsing),
             )
             reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
+            incomplete_json = reasoning_parser.incomplete_json_string
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
         else:
             reasoning_content = None
@@ -1576,7 +1588,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not detector_owns_format
         ):
             content, calls = self._parse_required_tool_json(content)
-        return reasoning_content, content, calls, incomplete_calls
+        return reasoning_content, content, calls, incomplete_calls, incomplete_json
 
     def _output_items(
         self,
@@ -1586,6 +1598,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         calls: list[ToolCallItem],
         incomplete_calls: set[int],
         output_logprobs: Optional[list],
+        *,
+        incomplete_json: bool = False,
     ) -> list:
         """Output items for the reasoning, the content and the calls."""
         output_items = []
@@ -1611,7 +1625,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 id=f"msg_{random_uuid()}",
                 content=[output_text],
                 role="assistant",
-                status="completed",
+                status="incomplete" if incomplete_json else "completed",
                 type="message",
             )
             output_items.append(message)
@@ -2952,7 +2966,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 type="message",
                 role="assistant",
                 content=[text_content],
-                status="completed",
+                status=(
+                    "incomplete"
+                    if reasoning_parser_obj
+                    and reasoning_parser_obj.incomplete_json_string
+                    else "completed"
+                ),
                 phase="final_answer",
             )
             events = [
