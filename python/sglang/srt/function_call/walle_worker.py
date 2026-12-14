@@ -522,11 +522,12 @@ def _response_grammar_schema(schema: str) -> str:
         # stay in the prompt, but Walle drops them from the grammar. Remove
         # them together so they cannot exhaust its repair attempts.
         branch.pop("uniqueItems", None)
-        if "minProperties" in branch or "maxProperties" in branch:
+        if kind == "object":
             branch.pop("minProperties", None)
-            upper = branch.pop("maxProperties", None)
-            if branch.get("properties") == {} and upper != 0:
-                # Without an explicit flag XGrammar permits only {} here.
+            max_properties = branch.pop("maxProperties", None)
+            # XGrammar closes an empty properties map by default. Keep it
+            # open unless the client restricts extra keys or forbids all keys.
+            if branch.get("properties") == {} and max_properties != 0:
                 branch.setdefault("additionalProperties", True)
         del node["type"]
         node["anyOf"] = [branch if t == kind else {"type": "null"} for t in types]

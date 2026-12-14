@@ -516,8 +516,36 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
                     ),
                 )
 
-    def test_nullable_array_bounds_preserve_item_policy(self):
+    def test_nullable_string_rejects_incompatible_constraints(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "v": {"type": ["string", "null"], "pattern": "^[A-Z]+$", "minLength": 2}
+            },
+            "required": ["v"],
+        }
+        for call in (
+            self._responses_text_format,
+            self._chat_response_format,
+            self._anthropic_output_config,
+        ):
+            with self.subTest(route=call.__name__):
+                response = call(schema)
+                self.assertIsNone(self.internal_request)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("cannot be enforced together", response.body.decode())
+
+    def test_nullable_containers_preserve_item_and_property_policies(self):
+        empty_object = {"type": ["object", "null"], "properties": {}}
         cases = (
+            (empty_object, ({}, {"n": 1}, {"key": "x"}), ([],)),
+            ({**empty_object, "additionalProperties": True}, ({"n": [0]},), (1,)),
+            ({**empty_object, "additionalProperties": False}, ({},), ({"n": 1},)),
+            (
+                {**empty_object, "additionalProperties": {"type": "string"}},
+                ({"key": "x"},),
+                ({"n": 1},),
+            ),
             ({"type": ["array", "null"], "minItems": 1}, ([1], ["x"]), ([],)),
             ({"type": ["null", "array"], "maxItems": 2}, ([], [1, "x"]), ([1, 2, 3],)),
             (
