@@ -120,13 +120,17 @@ async fn metrics_come_from_the_selection_snapshot_and_live_inflight_count() {
     assert_eq!(
         EngineMetrics::observe(&engine, &table.capture_snapshot(Instant::now())),
         EngineMetrics {
+            stage: Stage::Plain,
             running_requests: Some(1),
             running_capacity: Some(100),
             waiting_requests: Some(2),
             kv_tokens: Some(80),
             kv_capacity: Some(1000),
             pending_prefill_tokens: Some(5),
+            effective_pending_prefill_tokens: Some(5),
+            prefill_throughput_tps: None,
             inflight_requests: 1,
+            heavy_inflight: 0,
         }
     );
     drop(guard);
@@ -259,4 +263,300 @@ fn group_limits_override_defaults_field_by_field() {
             ..Default::default()
         }
     );
+}
+
+#[test]
+fn prefill_queue_ms_uses_measured_throughput_or_cold_floor_and_inflight_overlay() {
+    let engine = Arc::new(Worker::new(WorkerSpec {
+        id: WorkerId("p1".into()),
+        url: "http://p1".into(),
+        mode: Stage::Prefill,
+        model_ids: vec![ModelId("m".into())],
+        bootstrap_port: Some(8998),
+        ..Default::default()
+    }));
+    let table = EngineReportedLoadTable::new();
+
+    // Without any fresh LoadStat, queue time is unknown (fails open).
+    let empty_metrics = EngineMetrics::observe(&engine, &table.capture_snapshot(Instant::now()));
+    assert_eq!(empty_metrics.effective_prefill_queue_ms(23_000.0), None);
+
+    // Cold state (no measured throughput yet): 69_000 waiting tokens / 23_000 tok/s = 3000 ms.
+    let t0 = Instant::now();
+    table.set(&engine.url, 0, report(1, 2, 100, 69_000), t0);
+    let cold_metrics = EngineMetrics::observe(&engine, &table.capture_snapshot(t0));
+    assert_eq!(
+        cold_metrics.effective_prefill_queue_ms(23_000.0),
+        Some(3_000.0)
+    );
+
+    // Measured throughput above floor (46_000 tok/s): 69_000 / 46_000 = 1500 ms.
+    let t1 = t0 + std::time::Duration::from_secs(1);
+    let mut s1 = report(1, 2, 100, 69_000);
+    s1.native_cache
+        .as_mut()
+        .unwrap()
+        .total_prefill_uncached_tokens = 46_000;
+    s1.native_cache.as_mut().unwrap().total_prefill_busy_us = 1_000_000;
+    table.set(&engine.url, 0, s1, t1);
+    let measured = EngineMetrics::observe(&engine, &table.capture_snapshot(t1));
+    assert_eq!(measured.prefill_throughput_tps, Some(46_000.0));
+    assert_eq!(measured.effective_prefill_queue_ms(23_000.0), Some(1_500.0));
+}
+
+#[test]
+fn two_tier_prefill_queue_cuts_cold_and_preserves_warm_cache_hits() {
+    use sgl_router::policies_reorg::admission::RequestAdmissionContext;
+
+    let prefill = Arc::new(Worker::new(WorkerSpec {
+        id: WorkerId("p1".into()),
+        url: "http://p1".into(),
+        mode: Stage::Prefill,
+        model_ids: vec![ModelId("m".into())],
+        bootstrap_port: Some(8998),
+        ..Default::default()
+    }));
+    let limits = AdmissionLimits {
+        spillover_prefill_queue_ms: Some(2_500.0),
+        max_prefill_queue_ms: Some(6_000.0),
+        min_prefill_throughput_tps: Some(23_000.0),
+        ..Default::default()
+    };
+    let metrics = |pending: u64| EngineMetrics {
+        stage: Stage::Prefill,
+        effective_pending_prefill_tokens: Some(pending),
+        ..Default::default()
+    };
+    let cold = RequestAdmissionContext {
+        is_warm_cache_hit: false,
+        is_heavy: false,
+    };
+    let warm = RequestAdmissionContext {
+        is_warm_cache_hit: true,
+        is_heavy: false,
+    };
+
+    // 46_000 / 23_000 = 2000 ms (< spillover): both cold and warm admitted.
+    assert_eq!(
+        limits
+            .check_with_request(&prefill, &metrics(46_000), cold)
+            .unwrap(),
+        Decision::Allow
+    );
+    assert_eq!(
+        limits
+            .check_with_request(&prefill, &metrics(46_000), warm)
+            .unwrap(),
+        Decision::Allow
+    );
+
+    // 69_000 / 23_000 = 3000 ms (in [spillover, hard)): cold rejected, warm preserved.
+    assert_eq!(
+        limits
+            .check_with_request(&prefill, &metrics(69_000), cold)
+            .unwrap(),
+        reject("prefill_queue_spillover")
+    );
+    assert_eq!(
+        limits
+            .check_with_request(&prefill, &metrics(69_000), warm)
+            .unwrap(),
+        Decision::Allow
+    );
+
+    // 138_000 / 23_000 = 6000 ms (>= hard): both rejected with hard overload.
+    assert_eq!(
+        limits
+            .check_with_request(&prefill, &metrics(138_000), cold)
+            .unwrap(),
+        reject("prefill_queue_hard")
+    );
+    assert_eq!(
+        limits
+            .check_with_request(&prefill, &metrics(138_000), warm)
+            .unwrap(),
+        reject("prefill_queue_hard")
+    );
+}
+
+#[test]
+fn decode_kv_usage_interlock_gates_only_decode_stage() {
+    let prefill = Arc::new(Worker::new(WorkerSpec {
+        id: WorkerId("p1".into()),
+        url: "http://p1".into(),
+        mode: Stage::Prefill,
+        model_ids: vec![ModelId("m".into())],
+        bootstrap_port: Some(8998),
+        ..Default::default()
+    }));
+    let decode = Arc::new(Worker::new(WorkerSpec {
+        id: WorkerId("d1".into()),
+        url: "http://d1".into(),
+        mode: Stage::Decode,
+        model_ids: vec![ModelId("m".into())],
+        ..Default::default()
+    }));
+    let limits = AdmissionLimits {
+        max_decode_kv_usage: Some(0.80),
+        ..Default::default()
+    };
+
+    let prefill_high_kv = EngineMetrics {
+        stage: Stage::Prefill,
+        kv_tokens: Some(950),
+        kv_capacity: Some(1_000),
+        ..Default::default()
+    };
+    assert_eq!(
+        limits.check(&prefill, &prefill_high_kv).unwrap(),
+        Decision::Allow
+    );
+
+    let decode_below = EngineMetrics {
+        stage: Stage::Decode,
+        kv_tokens: Some(799),
+        kv_capacity: Some(1_000),
+        ..Default::default()
+    };
+    assert_eq!(
+        limits.check(&decode, &decode_below).unwrap(),
+        Decision::Allow
+    );
+
+    let decode_at = EngineMetrics {
+        stage: Stage::Decode,
+        kv_tokens: Some(800),
+        kv_capacity: Some(1_000),
+        ..Default::default()
+    };
+    assert_eq!(
+        limits.check(&decode, &decode_at).unwrap(),
+        reject("decode_kv_usage")
+    );
+}
+
+#[tokio::test]
+async fn cache_aware_spillover_preserves_warm_prefix_owner_and_rejects_cold_miss() {
+    use sgl_router::config::{AffinityConfig, AffinityMode};
+    use sgl_router::policies_reorg::cache_aware::{CacheAwarePolicy, CacheSource};
+    use sgl_router::state::kv_events::{
+        compute_block_hashes, BlockSizeOracle, HashTree, KvWorkerId, RadixTreePrefixProvider,
+    };
+
+    let w1 = Arc::new(Worker::new(WorkerSpec {
+        id: WorkerId("p1".into()),
+        url: "http://p1".into(),
+        mode: Stage::Prefill,
+        model_ids: vec![ModelId("m".into())],
+        bootstrap_port: Some(8998),
+        ..Default::default()
+    }));
+    let warm_tokens: [u32; 4] = [10, 20, 30, 40];
+    let cold_tokens: [u32; 4] = [99, 98, 97, 96];
+
+    let tree = Arc::new(HashTree::new());
+    let oracle = BlockSizeOracle::new();
+    oracle.try_set(1).unwrap();
+    let hashes = compute_block_hashes(&warm_tokens, 1);
+    tree.insert(&KvWorkerId::new(w1.url.clone(), 0), None, &hashes);
+    let cache = Arc::new(CacheSource::Local(RadixTreePrefixProvider::new(
+        tree, oracle,
+    )));
+
+    let table = EngineReportedLoadTable::new();
+    // 69_000 / 23_000 = 3000 ms -> between spillover (2500 ms) and hard (6000 ms).
+    table.set(&w1.url, 0, report(1, 1, 100, 69_000), Instant::now());
+
+    let mut policy = CacheAwarePolicy::new(
+        cache,
+        table.clone(),
+        AffinityConfig {
+            mode: AffinityMode::Prefer,
+            cache_affinity_min_matched_tokens: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    policy.admission = Arc::new(AdmissionLimits {
+        spillover_prefill_queue_ms: Some(2_500.0),
+        max_prefill_queue_ms: Some(6_000.0),
+        min_prefill_throughput_tps: Some(23_000.0),
+        ..Default::default()
+    });
+
+    let model = ModelId("m".into());
+    let engines = [Arc::clone(&w1)];
+
+    // Warm prefix hit bypasses the cold spillover tier.
+    let warm_req = PickRequest {
+        token_ids: Some(&warm_tokens),
+        ..PickRequest::new(&model, Stage::Prefill, 4)
+    };
+    let warm_pick = policy.pick(&engines, &warm_req).await.unwrap();
+    assert_eq!(warm_pick.engine.id, w1.id);
+
+    // Cold request (no prefix hit) is shed at the spillover tier.
+    let cold_req = PickRequest {
+        token_ids: Some(&cold_tokens),
+        ..PickRequest::new(&model, Stage::Prefill, 4)
+    };
+    let cold_err = policy.pick(&engines, &cold_req).await.unwrap_err();
+    assert!(
+        matches!(
+            cold_err,
+            PickError::NoAdmissibleEngine(ref reasons)
+                if reasons.iter().any(|r| r.reason == "prefill_queue_spillover")
+        ),
+        "expected prefill_queue_spillover, got {cold_err:?}"
+    );
+
+    // Once queue hits 6000 ms (138_000 tokens), even warm requests hit the hard tier.
+    table.set(&w1.url, 0, report(1, 2, 100, 138_000), Instant::now());
+    let hard_err = policy.pick(&engines, &warm_req).await.unwrap_err();
+    assert!(
+        matches!(
+            hard_err,
+            PickError::NoAdmissibleEngine(ref reasons)
+                if reasons.iter().any(|r| r.reason == "prefill_queue_hard")
+        ),
+        "expected prefill_queue_hard, got {hard_err:?}"
+    );
+}
+
+#[test]
+fn validation_rejects_invalid_queue_ms_decode_kv_and_heavy_limits() {
+    for bad in [
+        json!({"max_decode_kv_usage": 0.0}),
+        json!({"max_decode_kv_usage": 1.2}),
+        json!({"spillover_prefill_queue_ms": 0.0}),
+        json!({"max_prefill_queue_ms": -100.0}),
+        json!({"min_prefill_throughput_tps": 0.0}),
+        json!({"spillover_prefill_queue_ms": 6000.0, "max_prefill_queue_ms": 6000.0}),
+        json!({"spillover_prefill_queue_ms": 7000.0, "max_prefill_queue_ms": 6000.0}),
+        json!({"heavy_req_min_tokens": 0}),
+        json!({"heavy_req_min_images": 0}),
+        json!({"heavy_req_max_per_worker": 0}),
+        json!({"heavy_req_max_pool": 0}),
+        json!({"overload_retry_after_secs": 0}),
+    ] {
+        let limits: AdmissionLimits = serde_json::from_value(bad.clone()).unwrap();
+        assert!(limits.validate().is_err(), "accepted {bad}");
+    }
+    let ok: AdmissionLimits = serde_json::from_value(json!({
+        "max_decode_kv_usage": 0.80,
+        "spillover_prefill_queue_ms": 2500.0,
+        "max_prefill_queue_ms": 6000.0,
+        "min_prefill_throughput_tps": 23000.0,
+        "heavy_req_min_tokens": 300000,
+        "heavy_req_min_images": 30,
+        "heavy_req_max_per_worker": 1,
+        "heavy_req_max_pool": 2,
+        "overload_retry_after_secs": 2
+    }))
+    .unwrap();
+    assert!(ok.validate().is_ok());
+    assert!(ok.has_heavy_gate());
+    assert!(ok.is_heavy_request(300_000, 0));
+    assert!(ok.is_heavy_request(100, 30));
+    assert!(!ok.is_heavy_request(299_999, 29));
 }

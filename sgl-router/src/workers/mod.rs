@@ -3,12 +3,14 @@
 
 pub mod cold_ratio;
 pub mod decode_gate;
+pub mod heavy_gate;
 pub mod introspect;
 pub mod manager;
 pub mod registry;
 pub mod worker;
 
 pub use decode_gate::{DecodeGate, DecodeSlot};
+pub use heavy_gate::{HeavyGateRejection, HeavyRequestGate, HeavyRequestGuard};
 pub use introspect::{ServerInfo, WorkerIntrospector};
 pub use registry::WorkerRegistry;
 pub use worker::WireProtocol;

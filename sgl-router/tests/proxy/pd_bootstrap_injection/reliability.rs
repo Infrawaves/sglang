@@ -94,7 +94,8 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
         for stream in [false, true] {
             // (prefill, decode, client status, router error code, whether prefill is blamed)
             // Gateways key on these codes: a prefill 4xx keeps the worker's status
-            // and body, any other prefill failure is a 502.
+            // and body, prefill 503 overload surfaces as 429 pool_overloaded (with
+            // x-router-upstream-status: 503), and any other prefill failure is a 502.
             let cases = [
                 (
                     error(StatusCode::BAD_REQUEST).await,
@@ -113,8 +114,8 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                 (
                     error(StatusCode::SERVICE_UNAVAILABLE).await,
                     hanging().await,
-                    StatusCode::BAD_GATEWAY,
-                    Some("prefill_worker_error"),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Some("pool_overloaded"),
                     true,
                 ),
                 (
@@ -153,15 +154,28 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                 let router_code = response.headers().get("x-router-error-code").cloned();
                 assert_eq!(router_code.as_ref().map(|c| c.to_str().unwrap()), code);
                 let upstream_status = response.headers().get("x-router-upstream-status").cloned();
+                let overload_reason = response.headers().get("x-router-overload-reason").cloned();
+                let retry_after = response.headers().get("retry-after").cloned();
                 let body = response.into_body().collect().await.unwrap().to_bytes();
-                // Worker answers pass through verbatim; only router 502s carry the
+                // Worker answers pass through verbatim; only router 502s/429s carry the
                 // worker's status separately.
                 if matches!(code, None | Some("prefill_request_rejected")) {
                     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), rejected);
                     assert!(upstream_status.is_none());
                 }
-                if code == Some("prefill_worker_error") {
+                if matches!(code, Some("prefill_worker_error" | "pool_overloaded")) {
                     assert!(upstream_status.is_some());
+                }
+                if code == Some("pool_overloaded") {
+                    assert_eq!(
+                        overload_reason.as_ref().and_then(|v| v.to_str().ok()),
+                        Some("prefill_worker_503")
+                    );
+                    assert_eq!(
+                        upstream_status.as_ref().and_then(|v| v.to_str().ok()),
+                        Some("503")
+                    );
+                    assert!(retry_after.is_some());
                 }
                 let (blamed, other) = match prefill_blamed {
                     true => ((&prefill.url, "prefill"), (&decode.url, "decode")),

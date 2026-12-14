@@ -11,7 +11,9 @@ use crate::state::load_monitor::engine_ranking::{compare_decode_engines, compare
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
 use crate::workers::Worker;
 
-use super::admission::{partition_admitted, AdmissionLimits, EngineAdmission};
+use super::admission::{
+    partition_admitted_for_request, AdmissionLimits, EngineAdmission, RequestAdmissionContext,
+};
 use super::{Pick, PickError, PickRequest, Policy, Stage};
 
 /// Samples two distinct admitted engines and selects the better-ranked one for
@@ -45,8 +47,12 @@ impl Policy for PowerOfTwoPolicy {
             }
             // Selection and admission use the same load observation.
             let load = self.engine_load.capture_snapshot(Instant::now());
+            let req_ctx = RequestAdmissionContext {
+                is_warm_cache_hit: false,
+                is_heavy: request.is_heavy,
+            };
             let (admitted, rejections) =
-                partition_admitted(self.admission.as_ref(), engines, &load)?;
+                partition_admitted_for_request(self.admission.as_ref(), engines, &load, req_ctx)?;
             let engine = match admitted.as_slice() {
                 [] => return Err(PickError::NoAdmissibleEngine(rejections)),
                 [engine] => Arc::clone(engine),

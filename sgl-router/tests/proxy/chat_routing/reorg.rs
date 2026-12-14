@@ -179,9 +179,9 @@ async fn bucket_config_limits_reject_before_dispatch_and_admit_after_load_drops(
     let engine = ctx.registry.get(&WorkerId("w".into())).unwrap();
     let app = build_router(ctx.clone());
     for (running, kv_tokens, inflight, expected) in [
-        (1, 0, 0, StatusCode::SERVICE_UNAVAILABLE),
-        (0, 100, 0, StatusCode::SERVICE_UNAVAILABLE),
-        (0, 0, 1, StatusCode::SERVICE_UNAVAILABLE),
+        (1, 0, 0, StatusCode::TOO_MANY_REQUESTS),
+        (0, 100, 0, StatusCode::TOO_MANY_REQUESTS),
+        (0, 0, 1, StatusCode::TOO_MANY_REQUESTS),
         (0, 0, 0, StatusCode::OK),
     ] {
         engine
@@ -597,11 +597,10 @@ async fn admission_exhaustion_is_preserved_when_later_buckets_are_empty() {
         .oneshot(request(body("hi")))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response.headers()["x-router-error-code"],
-        "policy_selection_failed"
-    );
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["x-router-error-code"], "pool_overloaded");
+    assert!(response.headers().contains_key("x-router-overload-reason"));
+    assert!(response.headers().contains_key("retry-after"));
     assert_eq!(first.calls.lock().unwrap().len(), 1);
     assert_eq!(second.calls.lock().unwrap().len(), 1);
     assert!(empty.calls.lock().unwrap().is_empty());
@@ -737,7 +736,7 @@ async fn default_pd_groups_apply_configured_inflight_admission() {
     mutable.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
     let worker = ctx.registry.get(&WorkerId("d".into())).unwrap();
     let app = build_router(ctx);
-    for (inflight, expected) in [(1, StatusCode::SERVICE_UNAVAILABLE), (0, StatusCode::OK)] {
+    for (inflight, expected) in [(1, StatusCode::TOO_MANY_REQUESTS), (0, StatusCode::OK)] {
         worker.active_requests.store(inflight, Ordering::Relaxed);
         let response = app.clone().oneshot(request(body("hi"))).await.unwrap();
         assert_eq!(response.status(), expected);
@@ -1087,4 +1086,265 @@ async fn embeddings_fallback_batches_use_per_prompt_context_limits() {
         let body = crate::common::streaming::collect_body(response.into_body()).await;
         assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
     }
+}
+
+#[tokio::test]
+async fn pd_decode_kv_interlock_returns_429_before_touching_prefill_or_decode() {
+    use sgl_router::policies_reorg::factory::build_resolver;
+    use sgl_router::state::kv_events::KvEventIndex;
+    use sgl_router::state::load_monitor::engine_reported_load::{LoadStat, NativeCacheRankLoad};
+    use std::time::Instant;
+
+    let prefill = MockWorker::start(vec![]).await;
+    let decode = MockWorker::start(vec![]).await;
+    let mut ctx = Arc::try_unwrap(context(
+        &[
+            ("p", Stage::Prefill, &prefill),
+            ("d", Stage::Decode, &decode),
+        ],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is shared"));
+    let state = KvEventIndex::new();
+    ctx.engine_reported_load = state.engine_reported_load();
+    ctx.config.model.policy = PolicyKind::PowerOfTwo;
+    ctx.config.model.reorg_admission.max_decode_kv_usage = Some(0.80);
+    ctx.config.model.reorg_admission.overload_retry_after_secs = Some(3);
+    let (resolver, _) = build_resolver(&ctx.config.model, &state, None).unwrap();
+    ctx.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
+    let ctx = Arc::new(ctx);
+    let app = build_router(ctx.clone());
+
+    let kv_report = |kv_tokens: u64| LoadStat {
+        num_running_reqs: 1,
+        num_waiting_reqs: 0,
+        num_tokens: kv_tokens,
+        max_total_num_tokens: 1_000,
+        native_cache: Some(NativeCacheRankLoad {
+            num_waiting_uncached_tokens: 0,
+            num_total_tokens: kv_tokens,
+            max_running_requests: 64,
+            total_prefill_uncached_tokens: 0,
+            total_prefill_busy_us: 0,
+            total_prefill_input_tokens: None,
+        }),
+    };
+
+    // Prefill at 95% KV is NOT gated by max_decode_kv_usage; decode at 80% IS gated.
+    ctx.engine_reported_load
+        .set(&prefill.url, 0, kv_report(950), Instant::now());
+    ctx.engine_reported_load
+        .set(&decode.url, 0, kv_report(800), Instant::now());
+
+    let response = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["x-router-error-code"], "pool_overloaded");
+    assert_eq!(
+        response.headers()["x-router-overload-reason"],
+        "decode_kv_usage"
+    );
+    assert_eq!(response.headers()["retry-after"], "3");
+    assert!(prefill.captured.lock().unwrap().last_body.is_none());
+    assert!(decode.captured.lock().unwrap().last_body.is_none());
+
+    // Once decode KV drops below 80%, the request proceeds to both P and D.
+    ctx.engine_reported_load
+        .set(&decode.url, 0, kv_report(790), Instant::now());
+    let response = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while prefill.captured.lock().unwrap().last_body.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(decode.captured.lock().unwrap().last_body.is_some());
+}
+
+#[tokio::test]
+async fn heavy_request_variance_wall_spreads_caps_pool_with_429_and_releases() {
+    use sgl_router::policies_reorg::factory::build_resolver;
+    use sgl_router::state::kv_events::KvEventIndex;
+    use sgl_router::workers::HeavyRequestGate;
+    use std::time::Duration;
+
+    // Two slow workers so concurrent heavy requests overlap deterministically.
+    let w1 = MockWorker::start_hanging(Duration::from_millis(350)).await;
+    let w2 = MockWorker::start_hanging(Duration::from_millis(350)).await;
+    let mut ctx = Arc::try_unwrap(context(
+        &[("w1", Stage::Plain, &w1), ("w2", Stage::Plain, &w2)],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is shared"));
+    let state = KvEventIndex::new();
+    ctx.engine_reported_load = state.engine_reported_load();
+    ctx.config.model.policy = PolicyKind::PowerOfTwo;
+    ctx.config.model.reorg_admission.heavy_req_min_images = Some(2);
+    ctx.config.model.reorg_admission.heavy_req_max_per_worker = Some(1);
+    ctx.config.model.reorg_admission.heavy_req_max_pool = Some(2);
+    ctx.heavy_gate = HeavyRequestGate::new(Some(2), Some(1));
+    let (resolver, _) = build_resolver(&ctx.config.model, &state, None).unwrap();
+    ctx.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
+    let ctx = Arc::new(ctx);
+    let app = build_router(ctx.clone());
+
+    let heavy_body = || {
+        serde_json::json!({
+            "model": "tiny",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/1.png"}},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/2.png"}}
+                ]
+            }]
+        })
+    };
+
+    // Launch heavy #1 and wait until one worker has captured it (heavy_inflight == 1).
+    let app1 = app.clone();
+    let h1 = tokio::spawn(async move { app1.oneshot(request(heavy_body())).await.unwrap() });
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while ctx.heavy_gate.pool_inflight() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Launch heavy #2: per-worker cap = 1 forces it onto the OTHER worker.
+    let app2 = app.clone();
+    let h2 = tokio::spawn(async move { app2.oneshot(request(heavy_body())).await.unwrap() });
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while ctx.heavy_gate.pool_inflight() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ctx.registry
+            .get(&WorkerId("w1".into()))
+            .unwrap()
+            .heavy_inflight(),
+        1
+    );
+    assert_eq!(
+        ctx.registry
+            .get(&WorkerId("w2".into()))
+            .unwrap()
+            .heavy_inflight(),
+        1
+    );
+
+    // Heavy #3 while both slots are full -> immediate 429 heavy_req_pool_limit.
+    let r3 = app.clone().oneshot(request(heavy_body())).await.unwrap();
+    assert_eq!(r3.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r3.headers()["x-router-error-code"], "pool_overloaded");
+    assert_eq!(
+        r3.headers()["x-router-overload-reason"],
+        "heavy_req_pool_limit"
+    );
+    assert!(r3.headers().contains_key("retry-after"));
+
+    // Regular (non-heavy) request is NEVER blocked by the heavy variance wall.
+    let regular = app.clone().oneshot(request(body("short"))).await.unwrap();
+    assert_eq!(regular.status(), StatusCode::OK);
+
+    // Wait for heavy #1 and #2 to complete; RAII guards release all heavy slots.
+    assert_eq!(h1.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(h2.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(ctx.heavy_gate.pool_inflight(), 0);
+    assert_eq!(
+        ctx.registry
+            .get(&WorkerId("w1".into()))
+            .unwrap()
+            .heavy_inflight(),
+        0
+    );
+    assert_eq!(
+        ctx.registry
+            .get(&WorkerId("w2".into()))
+            .unwrap()
+            .heavy_inflight(),
+        0
+    );
+
+    // Heavy #4 succeeds once capacity is freed.
+    let r4 = app.clone().oneshot(request(heavy_body())).await.unwrap();
+    assert_eq!(r4.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn prefill_queue_ms_blind_window_rejects_burst_with_429() {
+    use sgl_router::policies_reorg::factory::build_resolver;
+    use sgl_router::state::kv_events::KvEventIndex;
+    use sgl_router::state::load_monitor::engine_reported_load::{LoadStat, NativeCacheRankLoad};
+    use std::time::{Duration, Instant};
+
+    let worker = MockWorker::start_hanging(Duration::from_millis(350)).await;
+    let mut ctx = Arc::try_unwrap(context(&[("w", Stage::Plain, &worker)], vec![]))
+        .unwrap_or_else(|_| panic!("context is shared"));
+    let state = KvEventIndex::new();
+    ctx.engine_reported_load = state.engine_reported_load();
+    ctx.config.model.policy = PolicyKind::PowerOfTwo;
+    // 4000 ms at cold floor 23_000 tok/s = 92_000 uncached tokens.
+    ctx.config.model.reorg_admission.max_prefill_queue_ms = Some(4_000.0);
+    ctx.config.model.reorg_admission.min_prefill_throughput_tps = Some(23_000.0);
+    let (resolver, _) = build_resolver(&ctx.config.model, &state, None).unwrap();
+    ctx.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
+    let ctx = Arc::new(ctx);
+    let app = build_router(ctx.clone());
+
+    // Engine reported 0 waiting tokens right before the burst arrives.
+    ctx.engine_reported_load.set(
+        &worker.url,
+        0,
+        LoadStat {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            num_tokens: 0,
+            max_total_num_tokens: 1_000_000,
+            native_cache: Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: 0,
+                num_total_tokens: 0,
+                max_running_requests: 64,
+                total_prefill_uncached_tokens: 0,
+                total_prefill_busy_us: 0,
+                total_prefill_input_tokens: None,
+            }),
+        },
+        Instant::now(),
+    );
+
+    // First request (~100K estimated tokens = ~400KB text) lands and holds a
+    // timestamped dispatch slot acquired AFTER the LoadStat snapshot.
+    let big_body = serde_json::json!({
+        "model": "tiny",
+        "messages": [{"role": "user", "content": "a ".repeat(200_000)}]
+    });
+    let app1 = app.clone();
+    let first = tokio::spawn(async move { app1.oneshot(request(big_body)).await.unwrap() });
+    let w_handle = ctx.registry.get(&WorkerId("w".into())).unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while w_handle.router_inflight_prefill_tokens() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Second request arrives during the ~1 s ZMQ blind window before any new LoadStat:
+    // effective_pending_prefill_tokens >= 92_000 => effective_prefill_queue_ms >= 4000 ms => 429!
+    let burst = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(burst.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(burst.headers()["x-router-error-code"], "pool_overloaded");
+    assert_eq!(
+        burst.headers()["x-router-overload-reason"],
+        "prefill_queue_hard"
+    );
+
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
 }

@@ -857,6 +857,9 @@ pub struct CircuitBreakerConfig {
     /// Consecutive failures before opening the breaker; zero is invalid.
     pub threshold: NonZeroU32,
     pub cool_down_secs: u64,
+    /// When true, keep routing and `/readyz` closed if every worker's breaker is open
+    /// instead of resetting all breakers and failing open.
+    pub fail_closed: bool,
 }
 
 /// Default circuit-breaker threshold, without `--cb-threshold`.

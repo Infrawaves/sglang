@@ -20,9 +20,9 @@ use crate::server::metrics::{
     StaleRequestOutcome, WorkerModeLabel,
 };
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
-use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker};
+use crate::workers::{DecodeSlot, DpRankGuard, HeavyRequestGuard, LoadGuard, Worker};
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -37,7 +37,12 @@ use tokio_util::sync::CancellationToken;
 const X_SGL_DECODE_URL: HeaderName = HeaderName::from_static("x-sgl-decode-url");
 // SGLang's DP controller dispatches to this rank; it outranks `routed_dp_rank` in the body.
 const X_DATA_PARALLEL_RANK: HeaderName = HeaderName::from_static("x-data-parallel-rank");
-type LoadGuards = (LoadGuard, RouterInflightLoadGuard, Option<DpRankGuard>);
+type LoadGuards = (
+    LoadGuard,
+    RouterInflightLoadGuard,
+    Option<DpRankGuard>,
+    Option<HeavyRequestGuard>,
+);
 
 /// A plain worker, or a prefill worker paired with a decode worker for PD.
 pub(super) struct SelectedWorkers {
@@ -183,6 +188,25 @@ async fn dispatch<T: Transport>(
         decode,
         track_dispatch_timestamps,
     } = workers;
+    // Atomically claim a variance-wall heavy slot before allocating worker load or
+    // starting PD decode prealloc. In PD mode this guard is moved into the prefill
+    // task so it releases as soon as prefill finishes (not held during decode).
+    let limits = &ctx.config.model.reorg_admission;
+    let heavy_guard = if request.is_heavy(limits) {
+        match ctx.heavy_gate.try_acquire(&prefill) {
+            Ok(guard) => guard,
+            Err(rejection) => {
+                return Err(ApiError::PoolOverloaded {
+                    model: request.model.0.clone(),
+                    reason: rejection.as_str().into(),
+                    retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
+                    upstream_status: None,
+                });
+            }
+        }
+    } else {
+        None
+    };
     let decode_url_header = decode
         .as_ref()
         .and_then(|worker| parse_decode_url_header(&worker.url));
@@ -271,6 +295,7 @@ async fn dispatch<T: Transport>(
         worker_load_guard,
         active_request_guard,
         prefill_rank.map(|rank| prefill.dp_rank_guard(rank)),
+        heavy_guard,
     );
 
     // In PD mode, prefill runs independently and decode supplies the client response.
@@ -339,6 +364,7 @@ async fn dispatch<T: Transport>(
                     request_started_at.elapsed(),
                 ),
                 decode_rank.map(|rank| decode.dp_rank_guard(rank)),
+                None,
             );
             let decode_leg = Leg::new(
                 dp_aware,
@@ -501,12 +527,15 @@ trait Transport: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Response, ApiError>> + Send;
 
     /// Run a PD prefill to completion and judge it.
+    #[allow(clippy::too_many_arguments)]
     fn prefill(
         self,
         proxy: Arc<Proxy>,
         worker: Arc<Worker>,
         path: &'static str,
         leg: Leg,
+        model: String,
+        retry_after_secs: u64,
     ) -> impl Future<Output = PrefillFailure<Self::Response>> + Send;
 }
 
@@ -597,6 +626,8 @@ impl Transport for Http {
         worker: Arc<Worker>,
         path: &'static str,
         leg: Leg,
+        model: String,
+        retry_after_secs: u64,
     ) -> PrefillFailure {
         let result = proxy
             .forward_json_to(
@@ -609,7 +640,7 @@ impl Transport for Http {
                 None,
             )
             .await;
-        prefill_failure(result).await
+        prefill_failure(result, model, retry_after_secs).await
     }
 }
 
@@ -686,6 +717,8 @@ impl<R: EngineRpc> Transport for Grpc<R> {
         worker: Arc<Worker>,
         _path: &'static str,
         leg: Leg,
+        model: String,
+        retry_after_secs: u64,
     ) -> PrefillFailure<Self::Response> {
         let (headers, body, additions) = (&leg.headers, leg.body, &leg.additions);
         let result = proxy
@@ -707,6 +740,14 @@ impl<R: EngineRpc> Transport for Grpc<R> {
                     return None;
                 }
                 response.status
+            }
+            Ok(response) if response.status == StatusCode::SERVICE_UNAVAILABLE => {
+                return Some(Err(ApiError::PoolOverloaded {
+                    model,
+                    reason: "prefill_worker_503".into(),
+                    retry_after_secs: Some(retry_after_secs),
+                    upstream_status: Some(StatusCode::SERVICE_UNAVAILABLE),
+                }));
             }
             Ok(response)
                 if matches!(
@@ -812,10 +853,22 @@ fn spawn_prefill_request<T: Transport>(
 ) -> tokio::task::JoinHandle<PrefillFailure<T::Response>> {
     let proxy = Arc::clone(&ctx.proxy);
     let (registry, model) = (Arc::clone(&metrics.registry), metrics.model.clone());
+    let retry_after_secs = ctx
+        .config
+        .model
+        .reorg_admission
+        .effective_overload_retry_after_secs();
     tokio::spawn(async move {
         let _load_guards = load_guards;
         let failure = transport
-            .prefill(proxy, Arc::clone(&prefill_worker), path, leg)
+            .prefill(
+                proxy,
+                Arc::clone(&prefill_worker),
+                path,
+                leg,
+                model.clone(),
+                retry_after_secs,
+            )
             .await;
         if let Some(slot) = &slot {
             slot.release();
@@ -854,8 +907,15 @@ fn spawn_prefill_request<T: Transport>(
 }
 
 /// A prefill 4xx (429 included) passes through with the worker's status and body;
-/// any other failure, 503 included, becomes `prefill_worker_error`, as on prod v0.5.21.
-async fn prefill_failure(result: Result<Response<Body>, ApiError>) -> PrefillFailure {
+/// a prefill 503 overload response surfaces as HTTP 429 `pool_overloaded` (with
+/// `x-router-upstream-status: 503`) so upstream gateways can distinguish backpressure
+/// from worker faults without tripping circuit breakers; any other failure becomes
+/// `502 prefill_worker_error`.
+async fn prefill_failure(
+    result: Result<Response<Body>, ApiError>,
+    model: String,
+    retry_after_secs: u64,
+) -> PrefillFailure {
     let status = match result {
         // A streaming prefill reports a late failure as a 200 carrying an SSE error event.
         Ok(response) if response.status().is_success() => {
@@ -864,6 +924,14 @@ async fn prefill_failure(result: Result<Response<Body>, ApiError>) -> PrefillFai
                 Ok(body) if !sse::has_error_event(&body) => return None,
                 _ => status,
             }
+        }
+        Ok(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            return Some(Err(ApiError::PoolOverloaded {
+                model,
+                reason: "prefill_worker_503".into(),
+                retry_after_secs: Some(retry_after_secs),
+                upstream_status: Some(StatusCode::SERVICE_UNAVAILABLE),
+            }));
         }
         Ok(response) if !response.status().is_client_error() => response.status(),
         result => return Some(result),

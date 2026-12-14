@@ -116,6 +116,8 @@ pub(super) struct PreparedRequest {
     forwarding_booked: bool,
     /// Prefill work charged to the prefill dispatch slot; `None` means `input_token_count`.
     prefill_token_override: Option<usize>,
+    /// Number of image/video/audio parts in the request (for heavy-request gating).
+    pub(super) media_part_count: usize,
     parsed_body: Option<Value>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
@@ -276,6 +278,9 @@ impl PreparedRequest {
             body.len(),
             text_tokens.map_or(input_tokens, |n| n.max(1)),
         ));
+        let media_part_count = parsed_body
+            .as_ref()
+            .map_or(0, |value| media_parts(value).count());
         Ok(Self {
             path,
             model,
@@ -292,6 +297,7 @@ impl PreparedRequest {
                 .map(|body| cache_namespace(path, body))
                 .unwrap_or_default(),
             prefill_token_override,
+            media_part_count,
             caller_set_rid: fields.caller_set_rid,
             // The Responses API has no `n`; one request is one engine generation.
             fans_out: path != RESPONSES_PATH
@@ -356,6 +362,7 @@ impl PreparedRequest {
             expected_peak_sequence_tokens: output
                 .map(|output| (sequence_tokens as u64).saturating_add(output)),
             prefill_token_override: None,
+            media_part_count: 0,
             caller_set_rid: fields.caller_set_rid,
             fans_out: batch.is_some() || requests_multiple_samples(&fields, &sampling_defaults),
             input_ids_forwarding: None,
@@ -451,6 +458,7 @@ impl PreparedRequest {
             tokens,
             cache_namespace: cache_namespace(GENERATE_PATH, &value),
             prefill_token_override: None,
+            media_part_count: count_generate_media_items(&value),
             caller_set_rid: !value["rid"].is_null(),
             fans_out,
             input_ids_forwarding: None,
@@ -580,6 +588,7 @@ impl PreparedRequest {
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
             prefill_token_override: None,
+            media_part_count: 0,
             sampling_defaults,
         })
     }
@@ -608,6 +617,7 @@ impl PreparedRequest {
             tokens: None,
             cache_namespace: CacheNamespace::default(),
             prefill_token_override: None,
+            media_part_count: 0,
             caller_set_rid: false,
             fans_out: false,
             input_ids_forwarding: None,
@@ -622,6 +632,15 @@ impl PreparedRequest {
     pub(super) fn prefill_token_estimate(&self) -> usize {
         self.prefill_token_override
             .unwrap_or(self.input_token_count)
+    }
+
+    /// True when the request trips the heavy-request variance wall (`>= min_tokens`
+    /// or `>= min_images`).
+    pub(super) fn is_heavy(
+        &self,
+        limits: &crate::policies_reorg::admission::AdmissionLimits,
+    ) -> bool {
+        limits.is_heavy_request(self.prefill_token_estimate() as u64, self.media_part_count)
     }
 
     /// Whether the engine endpoint honors a routed DP rank; embeddings, classify
@@ -1438,6 +1457,18 @@ fn is_media_part(part: &Value) -> bool {
         part.get("type").and_then(|t| t.as_str()),
         Some("image_url" | "video_url" | "audio_url" | "input_audio")
     )
+}
+
+/// Count multimodal items on `/generate` bodies (`image_data`, `video_data`, `audio_data`).
+fn count_generate_media_items(value: &Value) -> usize {
+    ["image_data", "video_data", "audio_data"]
+        .into_iter()
+        .map(|key| match value.get(key) {
+            None | Some(Value::Null) => 0,
+            Some(Value::Array(items)) => items.len(),
+            Some(_) => 1,
+        })
+        .sum()
 }
 
 /// Total length of the strings inside `value` (base64 payloads, URLs).

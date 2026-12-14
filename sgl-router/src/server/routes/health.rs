@@ -303,6 +303,66 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn readyz_503_when_all_breakers_open_and_cb_fail_closed_enabled() {
+        use crate::buckets_reorg::{Bucket, BucketGroups, BucketResolver, EngineGroup};
+        use crate::health::circuit_breaker::CircuitBreakerConfig;
+        use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
+        use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
+        use crate::workers::WireProtocol;
+        use std::num::NonZeroU32;
+        use std::time::Duration;
+
+        for fail_closed in [false, true] {
+            for reorg in [false, true] {
+                let mut ctx = AppContext::stub();
+                ctx.mark_ready();
+                ctx.registry.set_cb_fail_closed(fail_closed);
+                ctx.registry
+                    .add_with_cb(
+                        crate::discovery::WorkerSpec {
+                            id: crate::discovery::WorkerId("w1".into()),
+                            url: "http://w1:30000".into(),
+                            mode: crate::discovery::WorkerMode::Plain,
+                            model_ids: vec![ModelId(ctx.config.model.id.clone())],
+                            ..Default::default()
+                        },
+                        Some(CircuitBreakerConfig {
+                            threshold: NonZeroU32::new(1).unwrap(),
+                            cool_down: Duration::from_secs(60),
+                        }),
+                        WireProtocol::Http1,
+                    )
+                    .unwrap();
+                if reorg {
+                    let policy = Arc::new(PowerOfTwoPolicy::new(EngineReportedLoadTable::new()));
+                    let resolver = BucketResolver::new(vec![Bucket::new(
+                        "default",
+                        BucketGroups::Plain(EngineGroup::new(policy)),
+                    )])
+                    .unwrap();
+                    ctx.chat_routing = ChatRouting::Reorg(
+                        [(ModelId(ctx.config.model.id.clone()), resolver)].into(),
+                    );
+                }
+                let worker = ctx
+                    .registry
+                    .get(&crate::discovery::WorkerId("w1".into()))
+                    .unwrap();
+                worker.breaker.record_failure();
+                assert!(!worker.breaker.would_allow());
+
+                let status = readyz_status(Arc::new(ctx)).await;
+                let expected = if fail_closed {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(status, expected, "fail_closed={fail_closed}, reorg={reorg}");
+            }
+        }
+    }
+
     fn test_ctx(ready: bool, with_worker: bool) -> Arc<AppContext> {
         let ctx = AppContext::stub();
         if ready {

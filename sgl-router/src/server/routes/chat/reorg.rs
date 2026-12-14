@@ -9,10 +9,11 @@ use super::{
 };
 use crate::buckets_reorg::{BucketRequest, BucketResolver, SloPreference};
 use crate::discovery::{ModelId, WorkerId};
-use crate::policies_reorg::{PickError, Stage};
+use crate::policies_reorg::{PickError, Rejection, Stage};
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
 use axum::http::HeaderMap;
+use std::collections::BTreeSet;
 
 /// Bucket-first selection used when `AppContext::chat_routing` is reorg.
 pub(super) async fn select_workers(
@@ -22,6 +23,22 @@ pub(super) async fn select_workers(
     headers: &HeaderMap,
     excluded: &[WorkerId],
 ) -> Result<SelectedWorkers, ApiError> {
+    let limits = &ctx.config.model.reorg_admission;
+    let retry_after = limits.effective_overload_retry_after_secs();
+    let is_heavy = request.is_heavy(limits);
+    if is_heavy && ctx.heavy_gate.pool_saturated() {
+        tracing::warn!(
+            model = %request.model,
+            reason = "heavy_req_pool_limit",
+            "reorg selection rejected heavy request at pool variance-wall cap",
+        );
+        return Err(ApiError::PoolOverloaded {
+            model: request.model.0.clone(),
+            reason: "heavy_req_pool_limit".into(),
+            retry_after_secs: Some(retry_after),
+            upstream_status: None,
+        });
+    }
     let input_tokens = request.sequence_token_count as u64;
     if request
         .output_tokens
@@ -50,12 +67,13 @@ pub(super) async fn select_workers(
             ttft_ms,
             tokens_per_second,
         )
-        .map_err(|error| selection_error(error, &request.model, None))?;
+        .map_err(|error| selection_error(error, &request.model, None, retry_after))?;
     if buckets.is_empty() {
         return Err(selection_error(
             PickError::NoMatchingBucket,
             &request.model,
             None,
+            retry_after,
         ));
     }
     let prefix = crate::policies_reorg::cache_aware::PrefixMemo::default();
@@ -80,6 +98,7 @@ pub(super) async fn select_workers(
             .as_ref()
             .and_then(|config| nonempty_header(headers, &config.header_name)),
         excluded,
+        is_heavy,
     };
     let mut rejections: Option<Vec<_>> = None;
     let mut missing_stage = None;
@@ -92,10 +111,12 @@ pub(super) async fn select_workers(
                     &picks.prefill.engine.url,
                 );
                 // Dispatch only after this bucket supplies the entire plain or PD selection.
+                // Track timestamped prefill tokens so effective_prefill_queue_ms closes the
+                // ~1 s ZMQ LoadStat reporting blind window.
                 return Ok(SelectedWorkers {
                     prefill: picks.prefill.engine,
                     decode: picks.decode.map(|pick| pick.engine),
-                    track_dispatch_timestamps: false,
+                    track_dispatch_timestamps: true,
                 });
             }
             Err((stage, error)) => {
@@ -108,7 +129,14 @@ pub(super) async fn select_workers(
                     PickError::AdmissionRejected(reason) => {
                         rejections.get_or_insert_with(Vec::new).push(reason);
                     }
-                    error => return Err(selection_error(error, &request.model, Some(stage))),
+                    error => {
+                        return Err(selection_error(
+                            error,
+                            &request.model,
+                            Some(stage),
+                            retry_after,
+                        ))
+                    }
                 }
             }
         }
@@ -118,10 +146,29 @@ pub(super) async fn select_workers(
         Some(reasons) => PickError::NoAdmissibleEngine(reasons),
         None => PickError::NoCandidates,
     };
-    Err(selection_error(error, &request.model, missing_stage))
+    Err(selection_error(
+        error,
+        &request.model,
+        missing_stage,
+        retry_after,
+    ))
 }
 
-fn selection_error(error: PickError, model: &ModelId, stage: Option<Stage>) -> ApiError {
+fn summarize_overload_reason(reasons: &[Rejection]) -> String {
+    let unique: BTreeSet<&str> = reasons.iter().map(|r| r.reason.as_str()).collect();
+    if unique.is_empty() {
+        "pool_overloaded".to_owned()
+    } else {
+        unique.into_iter().collect::<Vec<_>>().join(",")
+    }
+}
+
+fn selection_error(
+    error: PickError,
+    model: &ModelId,
+    stage: Option<Stage>,
+    retry_after_secs: u64,
+) -> ApiError {
     tracing::warn!(%model, ?stage, %error, "reorg selection failed");
     match error {
         PickError::NoMatchingBucket => {
@@ -138,11 +185,18 @@ fn selection_error(error: PickError, model: &ModelId, stage: Option<Stage>) -> A
                 model: model.0.clone(),
             },
         },
-        PickError::NoAdmissibleEngine(_) | PickError::AdmissionRejected(_) => {
-            ApiError::PolicySelectionFailed {
-                model: model.0.clone(),
-            }
-        }
+        PickError::NoAdmissibleEngine(reasons) => ApiError::PoolOverloaded {
+            model: model.0.clone(),
+            reason: summarize_overload_reason(&reasons),
+            retry_after_secs: Some(retry_after_secs),
+            upstream_status: None,
+        },
+        PickError::AdmissionRejected(rejection) => ApiError::PoolOverloaded {
+            model: model.0.clone(),
+            reason: rejection.reason,
+            retry_after_secs: Some(retry_after_secs),
+            upstream_status: None,
+        },
         error => ApiError::Internal(error.into()),
     }
 }

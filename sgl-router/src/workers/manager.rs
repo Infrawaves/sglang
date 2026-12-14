@@ -682,6 +682,7 @@ mod tests {
                 circuit_breaker: Some(RawCbConfig {
                     threshold: NonZeroU32::new(threshold).unwrap(),
                     cool_down_secs,
+                    fail_closed: false,
                 }),
                 cache_aware: None,
                 sticky: None,

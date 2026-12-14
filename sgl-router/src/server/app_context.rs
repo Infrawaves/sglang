@@ -18,7 +18,7 @@ use crate::state::load_monitor::cold_pressure::ColdPressure;
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadRegistry;
 use crate::tokenizer::TokenizerRegistry;
-use crate::workers::{DecodeGate, Worker, WorkerRegistry};
+use crate::workers::{DecodeGate, HeavyRequestGate, Worker, WorkerRegistry};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -65,6 +65,8 @@ pub struct AppContext {
     /// timeout janitor, and metrics.
     pub router_inflight_load: Arc<RouterInflightLoadRegistry>,
     pub decode_gate: DecodeGate,
+    /// Variance-wall concurrency gate for heavy (very long or multi-image) requests.
+    pub heavy_gate: HeavyRequestGate,
     /// Lightweight Prometheus-format metrics registry served via
     /// `/metrics`. Shared with the edge middleware (requests_total /
     /// responses_total), the chat handler (worker_requests_total), the
@@ -135,6 +137,25 @@ impl AppContext {
         policies.attach_metrics(Arc::clone(&metrics));
         let bucket_selector = Arc::new(BucketSelector::new(config.model.bucket_config.clone()));
         let decode_gate = DecodeGate::new(config.proxy.decode_dispatch_limit);
+        let heavy_gate = HeavyRequestGate::new(
+            config
+                .model
+                .reorg_admission
+                .heavy_req_max_pool
+                .map(|n| n as usize),
+            config
+                .model
+                .reorg_admission
+                .heavy_req_max_per_worker
+                .map(|n| n as usize),
+        );
+        registry.set_cb_fail_closed(
+            config
+                .model
+                .circuit_breaker
+                .as_ref()
+                .is_some_and(|cb| cb.fail_closed),
+        );
         Self {
             config,
             tokenizers,
@@ -145,6 +166,7 @@ impl AppContext {
             chat_routing: ChatRouting::Legacy,
             router_inflight_load,
             decode_gate,
+            heavy_gate,
             metrics,
             prefix_index: None,
             radix_tree_prefix_provider: None,
@@ -266,6 +288,7 @@ impl AppContext {
             chat_routing: ChatRouting::Legacy,
             router_inflight_load: RouterInflightLoadRegistry::with_defaults(),
             decode_gate: DecodeGate::new(None),
+            heavy_gate: HeavyRequestGate::new(None, None),
             metrics: MetricsRegistry::new(),
             prefix_index: None,
             radix_tree_prefix_provider: None,

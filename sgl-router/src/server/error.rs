@@ -9,11 +9,18 @@ use thiserror::Error;
 
 pub const X_ROUTER_ERROR_CODE: HeaderName = HeaderName::from_static("x-router-error-code");
 
+/// Machine-readable reason attached to HTTP 429 `pool_overloaded` responses
+/// (e.g. `prefill_queue_spillover`, `prefill_queue_hard`, `decode_kv_usage`,
+/// `heavy_req_pool_limit`, `heavy_req_worker_limit`, `prefill_worker_503`).
+pub const X_ROUTER_OVERLOAD_REASON: HeaderName =
+    HeaderName::from_static("x-router-overload-reason");
+
 /// `x-router-error-code` on a PD prefill's 4xx, which reaches the client with the
 /// worker's own status and body. Gateways tell it apart from a decode rejection by it.
 pub const PREFILL_REQUEST_REJECTED: &str = "prefill_request_rejected";
 
-/// Original worker status when a failed prefill or incomplete body becomes a router 502.
+/// Original worker status when a failed prefill or incomplete body becomes a router 502
+/// or a prefill 503 is surfaced as a 429 `pool_overloaded`.
 /// Absent when no upstream response arrived or its status was forwarded unchanged.
 pub const X_ROUTER_UPSTREAM_STATUS: HeaderName =
     HeaderName::from_static("x-router-upstream-status");
@@ -32,6 +39,8 @@ enum ErrorClass {
     BadRequest,
     /// 404 — requested model / resource not found.
     NotFound,
+    /// 429 — pool admission / backpressure rejected the request before overloading workers.
+    Overloaded,
     /// 502 — a selected worker failed to return a usable response (unreachable,
     /// or started a response then dropped the body).
     Upstream,
@@ -48,6 +57,7 @@ impl ErrorClass {
         match self {
             ErrorClass::BadRequest => StatusCode::BAD_REQUEST,
             ErrorClass::NotFound => StatusCode::NOT_FOUND,
+            ErrorClass::Overloaded => StatusCode::TOO_MANY_REQUESTS,
             ErrorClass::Upstream => StatusCode::BAD_GATEWAY,
             ErrorClass::NoTarget => StatusCode::SERVICE_UNAVAILABLE,
             ErrorClass::Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -162,6 +172,18 @@ pub enum ApiError {
     #[error("stale request expired for model {model}")]
     StaleRequestExpired { model: String },
 
+    /// Pool or worker admission rejected the request due to overload / backpressure
+    /// (queue time threshold, decode KV usage interlock, heavy-request variance cap,
+    /// or prefill worker 503). Surfaced as HTTP 429 Too Many Requests with
+    /// `x-router-error-code: pool_overloaded` and `x-router-overload-reason`.
+    #[error("pool overloaded for model {model}: {reason}")]
+    PoolOverloaded {
+        model: String,
+        reason: String,
+        retry_after_secs: Option<u64>,
+        upstream_status: Option<StatusCode>,
+    },
+
     /// The per-model policy returned `None` despite the candidate set
     /// being non-empty.  Almost always a router bug or an unsupported
     /// policy state; surfaced as 503 (not 500) so retry-on-failure clients
@@ -215,6 +237,7 @@ impl ApiError {
             ApiError::NoPrefillWorkersAvailable { .. } => ErrorClass::NoTarget,
             ApiError::NoDecodeWorkersAvailable { .. } => ErrorClass::NoTarget,
             ApiError::StaleRequestExpired { .. } => ErrorClass::Timeout,
+            ApiError::PoolOverloaded { .. } => ErrorClass::Overloaded,
             ApiError::PolicySelectionFailed { .. } => ErrorClass::NoTarget,
             ApiError::BreakerOpen { .. } => ErrorClass::NoTarget,
             ApiError::WorkerMisconfigured { .. } => ErrorClass::NoTarget,
@@ -248,6 +271,7 @@ impl ApiError {
             ApiError::NoPrefillWorkersAvailable { .. } => "no_prefill_workers_available",
             ApiError::NoDecodeWorkersAvailable { .. } => "no_decode_workers_available",
             ApiError::StaleRequestExpired { .. } => "stale_request_expired",
+            ApiError::PoolOverloaded { .. } => "pool_overloaded",
             ApiError::PolicySelectionFailed { .. } => "policy_selection_failed",
             ApiError::BreakerOpen { .. } => "breaker_open",
             ApiError::WorkerMisconfigured { .. } => "worker_misconfigured",
@@ -266,6 +290,9 @@ impl ApiError {
         match self {
             ApiError::UpstreamStatus { status } => Some(*status),
             ApiError::PrefillFailed { status } => *status,
+            ApiError::PoolOverloaded {
+                upstream_status, ..
+            } => *upstream_status,
             ApiError::BadRequest(_)
             | ApiError::SamplingContract { .. }
             | ApiError::ModelNotFound(_)
@@ -308,10 +335,20 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.class().status();
         let code = self.error_code();
-        let typ = match status.as_u16() {
-            400..=499 => "invalid_request_error",
+        let typ = match status {
+            StatusCode::TOO_MANY_REQUESTS => "overloaded_error",
+            s if s.is_client_error() => "invalid_request_error",
             _ => "server_error",
         };
+        let (overload_reason, retry_after_secs) = match &self {
+            ApiError::PoolOverloaded {
+                reason,
+                retry_after_secs,
+                ..
+            } => (Some(reason.clone()), *retry_after_secs),
+            _ => (None, None),
+        };
+        let upstream_status = self.upstream_status();
         let message = self.client_message();
         let mut resp = (
             status,
@@ -322,8 +359,17 @@ impl IntoResponse for ApiError {
             .into_response();
         resp.headers_mut()
             .insert(X_ROUTER_ERROR_CODE, HeaderValue::from_static(code));
+        if let Some(reason) = overload_reason {
+            if let Ok(value) = HeaderValue::from_str(&reason) {
+                resp.headers_mut().insert(X_ROUTER_OVERLOAD_REASON, value);
+            }
+        }
+        if let Some(secs) = retry_after_secs {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(secs));
+        }
         // Preserve the worker's real status when we synthesized our own.
-        if let Some(upstream) = self.upstream_status() {
+        if let Some(upstream) = upstream_status {
             resp.headers_mut().insert(
                 X_ROUTER_UPSTREAM_STATUS,
                 HeaderValue::from(upstream.as_u16()),
@@ -344,6 +390,7 @@ impl ApiError {
         let code = match self.class() {
             ErrorClass::BadRequest => Code::InvalidArgument,
             ErrorClass::NotFound => Code::NotFound,
+            ErrorClass::Overloaded => Code::ResourceExhausted,
             ErrorClass::Upstream | ErrorClass::NoTarget => Code::Unavailable,
             ErrorClass::Timeout => Code::DeadlineExceeded,
             ErrorClass::Internal => Code::Internal,
@@ -412,6 +459,14 @@ impl ApiError {
                     "stale-request janitor expired in-flight request",
                 );
                 "request expired before completion".to_string()
+            }
+            ApiError::PoolOverloaded { model, reason, .. } => {
+                tracing::warn!(
+                    model = %model,
+                    reason = %reason,
+                    "pool overloaded; rejecting request with 429",
+                );
+                format!("pool overloaded: {reason}")
             }
             ApiError::PolicySelectionFailed { .. } => "service unavailable".to_string(),
             ApiError::BreakerOpen { worker } => {

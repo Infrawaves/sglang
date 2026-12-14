@@ -38,6 +38,8 @@ pub struct PickRequest<'a> {
     pub cache_namespace: &'a CacheNamespace,
     pub session_key: Option<&'a str>,
     pub routing_key: Option<&'a str>,
+    /// True when the request trips the heavy-request variance wall (>= min tokens or >= min images).
+    pub is_heavy: bool,
 }
 
 impl<'a> PickRequest<'a> {
@@ -54,6 +56,7 @@ impl<'a> PickRequest<'a> {
             cache_namespace: CacheNamespace::NONE,
             session_key: None,
             routing_key: None,
+            is_heavy: false,
         }
     }
 }

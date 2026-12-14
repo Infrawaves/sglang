@@ -64,6 +64,7 @@ async fn errors_with_one_dead_worker(max_attempts: u32) -> usize {
             circuit_breaker: Some(CircuitBreakerConfig {
                 threshold: std::num::NonZeroU32::new(1).unwrap(), // open after first failure
                 cool_down_secs: 30,
+                fail_closed: false,
             }),
             cache_aware: None,
             sticky: None,

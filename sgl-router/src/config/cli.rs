@@ -338,6 +338,12 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub max_kv_usage: Option<f64>,
 
+    /// Reorg admission: reject a decode engine whose KV (+ prealloc) tokens have
+    /// reached this share of its reported capacity, in (0, 1] (e.g. 0.78-0.80).
+    /// Checked before PD dispatch without gating prefill workers.
+    #[arg(long)]
+    pub max_decode_kv_usage: Option<f64>,
+
     /// Reorg admission: reject an engine whose running requests have reached this
     /// share of its reported capacity, in (0, 1].
     #[arg(long)]
@@ -351,6 +357,48 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub max_pending_prefill_tokens: Option<u64>,
 
+    /// Reorg admission: prefill estimated queue wait (ms) above which cold / cache-miss
+    /// requests are rejected with HTTP 429 while prefix-cache hits stay admitted
+    /// (e.g. 2500-3000 ms). Must be less than --max-prefill-queue-ms when both are set.
+    #[arg(long)]
+    pub spillover_prefill_queue_ms: Option<f64>,
+
+    /// Reorg admission: hard prefill estimated queue wait (ms) above which all requests
+    /// are rejected with HTTP 429 (e.g. 6000-8000 ms).
+    #[arg(long)]
+    pub max_prefill_queue_ms: Option<f64>,
+
+    /// Reorg admission: cold-state prefill throughput floor (uncached tokens/sec) used
+    /// when computing estimated prefill queue time before fresh throughput samples
+    /// arrive. Defaults to 23000.
+    #[arg(long)]
+    pub min_prefill_throughput_tps: Option<f64>,
+
+    /// Heavy-request variance wall: classify a request as heavy when its estimated
+    /// prefill tokens reach at least this threshold (e.g. 300000).
+    #[arg(long)]
+    pub heavy_req_min_tokens: Option<u64>,
+
+    /// Heavy-request variance wall: classify a request as heavy when its image/media
+    /// part count reaches at least this threshold (e.g. 30).
+    #[arg(long)]
+    pub heavy_req_min_images: Option<usize>,
+
+    /// Heavy-request variance wall: max concurrent heavy requests allowed in prefill
+    /// per prefill/plain worker (e.g. 1).
+    #[arg(long)]
+    pub heavy_req_max_per_worker: Option<u64>,
+
+    /// Heavy-request variance wall: max concurrent heavy requests allowed in prefill
+    /// across the whole pool (e.g. 2).
+    #[arg(long)]
+    pub heavy_req_max_pool: Option<u64>,
+
+    /// `Retry-After` header value (seconds) returned on HTTP 429 overload responses.
+    /// Defaults to 2.
+    #[arg(long)]
+    pub overload_retry_after_secs: Option<u64>,
+
     /// Minimum cached prompt share for `--filter prefix_cache`.
     #[arg(long)]
     pub prefix_cache_min_share: Option<f32>,
@@ -363,9 +411,18 @@ pub struct RoutingArgs {
     #[arg(long, default_value_t = default_cb_cool_down())]
     pub cb_cool_down_secs: u64,
 
+    /// Fail closed when every worker's circuit breaker is open instead of resetting
+    /// all breakers and failing open. Also causes `/readyz` to return 503 while
+    /// the entire pool is tripped.
+    #[arg(long)]
+    pub cb_fail_closed: bool,
+
     /// Turn off the per-worker circuit breaker. Under `--worker-urls` nothing else takes
     /// a dead or hung worker out of routing.
-    #[arg(long, conflicts_with_all = ["cb_threshold", "cb_cool_down_secs"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["cb_threshold", "cb_cool_down_secs", "cb_fail_closed"]
+    )]
     pub disable_circuit_breaker: bool,
 }
 
@@ -598,11 +655,17 @@ impl Cli {
             );
             ensure!(
                 self.routing.max_kv_usage.is_none()
+                    && self.routing.max_decode_kv_usage.is_none()
                     && self.routing.max_running_usage.is_none()
                     && self.routing.max_waiting_requests.is_none()
-                    && self.routing.max_pending_prefill_tokens.is_none(),
-                "--max-kv-usage, --max-running-usage, --max-waiting-requests and \
-                 --max-pending-prefill-tokens require --chat-routing reorg"
+                    && self.routing.max_pending_prefill_tokens.is_none()
+                    && self.routing.spillover_prefill_queue_ms.is_none()
+                    && self.routing.max_prefill_queue_ms.is_none()
+                    && self.routing.min_prefill_throughput_tps.is_none(),
+                "--max-kv-usage, --max-decode-kv-usage, --max-running-usage, \
+                 --max-waiting-requests, --max-pending-prefill-tokens, \
+                 --spillover-prefill-queue-ms, --max-prefill-queue-ms and \
+                 --min-prefill-throughput-tps require --chat-routing reorg"
             );
             ensure!(
                 self.affinity.affinity_mode.is_none()
@@ -840,6 +903,7 @@ impl RoutingArgs {
         (!self.disable_circuit_breaker).then_some(CircuitBreakerConfig {
             threshold: self.cb_threshold,
             cool_down_secs: self.cb_cool_down_secs,
+            fail_closed: self.cb_fail_closed,
         })
     }
 
@@ -921,9 +985,18 @@ impl RoutingArgs {
         let limits = AdmissionLimits {
             max_running_usage: self.max_running_usage,
             max_kv_usage: self.max_kv_usage,
+            max_decode_kv_usage: self.max_decode_kv_usage,
             max_waiting_requests: self.max_waiting_requests,
             max_pending_prefill_tokens: self.max_pending_prefill_tokens,
+            spillover_prefill_queue_ms: self.spillover_prefill_queue_ms,
+            max_prefill_queue_ms: self.max_prefill_queue_ms,
+            min_prefill_throughput_tps: self.min_prefill_throughput_tps,
             max_inflight_requests: self.max_inflight_requests.map(|n| n as u64),
+            heavy_req_min_tokens: self.heavy_req_min_tokens,
+            heavy_req_min_images: self.heavy_req_min_images,
+            heavy_req_max_per_worker: self.heavy_req_max_per_worker,
+            heavy_req_max_pool: self.heavy_req_max_pool,
+            overload_retry_after_secs: self.overload_retry_after_secs,
         };
         limits
             .validate()
@@ -1381,6 +1454,7 @@ mod tests {
                 max_waiting_requests: Some(48),
                 max_pending_prefill_tokens: Some(32768),
                 max_inflight_requests: Some(96),
+                ..Default::default()
             }
         );
         for args in [
@@ -2213,6 +2287,90 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(c.model.policy, PolicyKind::LoadBased);
+    }
+
+    #[test]
+    fn overload_admission_and_cb_fail_closed_flags_wire_and_validate() {
+        let cfg = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--chat-routing",
+            "reorg",
+            "--policy",
+            "cache_aware",
+            "--max-decode-kv-usage",
+            "0.8",
+            "--spillover-prefill-queue-ms",
+            "2500",
+            "--max-prefill-queue-ms",
+            "6000",
+            "--min-prefill-throughput-tps",
+            "23000",
+            "--heavy-req-min-tokens",
+            "300000",
+            "--heavy-req-min-images",
+            "30",
+            "--heavy-req-max-per-worker",
+            "1",
+            "--heavy-req-max-pool",
+            "2",
+            "--overload-retry-after-secs",
+            "3",
+            "--cb-fail-closed",
+        ]))
+        .unwrap();
+        let adm = &cfg.model.reorg_admission;
+        assert_eq!(adm.max_decode_kv_usage, Some(0.8));
+        assert_eq!(adm.spillover_prefill_queue_ms, Some(2500.0));
+        assert_eq!(adm.max_prefill_queue_ms, Some(6000.0));
+        assert_eq!(adm.min_prefill_throughput_tps, Some(23_000.0));
+        assert_eq!(adm.heavy_req_min_tokens, Some(300_000));
+        assert_eq!(adm.heavy_req_min_images, Some(30));
+        assert_eq!(adm.heavy_req_max_per_worker, Some(1));
+        assert_eq!(adm.heavy_req_max_pool, Some(2));
+        assert_eq!(adm.overload_retry_after_secs, Some(3));
+        assert!(cfg.model.circuit_breaker.as_ref().unwrap().fail_closed);
+
+        // Inverted spillover/hard queue thresholds must be rejected.
+        assert!(into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--chat-routing",
+            "reorg",
+            "--spillover-prefill-queue-ms",
+            "6000",
+            "--max-prefill-queue-ms",
+            "6000",
+        ]))
+        .is_err());
+
+        // Reorg-only queue and decode KV flags fail under legacy routing.
+        for flag in [
+            ["--max-decode-kv-usage", "0.8"],
+            ["--spillover-prefill-queue-ms", "2500"],
+            ["--max-prefill-queue-ms", "6000"],
+            ["--min-prefill-throughput-tps", "23000"],
+        ] {
+            assert!(
+                into_config_owned(with_model(&[
+                    "--worker-urls",
+                    "http://x:30000",
+                    flag[0],
+                    flag[1],
+                ]))
+                .is_err(),
+                "legacy accepted {flag:?}"
+            );
+        }
+
+        // --cb-fail-closed conflicts with --disable-circuit-breaker.
+        assert!(into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--disable-circuit-breaker",
+            "--cb-fail-closed",
+        ]))
+        .is_err());
     }
 
     /// clap rejects `--cb-threshold 0` because the field is `NonZeroU32`.

@@ -17,7 +17,8 @@ use crate::state::AffinityStore;
 use crate::workers::Worker;
 
 use super::admission::{
-    partition_admitted, AdmissionLimits, Decision, EngineAdmission, EngineMetrics,
+    partition_admitted_for_request, AdmissionLimits, Decision, EngineAdmission, EngineMetrics,
+    RequestAdmissionContext,
 };
 use super::affinity;
 use super::power_of_two::PowerOfTwoPolicy;
@@ -62,9 +63,17 @@ impl SessionAwarePolicy {
         ))
     }
 
-    fn check(&self, engine: &Worker, load: &EngineReportedLoadSnapshot) -> Result<(), PickError> {
+    fn check(
+        &self,
+        engine: &Worker,
+        load: &EngineReportedLoadSnapshot,
+        req_ctx: RequestAdmissionContext,
+    ) -> Result<(), PickError> {
         let metrics = EngineMetrics::observe(engine, load);
-        match self.admission.check(engine, &metrics)? {
+        match self
+            .admission
+            .check_with_request(engine, &metrics, req_ctx)?
+        {
             Decision::Allow => Ok(()),
             Decision::Reject(reason) => Err(PickError::AdmissionRejected(Rejection {
                 engine: engine.id.clone(),
@@ -84,10 +93,14 @@ impl Policy for SessionAwarePolicy {
             if engines.is_empty() {
                 return Err(PickError::NoCandidates);
             }
+            let req_ctx = RequestAdmissionContext {
+                is_warm_cache_hit: false,
+                is_heavy: request.is_heavy,
+            };
             let key = Self::assignment_key(request);
             if let Some(bound) = key.as_ref().and_then(|key| self.store.bound(key, engines)) {
                 let load = self.engine_load.capture_snapshot(Instant::now());
-                let rejection = match self.check(bound, &load) {
+                let rejection = match self.check(bound, &load, req_ctx) {
                     Ok(()) => None,
                     Err(error @ PickError::AdmissionRejected(_)) => Some(error),
                     Err(error) => return Err(error),
@@ -109,8 +122,12 @@ impl Policy for SessionAwarePolicy {
                 }
                 let fallback = async {
                     // The fallback samples only engines that pass admission.
-                    let (admitted, rejections) =
-                        partition_admitted(self.admission.as_ref(), &alternatives, &load)?;
+                    let (admitted, rejections) = partition_admitted_for_request(
+                        self.admission.as_ref(),
+                        &alternatives,
+                        &load,
+                        req_ctx,
+                    )?;
                     if admitted.is_empty() {
                         return Err(PickError::NoAdmissibleEngine(rejections));
                     }
@@ -131,7 +148,7 @@ impl Policy for SessionAwarePolicy {
                 // Excluding the old binding lets a concurrent replacement win.
                 let effective = self.store.bind(key.unwrap(), &pick.engine, &alternatives);
                 if !Arc::ptr_eq(effective, &pick.engine) {
-                    self.check(effective, &load)?;
+                    self.check(effective, &load, req_ctx)?;
                 }
                 pick.engine = Arc::clone(effective);
                 pick.reason = "session_rebound";
@@ -142,7 +159,7 @@ impl Policy for SessionAwarePolicy {
             // so it samples only the engines this policy's admission accepts.
             let load = self.engine_load.capture_snapshot(Instant::now());
             let (admitted, rejections) =
-                partition_admitted(self.admission.as_ref(), engines, &load)?;
+                partition_admitted_for_request(self.admission.as_ref(), engines, &load, req_ctx)?;
             if admitted.is_empty() {
                 return Err(PickError::NoAdmissibleEngine(rejections));
             }
@@ -156,7 +173,7 @@ impl Policy for SessionAwarePolicy {
             if !Arc::ptr_eq(effective, &pick.engine) {
                 // A racing first assignment wins. Check it once, without
                 // rewriting a rejected binding or retrying another engine.
-                self.check(effective, &load)?;
+                self.check(effective, &load, req_ctx)?;
                 pick.reason = "session_primary";
             } else {
                 pick.reason = "assigned";

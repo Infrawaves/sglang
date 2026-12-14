@@ -278,6 +278,7 @@ async fn selected_pd_bucket_owns_both_memberships_and_policies() {
         session_key: None,
         routing_key: None,
         excluded: &[],
+        is_heavy: false,
     };
     let picks = bucket.pick_engines(&workers, &request).await.unwrap();
     assert_eq!(picks.prefill.engine.id.0, "p2");
@@ -304,6 +305,7 @@ async fn excluded_engines_are_never_offered() {
         session_key: None,
         routing_key: None,
         excluded,
+        is_heavy: false,
     };
 
     let model = ModelId("m".into());
@@ -502,6 +504,7 @@ async fn bucket_scopes_plain_pick_and_preserves_request_facts() {
         session_key: Some("session"),
         routing_key: Some("routing"),
         excluded: &[],
+        is_heavy: false,
     };
     let picks = bucket.pick_engines(&workers, &request).await.unwrap();
     assert_eq!(picks.prefill.engine.id.0, "b");

@@ -229,7 +229,7 @@ async fn prepare<'a>(
             let (model, body) = canonicalize_model_alias(ctx, model, body)?;
             let (model, routing) = ModelRouting::lookup_openai(ctx, model)?;
             let needs_tokens = routing.needs_request_tokens(ctx);
-            let needs_token_count = routing.needs_token_count();
+            let needs_token_count = routing.needs_token_count(ctx);
             let request = if grpc && matches!(endpoint, Endpoint::Completions) {
                 PreparedRequest::completion(ctx, model, fields, body, needs_tokens)?
             } else if grpc {
@@ -351,8 +351,11 @@ impl<'a> ModelRouting<'a> {
         }
     }
 
-    /// Whether routing weighs requests by a prompt-length estimate.
-    fn needs_token_count(&self) -> bool {
+    /// Whether routing weighs requests by a prompt-length estimate or multimodal part count.
+    fn needs_token_count(&self, ctx: &AppContext) -> bool {
+        if ctx.config.model.reorg_admission.has_heavy_gate() {
+            return true;
+        }
         match self {
             Self::Legacy(policy) => policy.needs_token_count(),
             Self::Reorg(_) => false,
@@ -422,11 +425,32 @@ impl<'a> ModelRouting<'a> {
     ) -> Result<SelectedWorkers, ApiError> {
         match self {
             Self::Legacy(policy) => {
+                let limits = &ctx.config.model.reorg_admission;
+                let is_heavy = request.is_heavy(limits);
+                if is_heavy && ctx.heavy_gate.pool_saturated() {
+                    return Err(ApiError::PoolOverloaded {
+                        model: request.model.0.clone(),
+                        reason: "heavy_req_pool_limit".into(),
+                        retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
+                        upstream_status: None,
+                    });
+                }
                 // Find healthy workers: the prefill pool in PD mode, otherwise the plain pool.
                 let resolver = PdPoolResolver::new(Arc::clone(&ctx.registry)).excluding(excluded);
-                let candidates = resolver
+                let mut candidates = resolver
                     .prefill_candidates(&request.model)
                     .map_err(|error| pool_error(error, &request.model))?;
+                if is_heavy {
+                    candidates.retain(|worker| !ctx.heavy_gate.worker_saturated(worker));
+                    if candidates.is_empty() {
+                        return Err(ApiError::PoolOverloaded {
+                            model: request.model.0.clone(),
+                            reason: "heavy_req_worker_limit".into(),
+                            retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
+                            upstream_status: None,
+                        });
+                    }
+                }
                 select_workers(
                     ctx,
                     request,

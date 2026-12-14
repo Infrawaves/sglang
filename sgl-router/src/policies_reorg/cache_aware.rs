@@ -24,7 +24,8 @@ use crate::state::load_monitor::engine_reported_load::{
 use crate::workers::Worker;
 
 use super::admission::{
-    partition_admitted, AdmissionLimits, Decision, EngineAdmission, EngineMetrics,
+    partition_admitted_for_request, AdmissionLimits, Decision, EngineAdmission, EngineMetrics,
+    RequestAdmissionContext,
 };
 use super::affinity;
 use super::power_of_two::PowerOfTwoPolicy;
@@ -256,26 +257,33 @@ impl CacheAwarePolicy {
         &self,
         engine: &Worker,
         load: &EngineReportedLoadSnapshot,
+        req_ctx: RequestAdmissionContext,
     ) -> Result<Option<Rejection>, PickError> {
         let metrics = EngineMetrics::observe(engine, load);
-        Ok(match self.admission.check(engine, &metrics)? {
-            Decision::Allow => None,
-            Decision::Reject(reason) => Some(Rejection {
-                engine: engine.id.clone(),
-                reason,
-            }),
-        })
+        Ok(
+            match self
+                .admission
+                .check_with_request(engine, &metrics, req_ctx)?
+            {
+                Decision::Allow => None,
+                Decision::Reject(reason) => Some(Rejection {
+                    engine: engine.id.clone(),
+                    reason,
+                }),
+            },
+        )
     }
 
     fn admit<'e>(
         &self,
         candidates: &[Candidate<'e>],
         load: &EngineReportedLoadSnapshot,
+        req_ctx: RequestAdmissionContext,
         rejections: &mut Vec<Rejection>,
     ) -> Result<Vec<Candidate<'e>>, PickError> {
         let mut admitted = Vec::new();
         for &candidate in candidates {
-            match self.check(candidate.engine, load)? {
+            match self.check(candidate.engine, load, req_ctx)? {
                 None => admitted.push(candidate),
                 Some(rejection) => rejections.push(rejection),
             }
@@ -324,7 +332,15 @@ impl Policy for CacheAwarePolicy {
             let uncached = uncached_by_url(signal.as_deref(), request.input_tokens);
             let candidates = self.candidates(engines, request, &uncached, &load);
             let mut rejections = Vec::new();
-            let admitted = self.admit(&candidates, &load, &mut rejections)?;
+            let warm_ctx = RequestAdmissionContext {
+                is_warm_cache_hit: true,
+                is_heavy: request.is_heavy,
+            };
+            let cold_ctx = RequestAdmissionContext {
+                is_warm_cache_hit: false,
+                is_heavy: request.is_heavy,
+            };
+            let admitted = self.admit(&candidates, &load, warm_ctx, &mut rejections)?;
             let affinity = admitted.first().map(|c| Pick {
                 engine: Arc::clone(c.engine),
                 reason: "cache_candidate",
@@ -342,9 +358,9 @@ impl Policy for CacheAwarePolicy {
                 })
                 .cloned()
                 .collect();
-            // The fallback samples only engines that pass admission.
+            // The fallback samples only engines that pass cold admission.
             let (pool, pool_rejections) =
-                partition_admitted(self.admission.as_ref(), &pool, &load)?;
+                partition_admitted_for_request(self.admission.as_ref(), &pool, &load, cold_ctx)?;
             rejections.extend(pool_rejections);
             if pool.is_empty() && affinity.is_none() && !rejections.is_empty() {
                 return Err(PickError::NoAdmissibleEngine(rejections));

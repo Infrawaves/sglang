@@ -268,6 +268,8 @@ pub struct Worker {
     pub model_ids: Vec<ModelId>,
     pub breaker: Arc<CircuitBreaker>,
     pub active_requests: Arc<AtomicUsize>,
+    /// In-flight heavy (variance-wall) prefill/plain requests claimed on this worker.
+    heavy_requests: Arc<AtomicUsize>,
     /// Timestamped ledger for requests whose policy reads Engine Load;
     /// answers [`Worker::slots_acquired_since`].
     slots: Arc<SlotRegistry>,
@@ -335,6 +337,7 @@ impl Worker {
             model_ids: spec.model_ids,
             breaker,
             active_requests,
+            heavy_requests: Arc::new(AtomicUsize::new(0)),
             slots,
             cold_ratio: Arc::new(Mutex::new(ColdRatioEstimator::new())),
             warned_no_input_tokens: AtomicBool::new(false),
@@ -390,6 +393,7 @@ impl Worker {
             self.breaker = Arc::clone(&prev.breaker);
         }
         self.active_requests = Arc::clone(&prev.active_requests);
+        self.heavy_requests = Arc::clone(&prev.heavy_requests);
         self.slots = Arc::clone(&prev.slots);
         self.cold_ratio = Arc::clone(&prev.cold_ratio);
     }
@@ -459,6 +463,18 @@ impl Worker {
 
     pub fn router_inflight_load(&self) -> usize {
         self.active_requests.load(Ordering::Relaxed)
+    }
+
+    /// Number of currently in-flight heavy (variance-wall) requests on this worker.
+    pub fn heavy_inflight(&self) -> usize {
+        self.heavy_requests.load(Ordering::Relaxed)
+    }
+
+    /// Atomically claim a per-worker heavy slot if below `cap`, returning the
+    /// counter handle so [`crate::workers::HeavyRequestGuard`] releases it on drop.
+    pub(crate) fn try_claim_heavy_slot(&self, cap: usize) -> Option<Arc<AtomicUsize>> {
+        crate::workers::heavy_gate::try_increment_below(&self.heavy_requests, cap)
+            .then(|| Arc::clone(&self.heavy_requests))
     }
 
     /// Number of this worker's currently in-flight requests dispatched at or

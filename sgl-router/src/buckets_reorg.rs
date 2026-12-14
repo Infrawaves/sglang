@@ -144,6 +144,8 @@ pub struct BucketRequest<'a> {
     pub routing_key: Option<&'a str>,
     /// Engines this request already failed on; no group offers them again.
     pub excluded: &'a [WorkerId],
+    /// True when the request trips the heavy-request variance wall.
+    pub is_heavy: bool,
 }
 
 /// A complete selection from one bucket. For plain serving, `prefill` is the
@@ -306,6 +308,7 @@ impl Bucket {
             cache_namespace: request.cache_namespace,
             session_key: request.session_key,
             routing_key: request.routing_key,
+            is_heavy: request.is_heavy,
         };
         group
             .pick_from(engines, &request)

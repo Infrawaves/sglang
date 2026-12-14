@@ -6,6 +6,7 @@ use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::workers::worker::{EngineProfile, WireProtocol, Worker};
 use dashmap::DashMap;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Reason a [`WorkerRegistry::add`] call refused the spec.
@@ -47,9 +48,22 @@ pub struct WorkerRegistry {
     /// `remove` take this lock so contention is bounded by registry
     /// mutation rate (worker-discovery events), not request rate.
     write: Mutex<()>,
+    /// When true, a pool whose every worker has an open circuit breaker stays
+    /// empty (fail-closed) instead of resetting breakers, so routing returns 503
+    /// and `/readyz` drops out of service.
+    cb_fail_closed: AtomicBool,
 }
 
 impl WorkerRegistry {
+    /// Configure whether full-pool circuit-breaker exhaustion fails closed
+    /// (keeps `/readyz` at 503 and refuses routing) rather than failing open.
+    pub fn set_cb_fail_closed(&self, fail_closed: bool) {
+        self.cb_fail_closed.store(fail_closed, Ordering::Relaxed);
+    }
+
+    pub fn cb_fail_closed(&self) -> bool {
+        self.cb_fail_closed.load(Ordering::Relaxed)
+    }
     pub fn add(&self, spec: WorkerSpec) -> Result<(), AddWorkerError> {
         self.add_with_cb(spec, None, WireProtocol::default())
     }
@@ -209,6 +223,14 @@ impl WorkerRegistry {
             .cloned()
             .collect();
         if healthy.is_empty() && !eligible.is_empty() {
+            if self.cb_fail_closed.load(Ordering::Relaxed) {
+                tracing::warn!(
+                    model = %model,
+                    workers = eligible.len(),
+                    "every worker's circuit breaker is open; failing closed",
+                );
+                return Vec::new();
+            }
             tracing::warn!(
                 model = %model,
                 workers = eligible.len(),
