@@ -10,7 +10,9 @@ pub mod registry;
 pub mod worker;
 
 pub use decode_gate::{DecodeGate, DecodeSlot};
-pub use heavy_gate::{HeavyGateRejection, HeavyRequestGate, HeavyRequestGuard};
+pub use heavy_gate::{
+    HeavyGateLimitsHandle, HeavyGateRejection, HeavyRequestGate, HeavyRequestGuard,
+};
 pub use introspect::{ServerInfo, WorkerIntrospector};
 pub use registry::WorkerRegistry;
 pub use worker::WireProtocol;

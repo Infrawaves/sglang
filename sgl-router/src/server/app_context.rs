@@ -17,6 +17,7 @@ use crate::state::kv_events::{
 use crate::state::load_monitor::cold_pressure::ColdPressure;
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadRegistry;
+use crate::state::{AdmissionLimitsRef, DynamicAdmission};
 use crate::tokenizer::TokenizerRegistry;
 use crate::workers::{DecodeGate, HeavyRequestGate, Worker, WorkerRegistry};
 use std::collections::HashMap;
@@ -67,6 +68,9 @@ pub struct AppContext {
     pub decode_gate: DecodeGate,
     /// Variance-wall concurrency gate for heavy (very long or multi-image) requests.
     pub heavy_gate: HeavyRequestGate,
+    /// Hot-reloadable 429 overload admission limits + master kill-switch.
+    /// Falls back to `config.model.reorg_admission` when no ConfigMap/file override is active.
+    pub dynamic_admission: Arc<DynamicAdmission>,
     /// Lightweight Prometheus-format metrics registry served via
     /// `/metrics`. Shared with the edge middleware (requests_total /
     /// responses_total), the chat handler (worker_requests_total), the
@@ -149,6 +153,10 @@ impl AppContext {
                 .heavy_req_max_per_worker
                 .map(|n| n as usize),
         );
+        let dynamic_admission = Arc::new(DynamicAdmission::new(
+            config.model.reorg_admission.clone(),
+            heavy_gate.limits_handle(),
+        ));
         registry.set_cb_fail_closed(
             config
                 .model
@@ -167,6 +175,7 @@ impl AppContext {
             router_inflight_load,
             decode_gate,
             heavy_gate,
+            dynamic_admission,
             metrics,
             prefix_index: None,
             radix_tree_prefix_provider: None,
@@ -179,6 +188,25 @@ impl AppContext {
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
         }
+    }
+
+    /// Active 429 overload admission limits: returns the hot-reloaded ConfigMap /
+    /// file override when present (or empty limits when master `enabled=false`),
+    /// otherwise borrows `self.config.model.reorg_admission`.
+    pub fn admission_limits(&self) -> AdmissionLimitsRef<'_> {
+        self.dynamic_admission
+            .resolve(&self.config.model.reorg_admission)
+    }
+
+    /// Share a pre-constructed `(HeavyRequestGate, DynamicAdmission)` pair with
+    /// reorg resolvers built before `AppContext`.
+    pub fn set_dynamic_admission(
+        &mut self,
+        heavy_gate: HeavyRequestGate,
+        dynamic_admission: Arc<DynamicAdmission>,
+    ) {
+        self.heavy_gate = heavy_gate;
+        self.dynamic_admission = dynamic_admission;
     }
 
     /// Readiness conditions 3 and 4, via
@@ -240,6 +268,11 @@ impl AppContext {
 
     #[cfg(test)]
     pub fn stub() -> Self {
+        let heavy_gate = HeavyRequestGate::new(None, None);
+        let dynamic_admission = Arc::new(DynamicAdmission::new(
+            Default::default(),
+            heavy_gate.limits_handle(),
+        ));
         Self {
             config: Config {
                 server: crate::config::ServerConfig {
@@ -288,7 +321,8 @@ impl AppContext {
             chat_routing: ChatRouting::Legacy,
             router_inflight_load: RouterInflightLoadRegistry::with_defaults(),
             decode_gate: DecodeGate::new(None),
-            heavy_gate: HeavyRequestGate::new(None, None),
+            heavy_gate,
+            dynamic_admission,
             metrics: MetricsRegistry::new(),
             prefix_index: None,
             radix_tree_prefix_provider: None,

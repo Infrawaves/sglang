@@ -11,7 +11,7 @@ use sgl_router::{
     },
     discovery::{spawn_discovery, ModelId},
     policies::{factory::build_registry as build_policy_registry, PolicyRegistry},
-    policies_reorg::factory::build_resolver as build_reorg_resolver,
+    policies_reorg::factory::build_resolver_with_dynamic_admission as build_reorg_resolver,
     proxy::Proxy,
     server::{
         app::build_router,
@@ -19,6 +19,7 @@ use sgl_router::{
         shutdown::drain_for_termination,
     },
     state::{
+        admission_config::{start_admission_config_watch, DynamicAdmission},
         kv_events::{BlockSizeOracle, BootstrapTracker, KvEventIndex, RadixTreePrefixProvider},
         load_monitor::{
             cold_pressure::spawn_sampler as spawn_cold_pressure_sampler,
@@ -28,7 +29,7 @@ use sgl_router::{
         },
     },
     tokenizer::TokenizerRegistry,
-    workers::{introspect::worker_client, manager, WorkerRegistry},
+    workers::{introspect::worker_client, manager, HeavyRequestGate, WorkerRegistry},
 };
 use std::{
     sync::Arc,
@@ -81,6 +82,24 @@ async fn main() -> Result<()> {
     // Monitor engine-reported KV-cache events and load statistics for routing.
     let engine_state = start_engine_state_monitor(&config, external_kv_indexer_client.is_some());
 
+    // Shared heavy-request gate + dynamic admission state (hot-reloaded from ConfigMap/file).
+    let heavy_gate = HeavyRequestGate::new(
+        config
+            .model
+            .reorg_admission
+            .heavy_req_max_pool
+            .map(|n| n as usize),
+        config
+            .model
+            .reorg_admission
+            .heavy_req_max_per_worker
+            .map(|n| n as usize),
+    );
+    let dynamic_admission = Arc::new(DynamicAdmission::new(
+        config.model.reorg_admission.clone(),
+        heavy_gate.limits_handle(),
+    ));
+
     // Build the policies that choose which workers receive each request.
     let (routing_policies, chat_routing, reorg_cleanup) = match routing {
         ChatRoutingKind::Legacy => (
@@ -100,6 +119,7 @@ async fn main() -> Result<()> {
                 &config.model,
                 &engine_state,
                 external_kv_indexer_client.clone(),
+                Some(Arc::clone(&dynamic_admission)),
             )
             .context("build reorg policies")?;
             (
@@ -145,8 +165,15 @@ async fn main() -> Result<()> {
         external_kv_indexer_client,
     )?;
     app_context.chat_routing = chat_routing;
+    app_context.set_dynamic_admission(heavy_gate, dynamic_admission);
     let app_context = Arc::new(app_context);
     let cold_pressure_handle = start_cold_pressure_sampler(&app_context);
+    let admission_watch_handle = match config.server.admission_config_source.as_ref() {
+        Some(source) => {
+            start_admission_config_watch(source, Arc::clone(&app_context.dynamic_admission)).await
+        }
+        None => None,
+    };
     app_context.mark_ready();
 
     // Serve HTTP requests until shutdown, allowing in-flight requests to finish.
@@ -172,6 +199,9 @@ async fn main() -> Result<()> {
     discovery_handle.abort();
     worker_manager_handle.abort();
     cold_pressure_handle.abort();
+    if let Some(handle) = admission_watch_handle {
+        handle.abort();
+    }
     inflight_cleanup.shutdown().await;
     if let Some(cleanup) = reorg_cleanup {
         cleanup.shutdown().await;

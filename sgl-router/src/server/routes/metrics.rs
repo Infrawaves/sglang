@@ -42,12 +42,12 @@ pub async fn metrics(State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
         .any(|w| w.mode() == WorkerMode::Prefill)
         .then(|| ctx.engine_reported_load.capture_snapshot(Instant::now()));
     let engine_models = engine_comparable_models(&all_workers, engine_load.as_ref());
-    let limits = &ctx.config.model.reorg_admission;
+    let limits = ctx.admission_limits();
     let workers: Vec<WorkerSnapshot> = all_workers
         .into_iter()
         .map(|w| {
             let prefill_load = (w.mode() == WorkerMode::Prefill)
-                .then(|| prefill_load_view(&w, engine_load.as_ref(), &engine_models, limits));
+                .then(|| prefill_load_view(&w, engine_load.as_ref(), &engine_models, &limits));
             // One lock acquisition for both health + state so the two gauges
             // can't report a torn (self-contradictory) pair for one scrape.
             let cb = w.breaker.snapshot();
@@ -75,6 +75,41 @@ pub async fn metrics(State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
         "sgl_router_heavy_pool_inflight",
         "Current pool-wide in-flight heavy requests held by the variance-wall concurrency gate.",
         ctx.heavy_gate.pool_inflight(),
+    );
+    let adm_snap = ctx
+        .dynamic_admission
+        .metrics_snapshot(&ctx.config.model.reorg_admission);
+    push_gauge(
+        &mut body,
+        "sgl_router_admission_enabled",
+        "Master kill-switch for 429 overload admission (1 = enabled, 0 = disabled via ConfigMap/file).",
+        u8::from(adm_snap.enabled),
+    );
+    push_gauge(
+        &mut body,
+        "sgl_router_admission_config_generation",
+        "Monotonically increasing revision counter incremented each time dynamic admission limits reload.",
+        adm_snap.generation,
+    );
+    body.push_str(
+        "# HELP sgl_router_admission_config_reload_errors_total Total invalid dynamic admission ConfigMap/file updates rejected while preserving the previous valid limits.\n",
+    );
+    body.push_str("# TYPE sgl_router_admission_config_reload_errors_total counter\n");
+    body.push_str(&format!(
+        "sgl_router_admission_config_reload_errors_total {}\n",
+        adm_snap.reload_errors,
+    ));
+    push_gauge(
+        &mut body,
+        "sgl_router_admission_max_prefill_queue_ms",
+        "Active hard prefill estimated queue wait threshold in milliseconds (0 when disabled or unset).",
+        adm_snap.max_prefill_queue_ms,
+    );
+    push_gauge(
+        &mut body,
+        "sgl_router_admission_max_decode_kv_usage",
+        "Active decode KV (+ prealloc) usage cap ratio in (0, 1] (0 when disabled or unset).",
+        adm_snap.max_decode_kv_usage,
     );
     // A stale sample is dropped, as GET /prefill_pressure does: Prometheus
     // would stamp a frozen value with each scrape's time.

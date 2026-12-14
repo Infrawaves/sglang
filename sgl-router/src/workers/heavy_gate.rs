@@ -53,44 +53,96 @@ impl Drop for HeavyRequestGuard {
     }
 }
 
+/// Lock-free handle allowing dynamic admission config reloads to update the
+/// pool and per-worker heavy-request caps in place without replacing the gate.
+#[derive(Debug, Clone)]
+pub struct HeavyGateLimitsHandle {
+    max_pool: Arc<AtomicUsize>,
+    max_per_worker: Arc<AtomicUsize>,
+}
+
+impl HeavyGateLimitsHandle {
+    /// Atomically update concurrency caps (`None` or `Some(0)` disables the cap).
+    /// Any already-held [`HeavyRequestGuard`]s continue to decrement cleanly on drop.
+    pub fn update_limits(&self, max_pool: Option<usize>, max_per_worker: Option<usize>) {
+        self.max_pool
+            .store(max_pool.unwrap_or(0), Ordering::Release);
+        self.max_per_worker
+            .store(max_per_worker.unwrap_or(0), Ordering::Release);
+    }
+}
+
 /// Router-wide concurrency tracker for heavy requests.
-#[derive(Debug, Default)]
+///
+/// Caps are stored in atomics (`0` = unlimited, `n >= 1` = `Some(n)`) so
+/// dynamic ConfigMap / file reloads can update or disable the gate in place
+/// with zero lock contention on the hot path.
+#[derive(Debug)]
 pub struct HeavyRequestGate {
     pool_inflight: Arc<AtomicUsize>,
-    max_pool: Option<usize>,
-    max_per_worker: Option<usize>,
+    max_pool: Arc<AtomicUsize>,
+    max_per_worker: Arc<AtomicUsize>,
+}
+
+impl Default for HeavyRequestGate {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
 }
 
 impl HeavyRequestGate {
     pub fn new(max_pool: Option<usize>, max_per_worker: Option<usize>) -> Self {
         Self {
             pool_inflight: Arc::new(AtomicUsize::new(0)),
-            max_pool,
-            max_per_worker,
+            max_pool: Arc::new(AtomicUsize::new(max_pool.unwrap_or(0))),
+            max_per_worker: Arc::new(AtomicUsize::new(max_per_worker.unwrap_or(0))),
         }
     }
 
+    pub fn limits_handle(&self) -> HeavyGateLimitsHandle {
+        HeavyGateLimitsHandle {
+            max_pool: Arc::clone(&self.max_pool),
+            max_per_worker: Arc::clone(&self.max_per_worker),
+        }
+    }
+
+    pub fn update_limits(&self, max_pool: Option<usize>, max_per_worker: Option<usize>) {
+        self.max_pool
+            .store(max_pool.unwrap_or(0), Ordering::Release);
+        self.max_per_worker
+            .store(max_per_worker.unwrap_or(0), Ordering::Release);
+    }
+
+    fn load_cap(atom: &AtomicUsize) -> Option<usize> {
+        let v = atom.load(Ordering::Acquire);
+        (v > 0).then_some(v)
+    }
+
     pub fn is_limited(&self) -> bool {
-        self.max_pool.is_some() || self.max_per_worker.is_some()
+        Self::load_cap(&self.max_pool).is_some() || Self::load_cap(&self.max_per_worker).is_some()
     }
 
     pub fn pool_inflight(&self) -> usize {
         self.pool_inflight.load(Ordering::Relaxed)
     }
 
+    pub fn max_pool(&self) -> Option<usize> {
+        Self::load_cap(&self.max_pool)
+    }
+
     pub fn max_per_worker(&self) -> Option<usize> {
-        self.max_per_worker
+        Self::load_cap(&self.max_per_worker)
     }
 
     /// Fast non-mutating check before worker selection.
     pub fn pool_saturated(&self) -> bool {
-        self.max_pool
+        Self::load_cap(&self.max_pool)
             .is_some_and(|cap| self.pool_inflight.load(Ordering::Relaxed) >= cap)
     }
 
     /// Non-mutating check for filtering workers in legacy routing.
     pub fn worker_saturated(&self, worker: &Worker) -> bool {
-        self.max_per_worker
+        Self::load_cap(&self.max_per_worker)
             .is_some_and(|cap| worker.heavy_inflight() >= cap)
     }
 
@@ -100,10 +152,12 @@ impl HeavyRequestGate {
         &self,
         worker: &Worker,
     ) -> Result<Option<HeavyRequestGuard>, HeavyGateRejection> {
-        if !self.is_limited() {
+        let max_pool = Self::load_cap(&self.max_pool);
+        let max_per_worker = Self::load_cap(&self.max_per_worker);
+        if max_pool.is_none() && max_per_worker.is_none() {
             return Ok(None);
         }
-        let pool_slot = match self.max_pool {
+        let pool_slot = match max_pool {
             Some(cap) => {
                 if !try_increment_below(&self.pool_inflight, cap) {
                     return Err(HeavyGateRejection::PoolLimit);
@@ -112,7 +166,7 @@ impl HeavyRequestGate {
             }
             None => None,
         };
-        let worker_slot = match self.max_per_worker {
+        let worker_slot = match max_per_worker {
             Some(cap) => match worker.try_claim_heavy_slot(cap) {
                 Some(counter) => Some(counter),
                 None => {
@@ -254,5 +308,48 @@ mod tests {
         drop(held_w1);
         assert_eq!(gate.pool_inflight(), 0);
         assert_eq!(w1.heavy_inflight(), 0);
+    }
+
+    #[test]
+    fn dynamic_limit_updates_take_effect_without_leaking_inflight_guards() {
+        let gate = HeavyRequestGate::new(Some(2), Some(1));
+        let handle = gate.limits_handle();
+        let w1 = prefill_worker("p1");
+        let w2 = prefill_worker("p2");
+
+        let g1 = gate.try_acquire(&w1).unwrap().unwrap();
+        let g2 = gate.try_acquire(&w2).unwrap().unwrap();
+        assert_eq!(gate.pool_inflight(), 2);
+
+        // Lower pool cap to 1 while 2 guards are live; further acquisitions block.
+        handle.update_limits(Some(1), Some(1));
+        assert!(gate.pool_saturated());
+        assert_eq!(
+            gate.try_acquire(&w1).unwrap_err(),
+            HeavyGateRejection::PoolLimit
+        );
+
+        // Disable via kill-switch (None, None) while guards are still held.
+        handle.update_limits(None, None);
+        assert!(!gate.is_limited());
+        assert!(!gate.pool_saturated());
+        assert!(gate.try_acquire(&w1).unwrap().is_none());
+
+        // Existing guards still decrement cleanly to 0 on drop.
+        drop(g1);
+        drop(g2);
+        assert_eq!(gate.pool_inflight(), 0);
+        assert_eq!(w1.heavy_inflight(), 0);
+        assert_eq!(w2.heavy_inflight(), 0);
+
+        // Re-enable at cap=1 and verify enforcement resumes cleanly.
+        handle.update_limits(Some(1), Some(1));
+        let g3 = gate.try_acquire(&w1).unwrap().unwrap();
+        assert_eq!(
+            gate.try_acquire(&w2).unwrap_err(),
+            HeavyGateRejection::PoolLimit
+        );
+        drop(g3);
+        assert_eq!(gate.pool_inflight(), 0);
     }
 }

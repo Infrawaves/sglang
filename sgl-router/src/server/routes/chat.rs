@@ -354,7 +354,7 @@ impl<'a> ModelRouting<'a> {
 
     /// Whether routing weighs requests by a prompt-length estimate or multimodal part count.
     fn needs_token_count(&self, ctx: &AppContext) -> bool {
-        let limits = &ctx.config.model.reorg_admission;
+        let limits = ctx.admission_limits();
         if limits.has_heavy_gate() || limits.has_prefill_queue_admission() {
             return true;
         }
@@ -473,7 +473,7 @@ async fn select_workers(
         ..RoutingContext::from_headers(ctx, headers)?
     };
 
-    let limits = &ctx.config.model.reorg_admission;
+    let limits = ctx.admission_limits();
     let mut candidates = prefills_with_decode(ctx, request, candidates, resolver, &routing_context);
     let prefix_stats = prefix_match_stats(ctx, routing_context.prefix_matches.as_ref());
     let mut heavy_active_by_id: HashMap<WorkerId, bool> = HashMap::with_capacity(candidates.len());
@@ -487,7 +487,7 @@ async fn select_workers(
                 .copied()
                 .unwrap_or_default();
             let is_heavy = request.is_heavy_with_cached_tokens(
-                limits,
+                &limits,
                 stats.cached_tokens,
                 stats.strong_cache_hit,
             );
@@ -691,7 +691,7 @@ fn capture_load_snapshot(
     candidates: &[Arc<Worker>],
 ) -> Option<EngineReportedLoadSnapshot> {
     let needed = policy.needs_load_snapshot()
-        || ctx.config.model.reorg_admission.has_overload_admission()
+        || ctx.admission_limits().has_overload_admission()
         || candidates
             .iter()
             .any(|worker| worker.mode() == WorkerMode::Prefill);
@@ -803,7 +803,7 @@ fn pick_decode_worker(
     let mut candidates = resolver
         .decode_peers(&request.model, prefill)
         .map_err(|error| pool_error(error, &request.model))?;
-    let limits = &ctx.config.model.reorg_admission;
+    let limits = ctx.admission_limits();
     if limits.max_decode_kv_usage.is_some() {
         if let Some(snapshot) = routing.load_snapshot.as_ref() {
             let mut reasons = BTreeSet::new();

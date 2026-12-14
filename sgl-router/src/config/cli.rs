@@ -7,13 +7,15 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Parser;
 use reqwest::header::HeaderValue;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use crate::config::sampling::{parse_sampling_overrides, ConflictPolicy};
 use crate::config::types::is_selector_empty;
 use crate::config::{
     default_cb_cool_down, default_cb_threshold, default_host, default_max_chat_body_bytes,
     default_port, default_proxy_request_timeout_secs, default_shutdown_drain_secs,
-    default_stale_request_timeout_secs, resolve_mode, AffinityConfig, AffinityMode, BalancedBy,
+    default_stale_request_timeout_secs, resolve_mode, AdmissionConfigSource, AffinityConfig,
+    AffinityMode, BalancedBy,
     CacheAwareConfig, CachePrefixProvider, ChatRoutingKind, CircuitBreakerConfig,
     ColdPressureConfig, Config, DecodePolicyKind, DiscoveryBackend, DpRankPolicy,
     EligibilityConfig, FilterKind, FusedTerm, InflightLoadConfig, K8sDiscoveryConfig,
@@ -27,6 +29,7 @@ use crate::config::{
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
+use crate::state::DEFAULT_ADMISSION_CONFIGMAP_KEY;
 
 const DEFAULT_KV_INDEXER_QUERY_TIMEOUT_MS: u64 = 100;
 const DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT: usize = sgl_kv_indexer::DEFAULT_QUERY_MAX_INFLIGHT;
@@ -412,6 +415,28 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub overload_retry_after_secs: Option<u64>,
 
+    /// Watch a Kubernetes `ConfigMap` (via K8s API) for hot-reloading 429 overload
+    /// admission limits and the master `enabled` kill-switch without restarting.
+    /// Requires read-only `configmaps` (`get`/`list`/`watch`) RBAC.
+    #[arg(long, conflicts_with = "admission_config_file")]
+    pub admission_configmap: Option<String>,
+
+    /// Namespace of `--admission-configmap`. Defaults to `--service-discovery-namespace`,
+    /// `POD_NAMESPACE`, or `"default"`.
+    #[arg(long, requires = "admission_configmap")]
+    pub admission_configmap_namespace: Option<String>,
+
+    /// Key inside `--admission-configmap` containing the JSON limits document.
+    /// Defaults to `"admission.json"`. When absent, flat `key: value` entries are parsed.
+    #[arg(long, requires = "admission_configmap")]
+    pub admission_configmap_key: Option<String>,
+
+    /// Poll a local JSON file (e.g. a mounted Kubernetes ConfigMap volume) every 2s
+    /// for hot-reloading 429 overload admission limits and the master `enabled` switch.
+    /// Requires zero Kubernetes RBAC and works outside Kubernetes.
+    #[arg(long, conflicts_with = "admission_configmap")]
+    pub admission_config_file: Option<PathBuf>,
+
     /// Minimum cached prompt share for `--filter prefix_cache`.
     #[arg(long)]
     pub prefix_cache_min_share: Option<f32>,
@@ -750,6 +775,15 @@ impl Cli {
             .context("--default-chat-template-kwargs must be a JSON object")?
             .unwrap_or_default();
 
+        let discovery_ns_fallback = match &discovery {
+            DiscoveryBackend::K8s(k8s) if !k8s.namespace.is_empty() => {
+                Some(k8s.namespace.as_str())
+            }
+            _ => None,
+        };
+        let admission_config_source = self
+            .routing
+            .build_admission_config_source(discovery_ns_fallback)?;
         let worker_auth = self
             .server
             .worker_api_key
@@ -768,6 +802,7 @@ impl Cli {
                     per_prefill_cold_tokens: self.server.per_prefill_cold_tokens,
                     sample_interval_secs: self.server.cold_pressure_interval_secs,
                 },
+                admission_config_source,
             },
             observability: ObservabilityConfig {
                 log_level: self.server.log_level,
@@ -1011,6 +1046,57 @@ impl RoutingArgs {
             .validate()
             .map_err(|error| anyhow!("reorg admission flags: {error}"))?;
         Ok(limits)
+    }
+
+    fn build_admission_config_source(
+        &self,
+        discovery_namespace: Option<&str>,
+    ) -> Result<Option<AdmissionConfigSource>> {
+        if let Some(name) = self.admission_configmap.as_deref() {
+            let name = name.trim();
+            ensure!(!name.is_empty(), "--admission-configmap must not be empty");
+            let namespace = self
+                .admission_configmap_namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    discovery_namespace
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    std::env::var("POD_NAMESPACE")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "default".to_owned());
+            let key = self
+                .admission_configmap_key
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(DEFAULT_ADMISSION_CONFIGMAP_KEY);
+            ensure!(
+                !key.is_empty(),
+                "--admission-configmap-key must not be empty"
+            );
+            return Ok(Some(AdmissionConfigSource::K8sConfigMap {
+                name: name.to_owned(),
+                namespace,
+                key: key.to_owned(),
+            }));
+        }
+        if let Some(path) = self.admission_config_file.as_ref() {
+            ensure!(
+                !path.as_os_str().is_empty(),
+                "--admission-config-file must not be empty"
+            );
+            return Ok(Some(AdmissionConfigSource::File { path: path.clone() }));
+        }
+        Ok(None)
     }
 }
 
@@ -2412,6 +2498,71 @@ mod tests {
             legacy_cfg.model.reorg_admission.overload_retry_after_secs,
             Some(3)
         );
+
+        // Dynamic admission ConfigMap inherits --service-discovery-namespace and defaults key.
+        let cm_cfg = into_config_owned(with_model(&[
+            "--service-discovery",
+            "--service-discovery-namespace",
+            "qiji",
+            "--selector",
+            "app=sglang",
+            "--admission-configmap",
+            "kimi-k31-g1-admission",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cm_cfg.server.admission_config_source,
+            Some(AdmissionConfigSource::K8sConfigMap {
+                name: "kimi-k31-g1-admission".into(),
+                namespace: "qiji".into(),
+                key: DEFAULT_ADMISSION_CONFIGMAP_KEY.into(),
+            })
+        );
+
+        // Explicit namespace + key override defaults.
+        let cm_explicit = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--admission-configmap",
+            "my-cm",
+            "--admission-configmap-namespace",
+            "prod",
+            "--admission-configmap-key",
+            "limits.json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cm_explicit.server.admission_config_source,
+            Some(AdmissionConfigSource::K8sConfigMap {
+                name: "my-cm".into(),
+                namespace: "prod".into(),
+                key: "limits.json".into(),
+            })
+        );
+
+        // File-based hot reload works independently and conflicts with --admission-configmap.
+        let file_cfg = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--admission-config-file",
+            "/etc/sgl-router/admission.json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            file_cfg.server.admission_config_source,
+            Some(AdmissionConfigSource::File {
+                path: PathBuf::from("/etc/sgl-router/admission.json"),
+            })
+        );
+        assert!(Cli::try_parse_from(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--admission-configmap",
+            "my-cm",
+            "--admission-config-file",
+            "/etc/sgl-router/admission.json",
+        ]))
+        .is_err());
 
         // --cb-fail-closed conflicts with --disable-circuit-breaker.
         assert!(into_config_owned(with_model(&[

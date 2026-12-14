@@ -854,9 +854,7 @@ fn spawn_prefill_request<T: Transport>(
     let proxy = Arc::clone(&ctx.proxy);
     let (registry, model) = (Arc::clone(&metrics.registry), metrics.model.clone());
     let retry_after_secs = ctx
-        .config
-        .model
-        .reorg_admission
+        .admission_limits()
         .effective_overload_retry_after_secs();
     tokio::spawn(async move {
         let _load_guards = load_guards;

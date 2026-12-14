@@ -358,6 +358,22 @@ pub struct ServerConfig {
     pub worker_auth: Option<HeaderValue>,
     /// Sampling behind `GET /prefill_pressure`.
     pub cold_pressure: ColdPressureConfig,
+    /// Optional dynamic hot-reload source for 429 overload admission limits and
+    /// its master `enabled` kill-switch (`--admission-configmap` or `--admission-config-file`).
+    pub admission_config_source: Option<AdmissionConfigSource>,
+}
+
+/// Dynamic source for hot-reloading 429 overload admission limits without restarting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionConfigSource {
+    /// Watch a Kubernetes `ConfigMap` via the K8s API (`kube::runtime::watcher`).
+    K8sConfigMap {
+        name: String,
+        namespace: String,
+        key: String,
+    },
+    /// Poll a local JSON file (e.g. a Kubernetes ConfigMap volume mount).
+    File { path: std::path::PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +425,7 @@ impl Default for ServerConfig {
             termination_grace_secs: None,
             worker_auth: None,
             cold_pressure: ColdPressureConfig::default(),
+            admission_config_source: None,
         }
     }
 }

@@ -18,10 +18,11 @@ use crate::discovery::WorkerId;
 use crate::state::kv_events::RadixTreePrefixProvider;
 use crate::state::{
     kv_events::KvEventIndex, load_monitor::router_inflight_load::JanitorHandle, AffinityStore,
+    DynamicAdmission, DynamicEngineAdmission,
 };
 
 use super::{
-    admission::AdmissionLimits,
+    admission::{AdmissionLimits, EngineAdmission},
     cache_aware::{CacheAwarePolicy, CacheSource},
     power_of_two::PowerOfTwoPolicy,
     session_aware::SessionAwarePolicy,
@@ -187,10 +188,22 @@ pub fn build_resolver(
     state: &KvEventIndex,
     external_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
 ) -> Result<(BucketResolver, Option<JanitorHandle>)> {
+    build_resolver_with_dynamic_admission(model, state, external_index, None)
+}
+
+/// Same as [`build_resolver`], wiring an optional hot-reloadable [`DynamicAdmission`]
+/// so Kubernetes ConfigMap / file updates take effect live across every reorg bucket.
+pub fn build_resolver_with_dynamic_admission(
+    model: &ModelConfig,
+    state: &KvEventIndex,
+    external_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
+    dynamic_admission: Option<Arc<DynamicAdmission>>,
+) -> Result<(BucketResolver, Option<JanitorHandle>)> {
     let mut groups = Groups {
         model,
         state,
         external_index,
+        dynamic_admission,
         affinity: model.affinity.clone().unwrap_or_default(),
         store: None,
         cleanup: None,
@@ -260,6 +273,7 @@ struct Groups<'a> {
     model: &'a ModelConfig,
     state: &'a KvEventIndex,
     external_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
+    dynamic_admission: Option<Arc<DynamicAdmission>>,
     affinity: AffinityConfig,
     store: Option<Arc<AffinityStore>>,
     cleanup: Option<JanitorHandle>,
@@ -305,7 +319,14 @@ impl Groups<'_> {
             .as_ref()
             .map_or(defaults.clone(), |a| a.or(defaults));
         admission.validate()?;
-        let admission = Arc::new(admission);
+        let admission: Arc<dyn EngineAdmission> = match &self.dynamic_admission {
+            Some(dynamic) => Arc::new(DynamicEngineAdmission::new(
+                Arc::clone(dynamic),
+                spec.admission.clone(),
+                admission,
+            )),
+            None => Arc::new(admission),
+        };
         ensure!(
             spec.affinity.is_none() || kind != PolicyKind::PowerOfTwo,
             "bucket {bucket:?} {stage:?} sets affinity on a power_of_two group"

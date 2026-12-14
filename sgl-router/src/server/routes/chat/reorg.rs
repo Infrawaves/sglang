@@ -26,9 +26,9 @@ pub(super) async fn select_workers(
     headers: &HeaderMap,
     excluded: &[WorkerId],
 ) -> Result<SelectedWorkers, ApiError> {
-    let limits = &ctx.config.model.reorg_admission;
+    let limits = ctx.admission_limits();
     let retry_after = limits.effective_overload_retry_after_secs();
-    let base_is_heavy = request.is_heavy(limits);
+    let base_is_heavy = request.is_heavy(&limits);
     if base_is_heavy
         && limits.heavy_req_min_queue_ms.is_none()
         && ctx.radix_tree_prefix_provider.is_none()
@@ -125,7 +125,7 @@ pub(super) async fn select_workers(
                         .copied()
                         .unwrap_or_default();
                     let is_heavy = request.is_heavy_with_cached_tokens(
-                        limits,
+                        &limits,
                         stats.cached_tokens,
                         stats.strong_cache_hit,
                     );
