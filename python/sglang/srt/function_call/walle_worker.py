@@ -1,7 +1,8 @@
 """Walle canonicalization worker, run as a standalone script by kimi_k3_tool_schema.py.
 
 Writes ``{"ready": true}`` once walle is loaded, then answers each stdin line
-(a walle validateLevel, a space, then one schema JSON) with one stdout line
+(a walle validateLevel prefixed with ``response:`` for answer schemas, a
+space, then one schema JSON) with one stdout line
 ``{"canonical": str | null, "warning": str | null, "error": str | null}``,
 ``canonical`` with the properties back in declaration order. Exits at stdin EOF.
 
@@ -12,11 +13,22 @@ import ``restore_property_order`` without loading libwalle.
 """
 
 import json
+import re
 import sys
 import traceback
 from collections import deque
 from functools import partial
-from typing import Any, Callable, Deque, Dict, FrozenSet, List, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Deque,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+)
 
 # The subschema keywords walle keeps below a schema's root. A schema with none
 # of them declares nothing a canonical object could take its order from.
@@ -25,6 +37,35 @@ _STRUCTURE_KEYWORDS = frozenset(
 )
 _DEFS_REF_PREFIX = "#/$defs/"
 _NO_TYPES = object()
+_NULLABLE_KEYWORDS = {
+    "object": frozenset(
+        {
+            "properties",
+            "required",
+            "additionalProperties",
+            "minProperties",
+            "maxProperties",
+        }
+    ),
+    "array": frozenset({"items", "minItems", "maxItems", "uniqueItems"}),
+    "string": frozenset({"minLength", "maxLength", "pattern"}),
+    "integer": frozenset({"minimum", "maximum"}),
+    "number": frozenset({"minimum", "maximum"}),
+    "boolean": frozenset(),
+}
+_ANNOTATIONS = frozenset(
+    {
+        "title",
+        "description",
+        "default",
+        "examples",
+        "example",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
+        "$comment",
+    }
+)
 
 _Sources = List[dict]
 
@@ -383,27 +424,217 @@ class _PropertyOrderRestorer:
         )
 
 
-def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
-    order: Dict[str, int] = {}
-    stack: List[Any] = [root]
+def _schema_nodes(root: Dict[str, Any]) -> Iterator[Tuple[dict, str]]:
+    """Yield nodes and original JSON pointers before a caller moves children."""
+    stack: List[Tuple[Any, str]] = [(root, "#")]
     while stack:
-        node = stack.pop()
+        node, path = stack.pop()
         if not isinstance(node, dict):
             continue
         children: List[Any] = []
         for key, value in node.items():
-            if key == "properties" and isinstance(value, dict):
-                for name in value:
-                    order.setdefault(name, len(order))
-                children.extend(value.values())
-            elif key in ("$defs", "definitions") and isinstance(value, dict):
-                children.extend(value.values())
+            if key in ("properties", "$defs", "definitions") and isinstance(
+                value, dict
+            ):
+                for name, child in value.items():
+                    escaped = name.replace("~", "~0").replace("/", "~1")
+                    children.append((child, f"{path}/{key}/{escaped}"))
             elif key in ("items", "additionalProperties"):
-                children.append(value)
+                children.append((value, f"{path}/{key}"))
             elif key == "anyOf" and isinstance(value, list):
-                children.extend(value)
+                children.extend(
+                    (child, f"{path}/{key}/{i}") for i, child in enumerate(value)
+                )
         stack.extend(reversed(children))
+        yield node, path
+
+
+def _first_declarations(root: Dict[str, Any]) -> Dict[str, int]:
+    order: Dict[str, int] = {}
+    for node, _ in _schema_nodes(root):
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for name in properties:
+                order.setdefault(name, len(order))
     return order
+
+
+def _bounded_string_pattern(
+    pattern: str, minimum: int, maximum: Optional[int]
+) -> Optional[str]:
+    """Intersect one repeated ASCII class and fixed literals with length bounds.
+
+    XGrammar cannot enforce both keywords. For other regexes, keep the
+    pattern in the grammar and both constraints in the original prompt.
+    """
+    # Loose Walle validation may pass non-numeric bounds to this worker.
+    if not isinstance(pattern, str):
+        raise ValueError("pattern must be a string")
+    bounds = (minimum,) if maximum is None else (minimum, maximum)
+    for bound in bounds:
+        integer = type(bound) is int or (
+            isinstance(bound, float) and bound.is_integer()
+        )
+        if not integer or bound < 0:
+            raise ValueError("minLength and maxLength must be non-negative integers")
+    if maximum is not None and maximum < minimum:
+        return None  # No string can satisfy these bounds, even for a complex pattern.
+    if max(bounds) > 2**31 - 1:
+        return pattern  # Do not emit an out-of-range repeat count.
+    match = re.fullmatch(
+        r"\^([A-Za-z0-9_-]*)(\[[A-Za-z0-9_-]+\])([+*])([A-Za-z0-9_-]*)\$", pattern
+    )
+    if not match:
+        return pattern
+    prefix, atom, quantifier, suffix = match.groups()
+    fixed = len(prefix) + len(suffix)
+    lower = max(1 if quantifier == "+" else 0, int(minimum) - fixed)
+    upper = int(maximum) - fixed if maximum is not None else None
+    if upper is not None and upper < lower:
+        return None  # Only the null branch can satisfy the schema.
+    if upper == 0:
+        return f"^{prefix}{suffix}$"
+    return f"^{prefix}{atom}{{{lower},{upper if upper is not None else ''}}}{suffix}$"
+
+
+def _response_grammar_schema(schema: str) -> str:
+    """Preserve simple nullable pairs when Walle canonicalizes an accepted answer.
+
+    Only type-specific assertions belong on the non-null branch. An enum,
+    reference or combinator can also constrain null and must stay intact.
+    """
+    if '"null"' not in schema:
+        return schema
+    root = json.loads(schema)
+    moved: Dict[int, int] = {}
+    changed = False
+    refs = []
+    for node, path in _schema_nodes(root):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            refs.append(node)
+        types = node.get("type")
+        if not isinstance(types, list) or len(types) != 2 or "null" not in types:
+            continue
+        kind = types[1] if types[0] == "null" else types[0]
+        if not isinstance(kind, str) or kind not in _NULLABLE_KEYWORDS:
+            continue
+
+        # Walle 0.1.19 errors on a null enum member before trying the
+        # second type if the first one is numeric. Keep the enum intact.
+        enum = node.get("enum")
+        if (
+            kind in ("integer", "number")
+            and types[0] == kind
+            and isinstance(enum, list)
+            and None in enum
+        ):
+            node["type"] = ["null", kind]
+            changed = True
+
+        keywords = _NULLABLE_KEYWORDS[kind]
+        # Leave identifiers and declarations at their original scope.
+        extra = (
+            node.keys()
+            - keywords
+            - _ANNOTATIONS
+            - {"type", "$defs", "definitions", "$id", "$schema"}
+        )
+        # The type already permits null. OpenAPI metadata adds no constraint.
+        if any(
+            not key.startswith("x-") and not (key == "nullable" and node[key] is True)
+            for key in extra
+        ):
+            continue
+        # Even a default of null can cause Walle to erase a scalar's type.
+        for key in _ANNOTATIONS.intersection(node) | extra:
+            del node[key]
+            changed = True
+        if keywords.isdisjoint(node):
+            continue
+
+        branch = {"type": kind}
+        for key in list(node):
+            if key in keywords:
+                branch[key] = node.pop(key)
+        if (
+            kind == "string"
+            and "pattern" in branch
+            and ("minLength" in branch or "maxLength" in branch)
+        ):
+            pattern = _bounded_string_pattern(
+                branch["pattern"],
+                branch.pop("minLength", 0),
+                branch.pop("maxLength", None),
+            )
+            if pattern is None:
+                node["type"] = "null"
+                changed = True
+                continue
+            branch["pattern"] = pattern
+        if "minItems" in branch or "maxItems" in branch:
+            # XGrammar's strict mode closes arrays without an items schema.
+            # A length bound alone still permits elements of any type.
+            branch.setdefault("items", {})
+        # Match Walle's handling of ordinary containers. These assertions
+        # stay in the prompt, but Walle drops them from the grammar. Remove
+        # them together so they cannot exhaust its repair attempts.
+        branch.pop("uniqueItems", None)
+        if kind == "object":
+            branch.pop("minProperties", None)
+            max_properties = branch.pop("maxProperties", None)
+            # Walle removes required names not listed in properties. Give
+            # them the policy that already applies to undeclared keys.
+            properties = branch.get("properties", {})
+            required = branch.get("required", [])
+            missing = []
+            if isinstance(required, list) and isinstance(properties, dict):
+                missing = [
+                    name
+                    for name in required
+                    if isinstance(name, str) and name not in properties
+                ]
+            if missing:
+                policy = branch.setdefault("additionalProperties", True)
+                if policy is False or max_properties == 0:
+                    node["type"] = "null"
+                    changed = True
+                    continue
+                field = {}
+                if isinstance(policy, dict):
+                    # Share a large or nested policy via the same local
+                    # pointer rewrite as references from the client.
+                    field["$ref"] = f"{path}/additionalProperties"
+                    refs.append(field)
+                properties.update(dict.fromkeys(missing, field))
+                branch["properties"] = properties
+            elif branch.get("properties") == {} and max_properties != 0:
+                # XGrammar closes an empty properties map by default.
+                branch.setdefault("additionalProperties", True)
+        del node["type"]
+        node["anyOf"] = [branch if t == kind else {"type": "null"} for t in types]
+        moved[id(node)] = types.index(kind)
+    if not moved and not changed:
+        return schema
+
+    # References to a container still name the union. A pointer through
+    # properties or items must now descend through its non-null branch.
+    for node in refs:
+        target = root
+        path = []
+        for part in node["$ref"][2:].split("/"):
+            index = moved.get(id(target))
+            if index is not None and part in (
+                "properties",
+                "items",
+                "additionalProperties",
+            ):
+                target = target["anyOf"][index]
+                path.extend(("anyOf", str(index)))
+            path.append(part)
+            target = _pointer_child(target, part)
+        node["$ref"] = "#/" + "/".join(path)
+    return json.dumps(root, ensure_ascii=False)
 
 
 def _type_set(value: Any) -> Optional[FrozenSet[str]]:
@@ -432,6 +663,14 @@ def _anyof(schema: dict) -> list:
     return branches if isinstance(branches, list) else []
 
 
+def _pointer_child(node: Any, part: str) -> Any:
+    if isinstance(node, dict):
+        return node.get(part.replace("~1", "/").replace("~0", "~"))
+    if isinstance(node, list) and part.isdigit() and int(part) < len(node):
+        return node[int(part)]
+    return None
+
+
 def _resolve_pointer(*, ref: str, root: Dict[str, Any]) -> Any:
     if ref == "#":
         return root
@@ -439,12 +678,8 @@ def _resolve_pointer(*, ref: str, root: Dict[str, Any]) -> Any:
         return None
     node: Any = root
     for part in ref[2:].split("/"):
-        key = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(node, dict) and key in node:
-            node = node[key]
-        elif isinstance(node, list) and key.isdigit() and int(key) < len(node):
-            node = node[int(key)]
-        else:
+        node = _pointer_child(node, part)
+        if node is None:
             return None
     return node
 
@@ -474,11 +709,50 @@ def main() -> None:
     out.write(b'{"ready": true}\n')
     out.flush()
     for line in sys.stdin.buffer:
-        level, _, schema = line.rstrip(b"\n").decode("utf-8").partition(" ")
+        header, _, schema = line.rstrip(b"\n").decode("utf-8").partition(" ")
+        level = header.removeprefix("response:")
         try:
             validator.validate_schema(schema, {"validateLevel": level})
-            canonical, warning = validator.canonical_schema(schema)
-            canonical = _declared_order(canonical=canonical, original=schema)
+            grammar = (
+                _response_grammar_schema(schema)
+                if header.startswith("response:")
+                else schema
+            )
+            canonical, warning = validator.canonical_schema(grammar)
+            if canonical == "{}" and grammar != schema:
+                # Expansion can push a valid input over Walle's size limit.
+                # Retry without annotations, never with an unconstrained root.
+                root = json.loads(grammar)
+                for node, _ in _schema_nodes(root):
+                    for key in _ANNOTATIONS.intersection(node):
+                        del node[key]
+                stripped = json.dumps(root, ensure_ascii=False)
+                if stripped != grammar:
+                    canonical, warning = validator.canonical_schema(stripped)
+                if (
+                    canonical == "{}"
+                    and warning
+                    and "exceeds maximum allowed size" in warning
+                ):
+                    # Canonicalization has a fixed size budget. Only use the
+                    # expanded grammar verbatim if it passes Walle's strictest
+                    # checks. Loose validation skips the original size check.
+                    if level == "loose":
+                        validator.validate_schema(schema, {"validateLevel": "lite"})
+                    # Go re-encodes numbers and may emit a six-byte escape
+                    # per character (e.g. &). Use that upper bound only for
+                    # the expansion of the size-checked original.
+                    validator.validate_schema(
+                        stripped,
+                        {
+                            "validateLevel": "ultra",
+                            "maxSchemaSize": 6 * len(stripped),
+                        },
+                    )
+                    canonical, warning = stripped, None
+                if canonical == "{}":
+                    raise ValueError(warning or "empty grammar after schema expansion")
+            canonical = _declared_order(canonical=canonical, original=grammar)
             reply = {"canonical": canonical, "warning": warning, "error": None}
         except ValueError as exc:
             reply = {"canonical": None, "warning": None, "error": str(exc)}

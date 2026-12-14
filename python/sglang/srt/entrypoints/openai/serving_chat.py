@@ -72,8 +72,8 @@ from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     parallel_prompt_encode,
 )
 from sglang.srt.entrypoints.openai.protocol import (
-    CacheUsage,
     AllowedToolChoice,
+    CacheUsage,
     ChatCompletionMessageContentTextPart,
     ChatCompletionMessageContentVideoPart,
     ChatCompletionMessageGenericParam,
@@ -2263,7 +2263,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 and response_format.json_schema is not None
                 and response_format.json_schema.strict is not False
             )
-            self._frame_kimi_k3_json_response(
+            framed_json = self._frame_kimi_k3_json_response(
                 sampling_params,
                 processed_messages.tool_call_constraint,
                 processed_messages.require_reasoning,
@@ -2271,11 +2271,13 @@ class OpenAIServingChat(OpenAIServingBase):
                 canonical_schema=request._kimi_k3_canonical_response_schema,
                 require_canonical_schema=require_canonical_schema,
             )
+            request._response_parser_json_response_format = framed_json
             tool_call_parsing_active = self._tool_call_parsing_active(request)
-            self._stop_kimi_k3_undeclared_tool_calls(
-                sampling_params=sampling_params,
-                tool_call_parsing_active=tool_call_parsing_active,
-            )
+            if not framed_json:
+                self._stop_kimi_k3_undeclared_tool_calls(
+                    sampling_params=sampling_params,
+                    tool_call_parsing_active=tool_call_parsing_active,
+                )
             self._keep_kimi_k3_tool_calls_from_client_stops(
                 sampling_params=sampling_params,
                 tool_call_parsing_active=tool_call_parsing_active,
@@ -2498,16 +2500,16 @@ class OpenAIServingChat(OpenAIServingBase):
         answer_prefilled: bool = False,
         canonical_schema: Optional[dict[str, Any]] = None,
         require_canonical_schema: bool = False,
-    ) -> None:
+    ) -> bool:
         """Move a JSON response format into the K3 response block it is
-        written in, so the grammar admits the block's markers."""
+        written in. Return whether the answer now has a JSON frame."""
         json_schema = sampling_params.get("json_schema")
         # A JSON tool-call constraint is the forced call itself, not an answer.
         if json_schema is None or (
             tool_call_constraint is not None
             and tool_call_constraint[0] == "json_schema"
         ):
-            return
+            return False
         if answer_prefilled:
             raise ValueError(
                 "To enforce a strict json_schema response format with Kimi K3, "
@@ -2532,9 +2534,13 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         # The structural tag compiles the schema without this check.
         validate_xgrammar_json_schema(schema)
+        # The K3 parser can replay unclosed reasoning as an answer. Apply
+        # the channel grammar before it can switch to unconstrained content.
+        frame_think = require_reasoning and self.reasoning_parser in (None, "kimi_k3")
+        set_request_reasoning_in_grammar(sampling_params, frame_think)
         tag = KimiK3Detector().get_json_response_structural_tag(
             schema,
-            thinking_mode=require_reasoning and self.reasoning_parser is None,
+            thinking_mode=frame_think,
             max_whitespace_cnt=get_serving().constrained_json_max_whitespace_cnt,
         )
         sampling_params["structural_tag"] = convert_json_schema_to_str(
@@ -2544,9 +2550,12 @@ class OpenAIServingChat(OpenAIServingBase):
         # Inside a JSON string the block's markers are plain text, so a model
         # that ends the turn there never leaves the grammar and runs to
         # max_tokens; stopping on the message close ends it at once. The
-        # response close is not a stop: trimming it would hide the marker the
-        # reasoning parser uses to recognize an answer that skipped thinking.
+        # response close can occur in a string, so leave it to the parser.
         self._append_kimi_k3_marker_stop(sampling_params, MESSAGE_CLOSE)
+        # The grammar permits think and tools markers only as literal data
+        # inside the answer. Do not mask them or stop on them there.
+        clear_request_conditional_token_ban(sampling_params)
+        return True
 
     def _kimi_k3_marker_stop_ids(self, marker: str) -> list[int] | None:
         """The special-token ids the model generates for a K3 marker, or None
@@ -3817,9 +3826,7 @@ class OpenAIServingChat(OpenAIServingBase):
             ):
                 index = content.get("index", 0)
                 if internal_content_on:
-                    content = self._hold_event_until_scored(
-                        content, index, held_events
-                    )
+                    content = self._hold_event_until_scored(content, index, held_events)
                     if content is None:
                         continue
 
@@ -4194,7 +4201,8 @@ class OpenAIServingChat(OpenAIServingBase):
                             created=created,
                             choices=[
                                 ChatCompletionResponseStreamChoice(
-                                    omit_null_logprobs=self.chat_encoding_spec == "kimi_k3",
+                                    omit_null_logprobs=self.chat_encoding_spec
+                                    == "kimi_k3",
                                     index=index,
                                     delta=DeltaMessage(
                                         hidden_states=response_hidden_states
