@@ -338,9 +338,9 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub max_kv_usage: Option<f64>,
 
-    /// Reorg admission: reject a decode engine whose KV (+ prealloc) tokens have
-    /// reached this share of its reported capacity, in (0, 1] (e.g. 0.78-0.80).
-    /// Checked before PD dispatch without gating prefill workers.
+    /// Overload admission (legacy and reorg): reject a decode engine whose KV
+    /// (+ prealloc) tokens have reached this share of its reported capacity,
+    /// in (0, 1] (e.g. 0.80). Checked before PD dispatch without gating prefill workers.
     #[arg(long)]
     pub max_decode_kv_usage: Option<f64>,
 
@@ -357,20 +357,21 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub max_pending_prefill_tokens: Option<u64>,
 
-    /// Reorg admission: prefill estimated queue wait (ms) above which cold / cache-miss
-    /// requests are rejected with HTTP 429 while prefix-cache hits stay admitted
-    /// (e.g. 2500-3000 ms). Must be less than --max-prefill-queue-ms when both are set.
+    /// Overload admission (legacy and reorg): prefill estimated queue wait (ms) above
+    /// which cold / cache-miss requests are rejected with HTTP 429 while prefix-cache
+    /// hits stay admitted. Must be less than --max-prefill-queue-ms when both are set.
     #[arg(long)]
     pub spillover_prefill_queue_ms: Option<f64>,
 
-    /// Reorg admission: hard prefill estimated queue wait (ms) above which all requests
-    /// are rejected with HTTP 429 (e.g. 6000-8000 ms).
+    /// Overload admission (legacy and reorg): hard prefill estimated queue wait (ms)
+    /// above which all requests are rejected with HTTP 429 (e.g. 15000 ms for 10s SLA
+    /// self-serving, or 6000-8000 ms with third-party spillover).
     #[arg(long)]
     pub max_prefill_queue_ms: Option<f64>,
 
-    /// Reorg admission: cold-state prefill throughput floor (uncached tokens/sec) used
-    /// when computing estimated prefill queue time before fresh throughput samples
-    /// arrive. Defaults to 23000.
+    /// Overload admission (legacy and reorg): cold-state prefill throughput floor
+    /// (uncached tokens/sec) used when computing estimated prefill queue time before
+    /// fresh throughput samples arrive. Defaults to 15000.
     #[arg(long)]
     pub min_prefill_throughput_tps: Option<f64>,
 
@@ -655,17 +656,11 @@ impl Cli {
             );
             ensure!(
                 self.routing.max_kv_usage.is_none()
-                    && self.routing.max_decode_kv_usage.is_none()
                     && self.routing.max_running_usage.is_none()
                     && self.routing.max_waiting_requests.is_none()
-                    && self.routing.max_pending_prefill_tokens.is_none()
-                    && self.routing.spillover_prefill_queue_ms.is_none()
-                    && self.routing.max_prefill_queue_ms.is_none()
-                    && self.routing.min_prefill_throughput_tps.is_none(),
-                "--max-kv-usage, --max-decode-kv-usage, --max-running-usage, \
-                 --max-waiting-requests, --max-pending-prefill-tokens, \
-                 --spillover-prefill-queue-ms, --max-prefill-queue-ms and \
-                 --min-prefill-throughput-tps require --chat-routing reorg"
+                    && self.routing.max_pending_prefill_tokens.is_none(),
+                "--max-kv-usage, --max-running-usage, --max-waiting-requests and \
+                 --max-pending-prefill-tokens require --chat-routing reorg"
             );
             ensure!(
                 self.affinity.affinity_mode.is_none()
@@ -2344,24 +2339,48 @@ mod tests {
         ]))
         .is_err());
 
-        // Reorg-only queue and decode KV flags fail under legacy routing.
-        for flag in [
-            ["--max-decode-kv-usage", "0.8"],
-            ["--spillover-prefill-queue-ms", "2500"],
-            ["--max-prefill-queue-ms", "6000"],
-            ["--min-prefill-throughput-tps", "23000"],
-        ] {
-            assert!(
-                into_config_owned(with_model(&[
-                    "--worker-urls",
-                    "http://x:30000",
-                    flag[0],
-                    flag[1],
-                ]))
-                .is_err(),
-                "legacy accepted {flag:?}"
-            );
-        }
+        // Overload 429 queue-ms and decode KV flags also work under legacy routing (e.g. load_based).
+        let legacy_cfg = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--policy",
+            "load_based",
+            "--load-based-metric",
+            "tokens",
+            "--max-prefill-queue-ms",
+            "15000",
+            "--min-prefill-throughput-tps",
+            "15000",
+            "--max-decode-kv-usage",
+            "0.80",
+            "--heavy-req-min-tokens",
+            "300000",
+            "--heavy-req-min-images",
+            "30",
+            "--heavy-req-max-per-worker",
+            "1",
+            "--heavy-req-max-pool",
+            "1",
+            "--overload-retry-after-secs",
+            "3",
+        ]))
+        .unwrap();
+        assert_eq!(
+            legacy_cfg.model.reorg_admission.max_prefill_queue_ms,
+            Some(15_000.0)
+        );
+        assert_eq!(
+            legacy_cfg.model.reorg_admission.min_prefill_throughput_tps,
+            Some(15_000.0)
+        );
+        assert_eq!(
+            legacy_cfg.model.reorg_admission.max_decode_kv_usage,
+            Some(0.80)
+        );
+        assert_eq!(
+            legacy_cfg.model.reorg_admission.overload_retry_after_secs,
+            Some(3)
+        );
 
         // --cb-fail-closed conflicts with --disable-circuit-breaker.
         assert!(into_config_owned(with_model(&[

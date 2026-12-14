@@ -18,7 +18,9 @@ use super::{PickError, Rejection, Stage};
 
 /// Default cold-state prefill throughput floor (tokens/sec) used when an engine
 /// has no fresh throughput sample yet or reports a degenerate micro-sample.
-pub const DEFAULT_MIN_PREFILL_THROUGHPUT_TPS: f64 = 23_000.0;
+/// Set below typical B300 busy-time throughput (~21.7K tok/s) so measured rates
+/// are used directly while still guarding against micro-sample or ViT dips.
+pub const DEFAULT_MIN_PREFILL_THROUGHPUT_TPS: f64 = 15_000.0;
 
 /// Default `Retry-After` header value (seconds) on HTTP 429 overload responses.
 pub const DEFAULT_OVERLOAD_RETRY_AFTER_SECS: u64 = 2;
@@ -309,6 +311,68 @@ impl AdmissionLimits {
             && (self.heavy_req_max_per_worker.is_some() || self.heavy_req_max_pool.is_some())
     }
 
+    /// True when prefill queue-time admission (spillover or hard cap) is enabled.
+    pub fn has_prefill_queue_admission(&self) -> bool {
+        self.max_prefill_queue_ms.is_some() || self.spillover_prefill_queue_ms.is_some()
+    }
+
+    /// True when any stage-scoped 429 overload gate (prefill queue-ms or decode KV interlock)
+    /// is enabled and requires a fresh engine load snapshot.
+    pub fn has_overload_admission(&self) -> bool {
+        self.has_prefill_queue_admission() || self.max_decode_kv_usage.is_some()
+    }
+
+    /// Check stage-scoped 429 overload gates only (heavy per-worker cap, prefill queue-ms
+    /// tiers, and decode KV + prealloc interlock). Shared by both legacy and reorg routing.
+    pub fn check_overload(
+        &self,
+        engine: &EngineMetrics,
+        request: RequestAdmissionContext,
+    ) -> Decision {
+        if matches!(engine.stage, Stage::Prefill | Stage::Plain) {
+            if request.is_heavy {
+                if let Some(max) = self.heavy_req_max_per_worker {
+                    if engine.heavy_inflight >= max {
+                        return Decision::Reject("heavy_req_worker_limit".into());
+                    }
+                }
+            }
+
+            if self.has_prefill_queue_admission() {
+                if let Some(queue_ms) =
+                    engine.effective_prefill_queue_ms(self.effective_min_prefill_throughput_tps())
+                {
+                    if let Some(hard_ms) = self.max_prefill_queue_ms {
+                        if queue_ms >= hard_ms {
+                            return Decision::Reject("prefill_queue_hard".into());
+                        }
+                    }
+                    if !request.is_warm_cache_hit {
+                        if let Some(spillover_ms) = self.spillover_prefill_queue_ms {
+                            if queue_ms >= spillover_ms {
+                                return Decision::Reject("prefill_queue_spillover".into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if engine.stage == Stage::Decode {
+            if let (Some(share), Some(used), Some(capacity)) = (
+                self.max_decode_kv_usage,
+                engine.kv_tokens,
+                engine.kv_capacity,
+            ) {
+                if used as f64 / capacity as f64 >= share {
+                    return Decision::Reject("decode_kv_usage".into());
+                }
+            }
+        }
+
+        Decision::Allow
+    }
+
     /// True when a request with `estimated_tokens` and `media_parts` triggers the
     /// heavy-request variance wall.
     pub fn is_heavy_request(&self, estimated_tokens: u64, media_parts: usize) -> bool {
@@ -365,33 +429,10 @@ impl EngineAdmission for AdmissionLimits {
                     return Ok(Decision::Reject("max_pending_prefill_tokens".into()));
                 }
             }
+        }
 
-            if request.is_heavy {
-                if let Some(max) = self.heavy_req_max_per_worker {
-                    if engine.heavy_inflight >= max {
-                        return Ok(Decision::Reject("heavy_req_worker_limit".into()));
-                    }
-                }
-            }
-
-            if self.max_prefill_queue_ms.is_some() || self.spillover_prefill_queue_ms.is_some() {
-                if let Some(queue_ms) =
-                    engine.effective_prefill_queue_ms(self.effective_min_prefill_throughput_tps())
-                {
-                    if let Some(hard_ms) = self.max_prefill_queue_ms {
-                        if queue_ms >= hard_ms {
-                            return Ok(Decision::Reject("prefill_queue_hard".into()));
-                        }
-                    }
-                    if !request.is_warm_cache_hit {
-                        if let Some(spillover_ms) = self.spillover_prefill_queue_ms {
-                            if queue_ms >= spillover_ms {
-                                return Ok(Decision::Reject("prefill_queue_spillover".into()));
-                            }
-                        }
-                    }
-                }
-            }
+        if let Decision::Reject(reason) = self.check_overload(engine, request) {
+            return Ok(Decision::Reject(reason));
         }
 
         let usages = [
@@ -414,18 +455,6 @@ impl EngineAdmission for AdmissionLimits {
                 // boundary; multiplying the share can round to either side.
                 if used as f64 / capacity as f64 >= share {
                     return Ok(Decision::Reject(name.into()));
-                }
-            }
-        }
-
-        if engine.stage == Stage::Decode {
-            if let (Some(share), Some(used), Some(capacity)) = (
-                self.max_decode_kv_usage,
-                engine.kv_tokens,
-                engine.kv_capacity,
-            ) {
-                if used as f64 / capacity as f64 >= share {
-                    return Ok(Decision::Reject("decode_kv_usage".into()));
                 }
             }
         }
@@ -481,9 +510,15 @@ mod tests {
             metrics.effective_pending_prefill_tokens,
             Some(69_000 + 46_000)
         );
-        assert_eq!(
-            metrics.effective_prefill_queue_ms(DEFAULT_MIN_PREFILL_THROUGHPUT_TPS),
-            Some(5_000.0)
+        assert_eq!(metrics.effective_prefill_queue_ms(23_000.0), Some(5_000.0));
+        // Default cold floor (15,000 tok/s): 115,000 / 15,000 = 7666.67 ms.
+        assert!(
+            (metrics
+                .effective_prefill_queue_ms(DEFAULT_MIN_PREFILL_THROUGHPUT_TPS)
+                .unwrap()
+                - 115_000.0 * 1_000.0 / 15_000.0)
+                .abs()
+                < 1e-6
         );
     }
 }

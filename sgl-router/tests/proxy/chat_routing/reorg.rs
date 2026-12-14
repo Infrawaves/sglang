@@ -1348,3 +1348,112 @@ async fn prefill_queue_ms_blind_window_rejects_burst_with_429() {
 
     assert_eq!(first.await.unwrap().status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn legacy_load_based_pd_enforces_prefill_queue_ms_and_decode_kv_429() {
+    use sgl_router::config::LoadBasedMetric;
+    use sgl_router::policies::factory::build_registry_with_defaults;
+    use sgl_router::state::load_monitor::engine_reported_load::{LoadStat, NativeCacheRankLoad};
+    use std::time::Instant;
+
+    let p1 = MockWorker::start(vec![]).await;
+    let p2 = MockWorker::start(vec![]).await;
+    let decode = MockWorker::start(vec![]).await;
+
+    let mut ctx = Arc::try_unwrap(context(
+        &[
+            ("p1", Stage::Prefill, &p1),
+            ("p2", Stage::Prefill, &p2),
+            ("d", Stage::Decode, &decode),
+        ],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is shared"));
+    ctx.chat_routing = ChatRouting::Legacy;
+    ctx.config.model.policy = PolicyKind::LoadBased;
+    ctx.config.model.load_based_metric = LoadBasedMetric::Tokens;
+    ctx.config.model.reorg_admission.max_prefill_queue_ms = Some(15_000.0);
+    ctx.config.model.reorg_admission.min_prefill_throughput_tps = Some(15_000.0);
+    ctx.config.model.reorg_admission.max_decode_kv_usage = Some(0.80);
+    ctx.config.model.reorg_admission.overload_retry_after_secs = Some(3);
+    ctx.policies = Arc::new(build_registry_with_defaults(&ctx.config).unwrap());
+    let ctx = Arc::new(ctx);
+    let app = build_router(ctx.clone());
+
+    let stat = |waiting_uncached: u64, kv_tokens: u64| LoadStat {
+        num_running_reqs: 1,
+        num_waiting_reqs: usize::from(waiting_uncached > 0) as u64,
+        num_tokens: kv_tokens,
+        max_total_num_tokens: 1_000,
+        native_cache: Some(NativeCacheRankLoad {
+            num_waiting_uncached_tokens: waiting_uncached,
+            num_total_tokens: kv_tokens,
+            max_running_requests: 64,
+            total_prefill_uncached_tokens: 0,
+            total_prefill_busy_us: 0,
+            total_prefill_input_tokens: None,
+        }),
+    };
+
+    // 1. P1 overloaded (225_000 / 15_000 = 15_000 ms), P2 idle (0 ms), Decode healthy (50%).
+    //    Must steer cleanly to P2 without returning 429.
+    ctx.engine_reported_load
+        .set(&p1.url, 0, stat(225_000, 950), Instant::now());
+    ctx.engine_reported_load
+        .set(&p2.url, 0, stat(0, 950), Instant::now());
+    ctx.engine_reported_load
+        .set(&decode.url, 0, stat(0, 500), Instant::now());
+
+    let ok = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while p2.captured.lock().unwrap().last_body.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(p1.captured.lock().unwrap().last_body.is_none());
+
+    // Clear captures before testing rejections.
+    p1.captured.lock().unwrap().last_body = None;
+    p2.captured.lock().unwrap().last_body = None;
+    decode.captured.lock().unwrap().last_body = None;
+
+    // 2. Both P1 and P2 overloaded (>= 15_000 ms) -> 429 prefill_queue_hard, Retry-After: 3.
+    ctx.engine_reported_load
+        .set(&p2.url, 0, stat(240_000, 100), Instant::now());
+    let hard = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(hard.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hard.headers()["x-router-error-code"], "pool_overloaded");
+    assert_eq!(
+        hard.headers()["x-router-overload-reason"],
+        "prefill_queue_hard"
+    );
+    assert_eq!(hard.headers()["retry-after"], "3");
+    assert!(p1.captured.lock().unwrap().last_body.is_none());
+    assert!(p2.captured.lock().unwrap().last_body.is_none());
+    assert!(decode.captured.lock().unwrap().last_body.is_none());
+
+    // 3. Prefills idle, Decode KV (+ prealloc) at 80% -> 429 decode_kv_usage before dispatch.
+    ctx.engine_reported_load
+        .set(&p1.url, 0, stat(0, 950), Instant::now());
+    ctx.engine_reported_load
+        .set(&p2.url, 0, stat(0, 950), Instant::now());
+    ctx.engine_reported_load
+        .set(&decode.url, 0, stat(0, 800), Instant::now());
+    let dec = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(dec.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(dec.headers()["x-router-error-code"], "pool_overloaded");
+    assert_eq!(dec.headers()["x-router-overload-reason"], "decode_kv_usage");
+    assert_eq!(dec.headers()["retry-after"], "3");
+    assert!(p1.captured.lock().unwrap().last_body.is_none());
+    assert!(p2.captured.lock().unwrap().last_body.is_none());
+    assert!(decode.captured.lock().unwrap().last_body.is_none());
+
+    // 4. Decode drops to 79% -> request succeeds.
+    ctx.engine_reported_load
+        .set(&decode.url, 0, stat(0, 790), Instant::now());
+    let recovered = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+}

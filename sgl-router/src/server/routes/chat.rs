@@ -16,6 +16,7 @@ use crate::policies::selection::{
     select_decode_peer, select_prefill_worker, DecodeSelectionInputs, PrefillSelectionInputs,
 };
 use crate::policies::{Policy, PrefixLookupResult};
+use crate::policies_reorg::admission::{Decision, EngineMetrics, RequestAdmissionContext};
 use crate::proxy::grpc::{EngineRpc, GrpcResponse, TypedRpc};
 use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
@@ -32,7 +33,7 @@ use preparation::{
     CHAT_PATH, CLASSIFY_PATH, COMPLETIONS_PATH, EMBEDDINGS_PATH, GENERATE_PATH, RERANK_PATH,
     RESPONSES_PATH,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -492,15 +493,72 @@ async fn select_workers(
         ..RoutingContext::from_headers(ctx, headers)?
     };
 
-    let candidates = prefills_with_decode(ctx, request, candidates, resolver, &routing_context);
+    let limits = &ctx.config.model.reorg_admission;
+    let mut candidates = prefills_with_decode(ctx, request, candidates, resolver, &routing_context);
+    if limits.has_prefill_queue_admission() {
+        if let Some(snapshot) = routing_context.load_snapshot.as_ref() {
+            let warm_urls = matched_prefix_urls(routing_context.prefix_matches.as_ref());
+            let is_heavy = request.is_heavy(limits);
+            let mut admitted = Vec::with_capacity(candidates.len());
+            let mut reasons = BTreeSet::new();
+            for worker in candidates {
+                let metrics = EngineMetrics::observe(&worker, snapshot);
+                let req_ctx = RequestAdmissionContext {
+                    is_warm_cache_hit: warm_urls.contains(worker.url.as_str()),
+                    is_heavy,
+                };
+                match limits.check_overload(&metrics, req_ctx) {
+                    Decision::Allow => admitted.push(worker),
+                    Decision::Reject(reason) => {
+                        reasons.insert(reason);
+                    }
+                }
+            }
+            if admitted.is_empty() {
+                let reason = if reasons.is_empty() {
+                    "pool_overloaded".to_owned()
+                } else {
+                    reasons.into_iter().collect::<Vec<_>>().join(",")
+                };
+                tracing::warn!(
+                    model = %request.model,
+                    %reason,
+                    "legacy selection rejected by prefill overload admission",
+                );
+                return Err(ApiError::PoolOverloaded {
+                    model: request.model.0.clone(),
+                    reason,
+                    retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
+                    upstream_status: None,
+                });
+            }
+            candidates = admitted;
+        }
+    }
     let prefill = pick_prefill_worker(ctx, request, policy, &candidates, &routing_context)?;
     let decode = pick_decode_worker(ctx, request, &prefill, resolver, &routing_context, true)?;
     record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &prefill.url);
     Ok(SelectedWorkers {
         prefill,
         decode,
-        track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
+        track_dispatch_timestamps: policy.needs_dispatch_timestamps()
+            || limits.has_prefill_queue_admission(),
     })
+}
+
+fn matched_prefix_urls(signal: Option<&PrefixLookupResult>) -> HashSet<&str> {
+    let Some(PrefixLookupResult {
+        outcome: sgl_kv_indexer::PrefixOutcome::Matched { matches, .. },
+        ..
+    }) = signal.filter(|signal| signal.query_blocks > 0)
+    else {
+        return HashSet::new();
+    };
+    matches
+        .iter()
+        .filter(|entry| entry.matched_prefix_blocks > 0)
+        .map(|entry| entry.address.as_str())
+        .collect()
 }
 
 /// Credit the chosen prefill with the prompt's prefix until KV events confirm
@@ -553,6 +611,7 @@ fn capture_load_snapshot(
     candidates: &[Arc<Worker>],
 ) -> Option<EngineReportedLoadSnapshot> {
     let needed = policy.needs_load_snapshot()
+        || ctx.config.model.reorg_admission.has_overload_admission()
         || candidates
             .iter()
             .any(|worker| worker.mode() == WorkerMode::Prefill);
@@ -661,9 +720,33 @@ fn pick_decode_worker(
         return Ok(None);
     }
     // Only a decode worker in the prefill's version group can receive its KV.
-    let candidates = resolver
+    let mut candidates = resolver
         .decode_peers(&request.model, prefill)
         .map_err(|error| pool_error(error, &request.model))?;
+    let limits = &ctx.config.model.reorg_admission;
+    if limits.max_decode_kv_usage.is_some() {
+        if let Some(snapshot) = routing.load_snapshot.as_ref() {
+            candidates.retain(|worker| {
+                limits.check_overload(
+                    &EngineMetrics::observe(worker, snapshot),
+                    RequestAdmissionContext::default(),
+                ) == Decision::Allow
+            });
+            if candidates.is_empty() {
+                tracing::warn!(
+                    model = %request.model,
+                    reason = "decode_kv_usage",
+                    "legacy selection rejected by decode KV overload interlock",
+                );
+                return Err(ApiError::PoolOverloaded {
+                    model: request.model.0.clone(),
+                    reason: "decode_kv_usage".into(),
+                    retry_after_secs: Some(limits.effective_overload_retry_after_secs()),
+                    upstream_status: None,
+                });
+            }
+        }
+    }
     let decode = select_decode_peer(&DecodeSelectionInputs {
         decode_policy_kind: ctx.config.model.decode_policy,
         allow_capacity_fallback,

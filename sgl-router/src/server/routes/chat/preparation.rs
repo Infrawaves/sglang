@@ -680,7 +680,9 @@ impl PreparedRequest {
                 &reparsed
             }
         };
-        let rid = body.get(self.request_id_key()).filter(|rid| !rid.is_null())?;
+        let rid = body
+            .get(self.request_id_key())
+            .filter(|rid| !rid.is_null())?;
         Some(rid.as_str().map_or_else(|| rid.to_string(), str::to_owned))
     }
 
@@ -1555,9 +1557,9 @@ pub(super) fn pd_prefill_body(body: &Bytes) -> Result<Bytes, ApiError> {
         fields.insert("logprobs".into(), Value::Bool(true));
         fields.remove("top_logprobs");
     }
-    serde_json::to_vec(&value)
-        .map(Bytes::from)
-        .map_err(|e| ApiError::Internal(anyhow::Error::new(e).context("serialize PD prefill request")))
+    serde_json::to_vec(&value).map(Bytes::from).map_err(|e| {
+        ApiError::Internal(anyhow::Error::new(e).context("serialize PD prefill request"))
+    })
 }
 
 /// Preserve original bytes where possible; reuse parsed JSON for token or bootstrap injection.
