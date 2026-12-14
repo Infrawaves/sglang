@@ -348,9 +348,18 @@ const DEFAULT_FRESHNESS: Duration = Duration::from_secs(5);
 /// while staying responsive to genuine long-context / ViT regime shifts.
 const PREFILL_THROUGHPUT_EMA_ALPHA: f64 = 0.25;
 
+/// Minimum cumulative prefill busy time (50 ms) required before folding a
+/// counter delta into `smoothed_prefill_tps`. Sub-50ms micro-samples accumulate
+/// against the retained baseline instead of injecting timing-jitter spikes into
+/// the EMA.
+const MIN_PREFILL_SAMPLE_BUSY_US: u64 = 50_000;
+
 #[derive(Debug, Clone)]
 struct LoadEntry {
     load: LoadStat,
+    /// Anchor `(total_prefill_uncached_tokens, total_prefill_busy_us)` for the
+    /// next EMA throughput update once `Δbusy_us >= MIN_PREFILL_SAMPLE_BUSY_US`.
+    throughput_baseline: Option<(u64, u64)>,
     smoothed_prefill_tps: Option<f64>,
     at: Instant,
 }
@@ -394,47 +403,67 @@ impl EngineReportedLoadTable {
     /// Record the latest load for one `(worker_url, dp_rank)`.
     pub fn set(&self, url: &str, dp_rank: u32, load: LoadStat, at: Instant) {
         let key = (url.to_string(), dp_rank);
-        let smoothed_prefill_tps = {
+        let (throughput_baseline, smoothed_prefill_tps) = {
             let prev = self.by_rank.get(&key);
             let prev_native = prev.as_deref().and_then(|e| e.load.native_cache.as_ref());
+            let prev_baseline = prev.as_deref().and_then(|e| e.throughput_baseline);
             let prev_ema = prev.as_deref().and_then(|e| e.smoothed_prefill_tps);
-            match (prev_native, load.native_cache.as_ref()) {
-                (Some(prev_n), Some(curr_n)) => {
-                    if curr_n.total_prefill_uncached_tokens < prev_n.total_prefill_uncached_tokens
-                        || curr_n.total_prefill_busy_us < prev_n.total_prefill_busy_us
-                    {
-                        // Counters went backwards (engine restarted); reset EMA.
-                        None
-                    } else if curr_n.total_prefill_uncached_tokens
-                        > prev_n.total_prefill_uncached_tokens
-                        && curr_n.total_prefill_busy_us > prev_n.total_prefill_busy_us
-                    {
-                        let tokens = curr_n.total_prefill_uncached_tokens
-                            - prev_n.total_prefill_uncached_tokens;
-                        let busy_us =
-                            curr_n.total_prefill_busy_us - prev_n.total_prefill_busy_us;
-                        let rate = 1_000_000.0 * tokens as f64 / busy_us as f64;
-                        if rate.is_finite() && rate > 0.0 {
-                            Some(prev_ema.map_or(rate, |ema| {
-                                PREFILL_THROUGHPUT_EMA_ALPHA * rate
-                                    + (1.0 - PREFILL_THROUGHPUT_EMA_ALPHA) * ema
-                            }))
-                        } else {
-                            prev_ema
-                        }
+            match (prev_baseline, load.native_cache.as_ref()) {
+                (Some((base_tokens, base_busy_us)), Some(curr_n)) => {
+                    let curr_pair = (
+                        curr_n.total_prefill_uncached_tokens,
+                        curr_n.total_prefill_busy_us,
+                    );
+                    let counter_reset = prev_native.is_some_and(|prev_n| {
+                        curr_n.total_prefill_uncached_tokens < prev_n.total_prefill_uncached_tokens
+                            || curr_n.total_prefill_busy_us < prev_n.total_prefill_busy_us
+                    }) || curr_n.total_prefill_uncached_tokens < base_tokens
+                        || curr_n.total_prefill_busy_us < base_busy_us;
+                    if counter_reset {
+                        // Counters went backwards (engine restarted); reset anchor and EMA.
+                        (Some(curr_pair), None)
                     } else {
-                        // Idle tick (no new busy time); retain prior smoothed rate.
-                        prev_ema
+                        let busy_us = curr_n.total_prefill_busy_us - base_busy_us;
+                        if busy_us >= MIN_PREFILL_SAMPLE_BUSY_US {
+                            if curr_n.total_prefill_uncached_tokens > base_tokens {
+                                let tokens = curr_n.total_prefill_uncached_tokens - base_tokens;
+                                let rate = 1_000_000.0 * tokens as f64 / busy_us as f64;
+                                let next_ema = if rate.is_finite() && rate > 0.0 {
+                                    Some(prev_ema.map_or(rate, |ema| {
+                                        PREFILL_THROUGHPUT_EMA_ALPHA * rate
+                                            + (1.0 - PREFILL_THROUGHPUT_EMA_ALPHA) * ema
+                                    }))
+                                } else {
+                                    prev_ema
+                                };
+                                (Some(curr_pair), next_ema)
+                            } else {
+                                // Busy window with zero uncached tokens: advance anchor without
+                                // attributing those microseconds to the next uncached batch.
+                                (Some(curr_pair), prev_ema)
+                            }
+                        } else {
+                            // Idle tick or sub-50ms micro-sample: retain anchor so tiny slices
+                            // accumulate cleanly without perturbing the EMA.
+                            (Some((base_tokens, base_busy_us)), prev_ema)
+                        }
                     }
                 }
-                (_, Some(_)) => None,
-                _ => None,
+                (None, Some(curr_n)) => (
+                    Some((
+                        curr_n.total_prefill_uncached_tokens,
+                        curr_n.total_prefill_busy_us,
+                    )),
+                    None,
+                ),
+                (_, None) => (None, None),
             }
         };
         self.by_rank.insert(
             key,
             LoadEntry {
                 load,
+                throughput_baseline,
                 smoothed_prefill_tps,
                 at,
             },
@@ -1108,5 +1137,62 @@ mod tests {
             .unwrap()
             .prefill_throughput_tokens_per_s
             .is_none());
+    }
+
+    #[test]
+    fn ema_ignores_micro_sample_jitter_until_min_busy_window_accumulates() {
+        let t = EngineReportedLoadTable::new();
+        let t0 = Instant::now();
+        let make = |tokens: u64, busy_us: u64| {
+            let mut s = native(50_000);
+            let n = s.native_cache.as_mut().unwrap();
+            n.total_prefill_uncached_tokens = tokens;
+            n.total_prefill_busy_us = busy_us;
+            s
+        };
+        t.mark_expected_rank("http://w:30000", 0);
+        t.set("http://w:30000", 0, make(10_000, 1_000_000), t0);
+
+        // Seed EMA at 20,000 tok/s over a 1.0s busy window.
+        let t1 = t0 + Duration::from_secs(1);
+        t.set("http://w:30000", 0, make(30_000, 2_000_000), t1);
+        let seeded = t
+            .capture_snapshot(t1)
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .unwrap()
+            .prefill_throughput_tokens_per_s
+            .unwrap();
+        assert!((seeded - 20_000.0).abs() < 1e-6, "got {seeded}");
+
+        // 5 ms micro-sample with 1,000 tokens (implied 200,000 tok/s timing jitter)
+        // must NOT perturb EMA yet because Δbusy_us < 50,000 us.
+        let t2 = t1 + Duration::from_secs(1);
+        t.set("http://w:30000", 0, make(31_000, 2_005_000), t2);
+        let after_micro = t
+            .capture_snapshot(t2)
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .unwrap()
+            .prefill_throughput_tokens_per_s
+            .unwrap();
+        assert!(
+            (after_micro - 20_000.0).abs() < 1e-6,
+            "sub-50ms jitter must not perturb EMA, got {after_micro}"
+        );
+
+        // Next tick adds 45 ms (+1,000 tokens): cumulative Δbusy_us = 50 ms,
+        // Δtokens = 2,000 => combined window rate = 40,000 tok/s,
+        // EMA = 0.25 * 40,000 + 0.75 * 20,000 = 25,000 tok/s.
+        let t3 = t2 + Duration::from_secs(1);
+        t.set("http://w:30000", 0, make(32_000, 2_050_000), t3);
+        let after_accum = t
+            .capture_snapshot(t3)
+            .fresh_native_cache_load_for_url("http://w:30000")
+            .unwrap()
+            .prefill_throughput_tokens_per_s
+            .unwrap();
+        assert!(
+            (after_accum - 25_000.0).abs() < 1e-6,
+            "expected accumulated 50ms window EMA 25,000, got {after_accum}"
+        );
     }
 }

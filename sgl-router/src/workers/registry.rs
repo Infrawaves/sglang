@@ -49,14 +49,14 @@ pub struct WorkerRegistry {
     /// mutation rate (worker-discovery events), not request rate.
     write: Mutex<()>,
     /// When true, a pool whose every worker has an open circuit breaker stays
-    /// empty (fail-closed) instead of resetting breakers, so routing returns 503
-    /// and `/readyz` drops out of service.
+    /// empty (fail-closed) during request routing instead of resetting breakers.
+    /// (`/readyz` always uses `admitting_workers_for` so probes never reset breakers.)
     cb_fail_closed: AtomicBool,
 }
 
 impl WorkerRegistry {
     /// Configure whether full-pool circuit-breaker exhaustion fails closed
-    /// (keeps `/readyz` at 503 and refuses routing) rather than failing open.
+    /// during request routing rather than resetting all breakers and failing open.
     pub fn set_cb_fail_closed(&self, fail_closed: bool) {
         self.cb_fail_closed.store(fail_closed, Ordering::Relaxed);
     }

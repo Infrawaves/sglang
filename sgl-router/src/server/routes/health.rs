@@ -33,6 +33,7 @@ pub async fn readyz(State(ctx): State<Arc<AppContext>>) -> StatusCode {
     let model = ModelId(ctx.config.model.id.clone());
     let pool_ready = match &ctx.chat_routing {
         ChatRouting::Legacy => PdPoolResolver::new(Arc::clone(&ctx.registry))
+            .read_only()
             .prefill_candidates(&model)
             .is_ok_and(|workers| !workers.is_empty()),
         ChatRouting::Reorg(resolvers) => resolvers.get(&model).is_some_and(|resolver| {
@@ -304,7 +305,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readyz_503_when_all_breakers_open_and_cb_fail_closed_enabled() {
+    async fn readyz_503_and_does_not_reset_open_breakers() {
         use crate::buckets_reorg::{Bucket, BucketGroups, BucketResolver, EngineGroup};
         use crate::health::circuit_breaker::CircuitBreakerConfig;
         use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
@@ -353,12 +354,15 @@ mod tests {
                 assert!(!worker.breaker.would_allow());
 
                 let status = readyz_status(Arc::new(ctx)).await;
-                let expected = if fail_closed {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::OK
-                };
-                assert_eq!(status, expected, "fail_closed={fail_closed}, reorg={reorg}");
+                assert_eq!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "readyz must stay read-only and report 503 when all breakers are open (fail_closed={fail_closed}, reorg={reorg})",
+                );
+                assert!(
+                    !worker.breaker.would_allow(),
+                    "readyz must never reset an open circuit breaker (fail_closed={fail_closed}, reorg={reorg})",
+                );
             }
         }
     }

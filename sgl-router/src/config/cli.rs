@@ -424,9 +424,9 @@ pub struct RoutingArgs {
     #[arg(long, default_value_t = default_cb_cool_down())]
     pub cb_cool_down_secs: u64,
 
-    /// Fail closed when every worker's circuit breaker is open instead of resetting
-    /// all breakers and failing open. Also causes `/readyz` to return 503 while
-    /// the entire pool is tripped.
+    /// Fail closed on request routing when every worker's circuit breaker is open
+    /// instead of resetting all breakers and failing open. (`/readyz` is always
+    /// read-only and never resets open breakers.)
     #[arg(long)]
     pub cb_fail_closed: bool,
 

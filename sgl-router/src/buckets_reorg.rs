@@ -69,9 +69,22 @@ impl EngineGroup {
     }
 
     fn members(&self, workers: &WorkerRegistry, model: &ModelId, stage: Stage) -> Vec<Arc<Worker>> {
-        workers
-            .healthy_workers_for(model)
-            .into_iter()
+        self.filter_members(workers.healthy_workers_for(model), stage)
+    }
+
+    /// Read-only membership for probes such as `/readyz`: never fails open or
+    /// resets circuit breakers.
+    fn members_read_only(
+        &self,
+        workers: &WorkerRegistry,
+        model: &ModelId,
+        stage: Stage,
+    ) -> Vec<Arc<Worker>> {
+        self.filter_members(workers.admitting_workers_for(model), stage)
+    }
+
+    fn filter_members(&self, pool: Vec<Arc<Worker>>, stage: Stage) -> Vec<Arc<Worker>> {
+        pool.into_iter()
             .filter(|engine| engine.mode() == stage)
             .filter(|engine| {
                 self.worker_ids
@@ -219,12 +232,15 @@ impl Bucket {
     }
 
     /// Readiness uses this bucket's actual membership and pairing constraints.
+    /// Strictly read-only: probes must never reset open circuit breakers.
     pub fn has_ready_workers(&self, workers: &WorkerRegistry, model: &ModelId) -> bool {
         match &self.groups {
-            BucketGroups::Plain(group) => !group.members(workers, model, Stage::Plain).is_empty(),
+            BucketGroups::Plain(group) => {
+                !group.members_read_only(workers, model, Stage::Plain).is_empty()
+            }
             BucketGroups::Pd { prefill, decode } => !paired_prefills(
-                prefill.members(workers, model, Stage::Prefill),
-                &decode.members(workers, model, Stage::Decode),
+                prefill.members_read_only(workers, model, Stage::Prefill),
+                &decode.members_read_only(workers, model, Stage::Decode),
             )
             .is_empty(),
         }
