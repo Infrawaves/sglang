@@ -28,8 +28,9 @@ decode rows instead merge in one kernel (``DcpTopKMerge``).
 """
 
 from functools import partial
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence, Tuple
 
+import msgspec
 import torch
 import triton
 import triton.language as tl
@@ -40,11 +41,13 @@ from sglang.kernels.ops.attention.dsa.dcp_topk_merge import (
     dcp_topk_merge_buffer_numel,
 )
 from sglang.kernels.ops.attention.dsa.topk_order import order_topk_indices
+from sglang.kernels.ops.attention.dsa.transform_index import remap_dcp_prefill_indices
 from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_candidates_v2,
     topk_transform_packed_v2,
     topk_transform_paged_v2,
 )
+from sglang.kernels.ops.attention.merge_state import merge_state_into_triton
 from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
     is_one_nvlink_clique,
 )
@@ -577,3 +580,135 @@ def dcp_gather_request_rows(
     top-k indices).
     """
     return all_gather_kv_cache_for_dcp(local_rows, local_rows[:, :0], seq_lens_cpu)
+
+
+class DcpPrefillGroup(msgspec.Struct, frozen=True):
+    """Consecutive whole requests [req_lo, req_hi) of a sharded DCP prefill:
+    their query rows [q_lo, q_hi), first request-major logical K row kv_lo, and
+    rank-major local rows [local_lo, local_lo + local_rows) on every rank."""
+
+    req_lo: int
+    req_hi: int
+    q_lo: int
+    q_hi: int
+    kv_lo: int
+    local_lo: int
+    local_rows: int
+
+
+def plan_dcp_prefill_groups(
+    *,
+    seq_lens: Sequence[int],
+    extend_lens: Sequence[int],
+    dcp_size: int,
+    max_local_rows: Optional[int],
+) -> Optional[Tuple[DcpPrefillGroup, ...]]:
+    """Prefill: group consecutive whole requests so each group's rank-major
+    receive (ceil(seq_len / dcp_size) local rows per request) fits
+    ``max_local_rows``; a larger request forms its own group. The inputs are
+    host lengths shared by all DCP ranks, so every rank issues the same
+    gathers. None keeps one receive: no limit, or the whole batch fits.
+    """
+    local = [-(-n // dcp_size) for n in seq_lens]
+    if max_local_rows is None or sum(local) <= max_local_rows:
+        return None
+    groups = []
+    req_lo = q_lo = kv_lo = local_lo = rows = q = kv = 0
+    for i, (n, e, p) in enumerate(zip(seq_lens, extend_lens, local, strict=True)):
+        if i > req_lo and rows + p > max_local_rows:
+            groups.append(DcpPrefillGroup(req_lo, i, q_lo, q, kv_lo, local_lo, rows))
+            req_lo, q_lo, kv_lo, local_lo, rows = i, q, kv, local_lo + rows, 0
+        rows += p
+        q += e
+        kv += n
+    groups.append(
+        DcpPrefillGroup(req_lo, len(seq_lens), q_lo, q, kv_lo, local_lo, rows)
+    )
+    return tuple(groups)
+
+
+def attend_dcp_prefill_groups(
+    *,
+    attend: Callable[..., Tuple[torch.Tensor, torch.Tensor]],
+    groups: Tuple[DcpPrefillGroup, ...],
+    max_local_rows: int,
+    q: torch.Tensor,
+    kv_rows: torch.Tensor,
+    local_kv_rows: torch.Tensor,
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    token_to_batch_idx: torch.Tensor,
+    k_start_end: Tuple[torch.Tensor, torch.Tensor],
+    rank_starts: torch.Tensor,
+    dcp_size: int,
+    all_gather: Callable[[torch.Tensor, torch.Tensor], None],
+    sm_scale: float,
+    kv_scale: float,
+) -> torch.Tensor:
+    """Sharded DCP prefill attention, one group's bounded receive at a time.
+
+    Each group gathers its rank-major local rows from ``kv_rows`` and attends
+    only its own queries, written straight into the output. A group above
+    ``max_local_rows`` (one request) attends stripe by stripe and merges by LSE
+    on its queries only. ``attend`` follows ``PrimsTSSparseMLA.forward``.
+    Query rows past the last group (DP padding) are zero.
+    """
+    rows, heads, _ = q.shape
+    live = groups[-1].q_hi
+    assert live <= rows
+    out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
+    out[live:].zero_()
+    width = max_local_rows
+    # Separate sizes allow reuse of cached single-gather buffers.
+    send = kv_rows.new_empty((width, kv_rows.shape[1]))
+    recv = kv_rows.new_empty((width * dcp_size, kv_rows.shape[1]))
+    max_q = max(g.q_hi - g.q_lo for g in groups)
+    # Kernel inputs start at row 0 of scratch; slices of a full LSE or of the
+    # lengths could break the kernel's 16-byte alignment.
+    group_indices = indices.new_empty((max_q, indices.shape[1]))
+    group_lengths = lengths.new_empty(max_q)
+    group_lse = torch.empty((max_q, heads), dtype=torch.float32, device=q.device)
+    ks, ke = k_start_end
+    for g in groups:
+        q_n = g.q_hi - g.q_lo
+        if q_n == 0:
+            continue
+        qs = slice(g.q_lo, g.q_hi)
+        group_lengths[:q_n].copy_(lengths[qs])
+        partial = partial_lse = None
+        end = g.local_lo + g.local_rows
+        for start in range(g.local_lo, end, width):
+            n = min(width, end - start)
+            remap_dcp_prefill_indices(
+                indices=indices[qs],
+                lengths=lengths[qs],
+                token_to_batch_idx=token_to_batch_idx[qs],
+                k_start_end=(ks[qs], ke[qs]),
+                rank_starts=rank_starts,
+                rank_stride=n,
+                dcp_size=dcp_size,
+                window_start=start,
+                out=group_indices[:q_n],
+            )
+            torch.index_select(
+                kv_rows, 0, local_kv_rows[start : start + n], out=send[:n]
+            )
+            all_gather(recv[: n * dcp_size], send[:n])
+            first = start == g.local_lo
+            if not first and partial is None:
+                partial = torch.empty_like(out[qs])
+                partial_lse = torch.empty_like(group_lse[:q_n])
+            attend(
+                q=q[qs],
+                kv_cache=recv[: n * dcp_size],
+                indices=group_indices[:q_n],
+                lengths=group_lengths[:q_n],
+                sm_scale=sm_scale,
+                kv_scale=kv_scale,
+                out=out[qs] if first else partial,
+                lse=group_lse[:q_n] if first else partial_lse,
+                plan_rows=rows,
+            )
+            if not first:
+                merge_state_into_triton(out[qs], group_lse[:q_n], partial, partial_lse)
+    return out

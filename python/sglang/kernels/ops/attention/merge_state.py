@@ -94,3 +94,74 @@ def merge_state_triton(
         output_lse is not None,
     )
     return output, output_lse
+
+
+@triton.jit
+def _merge_state_into_kernel(
+    output,  # [NUM_ROWS, HEAD_SIZE], updated in place
+    output_lse,  # [NUM_ROWS], natural log, updated in place
+    suffix_output,  # [NUM_ROWS, HEAD_SIZE]
+    suffix_lse,  # [NUM_ROWS]
+    HEAD_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    p_lse = tl.load(output_lse + row)
+    s_lse = tl.load(suffix_lse + row)
+    # Every warp reads output_lse, which is overwritten in place below; without this
+    # barrier a late warp can weight its columns with the merged LSE instead.
+    tl.debug_barrier()
+    max_lse = tl.maximum(p_lse, s_lse)
+    # Two empty states keep zero output and -inf LSE instead of NaN.
+    shift = tl.where(max_lse == float("-inf"), 0.0, max_lse)
+    p_w = tl.exp(p_lse - shift)
+    s_w = tl.exp(s_lse - shift)
+    total = p_w + s_w
+
+    cols = tl.arange(0, BLOCK)
+    mask = cols < HEAD_SIZE
+    p_out = tl.load(output + row * HEAD_SIZE + cols, mask=mask).to(tl.float32)
+    s_out = tl.load(suffix_output + row * HEAD_SIZE + cols, mask=mask).to(tl.float32)
+    # A zero weight drops its state even if its output is not finite.
+    acc = tl.where(p_w > 0, p_out * p_w, 0.0) + tl.where(s_w > 0, s_out * s_w, 0.0)
+    acc = tl.where(total > 0, acc / total, 0.0)
+    tl.store(
+        output + row * HEAD_SIZE + cols,
+        acc.to(output.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        output_lse + row,
+        tl.where(total > 0, tl.log(total) + shift, float("-inf")),
+    )
+
+
+def merge_state_into_triton(
+    output: torch.Tensor,
+    output_lse: torch.Tensor,
+    suffix_output: torch.Tensor,
+    suffix_lse: torch.Tensor,
+) -> None:
+    """Merge a natural-log attention state into ``output``/``output_lse`` in place.
+
+    Outputs are contiguous [tokens, heads, dim] and LSEs [tokens, heads] float32.
+    Rows that are empty in both states stay zero with -inf LSE.
+    """
+    assert output.shape == suffix_output.shape
+    assert output_lse.shape == suffix_lse.shape == output.shape[:-1]
+    assert output_lse.dtype == suffix_lse.dtype == torch.float32
+    assert all(
+        t.is_contiguous() for t in (output, output_lse, suffix_output, suffix_lse)
+    )
+    rows = output_lse.numel()
+    if rows == 0:
+        return
+    head_size = output.shape[-1]
+    _merge_state_into_kernel[(rows,)](
+        output,
+        output_lse,
+        suffix_output,
+        suffix_lse,
+        HEAD_SIZE=head_size,
+        BLOCK=triton.next_power_of_2(head_size),
+    )

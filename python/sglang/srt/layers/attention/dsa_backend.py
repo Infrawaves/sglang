@@ -76,10 +76,13 @@ from sglang.srt.layers.attention.dsa.dsa_dcp import (
     localize_dcp_page_table,
 )
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
+    DcpPrefillGroup,
+    attend_dcp_prefill_groups,
     dcp_gather_request_rows,
     dcp_localize_compact,
     init_dcp_candidate_all_gather,
     init_dcp_topk_merge,
+    plan_dcp_prefill_groups,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
@@ -308,6 +311,24 @@ def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.
     return output
 
 
+def _dcp_prefill_window_rows(
+    *, budget_mib: int, dcp_size: int, row_bytes: int, page_size: int
+) -> int | None:
+    """Local rows per rank in one rank-major prefill KV receive; None is unlimited.
+
+    Whole pages keep every receive page-aligned, so a budget below one page per
+    rank still receives one page.
+    """
+    if budget_mib < 0:
+        raise ValueError(
+            f"SGLANG_DSA_DCP_PREFILL_KV_RECV_BUDGET_MB must be >= 0, got {budget_mib}"
+        )
+    if budget_mib == 0 or dcp_size == 1:
+        return None
+    rows = (budget_mib << 20) // (dcp_size * row_bytes) // page_size * page_size
+    return max(rows, page_size)
+
+
 def _trtllm_padded_heads(num_heads: int) -> int:
     """trtllm-gen MLA rejects 64 < heads < 128 (Kimi-K3.1 DCP8: 96); pad to 128."""
     return 128 if 64 < num_heads < 128 else num_heads
@@ -425,6 +446,8 @@ class DSAMetadata:
     # Rank-major prefill pads each request to its largest shard on every rank.
     dcp_local_kv_rows: Optional[torch.Tensor] = None
     dcp_rank_starts: torch.Tensor | None = None
+    # Whole-request groups whose receives fit the budget; None is one receive.
+    dcp_prefill_groups: Optional[Tuple[DcpPrefillGroup, ...]] = None
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -772,6 +795,12 @@ class DeepseekSparseAttnBackend(
         self.num_dcp_q_heads = _trtllm_padded_heads(self.num_q_heads * self.dcp_size)
         self._dcp_page_table_cache = DcpPageTableCache()
         self.kv_cache_dim = model_runner.token_to_kv_pool.kv_cache_dim
+        self._dcp_prefill_window_rows = _dcp_prefill_window_rows(
+            budget_mib=envs.SGLANG_DSA_DCP_PREFILL_KV_RECV_BUDGET_MB.get(),
+            dcp_size=self.attn_dcp_size,
+            row_bytes=self.kv_cache_dim,
+            page_size=self.physical_page_size,
+        )
         self.qk_nope_head_dim = model_runner.model_config.qk_nope_head_dim
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
         self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
@@ -1749,7 +1778,7 @@ class DeepseekSparseAttnBackend(
                 paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
             )
 
-        dcp_local_kv_rows = dcp_rank_starts = None
+        dcp_local_kv_rows = dcp_rank_starts = dcp_prefill_groups = None
         if self.attn_dcp_size > 1 and page_table_1_flattened is not None:
             size = self.attn_dcp_size
             if (
@@ -1770,6 +1799,12 @@ class DeepseekSparseAttnBackend(
                 )
                 dcp_rank_starts = compute_cu_seqlens(
                     (cache_seqlens_int32 + size - 1) // size
+                )
+                dcp_prefill_groups = plan_dcp_prefill_groups(
+                    seq_lens=indexer_seq_lens_cpu.tolist(),
+                    extend_lens=extend_seq_lens_cpu,
+                    dcp_size=size,
+                    max_local_rows=self._dcp_prefill_window_rows,
                 )
             else:
                 dcp_local_kv_rows = (
@@ -1816,6 +1851,7 @@ class DeepseekSparseAttnBackend(
             topk_indices_offset=topk_indices_offset,
             dcp_local_kv_rows=dcp_local_kv_rows,
             dcp_rank_starts=dcp_rank_starts,
+            dcp_prefill_groups=dcp_prefill_groups,
             indexer_k_start_end=indexer_k_start_end,
             indexer_logical_page_table=indexer_logical_page_table,
             indexer_seq_lens_cpu=indexer_seq_lens_cpu,
@@ -4605,7 +4641,12 @@ class DeepseekSparseAttnBackend(
             self.kv_layers.layer(layer.layer_id).store_mla(layer, cache_loc, k, k_rope)
 
         k_cache = self.kv_layers.read(layer.layer_id).key()
-        if sharded_dcp and not dcp_partial:
+        # Contexts above the receive budget gather and attend group by group
+        # inside _forward_prims_ts; the local cache passes through until then.
+        dcp_grouped = (
+            sharded_dcp and not dcp_partial and metadata.dcp_prefill_groups is not None
+        )
+        if sharded_dcp and not dcp_partial and not dcp_grouped:
             if metadata.dcp_rank_starts is not None:
                 # Queue remapping before the host submits the all-gather.
                 topk_indices = remap_dcp_prefill_indices(
@@ -4729,6 +4770,7 @@ class DeepseekSparseAttnBackend(
                 partial=self.dcp_size > 1 or dcp_partial,
                 clamp_lengths=not dcp_partial,
                 row_plan=row_plan,
+                dcp_grouped=dcp_grouped,
             )
 
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
@@ -4813,6 +4855,7 @@ class DeepseekSparseAttnBackend(
         partial: bool,
         clamp_lengths: bool,
         row_plan: _RowPlan,
+        dcp_grouped: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         assert self._prims_ts is not None
         rows = q_all.shape[0]
@@ -4824,6 +4867,26 @@ class DeepseekSparseAttnBackend(
             # Decode passes the full KV length; only the first top-k width
             # slots of a row hold its selected keys.
             lengths = torch.clamp(lengths, max=page_table_1.shape[1])
+        if dcp_grouped:
+            assert not partial
+            out = attend_dcp_prefill_groups(
+                attend=self._prims_ts.forward,
+                groups=metadata.dcp_prefill_groups,
+                max_local_rows=self._dcp_prefill_window_rows,
+                q=q_all,
+                kv_rows=kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim),
+                local_kv_rows=metadata.dcp_local_kv_rows,
+                indices=page_table_1,
+                lengths=lengths,
+                token_to_batch_idx=metadata.token_to_batch_idx,
+                k_start_end=metadata.indexer_k_start_end,
+                rank_starts=metadata.dcp_rank_starts,
+                dcp_size=self.attn_dcp_size,
+                all_gather=get_parallel().dcp_group.all_gather_into_tensor,
+                sm_scale=layer.scaling,
+                kv_scale=k_scale,
+            )
+            return _restore_live_rows(out, row_plan)
         out, lse = self._prims_ts.forward(
             q=q_all,
             kv_cache=kv_cache,

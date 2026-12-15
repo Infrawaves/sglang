@@ -3821,6 +3821,8 @@ class KimiK3LinearForCausalLM(nn.Module):
         kv_cache_dtype,
         kv_cache_device,
         create_chunked_prefix_cache_kv_indices_fn,
+        *,
+        allocate_kv_buffer: bool = True,
     ):
         if _is_npu:
             return None
@@ -3836,6 +3838,7 @@ class KimiK3LinearForCausalLM(nn.Module):
             kv_cache_dtype=kv_cache_dtype,
             kv_cache_device=kv_cache_device,
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+            allocate_kv_buffer=allocate_kv_buffer,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
@@ -4665,6 +4668,8 @@ class KimiK3ForConditionalGeneration(nn.Module):
         kv_cache_dtype,
         kv_cache_device,
         create_chunked_prefix_cache_kv_indices_fn,
+        *,
+        allocate_kv_buffer: bool = True,
     ):
         return self.language_model.prepare_context_parallel_metadata_for_dcp(
             seq_lens=seq_lens,
@@ -4678,6 +4683,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             kv_cache_dtype=kv_cache_dtype,
             kv_cache_device=kv_cache_device,
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+            allocate_kv_buffer=allocate_kv_buffer,
         )
 
     def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):

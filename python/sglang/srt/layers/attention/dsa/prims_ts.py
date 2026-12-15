@@ -18,11 +18,17 @@ import torch
 _EXACT_PLAN_MAX_ROWS = 1024
 
 
-def _plan_capacity(rows: int) -> Optional[int]:
-    """None plans exactly ``rows`` fixed rows; otherwise the packed row capacity."""
-    if rows <= _EXACT_PLAN_MAX_ROWS:
-        return None
-    return 1 << (rows - 1).bit_length()
+def _plan_capacity(rows: int, plan_rows: Optional[int] = None) -> Optional[int]:
+    """None plans exactly ``rows`` fixed rows; otherwise the packed row capacity.
+
+    ``plan_rows`` forces a packed plan sized for that many rows, so calls on
+    varying slices of one batch share the batch's plan.
+    """
+    if plan_rows is None:
+        if rows <= _EXACT_PLAN_MAX_ROWS:
+            return None
+        plan_rows = rows
+    return 1 << (max(rows, plan_rows) - 1).bit_length()
 
 
 def check_prims_ts_sparse_mla_support(
@@ -76,10 +82,12 @@ class PrimsTSSparseMLA:
         # packed plans' [0, rows] query offsets, keyed like _plans
         self._qo_indptr: dict[tuple[int, int, int, bool], torch.Tensor] = {}
 
-    def _wrapper(self, *, rows: int, heads: int, width: int):
+    def _wrapper(
+        self, *, rows: int, heads: int, width: int, plan_rows: Optional[int] = None
+    ):
         from flashinfer.attention.prims_ts import BatchSparseMLADecodePagedTSWrapper
 
-        capacity = _plan_capacity(rows)
+        capacity = _plan_capacity(rows, plan_rows)
         packed = capacity is not None
         key = (capacity if packed else rows, heads, width, packed)
         wrapper = self._plans.get(key)
@@ -117,18 +125,28 @@ class PrimsTSSparseMLA:
         lengths: torch.Tensor,
         sm_scale: float,
         kv_scale: float,
+        out: Optional[torch.Tensor] = None,
+        lse: Optional[torch.Tensor] = None,
+        plan_rows: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """q [rows, H, 576] E4M3; kv_cache raw rows viewable as [N, 576] E4M3;
         indices [rows, K] int32 cache rows (-1 holes); lengths [rows] int32 <= K.
         Returns BF16 [rows, H, 512] and natural-log LSE [rows, H] (-inf, zero
-        output for a row with no keys)."""
+        output for a row with no keys). Contiguous ``out``/``lse`` receive the
+        result in place; ``plan_rows`` selects a packed plan (see _plan_capacity)."""
         rows, heads, head_dim = q.shape
-        out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
-        lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+        if out is None:
+            out = q.new_empty((rows, heads, 512), dtype=torch.bfloat16)
+        if lse is None:
+            lse = q.new_empty((rows, heads), dtype=torch.float32)
+        assert out.shape == (rows, heads, 512) and out.is_contiguous()
+        assert lse.shape == (rows, heads) and lse.is_contiguous()
         if rows == 0:
             return out, lse
         width = indices.shape[1]
-        wrapper, qo_indptr = self._wrapper(rows=rows, heads=heads, width=width)
+        wrapper, qo_indptr = self._wrapper(
+            rows=rows, heads=heads, width=width, plan_rows=plan_rows
+        )
         kv_rows = kv_cache.view(torch.float8_e4m3fn).view(-1, head_dim)
         # The per-tensor KV descale multiplies both the QK logits and the
         # weighted V sum; the query is cast unscaled.

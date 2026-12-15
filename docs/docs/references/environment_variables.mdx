@@ -617,6 +617,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>2048</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSA_DCP_PREFILL_KV_RECV_BUDGET_MB</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Per-rank KV receive budget in MiB for ordinary sharded DSA DCP Prims-TS prefill. A batch above it gathers consecutive whole requests in groups that fit, and each group's queries attend once; the indexer gathers index K for the same groups. A single larger request attends in budget-sized stripes merged by LSE, and its index K is gathered whole. Set to <code>0</code> to use one full KV receive.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1024</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSA_TOPK_BROADCAST</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Experimental. When enabled, broadcast the finalized NSA/DSA indexer top-k result from attention TP rank 0 to the other attention TP ranks. This can mitigate top-k mismatches in TP attention runs at the cost of some speed.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
@@ -1375,6 +1380,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_LOG_SLOW_PREPROCESSING_MS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Log a warning when chat tool schema validation (on the tokenizer worker's event loop) or request conversion on the in-process preprocessing thread (queueing excluded) takes at least this many milliseconds; either delays the next token of every stream served by that worker. <code>0</code> or less disables.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>200</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_LOG_DCP_PREFILL_RESERVED_GROWTH_MIB</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Log at INFO on each rank when its PyTorch reserved CUDA memory grows by at least this many MiB across eager sharded DSA DCP <code>EXTEND</code> batches, either within one batch or accumulated over several since the last event or release. Each line reports reserved, allocated, active and inactive-split bytes from host-side allocator counters sampled after input loading, before metadata planning and after model forward. It also reports the attention backend, configured DSA prefill implementation, batch size, context and extend rows, and maximum sequence length. The counters cover every allocation the process makes during that window, not only the DCP gather. Prefill cuda graphs, decode, target verify and draft extend are not observed. <code>0</code> or less disables.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_LOG_SCHEDULER_STATUS_TARGET</code></td>

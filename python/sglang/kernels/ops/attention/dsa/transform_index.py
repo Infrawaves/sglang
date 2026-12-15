@@ -55,7 +55,7 @@ def transform_index_page_table_dcp(
     return result, counts
 
 
-@triton.jit(do_not_specialize=["rank_stride", "live_rows"])
+@triton.jit(do_not_specialize=["rank_stride", "live_rows", "window_start"])
 def _remap_dcp_prefill_indices_kernel(
     indices,
     lengths,
@@ -66,6 +66,7 @@ def _remap_dcp_prefill_indices_kernel(
     result,
     rank_stride,
     live_rows,
+    window_start,
     row_stride: tl.constexpr,
     DCP_SIZE: tl.constexpr,
     TOPK: tl.constexpr,
@@ -82,8 +83,11 @@ def _remap_dcp_prefill_indices_kernel(
     length = tl.load(lengths + row)
     ids = tl.load(indices + row * row_stride + cols, mask=cols < TOPK, other=-1)
     valid = (cols < length) & (ids >= start) & (ids < end)
-    pos = (ids - start).to(tl.uint32)
-    physical = (pos % DCP_SIZE) * rank_stride + base + pos // DCP_SIZE
+    pos = tl.where(valid, ids - start, 0)
+    # Local row of the key within the receive window; keys outside it are holes.
+    local = base + pos // DCP_SIZE - window_start
+    valid = valid & (local >= 0) & (local < rank_stride)
+    physical = (pos % DCP_SIZE) * rank_stride + local
     tl.store(
         result + row * TOPK + cols,
         tl.where(valid, physical.to(tl.int32), -1),
@@ -99,10 +103,17 @@ def remap_dcp_prefill_indices(
     rank_starts: torch.Tensor,
     rank_stride: int,
     dcp_size: int,
+    window_start: int = 0,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Map fused ragged top-k to the rank-major receive buffer without modifying shared indices."""
+    """Map fused ragged top-k to the rank-major receive buffer without modifying shared indices.
+
+    The buffer holds local rows [window_start, window_start + rank_stride) of each
+    rank; keys outside that window become -1.
+    """
     rows, topk = indices.shape
-    result = indices.new_empty((rows, topk))
+    result = indices.new_empty((rows, topk)) if out is None else out
+    assert result.shape == (rows, topk) and result.is_contiguous()
     if rows == 0 or topk == 0:
         return result
     assert indices.stride(1) == 1 and lengths.numel() >= rows
@@ -115,6 +126,7 @@ def remap_dcp_prefill_indices(
         result,
         rank_stride,
         token_to_batch_idx.numel(),
+        window_start,
         indices.stride(0),
         DCP_SIZE=dcp_size,
         TOPK=topk,

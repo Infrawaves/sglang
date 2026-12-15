@@ -12,9 +12,11 @@ from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention.merge_state import merge_state_into_triton
 from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
 from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_cast_triton
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_dcp import dcp_trtllm_sparse_attention
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import _localize_compact_kernel
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
@@ -30,9 +32,11 @@ from sglang.srt.layers.attention.dsa.prims_ts import (
 from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
+    _dcp_prefill_window_rows,
     _validate_dcp_backend,
     _validate_prims_ts_dcp,
 )
+from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -59,6 +63,89 @@ SM_SCALE = (QK_NOPE + ROPE) ** -0.5
 
 def _sm100() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+
+
+def _nope_attention(q, keys, indices, lengths):
+    """FP32 oracle over the NoPE part of the selected rows. -1 and columns past a
+    row's length are holes; a row without keys gives zero output and -inf LSE,
+    as Prims-TS does."""
+    cols = torch.arange(indices.shape[1], device=indices.device)
+    valid = (indices >= 0) & (cols < lengths[:, None])
+    k = keys[indices.clamp_min(0).long()]
+    scores = torch.einsum("rkd,rd->rk", k, q) * SM_SCALE
+    scores = scores.masked_fill(~valid, -torch.inf)
+    lse = torch.logsumexp(scores, dim=1)
+    weights = torch.exp(scores - lse[:, None]).nan_to_num(0.0)
+    return torch.einsum("rk,rkd->rd", weights, k), lse
+
+
+class TestDcpPrefillWindowRows(CustomTestCase):
+    def test_page_aligned_receive_within_budget(self):
+        budget = 512 << 20
+        rows = _dcp_prefill_window_rows(
+            budget_mib=512, dcp_size=8, row_bytes=DIM, page_size=PAGE
+        )
+        self.assertEqual(rows % PAGE, 0)
+        self.assertLessEqual(rows * 8 * DIM, budget)
+        self.assertGreater((rows + PAGE) * 8 * DIM, budget)
+        # Zero is the documented rollback to one full receive.
+        self.assertIsNone(
+            _dcp_prefill_window_rows(
+                budget_mib=0, dcp_size=8, row_bytes=DIM, page_size=PAGE
+            )
+        )
+        # A budget below one page per rank still makes progress.
+        self.assertEqual(
+            _dcp_prefill_window_rows(
+                budget_mib=1, dcp_size=64, row_bytes=DIM, page_size=PAGE
+            ),
+            PAGE,
+        )
+        with self.assertRaises(ValueError):
+            _dcp_prefill_window_rows(
+                budget_mib=-1, dcp_size=8, row_bytes=DIM, page_size=PAGE
+            )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestMergeStateInto(CustomTestCase):
+    def test_merges_natural_log_states_and_empty_rows(self):
+        gen = torch.Generator(device="cuda").manual_seed(4)
+        rows, heads = 6, 3
+
+        def randn(*shape):
+            return torch.randn(*shape, generator=gen, device="cuda")
+
+        out = randn(rows, heads, KV_LORA).to(torch.bfloat16)
+        part = randn(rows, heads, KV_LORA).to(torch.bfloat16)
+        lse, part_lse = randn(rows, heads) * 4, randn(rows, heads) * 4
+        # Row 0 is empty in both states, row 1 in the accumulator and row 2 in
+        # the suffix; non-finite outputs of empty states must not leak.
+        lse[0] = part_lse[0] = lse[1] = part_lse[2] = -torch.inf
+        out[0], part[0], out[1], part[2] = 0, torch.nan, torch.nan, torch.nan
+        lses = torch.stack([lse, part_lse])
+        ref_lse = torch.logsumexp(lses, dim=0)
+        w = torch.exp(lses - ref_lse).nan_to_num(0.0)
+        vals = torch.stack([out.float(), part.float()]).nan_to_num(0.0)
+        ref = (w[..., None] * vals).sum(0)
+
+        merge_state_into_triton(out, lse, part, part_lse)
+        self.assertFalse(out.isnan().any().item())
+        self.assertFalse(out[0].any().item())
+        torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(lse, ref_lse)
+
+    def test_equal_weights_reach_every_column(self):
+        """All columns of a row must use the pre-merge LSE. A warp that reads the
+        LSE after another warp stored log(2) would weight 1 and 3 as 2:1, not 1:1."""
+        out = torch.ones(1025, 12, KV_LORA, dtype=torch.bfloat16, device="cuda")
+        part = torch.full_like(out, 3.0)
+        lse = torch.zeros(1025, 12, device="cuda")
+        part_lse = torch.zeros_like(lse)
+
+        merge_state_into_triton(out, lse, part, part_lse)
+        self.assertTrue(torch.equal(out, torch.full_like(out, 2.0)))
+        torch.testing.assert_close(lse, torch.full_like(lse, 2.0).log())
 
 
 class TestConcatCastQFp8Heads(CustomTestCase):
@@ -305,7 +392,10 @@ class TestPrimsTsDcpPrefill(CustomTestCase):
             envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.override(TOPK)
         )
 
-    def _make_prefill(self, rank, lens, extend):
+    def _make_prefill(self, rank, lens, extend, rows_of_slots=None, window_rows=None):
+        """rows_of_slots maps widened slots to their 576-byte cache rows; by
+        default each row repeats its slot as int32. window_rows is the local
+        receive limit the metadata plans against; None is unlimited."""
         device = "cuda"
         batch = ForwardBatch(
             input_ids=torch.zeros(sum(extend), device=device, dtype=torch.int64),
@@ -327,8 +417,11 @@ class TestPrimsTsDcpPrefill(CustomTestCase):
         pages = (max(lens) + span - 1) // span
         slots = torch.arange(len(lens) * pages * span, device=device, dtype=torch.int32)
         table = slots.view(-1, span).flip(0).view(len(lens), -1)
-        cache = slots.view(-1, 8)[:, rank, None].expand(-1, DIM // 4).contiguous()
-        cache = cache.view(FP8)
+        if rows_of_slots is None:
+            rows = slots[:, None].expand(-1, DIM // 4).contiguous().view(torch.uint8)
+        else:
+            rows = rows_of_slots(slots)
+        cache = rows.view(-1, 8, DIM)[:, rank].contiguous().view(FP8)
         backend = object.__new__(DeepseekSparseAttnBackend)
         backend.device = device
         backend.attn_dcp_size, backend.attn_dcp_rank, backend.dcp_size = 8, rank, 1
@@ -338,6 +431,7 @@ class TestPrimsTsDcpPrefill(CustomTestCase):
             ROPE,
             KV_LORA,
         )
+        backend._dcp_prefill_window_rows = window_rows
         backend.dsa_index_kpool, backend.dsa_index_topk = 1, TOPK
         backend.dsa_prefill_impl = "prims_ts"
         backend.dsa_topk_backend = DSATopKBackend.SGL_KERNEL
@@ -512,6 +606,256 @@ class TestPrimsTsDcpPrefill(CustomTestCase):
             )
         self.assertTrue(torch.equal(ids, original))
         self.assertEqual(len(received), 1)
+
+    def test_grouped_prefill_matches_single_receive(self):
+        """Above the receive limit, consecutive whole requests share a bounded
+        receive and their queries attend once, straight into the output; a
+        request above the limit alone attends in stripes merged by LSE. Local rows
+        per rank are [1, 2, 317, 75] (395)."""
+        for rank in (3, 7):
+            for narrow_q in (False, True):
+                with (
+                    self.subTest(rank=rank, narrow_q=narrow_q),
+                    get_parallel().override(dcp_rank=rank, attn_dcp_rank=rank),
+                ):
+                    self._check_grouped_prefill(rank, narrow_q)
+
+    def test_indexer_groups_feed_grouped_attention(self):
+        """With prefixes, the indexer gathers index K for the metadata's request
+        groups, keeps the global top-k of the rollback and hands it to grouped
+        attention."""
+        rank = 3
+        with (
+            mock.patch.object(dcp_layout, "_dsa_shards_index_k", True),
+            get_parallel().override(dcp_rank=rank, attn_dcp_rank=rank),
+        ):
+            self._check_grouped_prefill(rank, narrow_q=False, indexed=True)
+
+    def _indexer_topk(self, backend, batch, rank, lens, scores):
+        """The real indexer on the backend's metadata. Index K rows are ones with
+        per-key scale ``scores``, so logits rank keys by score. The paged pool
+        read and the all-gather of index K are stand-ins."""
+        device = "cuda"
+        metadata = backend.get_indexer_metadata(layer_id=0, forward_batch=batch)
+        starts = [sum(lens[:i]) for i in range(len(lens))]
+        firsts = metadata.get_logical_page_table()[:, 0].tolist()
+        k = torch.ones(len(scores), 128, device=device).to(FP8).view(torch.uint8)
+        index_rows = torch.cat([k, scores[:, None].view(torch.uint8)], dim=1)
+        reqs, calls = [], []
+
+        def positions(rs, step=1, first=0):
+            spans = zip(starts[rs], lens[rs])
+            return torch.cat(
+                [torch.arange(s, s + n, device=device)[first::step] for s, n in spans]
+            )
+
+        def read(layer_id, seq_lens, pages, total, max_len):
+            lo = firsts.index(int(pages[0, 0]))
+            reqs.append(slice(lo, lo + len(pages)))
+            local = index_rows[positions(reqs[-1], 8, rank)]
+            self.assertEqual(total, len(local))
+            return local[:, :128], local[:, 128:]
+
+        def gather(local, seq_lens_cpu):
+            calls.append(tuple(seq_lens_cpu.tolist()))
+            return index_rows[positions(reqs[-1])]
+
+        backend.token_to_kv_pool.get_index_k_scale_buffer = read
+        indexer = object.__new__(Indexer)
+        indexer.index_topk = TOPK
+        indexer.tp_split_min_rows = None
+        indexer.dsa_enable_prefill_cp = indexer.logits_with_pp_recv = False
+        indexer.num_init_tokens = indexer.num_local_tokens = 0
+        indexer._mqa_logits_budget_bytes = {torch.cuda.current_device(): 1 << 40}
+        rows = len(batch.input_ids) + 1  # DP padding row
+        resolve_fp8_mqa_logits_fn.cache_clear()
+        self.addCleanup(resolve_fp8_mqa_logits_fn.cache_clear)
+        with (
+            forward_context(ForwardContext(backend)),
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True),
+            mock.patch.object(dsa_indexer, "dcp_gather_request_rows", gather),
+        ):
+            ids = indexer._get_topk_ragged(
+                enable_dual_stream=False,
+                forward_batch=batch,
+                layer_id=0,
+                q_fp8=torch.ones(rows, 32, 128, device=device).to(FP8),
+                weights=torch.ones(rows, 32, 1, device=device),
+                metadata=metadata,
+            )
+        return ids, calls
+
+    def _check_grouped_prefill(self, rank, narrow_q, indexed=False):
+        device = "cuda"
+        lens = [1, 9, 2535, 600]
+        extend = [min(n, 3) for n in lens]
+        local_rows = sum((n + 7) // 8 for n in lens)
+        q_lo = [sum(extend[:i]) for i in range(len(lens))]
+        features = None
+
+        def rows_of_slots(slots):
+            nonlocal features
+            gen = torch.Generator(device=device).manual_seed(5)
+            features = torch.empty(len(slots), DIM, dtype=torch.uint8, device=device)
+            nope = torch.randn(len(slots), KV_LORA, generator=gen, device=device)
+            features[:, :KV_LORA] = (nope * 0.5).to(FP8).view(torch.uint8)
+            # The RoPE bytes carry the slot so simulated peers find their rows.
+            tag = slots[:, None].expand(-1, ROPE // 4).contiguous()
+            features[:, KV_LORA:] = tag.view(torch.uint8)
+            return features
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=1,
+            head_dim=DIM,
+            scaling=SM_SCALE,
+            is_cross_attention=False,
+        )
+        lengths = [p for n, e in zip(lens, extend) for p in range(n - e + 1, n + 1)]
+        visible = torch.tensor(lengths + [0], dtype=torch.int32, device=device)
+        offsets = [sum(lens[:i]) for i, e in enumerate(extend) for _ in range(e)]
+        cols = torch.arange(TOPK, device=device, dtype=torch.int32)
+        ids = (
+            torch.tensor(offsets + [0], device=device, dtype=torch.int32)[:, None]
+            + visible[:, None]
+            - 1
+            - cols
+        )
+        ids[:, 2] = -1
+        tail = cols >= visible[:, None]
+        ids[tail] = 10**7
+        ids[0, -1] = 0  # A valid ID outside the per-query length.
+        ids[4] = -1  # A live query without keys.
+        if indexed:
+            # Distinct exact scores give one global top-k, sorted by ID.
+            scores = torch.randperm(
+                sum(lens),
+                generator=torch.Generator(device=device).manual_seed(7),
+                device=device,
+            ).float()
+            scores += 1
+            ids.fill_(-1)
+            for i, (lo, n) in enumerate(zip(offsets, lengths)):
+                top = scores[lo : lo + n].topk(min(n, TOPK)).indices
+                ids[i, : len(top)] = top.sort().values + lo
+            tail.zero_()
+        rows = len(ids) - narrow_q  # Metadata rows may exceed the query rows.
+        ids = ids[:rows]
+        original = ids.clone()
+        gen = torch.Generator(device=device).manual_seed(6)
+        q = torch.randn(rows, 1, DIM, generator=gen, device=device).to(FP8)
+        q_bytes = q.view(torch.uint8)
+
+        received, attended = [], []
+
+        def gather(out, local):
+            received.append((out.data_ptr(), len(out)))
+            slot = local.view(torch.int32)[:, KV_LORA // 4].long()
+            self.assertTrue((slot % 8 == rank).all().item())
+            for peer, dst in enumerate(out.chunk(8)):
+                dst.copy_(local if peer == rank else features[slot - rank + peer])
+
+        def attend(*, q, kv_cache, indices, lengths, out=None, lse=None, **kwargs):
+            cache_rows = kv_cache.view(torch.uint8).view(-1, DIM)
+            self.assertEqual(kv_cache.data_ptr(), received[-1][0])
+            self.assertTrue((indices < len(cache_rows)).all().item())
+            o, o_lse = _nope_attention(
+                q[:, 0, :KV_LORA].float(),
+                cache_rows[:, :KV_LORA].view(FP8).float(),
+                indices,
+                lengths,
+            )
+            if out is None:
+                return o.to(torch.bfloat16)[:, None], o_lse[:, None]
+            # Grouped calls: kernel inputs aligned, the batch's packed plan.
+            self.assertEqual(kwargs["plan_rows"], rows)
+            self.assertEqual(lse.data_ptr() % 16, 0)
+            self.assertEqual(lengths.data_ptr() % 16, 0)
+            first = next(
+                i
+                for i in range(rows)
+                if torch.equal(q_bytes[i : i + len(q)], q.view(torch.uint8))
+            )
+            attended.append((first, len(q)))
+            out.copy_(o.to(torch.bfloat16)[:, None])
+            lse.copy_(o_lse[:, None])
+            return out, lse
+
+        group = SimpleNamespace(all_gather_into_tensor=gather)
+        outputs = {}
+        # Unlimited, equal to the local rows, one row under it, and small groups:
+        # (local rows per receive, query rows per attend) for each limit.
+        cases = {
+            None: ([local_rows], []),
+            local_rows: ([local_rows], []),
+            local_rows - 1: ([320, 75], [(0, 7), (7, 3)]),
+            64: (
+                [3, 64, 64, 64, 64, 61, 64, 11],
+                [(0, 4)] + [(q_lo[2], 3)] * 5 + [(q_lo[3], 3)] * 2,
+            ),
+        }
+        for window, (receives, attends) in cases.items():
+            backend, batch = self._make_prefill(
+                rank, lens, extend, rows_of_slots, window_rows=window
+            )
+            backend._prims_ts = SimpleNamespace(forward=attend)
+            topk = ids
+            if indexed:
+                topk, index_calls = self._indexer_topk(
+                    backend, batch, rank, lens, scores
+                )
+                self.assertTrue(torch.equal(topk.sort(1).values, ids.sort(1).values))
+                groups = backend.forward_metadata.dcp_prefill_groups or ()
+                spans = [(g.req_lo, g.req_hi) for g in groups] or [(0, len(lens))]
+                self.assertEqual(index_calls, [tuple(lens[a:b]) for a, b in spans])
+            snapshot = topk.clone()
+            received.clear()
+            attended.clear()
+            with get_parallel().override(dcp_group=group):
+                out = backend.forward_extend(
+                    q,
+                    q,
+                    q,
+                    layer,
+                    batch,
+                    save_kv_cache=False,
+                    k_rope=q,
+                    topk_indices=topk,
+                )
+            self.assertTrue(torch.equal(topk, snapshot))
+            self.assertEqual([n // 8 for _, n in received], receives)
+            self.assertEqual(len({ptr for ptr, _ in received}), 1)
+            self.assertEqual(attended, attends)
+            out = out.view(rows, KV_LORA).float()
+            self.assertFalse(out.isnan().any().item())
+            if not indexed:
+                self.assertFalse(out[4].any().item())
+            if not narrow_q:
+                self.assertFalse(out[-1].any().item())  # DP padding row
+            outputs[window] = out
+
+        table = backend.req_to_token_pool.req_to_token
+        logical = torch.cat([row[:n] for row, n in zip(table, lens)])
+        valid = ~tail[:rows] & (original >= 0)
+        slots = logical[original.clamp(0, len(logical) - 1).long()]
+        keys = features[:, :KV_LORA].view(FP8).float()
+        qf = q[:, 0, :KV_LORA].float()
+        width = torch.full((rows,), TOPK, device=device)
+        ref, _ = _nope_attention(qf, keys, torch.where(valid, slots, -1), width)
+
+        def rel(a, b):
+            return ((a - b).norm() / b.norm()).item()
+
+        # BF16 rounding of each merged partial is the only expected difference.
+        for window, out in outputs.items():
+            self.assertLess(rel(out, ref), 1e-2, window)
+        # Groups that fit attend exactly as the single receive does, up to the
+        # summation order of top-k IDs the indexer may order differently.
+        tol = dict(atol=1e-2, rtol=1e-2) if indexed else {}
+        torch.testing.assert_close(outputs[local_rows - 1], outputs[None], **tol)
+        torch.testing.assert_close(
+            outputs[64][: q_lo[2]], outputs[None][: q_lo[2]], **tol
+        )
 
 
 class TestPrimsTsDcpLseBase(CustomTestCase):
