@@ -1698,14 +1698,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         device_index = device.index
         assert device_index is not None, "q_fp8 must be on an indexed CUDA device"
 
-        if topk_result is None:
+        tp_split = None
+        if batch_size:
+            ks, ke = metadata.get_indexer_kvcache_range()
+            q_offset = ks.shape[0]
+            tp_split = self._indexer_tp_split(
+                forward_batch=forward_batch, q_offset=q_offset
+            )
+        # TP only needs the full receive buffer after the last logits chunk dies.
+        if tp_split is None and topk_result is None:
             topk_result = torch.full(
                 (token_nums, self.index_topk), -1, device=device, dtype=torch.int32
             )
         if batch_size == 0:
             return topk_result
-
-        ks, ke = metadata.get_indexer_kvcache_range()
 
         indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
         seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
@@ -1733,13 +1739,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Check if we need to chunk to avoid OOM
         seq_lens_expanded = metadata.get_seqlens_expanded()
         token_to_batch_idx = metadata.get_token_to_batch_idx()
-        q_offset = ks.shape[0]
         k_offset = k_fp8.shape[0]
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
         topk_dst = topk_result
-        tp_split = None
         if split:
             row_per, row_slot, row_lo, row_hi = dcp_split_rows(q_offset)
             # Gather in place unless the strides would spill past the real rows.
@@ -1752,9 +1756,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
         else:
             # TP row split: this rank computes rows [row_lo, row_hi) only.
-            tp_split = self._indexer_tp_split(
-                forward_batch=forward_batch, q_offset=q_offset
-            )
             row_lo, row_hi = (0, q_offset) if tp_split is None else tp_split[1:3]
         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
             num_rows=row_hi - row_lo,
@@ -1831,15 +1832,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 f"topk_indices_offset too short: {global_topk_offset.shape[0]} < {q_offset}"
             )
 
-        dst, dst_base = topk_dst, 0
-        if tp_split is not None:
-            if not need_chunk:
-                max_rows = row_hi - row_lo
-            # Per-row outputs, so the local rows go to a buffer gathered below.
+        dst = topk_dst
+        dst_base = row_lo if tp_split is not None else 0
+        if tp_split is not None and need_chunk:
             dst = torch.empty(
                 (row_hi - row_lo, self.index_topk), device=device, dtype=torch.int32
             )
-            dst_base = row_lo
 
         start = row_lo
         while start < row_hi:
@@ -1906,9 +1904,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 batch_idx_list=batch_idx_chunk,
                 topk_indices_offset_override=topk_offset_chunk,
             )
-            dst[start - dst_base : end - dst_base] = raw_topk_chunk
+            if tp_split is not None and not need_chunk:
+                # A single chunk already supplies the entire all-gatherv input.
+                dst = raw_topk_chunk.to(torch.int32).contiguous()
+            else:
+                dst[start - dst_base : end - dst_base] = raw_topk_chunk
             # Release scratch before allocating the next chunk or gathering top-k.
-            del logits_chunk
+            del logits_chunk, raw_topk_chunk
             start = end
 
         if split:
@@ -1918,6 +1920,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if tp_split is not None:
             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
             group, _, _, sizes = tp_split
+            if topk_result is None:
+                topk_result = torch.empty(
+                    (token_nums, self.index_topk), device=device, dtype=torch.int32
+                )
+                topk_result[q_offset:].fill_(-1)
             group.all_gatherv(dst, sizes=sizes, output=topk_result[:q_offset])
         return topk_result
 

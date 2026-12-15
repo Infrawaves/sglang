@@ -14,20 +14,40 @@ import torch
 
 from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
 from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_cast_triton
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_dcp import dcp_trtllm_sparse_attention
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import _localize_compact_kernel
+from sglang.srt.layers.attention.dsa.dsa_indexer import (
+    _INDEXER_TP_SPLIT_MIN_ROWS,
+    Indexer,
+)
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.prims_ts import (
     _EXACT_PLAN_MAX_ROWS,
     PrimsTSSparseMLA,
     check_prims_ts_sparse_mla_support,
 )
+from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
 from sglang.srt.layers.attention.dsa_backend import (
+    DeepseekSparseAttnBackend,
     _validate_dcp_backend,
     _validate_prims_ts_dcp,
 )
+from sglang.srt.layers.dp_attention import DpPaddingMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import get_device_sm, is_blackwell
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
@@ -275,6 +295,223 @@ class TestShardedDcpPrimsTs(CustomTestCase):
     def test_packed_rows_dcp8_partials_merge_to_full(self):
         # Past the exact-plan limit: power-of-two packed capacity with qo_indptr.
         self._check_dcp8_partials_merge_to_full(rows=_EXACT_PLAN_MAX_ROWS + 1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestPrimsTsDcpPrefill(CustomTestCase):
+    def setUp(self):
+        self.enterContext(published_topology(tp_size=8, dcp_size=8))
+        self.enterContext(
+            envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.override(TOPK)
+        )
+
+    def _make_prefill(self, rank, lens, extend):
+        device = "cuda"
+        batch = ForwardBatch(
+            input_ids=torch.zeros(sum(extend), device=device, dtype=torch.int64),
+            out_cache_loc=None,
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=len(lens),
+            req_pool_indices=torch.arange(len(lens), device=device),
+            seq_lens_cpu=torch.tensor(lens, dtype=torch.int32),
+            seq_lens=torch.tensor(lens, device=device),
+            seq_lens_sum=sum(lens),
+            extend_seq_lens_cpu=extend,
+            extend_seq_lens=torch.tensor(extend, device=device),
+            extend_prefix_lens_cpu=[n - e for n, e in zip(lens, extend)],
+            global_num_tokens_cpu=[sum(extend) + 1],
+            dp_padding_mode=DpPaddingMode.MAX_LEN,
+        )
+        # Disjoint, reversed allocator pages. Each row encodes its widened slot.
+        span = PAGE * 8
+        pages = (max(lens) + span - 1) // span
+        slots = torch.arange(len(lens) * pages * span, device=device, dtype=torch.int32)
+        table = slots.view(-1, span).flip(0).view(len(lens), -1)
+        cache = slots.view(-1, 8)[:, rank, None].expand(-1, DIM // 4).contiguous()
+        cache = cache.view(FP8)
+        backend = object.__new__(DeepseekSparseAttnBackend)
+        backend.device = device
+        backend.attn_dcp_size, backend.attn_dcp_rank, backend.dcp_size = 8, rank, 1
+        backend.physical_page_size, backend.real_page_span = PAGE, span
+        backend.kv_cache_dim, backend.qk_rope_head_dim, backend.kv_lora_rank = (
+            DIM,
+            ROPE,
+            KV_LORA,
+        )
+        backend.dsa_index_kpool, backend.dsa_index_topk = 1, TOPK
+        backend.dsa_prefill_impl = "prims_ts"
+        backend.dsa_topk_backend = DSATopKBackend.SGL_KERNEL
+        backend.use_fused_topk = True
+        backend._trtllm_fused_q = backend.dsa_kv_cache_store_fp8 = False
+        backend.kv_cache_dtype = FP8
+        backend._kv_shard_pool = None
+        backend._arange_buf = torch.arange(128, device=device, dtype=torch.int32)
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=table)
+        router = SimpleNamespace(read=lambda _: SimpleNamespace(key=lambda: cache))
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_router=router,
+            size=len(cache),
+            page_size=PAGE,
+            dtype=FP8,
+            index_page_size=PAGE,
+        )
+        backend._is_in_breakable_cuda_graph = is_in_breakable_cuda_graph
+        backend._is_in_tc_piecewise_cuda_graph = is_in_tc_piecewise_cuda_graph
+        backend._get_device_sm = get_device_sm
+        backend._is_blackwell = is_blackwell
+        backend.supports_mha_one_shot = True
+        backend.enable_auto_select_prefill_impl = False
+        backend.hisparse_coordinator = None
+        backend.dsa_packed_extend_topk = True
+        backend.init_forward_metadata(batch)
+        return backend, batch
+
+    def test_tp_ragged_topk_with_padding(self):
+        # Identical dot products and increasing K scales select the last TOPK visible slots.
+        rank = 7
+        lens, extend = [20480, 20480], [1024, 1024]
+        rows, keys = sum(extend), sum(lens)
+        self.enterContext(get_parallel().override(dcp_rank=rank, attn_dcp_rank=rank))
+        backend, batch = self._make_prefill(rank, lens, extend)
+        metadata = backend.get_indexer_metadata(layer_id=0, forward_batch=batch)
+        k = torch.ones(keys, 128, device="cuda").to(FP8)
+        scales = torch.arange(1, keys + 1, device="cuda", dtype=torch.float32)
+        backend.token_to_kv_pool.get_index_k_scale_buffer = lambda *args: (k, scales)
+        q = torch.ones(rows + 1, 32, 128, device="cuda").to(FP8)
+        weights = torch.ones(rows + 1, 32, 1, device="cuda")
+        cols = torch.arange(TOPK, device="cuda", dtype=torch.int32)
+        # Peers send the first TOPK slots of each request. Rank 7 scores the tail.
+        peers = torch.cat(
+            [cols.expand(extend[0], -1), (cols + lens[0]).expand(extend[1], -1)]
+        )
+
+        def gather(local, *, sizes, output):
+            nonlocal start
+            self.assertTrue(local.is_contiguous())
+            self.assertEqual(local.dtype, torch.int32)
+            self.assertEqual(local.shape, (sizes[rank], TOPK))
+            start = sum(sizes[:rank])
+            output[:start].copy_(peers[:start])
+            output[start:].copy_(local)
+
+        group = SimpleNamespace(
+            world_size=8,
+            rank_in_group=rank,
+            pynccl_comm=SimpleNamespace(available=True),
+            all_gatherv=gather,
+        )
+        indexer = object.__new__(Indexer)
+        indexer.index_topk = TOPK
+        indexer.tp_split_min_rows = _INDEXER_TP_SPLIT_MIN_ROWS
+        indexer.dsa_enable_prefill_cp = indexer.logits_with_pp_recv = False
+        indexer.num_init_tokens = indexer.num_local_tokens = 0
+        self.enterContext(get_parallel().override(attn_tp_group=group))
+        self.enterContext(forward_context(ForwardContext(backend)))
+        self.enterContext(envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True))
+        resolve_fp8_mqa_logits_fn.cache_clear()
+        self.addCleanup(resolve_fp8_mqa_logits_fn.cache_clear)
+        # The last rank's logits occupy about 39 MiB, above the budget-check floor.
+        for budget_mib in (64, 8):
+            with self.subTest(budget_mib=budget_mib):
+                start = rows
+                indexer._mqa_logits_budget_bytes = {q.device.index: budget_mib << 20}
+                ids = indexer._get_topk_ragged(
+                    enable_dual_stream=False,
+                    forward_batch=batch,
+                    layer_id=0,
+                    q_fp8=q,
+                    weights=weights,
+                    metadata=metadata,
+                )
+                self.assertEqual(ids.shape, (rows + 1, TOPK))
+                self.assertLess(start, rows)
+                torch.testing.assert_close(ids[:start], peers[:start])
+                ends = torch.arange(
+                    keys - (rows - start) + 1,
+                    keys + 1,
+                    device="cuda",
+                    dtype=torch.int32,
+                )
+                expected = ends[:, None] - TOPK + cols
+                torch.testing.assert_close(ids[start:rows].sort(dim=1).values, expected)
+                self.assertTrue((ids[rows] == -1).all().item())
+
+    def test_rank_major_prefill(self):
+        # Both batches exceed the dense cutoff. Only the first gather is page-aligned.
+        for rank, lens in ((7, [1, 9, 2535]), (3, [7, 8, 513, 2051])):
+            with (
+                self.subTest(rank=rank),
+                get_parallel().override(dcp_rank=rank, attn_dcp_rank=rank),
+            ):
+                self._check_prefill(rank, lens)
+
+    def _check_prefill(self, rank, lens):
+        device = "cuda"
+        extend = [min(n, 3) for n in lens]
+        backend, batch = self._make_prefill(rank, lens, extend)
+        table = backend.req_to_token_pool.req_to_token
+        logical = torch.cat([row[:n] for row, n in zip(table, lens)])
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=1,
+            head_dim=DIM,
+            scaling=SM_SCALE,
+            is_cross_attention=False,
+        )
+        lengths = [p for n, e in zip(lens, extend) for p in range(n - e + 1, n + 1)]
+        visible = torch.tensor(lengths + [0], dtype=torch.int32, device=device)
+        offsets = [sum(lens[:i]) for i, e in enumerate(extend) for _ in range(e)]
+        cols = torch.arange(TOPK, device=device, dtype=torch.int32)
+        ids = (
+            torch.tensor(offsets + [0], device=device, dtype=torch.int32)[:, None]
+            + visible[:, None]
+            - 1
+            - cols
+        )
+        ids[:, 2] = -1
+        tail = cols >= visible[:, None]
+        ids[tail] = 10**7
+        ids[0, -1] = 0  # A valid ID outside the per-query length.
+        original = ids.clone()
+        received = []
+
+        def gather(out, local):
+            received.append(out)
+            padded = torch.cat(
+                [
+                    torch.nn.functional.pad(row[:n], (0, -n % 8), value=-1)
+                    for row, n in zip(table, lens)
+                ]
+            )
+            for peer, dst in enumerate(out.chunk(8)):
+                if peer == rank:
+                    dst.copy_(local)
+                else:
+                    dst.view(torch.int32).copy_(padded[peer::8, None])
+
+        def attend(*, kv_cache, indices, lengths, **kwargs):
+            self.assertEqual(len(received), 1)
+            self.assertEqual(kv_cache.data_ptr(), received[0].data_ptr())
+            rows = kv_cache.view(torch.int32).reshape(-1, DIM // 4)
+            self.assertEqual(len(rows), len(received[0]) + (-len(received[0]) % PAGE))
+            self.assertFalse(rows[len(received[0]) :].any())
+            self.assertTrue(torch.equal(lengths, visible.clamp_max(TOPK)))
+            valid = ~tail & (original >= 0)
+            self.assertTrue(torch.equal(indices == -1, ~valid))
+            self.assertTrue(
+                torch.equal(rows[indices[valid], 0], logical[original[valid]])
+            )
+            return kwargs["q"], None
+
+        backend._prims_ts = SimpleNamespace(forward=attend)
+        group = SimpleNamespace(all_gather_into_tensor=gather)
+        q = torch.empty(len(ids), 1, DIM, dtype=FP8, device=device)
+        with get_parallel().override(dcp_group=group):
+            backend.forward_extend(
+                q, q, q, layer, batch, save_kv_cache=False, k_rope=q, topk_indices=ids
+            )
+        self.assertTrue(torch.equal(ids, original))
+        self.assertEqual(len(received), 1)
 
 
 class TestPrimsTsDcpLseBase(CustomTestCase):

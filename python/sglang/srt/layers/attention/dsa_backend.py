@@ -40,6 +40,7 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 )
 from sglang.kernels.ops.attention.dsa.transform_index import (
     prepare_trtllm_nope_sparse_metadata,
+    remap_dcp_prefill_indices,
     transform_index_page_table_decode,
     transform_index_page_table_prefill,
 )
@@ -421,8 +422,9 @@ class DSAMetadata:
     # The offset of topk indices in ragged kv, prefill only
     # shape: (seq_lens_sum,)
     topk_indices_offset: Optional[torch.Tensor] = None
-    # DCP prefill: this rank's KV rows of page_table_1_flattened, in order
+    # Rank-major prefill pads each request to its largest shard on every rank.
     dcp_local_kv_rows: Optional[torch.Tensor] = None
+    dcp_rank_starts: torch.Tensor | None = None
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -1392,9 +1394,17 @@ class DeepseekSparseAttnBackend(
     def dcp_gather_kv_cache(
         self, kv_cache: torch.Tensor, forward_batch: ForwardBatch, metadata: DSAMetadata
     ) -> torch.Tensor:
-        # DCP prefill: the batch's KV rows from all ranks, request after request
-        # in position order, padded to whole pages (the ragged top-k layout)
         rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
+        if metadata.dcp_rank_starts is not None:
+            local = rows[metadata.dcp_local_kv_rows]
+            count = local.shape[0] * self.attn_dcp_size
+            pad = -count % self.physical_page_size
+            gathered = rows.new_empty((count + pad, self.kv_cache_dim))
+            get_parallel().dcp_group.all_gather_into_tensor(gathered[:count], local)
+            if pad:
+                gathered[count:].zero_()
+            return gathered.view(kv_cache.dtype)
+
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
         )
@@ -1739,6 +1749,38 @@ class DeepseekSparseAttnBackend(
                 paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
             )
 
+        dcp_local_kv_rows = dcp_rank_starts = None
+        if self.attn_dcp_size > 1 and page_table_1_flattened is not None:
+            size = self.attn_dcp_size
+            if (
+                dsa_impl_for_batch == "prims_ts"
+                and not self.use_mha
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+            ):
+                # A widened page allocates the same physical rows on every rank.
+                # Taking the first slot of each stripe includes partial stripes too.
+                dcp_local_kv_rows = (
+                    torch.cat(
+                        [
+                            page_table[i, :n:size]
+                            for i, n in enumerate(indexer_seq_lens_cpu.tolist())
+                        ]
+                    )
+                    // size
+                )
+                dcp_rank_starts = compute_cu_seqlens(
+                    (cache_seqlens_int32 + size - 1) // size
+                )
+            else:
+                dcp_local_kv_rows = (
+                    filter_dcp_local_chunk_kv_indices(
+                        page_table_1_flattened,
+                        torch.zeros_like(indexer_seq_lens_cpu),
+                        indexer_seq_lens_cpu,
+                    )
+                    // size
+                )
+
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -1772,16 +1814,8 @@ class DeepseekSparseAttnBackend(
             real_page_table=self._transform_table_1_to_real(page_table),
             dsa_max_seqlen_q=1,
             topk_indices_offset=topk_indices_offset,
-            dcp_local_kv_rows=(
-                filter_dcp_local_chunk_kv_indices(
-                    page_table_1_flattened,
-                    torch.zeros_like(indexer_seq_lens_cpu),
-                    indexer_seq_lens_cpu,
-                )
-                // self.attn_dcp_size
-                if self.attn_dcp_size > 1 and page_table_1_flattened is not None
-                else None
-            ),
+            dcp_local_kv_rows=dcp_local_kv_rows,
+            dcp_rank_starts=dcp_rank_starts,
             indexer_k_start_end=indexer_k_start_end,
             indexer_logical_page_table=indexer_logical_page_table,
             indexer_seq_lens_cpu=indexer_seq_lens_cpu,
@@ -4572,6 +4606,17 @@ class DeepseekSparseAttnBackend(
 
         k_cache = self.kv_layers.read(layer.layer_id).key()
         if sharded_dcp and not dcp_partial:
+            if metadata.dcp_rank_starts is not None:
+                # Queue remapping before the host submits the all-gather.
+                topk_indices = remap_dcp_prefill_indices(
+                    indices=topk_indices,
+                    lengths=seq_lens,
+                    token_to_batch_idx=metadata.token_to_batch_idx,
+                    k_start_end=metadata.indexer_k_start_end,
+                    rank_starts=metadata.dcp_rank_starts,
+                    rank_stride=metadata.dcp_local_kv_rows.numel(),
+                    dcp_size=self.attn_dcp_size,
+                )
             k_cache = self.dcp_gather_kv_cache(k_cache, forward_batch, metadata)
         kv_cache = k_cache.view(
             -1, self.physical_page_size, self.kv_cache_dim
@@ -4938,8 +4983,7 @@ class DeepseekSparseAttnBackend(
         ):
             topk_transform_method = TopkTransformMethod.RAGGED
         elif self.attn_dcp_size > 1 and forward_mode == ForwardMode.EXTEND:
-            # DCP prefill attends over the KV gathered from all ranks, laid out
-            # request after request (see dcp_gather_kv_cache).
+            # The indexer emits request-major IDs even if attention remaps them.
             topk_transform_method = TopkTransformMethod.RAGGED
         else:
             topk_transform_method = TopkTransformMethod.PAGED

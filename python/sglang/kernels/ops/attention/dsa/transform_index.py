@@ -55,6 +55,74 @@ def transform_index_page_table_dcp(
     return result, counts
 
 
+@triton.jit(do_not_specialize=["rank_stride", "live_rows"])
+def _remap_dcp_prefill_indices_kernel(
+    indices,
+    lengths,
+    requests,
+    starts,
+    ends,
+    rank_starts,
+    result,
+    rank_stride,
+    live_rows,
+    row_stride: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    # DP padding has lengths but no corresponding query in the indexer.
+    live = row < live_rows
+    req = tl.load(requests + row, mask=live, other=0)
+    base = tl.load(rank_starts + req)
+    start = tl.load(starts + row, mask=live, other=0)
+    end = tl.load(ends + row, mask=live, other=0)
+    length = tl.load(lengths + row)
+    ids = tl.load(indices + row * row_stride + cols, mask=cols < TOPK, other=-1)
+    valid = (cols < length) & (ids >= start) & (ids < end)
+    pos = (ids - start).to(tl.uint32)
+    physical = (pos % DCP_SIZE) * rank_stride + base + pos // DCP_SIZE
+    tl.store(
+        result + row * TOPK + cols,
+        tl.where(valid, physical.to(tl.int32), -1),
+        mask=cols < TOPK,
+    )
+
+
+def remap_dcp_prefill_indices(
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    token_to_batch_idx: torch.Tensor,
+    k_start_end: tuple[torch.Tensor, torch.Tensor],
+    rank_starts: torch.Tensor,
+    rank_stride: int,
+    dcp_size: int,
+) -> torch.Tensor:
+    """Map fused ragged top-k to the rank-major receive buffer without modifying shared indices."""
+    rows, topk = indices.shape
+    result = indices.new_empty((rows, topk))
+    if rows == 0 or topk == 0:
+        return result
+    assert indices.stride(1) == 1 and lengths.numel() >= rows
+    _remap_dcp_prefill_indices_kernel[(rows,)](
+        indices,
+        lengths,
+        token_to_batch_idx,
+        *k_start_end,
+        rank_starts,
+        result,
+        rank_stride,
+        token_to_batch_idx.numel(),
+        indices.stride(0),
+        DCP_SIZE=dcp_size,
+        TOPK=topk,
+        BLOCK=triton.next_power_of_2(topk),
+    )
+    return result
+
+
 @triton.jit
 def prepare_trtllm_nope_sparse_metadata_kernel(
     page_table_ptr: torch.Tensor,

@@ -198,6 +198,7 @@ for _mod, _fn in [
     ("dsa.transform_index", "transform_index_page_table_decode"),
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
     ("dsa.transform_index", "transform_index_page_table_dcp"),
+    ("dsa.transform_index", "remap_dcp_prefill_indices"),
     ("dsa.cp_split", "dsa_cp_interleave_q_seqs"),
 ]:
     register_kernel(
