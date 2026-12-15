@@ -2030,12 +2030,47 @@ def _set_envs_and_config(server_args: ServerArgs):
             "the process tree when a child process fails."
         )
 
-    # Set mp start method
-    mp.set_start_method("spawn", force=True)
+    _set_mp_start_method(enable_memory_saver=cfg.enable_memory_saver)
 
     # Set gc threshold
     if gc_threshold := cfg.gc_threshold:
         gc.set_threshold(*gc_threshold)
+
+
+def _set_mp_start_method(*, enable_memory_saver: bool) -> None:
+    preload = envs.SGLANG_FORKSERVER_PRELOAD_MODULES.get()
+    if not preload:
+        mp.set_start_method("spawn", force=True)
+        return
+    # Forked children inherit the forkserver's executable and environment, not
+    # the per-child ones these features install right before Process.start().
+    conflicts = [
+        name
+        for name, active in (
+            (
+                "SGLANG_NUMA_BIND_V2 (numactl executable)",
+                envs.SGLANG_NUMA_BIND_V2.get(),
+            ),
+            ("--enable-memory-saver (LD_PRELOAD)", enable_memory_saver),
+            (
+                "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS (CUDA_VISIBLE_DEVICES)",
+                envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get(),
+            ),
+        )
+        if active
+    ]
+    if conflicts:
+        raise ValueError(
+            "SGLANG_FORKSERVER_PRELOAD_MODULES needs per-child settings off: "
+            f"{', '.join(conflicts)}. Set SGLANG_NUMA_BIND_V2=0 to bind NUMA "
+            "inside each scheduler instead, or unset SGLANG_FORKSERVER_PRELOAD_MODULES."
+        )
+    # forkserver keeps spawn's pickling contract. The server starts lazily on the
+    # first Process.start(), after _set_envs_and_config, so children see those
+    # env vars; preloaded modules must not initialize CUDA or start threads.
+    mp.set_start_method("forkserver", force=True)
+    mp.set_forkserver_preload(list(preload))
+    logger.info("Using forkserver start method, preloading %s", ", ".join(preload))
 
 
 def _scheduler_died_error(rank: int, proc) -> RuntimeError:

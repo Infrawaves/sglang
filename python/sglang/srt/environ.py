@@ -293,6 +293,10 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
+    # Modules a multiprocessing forkserver imports once (e.g. "torch,transformers")
+    # so scheduler and other children fork from it instead of re-importing.
+    # Empty keeps the "spawn" start method.
+    SGLANG_FORKSERVER_PRELOAD_MODULES = EnvTuple(())
 
     # ===================================================================
     # Model configuration, discovery, and weight loading
