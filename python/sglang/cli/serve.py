@@ -99,6 +99,11 @@ def _run_llm(request: ServeRequest) -> None:
         _print_llm_help(request)
         return
 
+    from sglang.srt.utils.mp_forkserver import start_forkserver_early
+
+    # Before the heavy launch_server import, so the forkserver's preloads overlap it.
+    start_forkserver_early()
+
     from sglang.launch_server import run_server
     from sglang.srt.server_args import prepare_server_args
 

@@ -155,6 +155,7 @@ from sglang.srt.utils import (
     set_ulimit,
     start_follower_grpc_server,
 )
+from sglang.srt.utils.mp_forkserver import install_forkserver
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.network import (
     NetworkAddress,
@@ -2042,8 +2043,8 @@ def _set_mp_start_method(*, enable_memory_saver: bool) -> None:
     if not preload:
         mp.set_start_method("spawn", force=True)
         return
-    # Forked children inherit the forkserver's executable and environment, not
-    # the per-child ones these features install right before Process.start().
+    # Forked children never exec, so a per-child executable (numactl) or an
+    # LD_PRELOAD set right before Process.start() cannot take effect.
     conflicts = [
         name
         for name, active in (
@@ -2052,10 +2053,6 @@ def _set_mp_start_method(*, enable_memory_saver: bool) -> None:
                 envs.SGLANG_NUMA_BIND_V2.get(),
             ),
             ("--enable-memory-saver (LD_PRELOAD)", enable_memory_saver),
-            (
-                "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS (CUDA_VISIBLE_DEVICES)",
-                envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get(),
-            ),
         )
         if active
     ]
@@ -2065,11 +2062,10 @@ def _set_mp_start_method(*, enable_memory_saver: bool) -> None:
             f"{', '.join(conflicts)}. Set SGLANG_NUMA_BIND_V2=0 to bind NUMA "
             "inside each scheduler instead, or unset SGLANG_FORKSERVER_PRELOAD_MODULES."
         )
-    # forkserver keeps spawn's pickling contract. The server starts lazily on the
-    # first Process.start(), after _set_envs_and_config, so children see those
-    # env vars; preloaded modules must not initialize CUDA or start threads.
-    mp.set_start_method("forkserver", force=True)
-    mp.set_forkserver_preload(list(preload))
+    # Already installed (and running) when the CLI started it early; otherwise
+    # the server starts lazily on the first Process.start(). Preloaded modules
+    # must not initialize CUDA or start threads.
+    install_forkserver(preload)
     logger.info("Using forkserver start method, preloading %s", ", ".join(preload))
 
 
