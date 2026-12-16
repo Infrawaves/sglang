@@ -3637,7 +3637,7 @@ class OpenAIServingChat(OpenAIServingBase):
     @staticmethod
     def _physical_cache_headers(meta_info: Dict[str, Any]) -> Dict[str, str]:
         """Expose prefill reuse (excluding decode-local radix reuse in PD) and the
-        shared theoretical 2-hour cache result; both are internal headers."""
+        shared theoretical prompt-cache result; both are internal headers."""
         finish_reason = meta_info.get("finish_reason")
         reason = (
             finish_reason.get("type")
