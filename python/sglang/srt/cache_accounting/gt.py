@@ -6,8 +6,9 @@ prompt blocks appeared in any request during the statistics window
 (SGLANG_CACHE_GT_WINDOW_HOURS, 2 to 24 hours, default 6) and makes this
 request's blocks visible for the next window. Within that hit prefix it also
 reports the blocks last seen during the previous two hours, hour and five
-minutes; the 2-hour prefix is reported whatever the window. Workers sharing
-one Redis must use the same window: each window keeps its own keys.
+minutes; the 2-hour prefix and its concurrent blocks are those of a 2-hour
+window, whatever the window. Workers sharing one Redis must use the same
+window: each window keeps its own keys.
 
 A non-streaming request's first output reaches the tokenizer only after
 SGLANG_FORCE_STREAM_INTERVAL tokens (default 50) or at finish, so its decision
@@ -51,6 +52,7 @@ GT_DEFAULT_WINDOW_HOURS = 6  # SGLANG_CACHE_GT_WINDOW_HOURS when unset
 GT_KEY_PREFIX = b"g1:"
 GT_STATUSES = ("ok", "err", "media", "skip")
 _HOUR_MS = 3_600_000
+_TWO_HOURS_MS = 2 * _HOUR_MS
 _GT_DOMAIN = b"sglang:cache-gt:v1\x00"
 _ERROR_PAUSE_SECONDS = 5.0
 # Connections opened before the first request needs one (see warm_up).
@@ -242,12 +244,15 @@ def format_gt_header(meta: Any) -> Optional[str]:
 
 
 # KEYS are the request's complete blocks in prefix order. ARGV: window (ms, whole
-# hours from 2 to 24), milliseconds since the request reached this worker.
-# A block value is its first-write time (ms); its TTL is last appearance +
-# window, so the last appearance is now - (window - PTTL). One request touches
-# its whole prefix at once: earlier blocks are never older, which keeps hits a
-# prefix without a root lock, and concurrently written blocks a suffix of the
-# hits. Concurrent blocks are counted within the 2-hour prefix.
+# hours from 2 to 24), milliseconds since the request reached this worker (the
+# caller caps it at 2 hours). A block's TTL is last appearance + window, so the
+# last appearance is now - (window - PTTL). Its value is the time (ms) it last
+# entered a 2-hour ledger: blocks of the request's 2-hour hit prefix keep it,
+# and the script writes the current time to every other block, as a 2-hour
+# ledger would. Blocks of the 2-hour hit prefix that entered after the request
+# arrived are concurrent. One request touches its whole prefix at once: earlier
+# blocks are never older, which keeps hits a prefix without a root lock, and
+# concurrently written blocks a suffix of the hits.
 _GT_LUA = r"""
 local w = tonumber(ARGV[1])
 local elapsed = tonumber(ARGV[2])
@@ -266,16 +271,22 @@ while i <= #KEYS do
     if pttl < 0 then
         break
     end
-    local first = tonumber(redis.call('GETEX', KEYS[i], 'PX', w))
-    if not first then
+    local age = w - pttl
+    local in_2h = hit_2h == hit and age <= 7200000
+    local entered
+    if in_2h then
+        entered = tonumber(redis.call('GETEX', KEYS[i], 'PX', w))
+    else
+        entered = tonumber(redis.call('SET', KEYS[i], now, 'PX', w, 'GET'))
+    end
+    if not entered then
         -- Not written by this script: treat as missing and rewrite below.
         break
     end
     hit = hit + 1
-    local age = w - pttl
-    if hit_2h == hit - 1 and age <= 7200000 then
+    if in_2h then
         hit_2h = hit
-        if first > arrival then
+        if entered > arrival then
             concurrent = concurrent + 1
         end
     end
@@ -671,9 +682,11 @@ class CacheGtAccountant:
             return GtResult("err")
         if keys and _clock() < self._paused_until:
             return GtResult("err")
-        # A client-supplied received_time must not reach beyond the window.
+        # Concurrent blocks are those of a 2-hour ledger, whatever the window:
+        # a request that waited longer (or a client-supplied received_time)
+        # counts the blocks that entered during the last 2 hours.
         elapsed_ms = min(
-            self._window_ms, max(0, int((_clock() - request.arrival) * 1000))
+            _TWO_HOURS_MS, max(0, int((_clock() - request.arrival) * 1000))
         )
         counts = (0, 0, 0, 0, 0, 0)
         if keys:  # a prompt shorter than one block needs no Redis access

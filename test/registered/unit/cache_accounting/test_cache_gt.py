@@ -274,24 +274,28 @@ class TestAccountant(CustomTestCase):
 
         self._run(case())
 
-    def test_elapsed_time_is_capped_at_the_window(self):
-        async def case(window_hours):
+    def test_elapsed_time_is_capped_at_two_hours_in_every_window(self):
+        async def case(window_hours, waited_hours):
             store = _FakeStore(result=_all_hit)
             accountant = CacheGtAccountant(
                 store, wait_seconds=1.0, window_hours=window_hours
             )
             # A native /generate client can supply received_time itself.
             request = await self._text_request(
-                accountant, 512, arrival=gt._clock() - 30 * 3600
+                accountant, 512, arrival=gt._clock() - waited_hours * 3600
             )
             await self._decide(accountant, request, 512)
             return store.calls[0][1:]
 
-        for window_hours, window_ms in ((2, _TWO_HOURS_MS), (6, _SIX_HOURS_MS)):
-            with self.subTest(window_hours=window_hours):
-                self.assertEqual(
-                    self._run(case(window_hours)), (window_ms, window_ms)
-                )
+        # Concurrent blocks are those of a 2-hour ledger, whatever the window.
+        for window_hours in (2, 6, 24):
+            for waited_hours in (1.5, 3, 30):
+                with self.subTest(window_hours=window_hours, waited=waited_hours):
+                    elapsed_ms, window_ms = self._run(case(window_hours, waited_hours))
+                    self.assertEqual(window_ms, window_hours * _HOUR_MS)
+                    expected = min(int(waited_hours * _HOUR_MS), _TWO_HOURS_MS)
+                    self.assertGreaterEqual(elapsed_ms, expected)
+                    self.assertLess(elapsed_ms, expected + 60000)
 
     def test_rejects_windows_outside_2_to_24_whole_hours(self):
         for window_hours in (1, 25, 6.0, True, "6"):
@@ -805,6 +809,16 @@ class TestRedisGtStore(CustomTestCase):
 
         return asyncio.run(run())
 
+    def _now_ms(self):
+        seconds, microseconds = self.redis.time()
+        return seconds * 1000 + microseconds // 1000
+
+    def _seen(self, key, window_ms, age_ms, entered_ms):
+        """Store a block as the script leaves it after its last appearance
+        age_ms ago; a block older than the window is gone."""
+        if age_ms < window_ms:
+            self.redis.set(key, entered_ms, px=window_ms - age_ms)
+
     def test_first_request_writes_and_repeats_hit(self):
         keys = build_gt_keys(list(range(1024)), NS)
         self.assertEqual(self._account(keys), (4, 0, 0, 0, 0, 0))
@@ -845,12 +859,18 @@ class TestRedisGtStore(CustomTestCase):
 
     def test_each_prefix_ends_at_its_first_older_block(self):
         keys = build_gt_keys(list(range(768)), NS, prefix=gt_key_prefix(6))
-        self._account(keys, window_ms=_SIX_HOURS_MS)
+        now = self._now_ms()
+        # Out of order, as only an eviction leaves them: the third is newer.
         ages = (10 * _MINUTE_MS, 3 * _HOUR_MS, 30 * _MINUTE_MS)
         for key, age in zip(keys, ages):
-            self.redis.pexpire(key, _SIX_HOURS_MS - age)
+            self._seen(key, _SIX_HOURS_MS, age, entered_ms=now - 30 * _HOUR_MS)
         self.assertEqual(
             self._account(keys, window_ms=_SIX_HOURS_MS), (3, 3, 0, 1, 1, 0)
+        )
+        # As in a 2-hour ledger, every block after the 2-hour prefix entered it.
+        self.assertEqual(
+            self._account(keys, elapsed_ms=60000, window_ms=_SIX_HOURS_MS),
+            (3, 3, 2, 3, 3, 3),
         )
 
     def test_concurrent_blocks_are_counted_within_the_2h_prefix(self):
@@ -862,6 +882,84 @@ class TestRedisGtStore(CustomTestCase):
             self._account(keys, elapsed_ms=60000, window_ms=_SIX_HOURS_MS),
             (3, 3, 2, 2, 2, 2),
         )
+
+    def test_a_block_back_after_2_hours_counts_as_concurrent_in_every_window(self):
+        """Request A arrives; B, with the same prompt, reaches its first output
+        first and brings back a block last seen 3 hours ago. As in a 2-hour
+        ledger, A counts it as concurrent whatever the window."""
+        for hours in (2, 6, 24):
+            with self.subTest(window_hours=hours):
+                self.redis.flushdb()
+                window_ms = hours * _HOUR_MS
+                keys = build_gt_keys(list(range(768)), NS, prefix=gt_key_prefix(hours))
+                now = self._now_ms()
+                for key, age in zip(keys, (10 * _MINUTE_MS, 3 * _HOUR_MS)):
+                    self._seen(key, window_ms, age, entered_ms=now - age)
+                b = self._account(keys, window_ms=window_ms)
+                a = self._account(keys, elapsed_ms=60000, window_ms=window_ms)
+                self.assertEqual(b, (3, 1 if hours == 2 else 2, 0, 1, 1, 0))
+                self.assertEqual(a, (3, 3, 2, 3, 3, 3))
+
+    def test_the_2_hour_and_window_boundaries(self):
+        """A block last seen just inside 2 hours keeps its entry time; blocks
+        past 2 hours, up to the end of the window, are window hits only and
+        enter the 2-hour prefix again."""
+        for hours in (2, 6, 24):
+            with self.subTest(window_hours=hours):
+                self.redis.flushdb()
+                window_ms = hours * _HOUR_MS
+                keys = build_gt_keys(list(range(768)), NS, prefix=gt_key_prefix(hours))
+                now = self._now_ms()
+                ages = (
+                    _TWO_HOURS_MS - 1000,
+                    _TWO_HOURS_MS + 1000,
+                    max(window_ms, 3 * _HOUR_MS) - 1000,  # gone in a 2-hour window
+                )
+                for key, age in zip(keys, ages):
+                    self._seen(key, window_ms, age, entered_ms=now - 30 * _HOUR_MS)
+                self.assertEqual(
+                    self._account(keys, window_ms=window_ms),
+                    (3, 1 if hours == 2 else 3, 0, 1, 0, 0),
+                )
+                for key in keys:  # every block is renewed for the whole window
+                    self.assertGreater(self.redis.pttl(key), window_ms - 10000)
+                # For a request that arrived a minute ago, only the blocks past
+                # 2 hours entered the 2-hour prefix after it.
+                self.assertEqual(
+                    self._account(keys, elapsed_ms=60000, window_ms=window_ms),
+                    (3, 3, 2, 3, 3, 3),
+                )
+
+    def test_redis_commands_per_call(self):
+        """TIME, PTTL and one GETEX or SET per hit, PTTL for the first miss and
+        SET per miss: a longer window changes only the number of hits."""
+
+        def calls():
+            stats = self.redis.info("commandstats")
+            return {
+                name: stats.get(f"cmdstat_{name}", {}).get("calls", 0)
+                for name in ("time", "pttl", "getex", "set")
+            }
+
+        for hours in (2, 6, 24):
+            with self.subTest(window_hours=hours):
+                self.redis.flushdb()
+                window_ms = hours * _HOUR_MS
+                keys = build_gt_keys(list(range(1280)), NS, prefix=gt_key_prefix(hours))
+                now = self._now_ms()
+                ages = (10 * _MINUTE_MS, 30 * _MINUTE_MS, 3 * _HOUR_MS)
+                for key, age in zip(keys, ages):
+                    self._seen(key, window_ms, age, entered_ms=now - age)
+                hits = 2 if hours == 2 else 3
+                before = calls()
+                self.assertEqual(
+                    self._account(keys, window_ms=window_ms), (5, hits, 0, 2, 2, 0)
+                )
+                after = calls()
+                self.assertEqual(
+                    {name: after[name] - before[name] for name in after},
+                    {"time": 1, "pttl": hits + 1, "getex": 2, "set": 3},
+                )
 
     def test_the_script_rejects_windows_outside_2_to_24_whole_hours(self):
         keys = build_gt_keys(list(range(256)), NS)
@@ -944,6 +1042,14 @@ class TestRedisGtStore(CustomTestCase):
         self.assertEqual(self._account(keys), (2, 0, 0, 0, 0, 0))
         for key in keys:
             self.assertGreater(self.redis.pttl(key), _TWO_HOURS_MS - 10000)
+        # Also past the 2-hour prefix, where the script writes the block anyway.
+        keys = build_gt_keys(list(range(512)), NS, prefix=gt_key_prefix(6))
+        self._seen(keys[0], _SIX_HOURS_MS, 10 * _MINUTE_MS, self._now_ms())
+        self.redis.set(keys[1], b"not-a-number", px=_SIX_HOURS_MS - 3 * _HOUR_MS)
+        self.assertEqual(
+            self._account(keys, window_ms=_SIX_HOURS_MS), (2, 1, 0, 1, 1, 0)
+        )
+        self.assertGreater(self.redis.pttl(keys[1]), _SIX_HOURS_MS - 10000)
 
 
 if __name__ == "__main__":
