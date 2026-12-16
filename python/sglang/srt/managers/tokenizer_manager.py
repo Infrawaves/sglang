@@ -370,7 +370,7 @@ class ReqState:
     cache_usage: Optional[CacheUsage] = None
     cache_finished_event: Optional[asyncio.Event] = None
     cache_renewal_task: Optional[asyncio.Task] = None
-    # Shared theoretical 2-hour cache ledger; observation only.
+    # Shared theoretical prompt-cache ledger; observation only.
     cache_gt: Optional[GtRequest] = None
     last_completion_tokens: int = 1
     # The latest stats the scheduler sent; see RequestOutputStats for when.
@@ -1228,6 +1228,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not getattr(cfg, "cache_gt_redis_url", None) or role == "prefill":
             return
         role = "standalone" if role == "null" else role
+        window_hours = envs.SGLANG_CACHE_GT_WINDOW_HOURS.get()
         self._cache_gt = CacheGtAccountant(
             RedisGtStore(
                 cfg.cache_gt_redis_url,
@@ -1236,15 +1237,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 password=os.environ.get("SGLANG_CACHE_GT_REDIS_PASSWORD"),
             ),
             wait_seconds=cfg.cache_gt_header_wait_ms / 1000,
+            window_hours=window_hours,
             close_wait_seconds=cfg.cache_gt_timeout,
-            metrics=CacheGtMetrics(role=role) if self.enable_metrics else None,
+            metrics=(
+                CacheGtMetrics(role=role, window_hours=window_hours)
+                if self.enable_metrics
+                else None
+            ),
         )
-        # Every worker of one cluster must report the same namespace digest.
+        # Every worker of one cluster must report the same namespace digest
+        # and window.
         logger.info(
-            "Cache GT startup enabled=True role=%s block_size=%d window_s=7200 "
+            "Cache GT startup enabled=True role=%s block_size=%d window_s=%d "
             "header_wait_ms=%d namespace_digest=%s",
             role,
             CACHE_BLOCK_SIZE,
+            window_hours * 3600,
             cfg.cache_gt_header_wait_ms,
             hashlib.sha256(self._cache_namespace().encode()).hexdigest()[:8],
         )

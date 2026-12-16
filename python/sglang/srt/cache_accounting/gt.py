@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Theoretical 2-hour prompt-cache hits, shared by every user ("shadow ledger").
+"""Theoretical prompt-cache hits, shared by every user ("shadow ledger").
 
 At a request's first output, one Redis script records which complete 256-token
-prompt blocks appeared in any request during the previous two hours and makes
-this request's blocks visible for the next two hours. A non-streaming request's
-first output reaches the tokenizer only after SGLANG_FORCE_STREAM_INTERVAL
-tokens (default 50) or at finish, so its decision and its writes come that much
-later than a streaming request's: blocks others write in between count as hits
-(and as concurrent). Results are observations
+prompt blocks appeared in any request during the statistics window
+(SGLANG_CACHE_GT_WINDOW_HOURS, 2 to 24 hours, default 6) and makes this
+request's blocks visible for the next window. Within that hit prefix it also
+reports the blocks last seen during the previous two hours, hour and five
+minutes; the 2-hour prefix is reported whatever the window. Workers sharing
+one Redis must use the same window: each window keeps its own keys.
+
+A non-streaming request's first output reaches the tokenizer only after
+SGLANG_FORCE_STREAM_INTERVAL tokens (default 50) or at finish, so its decision
+and its writes come that much later than a streaming request's: blocks others
+write in between count as hits (and as concurrent). Results are observations
 only: they never change billing or usage, and are exposed through the
 internal ``X-Sgl-Cache-Gt`` header of OpenAI-compatible responses,
 ``meta_info`` of native ``/generate`` responses, and Prometheus metrics.
@@ -38,9 +43,14 @@ from sglang.srt.cache_accounting.page_cache import (
 logger = logging.getLogger(__name__)
 
 GT_HEADER = "X-Sgl-Cache-Gt"
-GT_WINDOW_MS = 7_200_000
+# The window always covers the 2-hour hit prefix, the header's "h".
+GT_MIN_WINDOW_HOURS = 2
+GT_MAX_WINDOW_HOURS = 24
+GT_DEFAULT_WINDOW_HOURS = 6  # SGLANG_CACHE_GT_WINDOW_HOURS when unset
+# Keys of the 2-hour window; see gt_key_prefix.
 GT_KEY_PREFIX = b"g1:"
 GT_STATUSES = ("ok", "err", "media", "skip")
+_HOUR_MS = 3_600_000
 _GT_DOMAIN = b"sglang:cache-gt:v1\x00"
 _ERROR_PAUSE_SECONDS = 5.0
 # Connections opened before the first request needs one (see warm_up).
@@ -125,25 +135,38 @@ def chain_page_digests(
     return digests
 
 
+def gt_key_prefix(window_hours: int) -> bytes:
+    """Redis key prefix of the ledger kept over ``window_hours``.
+
+    The script reads a block's last appearance back from its TTL, so workers
+    with different windows must never share keys. The 2-hour window keeps the
+    first version's prefix: an upgrade that keeps it changes nothing in Redis.
+    """
+    if window_hours == GT_MIN_WINDOW_HOURS:
+        return GT_KEY_PREFIX
+    return b"g%dh:" % window_hours
+
+
 def build_gt_keys(
     input_ids: Sequence[int],
     namespace: str,
     media_spans: Sequence[CacheMediaSpan] = (),
+    prefix: bytes = GT_KEY_PREFIX,
 ) -> tuple[bytes, ...]:
     """Redis keys of the complete 256-token blocks, in prefix order."""
     identity = _text("namespace", namespace)
     return tuple(
-        GT_KEY_PREFIX + digest[:16]
+        prefix + digest[:16]
         for digest in chain_page_digests(input_ids, _GT_DOMAIN, identity, media_spans)
     )
 
 
 def _text_keys(
-    input_ids: Sequence[int], namespace: str
+    input_ids: Sequence[int], namespace: str, prefix: bytes
 ) -> Optional[tuple[bytes, ...]]:
     """Keys of a text prompt, or None (logged) when it is not a token sequence."""
     try:
-        return build_gt_keys(input_ids, namespace)
+        return build_gt_keys(input_ids, namespace, prefix=prefix)
     except (ValueError, TypeError, OverflowError) as exc:
         logger.warning(
             "Cache GT plan unavailable reason=invalid_input error_type=%s",
@@ -153,7 +176,7 @@ def _text_keys(
 
 
 def _media_keys(
-    metadata: Any, namespace: str, prompt_tokens: int
+    metadata: Any, namespace: str, prompt_tokens: int, prefix: bytes
 ) -> tuple[bytes, ...]:
     """Keys from the Scheduler's final expanded input; ValueError if unusable."""
     if not isinstance(metadata, dict) or "input_ids" not in metadata:
@@ -163,12 +186,17 @@ def _media_keys(
         raise ValueError("Missing multimodal content identities")
     if len(metadata["input_ids"]) != prompt_tokens:
         raise ValueError("Final multimodal input length differs")
-    return build_gt_keys(metadata["input_ids"], namespace, spans)
+    return build_gt_keys(metadata["input_ids"], namespace, spans, prefix)
 
 
 @dataclass(frozen=True)
 class GtResult:
-    """One request's outcome; token counts are whole 256-token blocks."""
+    """One request's outcome; token counts are whole 256-token blocks.
+
+    ``hit_tokens`` is the prefix seen during the previous two hours, and
+    ``hit_window_tokens`` the one seen during the ``window_hours`` window. A
+    result without a window (``window_hours`` 0) reports only the former.
+    """
 
     status: str
     prompt_tokens: int = 0
@@ -176,11 +204,13 @@ class GtResult:
     concurrent_tokens: int = 0
     hit_1h_tokens: int = 0
     hit_5m_tokens: int = 0
+    window_hours: int = 0
+    hit_window_tokens: int = 0
 
     def to_meta(self) -> dict:
         if self.status != "ok":
             return {"st": self.status}
-        return {
+        meta = {
             "st": "ok",
             "p": self.prompt_tokens,
             "h": self.hit_tokens,
@@ -188,6 +218,10 @@ class GtResult:
             "h1": self.hit_1h_tokens,
             "m5": self.hit_5m_tokens,
         }
+        if self.window_hours:
+            meta["w"] = self.window_hours
+            meta["hw"] = self.hit_window_tokens
+        return meta
 
 
 _LATE = GtResult("late")
@@ -200,28 +234,32 @@ def format_gt_header(meta: Any) -> Optional[str]:
     if meta["st"] != "ok":
         return f"v=1;st={meta['st']}"
     fields = ("p", "h", "c", "h1", "m5")
+    if "w" in meta or "hw" in meta:
+        fields += ("w", "hw")
     if any(type(meta.get(name)) is not int or meta[name] < 0 for name in fields):
         return None
     return "v=1;st=ok;" + ";".join(f"{name}={meta[name]}" for name in fields)
 
 
-# KEYS are the request's complete blocks in prefix order. ARGV: window (ms),
-# milliseconds since the request reached this worker.
-# A block value is its first-write time (ms); its TTL is last appearance + 2h,
-# so the last appearance is now - (window - PTTL). One request touches its whole
-# prefix at once: earlier blocks are never older, which keeps hits a prefix
-# without a root lock, and concurrently written blocks a suffix of the hits.
+# KEYS are the request's complete blocks in prefix order. ARGV: window (ms, whole
+# hours from 2 to 24), milliseconds since the request reached this worker.
+# A block value is its first-write time (ms); its TTL is last appearance +
+# window, so the last appearance is now - (window - PTTL). One request touches
+# its whole prefix at once: earlier blocks are never older, which keeps hits a
+# prefix without a root lock, and concurrently written blocks a suffix of the
+# hits. Concurrent blocks are counted within the 2-hour prefix.
 _GT_LUA = r"""
 local w = tonumber(ARGV[1])
 local elapsed = tonumber(ARGV[2])
-if #ARGV ~= 2 or #KEYS < 1 or w ~= 7200000 or not elapsed or elapsed < 0
+if #ARGV ~= 2 or #KEYS < 1 or not w or w < 7200000 or w > 86400000
+    or w % 3600000 ~= 0 or not elapsed or elapsed < 0
     or elapsed ~= math.floor(elapsed) then
     return redis.error_reply('invalid cache gt arguments')
 end
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local arrival = now - elapsed
-local hit, concurrent, hit_1h, hit_5m = 0, 0, 0, 0
+local hit, concurrent, hit_2h, hit_1h, hit_5m = 0, 0, 0, 0, 0
 local i = 1
 while i <= #KEYS do
     local pttl = redis.call('PTTL', KEYS[i])
@@ -234,10 +272,13 @@ while i <= #KEYS do
         break
     end
     hit = hit + 1
-    if first > arrival then
-        concurrent = concurrent + 1
-    end
     local age = w - pttl
+    if hit_2h == hit - 1 and age <= 7200000 then
+        hit_2h = hit
+        if first > arrival then
+            concurrent = concurrent + 1
+        end
+    end
     if hit_1h == hit - 1 and age <= 3600000 then
         hit_1h = hit
     end
@@ -249,7 +290,7 @@ end
 for j = i, #KEYS do
     redis.call('SET', KEYS[j], now, 'PX', w)
 end
-return {#KEYS, hit, concurrent, hit_1h, hit_5m}
+return {#KEYS, hit, concurrent, hit_2h, hit_1h, hit_5m}
 """
 
 
@@ -317,22 +358,23 @@ class RedisGtStore:
         return self._redis, self._script
 
     async def account(
-        self, keys: Sequence[bytes], *, elapsed_ms: int
-    ) -> tuple[int, int, int, int, int]:
-        """Return block counts (total, hit, concurrent, hit_1h, hit_5m).
+        self, keys: Sequence[bytes], *, elapsed_ms: int, window_ms: int
+    ) -> tuple[int, int, int, int, int, int]:
+        """Return block counts (total, hit_window, concurrent, hit_2h, hit_1h,
+        hit_5m); concurrent blocks are counted within the 2-hour prefix.
 
         Raises CacheGtError when the outcome is unknown; a timed-out script may
         still have run.
         """
         if not keys:
-            return (0, 0, 0, 0, 0)
+            return (0, 0, 0, 0, 0, 0)
         client = None
         try:
             client, script = self._client()
             if not self._standalone_checked:
                 await self._check_standalone(client)
             result = await asyncio.wait_for(
-                script(keys=list(keys), args=[GT_WINDOW_MS, elapsed_ms]),
+                script(keys=list(keys), args=[window_ms, elapsed_ms]),
                 timeout=self._timeout_seconds,
             )
         except (asyncio.CancelledError, CacheGtError):
@@ -342,18 +384,18 @@ class RedisGtStore:
             raise CacheGtError(type(exc).__name__) from exc
         if (
             not isinstance(result, (list, tuple))
-            or len(result) != 5
+            or len(result) != 6
             or any(type(value) is not int for value in result)
         ):
             raise CacheGtError("invalid result")
-        total, hit, concurrent, hit_1h, hit_5m = result
+        total, hit_window, concurrent, hit_2h, hit_1h, hit_5m = result
         if (
             total != len(keys)
-            or not 0 <= concurrent <= hit <= total
-            or not 0 <= hit_5m <= hit_1h <= hit
+            or not 0 <= hit_5m <= hit_1h <= hit_2h <= hit_window <= total
+            or not 0 <= concurrent <= hit_2h
         ):
             raise CacheGtError("invalid result")
-        return total, hit, concurrent, hit_1h, hit_5m
+        return total, hit_window, concurrent, hit_2h, hit_1h, hit_5m
 
     async def _check_standalone(self, client) -> None:
         """Refuse a Redis Cluster: the multi-key script fails there (CROSSSLOT)."""
@@ -444,6 +486,7 @@ class CacheGtAccountant:
     output before reporting "late". A late decision still completes and is
     counted in metrics, so later (non-streaming) outputs carry the real result.
     ``aclose`` waits at most ``close_wait_seconds`` for decisions in flight.
+    ``window_hours`` selects the statistics window and, with it, the Redis keys.
     """
 
     def __init__(
@@ -451,6 +494,7 @@ class CacheGtAccountant:
         store: Any,
         *,
         wait_seconds: float,
+        window_hours: int = GT_DEFAULT_WINDOW_HOURS,
         close_wait_seconds: float = 0.5,
         metrics: Any = None,
     ):
@@ -465,6 +509,17 @@ class CacheGtAccountant:
                 or value < 0
             ):
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if (
+            type(window_hours) is not int
+            or not GT_MIN_WINDOW_HOURS <= window_hours <= GT_MAX_WINDOW_HOURS
+        ):
+            raise ValueError(
+                f"window_hours must be an integer from {GT_MIN_WINDOW_HOURS} "
+                f"to {GT_MAX_WINDOW_HOURS}"
+            )
+        self._window_hours = window_hours
+        self._window_ms = window_hours * _HOUR_MS
+        self._key_prefix = gt_key_prefix(window_hours)
         self._store = store
         self._wait_seconds = wait_seconds
         self._close_wait_seconds = close_wait_seconds
@@ -514,7 +569,9 @@ class CacheGtAccountant:
             request.status = "skip"
             return
         task = asyncio.create_task(
-            asyncio.to_thread(_text_keys, input_ids, request.namespace)
+            asyncio.to_thread(
+                _text_keys, input_ids, request.namespace, self._key_prefix
+            )
         )
         request.keys_task = task
         self._tasks.add(task)
@@ -588,7 +645,11 @@ class CacheGtAccountant:
         if request.multimodal:
             try:
                 keys = await asyncio.to_thread(
-                    _media_keys, input_metadata, request.namespace, prompt_tokens
+                    _media_keys,
+                    input_metadata,
+                    request.namespace,
+                    prompt_tokens,
+                    self._key_prefix,
                 )
             except (ValueError, TypeError, KeyError, OverflowError) as exc:
                 logger.warning(
@@ -612,21 +673,23 @@ class CacheGtAccountant:
             return GtResult("err")
         # A client-supplied received_time must not reach beyond the window.
         elapsed_ms = min(
-            GT_WINDOW_MS, max(0, int((_clock() - request.arrival) * 1000))
+            self._window_ms, max(0, int((_clock() - request.arrival) * 1000))
         )
-        counts = (0, 0, 0, 0, 0)
+        counts = (0, 0, 0, 0, 0, 0)
         if keys:  # a prompt shorter than one block needs no Redis access
             counts = await self._redis_account(keys, elapsed_ms, rid)
             if isinstance(counts, GtResult):
                 return counts
-        _, hit, concurrent, hit_1h, hit_5m = counts
+        _, hit_window, concurrent, hit_2h, hit_1h, hit_5m = counts
         return GtResult(
             "ok",
             prompt_tokens=prompt_tokens,
-            hit_tokens=hit * CACHE_BLOCK_SIZE,
+            hit_tokens=hit_2h * CACHE_BLOCK_SIZE,
             concurrent_tokens=concurrent * CACHE_BLOCK_SIZE,
             hit_1h_tokens=hit_1h * CACHE_BLOCK_SIZE,
             hit_5m_tokens=hit_5m * CACHE_BLOCK_SIZE,
+            window_hours=self._window_hours,
+            hit_window_tokens=hit_window * CACHE_BLOCK_SIZE,
         )
 
     async def _redis_account(
@@ -635,7 +698,9 @@ class CacheGtAccountant:
         """Block counts from Redis, or an err result after pausing access."""
         started = _clock()
         try:
-            counts = await self._store.account(keys, elapsed_ms=elapsed_ms)
+            counts = await self._store.account(
+                keys, elapsed_ms=elapsed_ms, window_ms=self._window_ms
+            )
         except CacheGtError as exc:
             self._paused_until = _clock() + _ERROR_PAUSE_SECONDS
             self._warm = False  # rewarm after the pause: the client may be gone

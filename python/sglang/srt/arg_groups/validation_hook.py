@@ -175,6 +175,19 @@ def validate_cache_gt(cfg: Any) -> None:
         raise ValueError("--cache-gt-timeout must be finite and positive")
     if not 0 <= cfg.cache_gt_header_wait_ms <= 10000:
         raise ValueError("--cache-gt-header-wait-ms must be between 0 and 10000")
+    from sglang.srt.cache_accounting.gt import GT_MAX_WINDOW_HOURS, GT_MIN_WINDOW_HOURS
+
+    # EnvInt would fall back to the default on a malformed value; workers that
+    # share one ledger must agree on the window, so refuse to start instead.
+    window = os.environ.get("SGLANG_CACHE_GT_WINDOW_HOURS")
+    if window is not None and (
+        not window.strip().isdecimal()
+        or not GT_MIN_WINDOW_HOURS <= int(window) <= GT_MAX_WINDOW_HOURS
+    ):
+        raise ValueError(
+            f"SGLANG_CACHE_GT_WINDOW_HOURS must be an integer from "
+            f"{GT_MIN_WINDOW_HOURS} to {GT_MAX_WINDOW_HOURS}"
+        )
 
 
 def validate_response_store(server_args: Any) -> None:
