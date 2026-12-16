@@ -305,7 +305,9 @@ def test_token_packing_after_dcp_gather():
                 local_rows.append(physical)
                 offset += length
             batch = SimpleNamespace(seq_lens_cpu=torch.tensor(lengths))
-            metadata = SimpleNamespace(dcp_local_kv_rows=torch.cat(local_rows))
+            metadata = SimpleNamespace(
+                dcp_local_kv_rows=torch.cat(local_rows), dcp_rank_starts=None
+            )
             backend = SimpleNamespace(kv_cache_dim=656, physical_page_size=64)
             gathered = (
                 DeepseekSparseAttnBackend.dcp_gather_kv_cache(

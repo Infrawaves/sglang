@@ -29,6 +29,7 @@ _TRITON_KERNELS = [
     ("extend_attention", "build_unified_kv_indices"),
     ("prefill_attention", "context_attention_fwd"),
     ("merge_state", "merge_state_triton"),
+    ("merge_state", "merge_state_into_triton"),
     ("suffix_attention_merge", "merge_suffix_attention_in_place"),
     ("metadata", "get_num_kv_splits_triton"),
     ("metadata", "prepare_swa_spec_page_table_triton"),
@@ -198,6 +199,7 @@ for _mod, _fn in [
     ("dsa.transform_index", "transform_index_page_table_decode"),
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
     ("dsa.transform_index", "transform_index_page_table_dcp"),
+    ("dsa.transform_index", "remap_dcp_prefill_indices"),
     ("dsa.cp_split", "dsa_cp_interleave_q_seqs"),
 ]:
     register_kernel(

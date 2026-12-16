@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 from einops import rearrange
@@ -190,6 +190,24 @@ _MERGED_K_GATE_MAX_M = 16
 # Kimi-K3.1 prefill extends with at least this many rows split the indexer
 # (logits and top-k) across the attention-TP ranks and all-gather the top-k
 _INDEXER_TP_SPLIT_MIN_ROWS = 1024
+
+
+def _ragged_logits_chunk_rows(
+    num_rows: int, num_cols: int, q_offset: int, get_budget_bytes: Callable[[], int]
+) -> Tuple[bool, int]:
+    # (whether the logits need row chunks, query rows per chunk)
+    need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
+        num_rows=num_rows,
+        num_cols=num_cols,
+        get_budget_bytes=get_budget_bytes,
+        rocm=_is_hip,
+    )
+    max_rows = max(1, num_rows)
+    if need_chunk:
+        bytes_per_row = num_cols * MQA_LOGITS_BYTES_PER_ELEM
+        max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
+        max_rows = min(max_rows, q_offset)
+    return need_chunk, max_rows
 
 
 if _is_cuda or _is_hip:
@@ -1698,48 +1716,62 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         device_index = device.index
         assert device_index is not None, "q_fp8 must be on an indexed CUDA device"
 
-        if topk_result is None:
+        tp_split = None
+        if batch_size:
+            ks, ke = metadata.get_indexer_kvcache_range()
+            q_offset = ks.shape[0]
+            # HIP owns its DCP row split and needs the receive buffer up front.
+            if not _is_hip:
+                tp_split = self._indexer_tp_split(
+                    forward_batch=forward_batch, q_offset=q_offset
+                )
+        # TP only needs the full receive buffer after the last logits chunk dies.
+        if tp_split is None and topk_result is None:
             topk_result = torch.full(
                 (token_nums, self.index_topk), -1, device=device, dtype=torch.int32
             )
         if batch_size == 0:
             return topk_result
 
-        ks, ke = metadata.get_indexer_kvcache_range()
-
         indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
-        seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
-        max_seq_len = torch.max(indexer_seq_lens_cpu).item()
+        # Ordinary Prims-TS EXTEND with sharded index K gathers the attention's
+        # whole-request groups one at a time, not all index K at once.
+        windows = None
         if dsa_shards_index_k():
-            k_fp8, k_scale = self._dcp_gather_index_k(
-                layer_id, metadata, block_tables, indexer_seq_lens_cpu
-            )
-        else:
-            k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
-                layer_id,
-                metadata.get_indexer_seq_len(),
-                block_tables,
-                seq_len_sum,
-                max_seq_len,
-            )
-        if _is_fp8_fnuz:
-            k_fp8 = k_fp8.view(torch.float8_e4m3fnuz)
-        else:
-            k_fp8 = k_fp8.view(torch.float8_e4m3fn)
+            windows = metadata.attn_metadata.dcp_prefill_groups
+            assert windows is None or windows[-1].q_hi == q_offset
 
-        k_scale = k_scale.view(torch.float32).squeeze(-1)
-        kv_fp8 = (k_fp8, k_scale)
+        def load_index_k(reqs: slice) -> Tuple[torch.Tensor, torch.Tensor]:
+            if dsa_shards_index_k():
+                k_fp8, k_scale = self._dcp_gather_index_k(
+                    layer_id, metadata, block_tables, indexer_seq_lens_cpu, reqs
+                )
+            else:
+                seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
+                max_seq_len = torch.max(indexer_seq_lens_cpu).item()
+                k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
+                    layer_id,
+                    metadata.get_indexer_seq_len(),
+                    block_tables,
+                    seq_len_sum,
+                    max_seq_len,
+                )
+            if _is_fp8_fnuz:
+                k_fp8 = k_fp8.view(torch.float8_e4m3fnuz)
+            else:
+                k_fp8 = k_fp8.view(torch.float8_e4m3fn)
+            return k_fp8, k_scale.view(torch.float32).squeeze(-1)
+
+        kv_fp8 = None if windows is not None else load_index_k(slice(None))
 
         # Check if we need to chunk to avoid OOM
         seq_lens_expanded = metadata.get_seqlens_expanded()
         token_to_batch_idx = metadata.get_token_to_batch_idx()
-        q_offset = ks.shape[0]
-        k_offset = k_fp8.shape[0]
+        k_offset = 0 if kv_fp8 is None else kv_fp8[0].shape[0]
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
         topk_dst = topk_result
-        tp_split = None
         if split:
             row_per, row_slot, row_lo, row_hi = dcp_split_rows(q_offset)
             # Gather in place unless the strides would spill past the real rows.
@@ -1752,18 +1784,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
         else:
             # TP row split: this rank computes rows [row_lo, row_hi) only.
-            tp_split = self._indexer_tp_split(
-                forward_batch=forward_batch, q_offset=q_offset
-            )
             row_lo, row_hi = (0, q_offset) if tp_split is None else tp_split[1:3]
-        need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
-            num_rows=row_hi - row_lo,
-            num_cols=k_offset,
-            get_budget_bytes=lambda: self._get_mqa_logits_budget_bytes(device_index),
-            rocm=_is_hip,
+        get_budget_bytes = lambda: self._get_mqa_logits_budget_bytes(device_index)
+        need_chunk, max_rows = _ragged_logits_chunk_rows(
+            row_hi - row_lo, k_offset, q_offset, get_budget_bytes
         )
 
-        if not need_chunk and not split and tp_split is None:
+        if windows is None and not need_chunk and not split and tp_split is None:
             assert q_fp8[:q_offset].shape[0] != 0
             with self._with_real_sm_count():
                 if _is_hip:
@@ -1812,12 +1839,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_result[:q_offset] = raw_topk_result
             return topk_result
 
-        max_rows = max(1, row_hi - row_lo)
-        if need_chunk:
-            bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
-            max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
-            max_rows = min(max_rows, q_offset)
-
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
         if global_topk_offset is None:
@@ -1831,85 +1852,107 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 f"topk_indices_offset too short: {global_topk_offset.shape[0]} < {q_offset}"
             )
 
-        dst, dst_base = topk_dst, 0
-        if tp_split is not None:
-            if not need_chunk:
-                max_rows = row_hi - row_lo
-            # Per-row outputs, so the local rows go to a buffer gathered below.
+        # A single TP chunk already supplies the entire all-gatherv input.
+        tp_single_chunk = tp_split is not None and windows is None and not need_chunk
+        dst = topk_dst
+        dst_base = row_lo if tp_split is not None else 0
+        if tp_split is not None and not tp_single_chunk:
             dst = torch.empty(
                 (row_hi - row_lo, self.index_topk), device=device, dtype=torch.int32
             )
-            dst_base = row_lo
 
-        start = row_lo
-        while start < row_hi:
-            end = min(start + max_rows, row_hi)
+        # (first request, end request, first query row, end query row, first
+        # index-K row); one window reuses the index K loaded above.
+        spans = [(0, batch_size, row_lo, row_hi, 0)]
+        if windows is not None:
+            spans = [(w.req_lo, w.req_hi, w.q_lo, w.q_hi, w.kv_lo) for w in windows]
+        for req_lo, req_hi, q_lo, q_hi, kv_lo in spans:
+            start = max(row_lo, q_lo)
+            stop = max(start, min(row_hi, q_hi))
+            if windows is not None:
+                # Every rank joins every gather, even with no rows of its own.
+                # Release the previous window before gathering the next.
+                kv_fp8 = None
+                kv_fp8 = load_index_k(slice(req_lo, req_hi))
+                need_chunk, max_rows = _ragged_logits_chunk_rows(
+                    stop - start, kv_fp8[0].shape[0], q_offset, get_budget_bytes
+                )
+            while start < stop:
+                end = min(start + max_rows, stop)
+                ks_chunk, ke_chunk = ks[start:end], ke[start:end]
+                if kv_lo:
+                    # Score against the window's index K; the top-k keeps the
+                    # global ragged output offsets.
+                    ks_chunk, ke_chunk = ks_chunk - kv_lo, ke_chunk - kv_lo
 
-            with self._with_real_sm_count():
-                if _is_hip:
-                    from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
+                with self._with_real_sm_count():
+                    if _is_hip:
+                        from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
-                    kv, scale = kv_fp8
-                    # clean_logits=False: topk transform handles masking (see above)
-                    logits_chunk = fp8_mqa_logits(
-                        q_fp8[start:end],
-                        kv,
-                        scale,
-                        weights[start:end],
-                        ks[start:end],
-                        ke[start:end],
-                        clean_logits=False,
-                    )
-                elif _is_xpu:
-                    logits_chunk = sgl_fp8_mqa_logits(
-                        q_fp8[start:end],
-                        kv_fp8,
-                        weights[start:end],
-                        ks[start:end],
-                        ke[start:end],
-                        clean_logits=False,
-                    )
+                        kv, scale = kv_fp8
+                        # clean_logits=False: topk transform handles masking (see above)
+                        logits_chunk = fp8_mqa_logits(
+                            q_fp8[start:end],
+                            kv,
+                            scale,
+                            weights[start:end],
+                            ks_chunk,
+                            ke_chunk,
+                            clean_logits=False,
+                        )
+                    elif _is_xpu:
+                        logits_chunk = sgl_fp8_mqa_logits(
+                            q_fp8[start:end],
+                            kv_fp8,
+                            weights[start:end],
+                            ks_chunk,
+                            ke_chunk,
+                            clean_logits=False,
+                        )
+                    else:
+                        q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(
+                            q_fp8[start:end], weights[start:end]
+                        )
+                        logits_chunk = resolve_fp8_mqa_logits_fn()(
+                            q_padded,
+                            kv_fp8,
+                            w_padded,
+                            ks_chunk,
+                            ke_chunk,
+                            clean_logits=False,
+                        )
+
+                lengths_chunk = seq_lens_expanded[start:end]
+                self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, ks_chunk)
+
+                # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
+                if global_topk_offset is not None:
+                    # RAGGED path
+                    topk_offset_chunk = global_topk_offset[start:end]
+                    cu_seqlens_q_chunk = None
+                    batch_idx_chunk = None
                 else:
-                    q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(
-                        q_fp8[start:end], weights[start:end]
-                    )
-                    logits_chunk = resolve_fp8_mqa_logits_fn()(
-                        q_padded,
-                        kv_fp8,
-                        w_padded,
-                        ks[start:end],
-                        ke[start:end],
-                        clean_logits=False,
-                    )
+                    # PAGED path: treat each token as a length-1 sequence
+                    topk_offset_chunk = None
+                    cu_seqlens_q_chunk = cu_seqlens_q_full[start:end]
+                    batch_idx_chunk = token_to_batch_idx[start:end]
 
-            lengths_chunk = seq_lens_expanded[start:end]
-            self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, ks[start:end])
-
-            # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
-            if global_topk_offset is not None:
-                # RAGGED path
-                topk_offset_chunk = global_topk_offset[start:end]
-                cu_seqlens_q_chunk = None
-                batch_idx_chunk = None
-            else:
-                # PAGED path: treat each token as a length-1 sequence
-                topk_offset_chunk = None
-                cu_seqlens_q_chunk = cu_seqlens_q_full[start:end]
-                batch_idx_chunk = token_to_batch_idx[start:end]
-
-            raw_topk_chunk = metadata.topk_transform(
-                logits_chunk,
-                self.index_topk,
-                ks=ks[start:end],
-                cu_seqlens_q=cu_seqlens_q_chunk,
-                ke_offset=lengths_chunk,
-                batch_idx_list=batch_idx_chunk,
-                topk_indices_offset_override=topk_offset_chunk,
-            )
-            dst[start - dst_base : end - dst_base] = raw_topk_chunk
-            # Release scratch before allocating the next chunk or gathering top-k.
-            del logits_chunk
-            start = end
+                raw_topk_chunk = metadata.topk_transform(
+                    logits_chunk,
+                    self.index_topk,
+                    ks=ks_chunk,
+                    cu_seqlens_q=cu_seqlens_q_chunk,
+                    ke_offset=lengths_chunk,
+                    batch_idx_list=batch_idx_chunk,
+                    topk_indices_offset_override=topk_offset_chunk,
+                )
+                if tp_single_chunk:
+                    dst = raw_topk_chunk.to(torch.int32).contiguous()
+                else:
+                    dst[start - dst_base : end - dst_base] = raw_topk_chunk
+                # Release scratch before allocating the next chunk or gathering top-k.
+                del logits_chunk, raw_topk_chunk
+                start = end
 
         if split:
             dcp_all_gather_rows_(topk_dst, row_per, row_slot)
@@ -1918,6 +1961,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if tp_split is not None:
             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
             group, _, _, sizes = tp_split
+            if topk_result is None:
+                topk_result = torch.empty(
+                    (token_nums, self.index_topk), device=device, dtype=torch.int32
+                )
+                topk_result[q_offset:].fill_(-1)
             group.all_gatherv(dst, sizes=sizes, output=topk_result[:q_offset])
         return topk_result
 
@@ -1927,23 +1975,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         metadata: BaseIndexerMetadata,
         block_tables: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
+        reqs: slice = slice(None),
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # Prefill under DCP: every request's index-K from all ranks, in DCP1's
-        # get_index_k_scale_buffer layout, so the ragged indexer runs unchanged.
+        # Prefill under DCP: the index-K of requests ``reqs`` from all ranks, in
+        # DCP1's get_index_k_scale_buffer layout, so the ragged indexer runs unchanged.
         parallel = get_parallel()
         dcp_size, dcp_rank = parallel.attn_dcp_size, parallel.attn_dcp_rank
+        seq_lens_cpu = seq_lens_cpu[reqs]
         local_lens_cpu = get_dcp_lens(seq_lens_cpu, dcp_size, dcp_rank)
         # block_tables holds this rank's page ids of each request
         k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
             layer_id,
-            get_dcp_lens(metadata.get_indexer_seq_len(), dcp_size, dcp_rank),
-            block_tables,
+            get_dcp_lens(metadata.get_indexer_seq_len()[reqs], dcp_size, dcp_rank),
+            block_tables[reqs],
             int(local_lens_cpu.sum()),
             max(int(local_lens_cpu.max()), 1),
         )
-        rows = k_fp8.shape[0]
-        k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
-        s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        # flatten keeps the row width when this rank owns no rows of the requests
+        k_bytes = k_fp8.view(torch.uint8).flatten(1)
+        s_bytes = k_scale.view(torch.uint8).flatten(1)
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )

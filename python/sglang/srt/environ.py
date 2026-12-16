@@ -405,6 +405,10 @@ class Envs:
     # WARNING (with the blocking call's stack) when a tokenizer worker's event
     # loop stops running callbacks for at least this many ms. <= 0 disables.
     SGLANG_LOG_EVENT_LOOP_LAG_MS = EnvInt(0)
+    # INFO on each rank when its reserved CUDA memory grows by at least this many
+    # MiB across eager sharded DSA DCP EXTEND forwards (one window or several).
+    # Reads allocator counters twice per eligible forward. <= 0 disables.
+    SGLANG_LOG_DCP_PREFILL_RESERVED_GROWTH_MIB = EnvInt(0)
     SGLANG_LOG_REQUEST_HEADERS = EnvTuple(tuple())
     # Request-log fields (any nesting depth) logged as their length plus a hash
     # at --log-requests-level 1 and 2: grammar constraints such as a tool-call
@@ -2418,6 +2422,10 @@ class Envs:
     # prefill entries and the DCP decode merge, not the paged entry without DCP.
     SGLANG_ENABLE_DSA_CANONICAL_TOPK = EnvBool(False)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
+    # Per-rank receive limit for sharded DCP Prims-TS prefill KV. Larger batches
+    # gather and attend groups of whole requests; a larger request alone attends
+    # in stripes merged by LSE. 0 restores one full receive.
+    SGLANG_DSA_DCP_PREFILL_KV_RECV_BUDGET_MB = EnvInt(1024)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Requires a DeepGEMM paged-MQA scheduler supporting batches > SM count

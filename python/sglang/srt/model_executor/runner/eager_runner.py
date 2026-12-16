@@ -24,7 +24,7 @@ import torch
 from sglang.kernels.ops.attention.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
-from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.configs.model_config import AttentionArch, is_kimi_k31
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import (
@@ -34,6 +34,7 @@ from sglang.srt.layers.cp.utils import (
     is_cp_active,
     prepare_cp_forward,
 )
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_eager_registry,
@@ -47,6 +48,9 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
+from sglang.srt.model_executor.runner_utils.dcp_prefill_memory_log import (
+    DcpPrefillMemoryLog,
+)
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -123,6 +127,12 @@ class EagerRunner(BaseRunner):
             max_num_token = ceil_align(max_num_token, self.attn_tp_size)
             max_num_token = ceil_align(max_num_token, get_cp_padding_align_size())
         self._eager_max_bs = max_bs
+        self._dcp_prefill_memory_log = DcpPrefillMemoryLog.maybe_create(
+            device=mr.device,
+            device_index=mr.gpu_id,
+            is_draft_worker=mr.is_draft_worker,
+            dsa_prefill=get_exec().kernel.dsa_prefill_backend,
+        )
         self._eager_num_tokens_per_req = num_tokens_per_req
         is_encoder_decoder = mr.model_config.is_encoder_decoder
         self._eager_registry = build_eager_registry(
@@ -262,6 +272,13 @@ class EagerRunner(BaseRunner):
         forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
 
         cp_active = is_cp_active(forward_batch)
+        memory_log = self._dcp_prefill_memory_log
+        allocator_before = None
+        if memory_log is not None:
+            allocator_before = memory_log.begin(
+                forward_batch=forward_batch, cp_active=cp_active
+            )
+
         if cp_active:
             prepare_cp_forward(forward_batch)
 
@@ -290,8 +307,19 @@ class EagerRunner(BaseRunner):
                     and model_runner.model_config.attention_arch == AttentionArch.MLA
                 )
             ):
-                # Prefill gathers the prefix KV. Target verify reads the local
-                # shard using the decode backend's metadata.
+                dcp_kwargs = {}
+                if (
+                    forward_batch.forward_mode == ForwardMode.EXTEND
+                    and not cp_active
+                    and dsa_shards_index_k()
+                    and not model_runner.is_draft_worker
+                    and is_kimi_k31(model_runner.model_config.hf_config)
+                    and model_runner.prefill_attention_backend_str in ("dsa", "nsa")
+                    and get_exec().kernel.dsa_prefill_backend == "prims_ts"
+                    and envs.SGLANG_DSA_DCP_PREFILL_KV_RECV_BUDGET_MB.get() > 0
+                ):
+                    # DSA MLA owns its KV gather; short MHA still needs local prefix IDs.
+                    dcp_kwargs["allocate_kv_buffer"] = False
                 forward_batch.attn_dcp_metadata = (
                     model_runner.model.prepare_context_parallel_metadata_for_dcp(
                         forward_batch.seq_lens,
@@ -305,6 +333,7 @@ class EagerRunner(BaseRunner):
                         model_runner.kv_cache_dtype,
                         model_runner.device,
                         create_chunked_prefix_cache_kv_indices,
+                        **dcp_kwargs,
                     )
                 )
             if hasattr(model_runner.model, "prepare_forward_batch"):
@@ -351,6 +380,12 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
+        if allocator_before is not None:
+            memory_log.end(
+                before=allocator_before,
+                forward_batch=forward_batch,
+                backend_name=type(model_runner.attn_backend).__name__,
+            )
         return ret
 
     def _execute_extend_cp(

@@ -936,6 +936,8 @@ class KimiLinearForCausalLM(nn.Module):
         kv_cache_dtype,
         kv_cache_device,
         create_chunked_prefix_cache_kv_indices_fn,
+        *,
+        allocate_kv_buffer: bool = True,
     ):
         return prepare_decode_context_parallel_metadata(
             seq_lens=seq_lens,
@@ -949,6 +951,7 @@ class KimiLinearForCausalLM(nn.Module):
             kv_cache_dtype=kv_cache_dtype,
             kv_cache_device=kv_cache_device,
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+            allocate_kv_buffer=allocate_kv_buffer,
         )
 
     def _is_non_local_pp_weight(self, name: str) -> bool:
