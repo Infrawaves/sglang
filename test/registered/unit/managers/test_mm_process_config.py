@@ -1,3 +1,4 @@
+import asyncio
 import os
 import threading
 import unittest
@@ -69,6 +70,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         mm_processor_worker_num=0,
         mm_io_worker_num=0,
         image_processor=None,
+        **processor_kwargs,
     ):
         """Create a BaseMultimodalProcessor via the real __init__ with mocked deps."""
         from sglang.srt.multimodal.processors.base_processor import (
@@ -117,6 +119,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 server_args=server_args,
                 _processor=mock_hf_processor,
                 transport_mode=None,
+                **processor_kwargs,
             )
         if proc.mm_processor_executor is not None:
             self.addCleanup(proc.mm_processor_executor.shutdown)
@@ -163,13 +166,29 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         finally:
             proc.mm_processor_executor.shutdown()
 
-    def test_explicit_single_worker_disables_executor(self):
+    def test_explicit_single_worker_still_runs_off_the_event_loop(self):
+        """A single-worker processor must still offload preprocessing from the
+        event loop so blocking work does not stall unrelated requests."""
         from sglang.srt.multimodal.processors.base_processor import (
             BaseMultimodalProcessor,
         )
 
         with patch.object(BaseMultimodalProcessor, "auto_mm_processor_worker_num", 4):
-            proc = self._make_processor({}, mm_processor_worker_num=1)
+            proc = self._make_processor(mm_process_config={}, mm_processor_worker_num=1)
+        self.assertEqual(proc.mm_processor_worker_num, 1)
+        self.assertIsNotNone(proc.mm_processor_executor)
+
+        loop_thread_id = threading.get_ident()
+        proc.process_and_combine_mm_data = MagicMock(
+            side_effect=lambda *_args, **_kwargs: threading.get_ident()
+        )
+        worker_thread_id = asyncio.run(
+            proc.process_and_combine_mm_data_async(MagicMock(), MagicMock())
+        )
+        self.assertNotEqual(worker_thread_id, loop_thread_id)
+
+    def test_skip_mm_pool_keeps_processing_inline(self):
+        proc = self._make_processor(mm_process_config={}, skip_mm_pool=True)
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
 
@@ -203,7 +222,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 {}, image_processor=MagicMock(spec=BaseImageProcessor)
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
-        self.assertIsNone(proc.mm_processor_executor)
+        self.assertIsNotNone(proc.mm_processor_executor)
 
     def test_non_accelerator_fast_processor_gets_two_workers(self):
         from transformers import BaseImageProcessor
@@ -629,7 +648,7 @@ class TestMultimodalProcessorConcurrency(unittest.IsolatedAsyncioTestCase):
             processor.process_and_combine_mm_data.call_args.kwargs["marker"]
         )
 
-    async def test_single_worker_preserves_synchronous_path(self):
+    async def test_missing_executor_preserves_synchronous_path(self):
         from sglang.srt.multimodal.processors.base_processor import (
             BaseMultimodalProcessor,
         )
@@ -649,6 +668,73 @@ class TestMultimodalProcessorConcurrency(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result, "synchronous")
         processor.process_and_combine_mm_data.assert_called_once()
+
+    async def test_cancellation_releases_undispatched_cuda_ipc_proxies(self):
+        """Cancelling while the executor worker is in flight must still release
+        any CUDA IPC pool leases the worker produces after cancellation."""
+        from sglang.srt.managers.req_types import MultimodalDataItem
+        from sglang.srt.multimodal.modality import Modality
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+        from sglang.srt.multimodal.processors.executor import (
+            MultimodalProcessorExecutor,
+        )
+        from sglang.srt.multimodal.transport.cuda_ipc import (
+            CudaIpcTensorTransportProxy,
+        )
+
+        with (
+            patch.object(BaseMultimodalProcessor, "__abstractmethods__", set()),
+            patch.object(BaseMultimodalProcessor, "__init__", lambda self: None),
+        ):
+            processor = BaseMultimodalProcessor()
+
+        hf_processor = SimpleNamespace(tokenizer=object())
+        processor.mm_processor_executor = MultimodalProcessorExecutor(
+            lambda: hf_processor, max_workers=1
+        )
+        self.addCleanup(processor.mm_processor_executor.shutdown)
+        processor.cudaipc_mmfeature_pool = MagicMock()
+
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        feature_proxy = object.__new__(CudaIpcTensorTransportProxy)
+        embed_proxy = object.__new__(CudaIpcTensorTransportProxy)
+
+        def fake_process(*_args, **_kwargs):
+            worker_started.set()
+            release_worker.wait(timeout=5)
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=feature_proxy,
+                precomputed_embeddings=embed_proxy,
+            )
+            return [item], torch.tensor([1]), {}
+
+        processor.process_and_combine_mm_data = fake_process
+
+        task = asyncio.create_task(
+            processor.process_and_combine_mm_data_async(MagicMock(), MagicMock())
+        )
+        await asyncio.to_thread(worker_started.wait, 5)
+        self.assertTrue(worker_started.is_set())
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        # Cancellation must not have blocked on the worker; let it finish now.
+        release_worker.set()
+        # Wait for the executor thread to finish and flush done callbacks.
+        await processor.mm_processor_executor.run(lambda *, processor: None)
+        await asyncio.sleep(0)
+
+        cancelled = [
+            call.args[0]
+            for call in processor.cudaipc_mmfeature_pool.cancel_proxy.call_args_list
+        ]
+        self.assertEqual(cancelled, [feature_proxy, embed_proxy])
 
     async def test_worker_reuses_precreated_private_processor_clone(self):
         from sglang.srt.multimodal.processors.executor import (
