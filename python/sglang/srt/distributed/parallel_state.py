@@ -30,7 +30,6 @@ import logging
 import os
 import pickle
 import sys
-import time
 import warnings
 import weakref
 from collections import namedtuple
@@ -342,10 +341,6 @@ class GroupCoordinator:
         self.device = _group_coordinator_device(local_rank)
         self.device_module = torch.get_device_module(self.device)
 
-        # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
-        _timing_device_s = 0.0
-        _timing_cpu_s = 0.0
-        _timing_tic = time.perf_counter()
         for ranks in group_ranks:
             subgroup_timeout = _MODEL_PARALLEL_GROUP_TIMEOUT
             if "mooncake" in torch_distributed_backend:
@@ -403,7 +398,6 @@ class GroupCoordinator:
                 )
                 active_ranks_cpu = torch.ones(len(ranks), dtype=torch.int32)
                 pg_options = get_torch_distributed_pg_options(group_name)
-                _t0 = time.perf_counter()
                 device_group = torch.distributed.new_group(
                     ranks,
                     backend=torch_distributed_backend,
@@ -412,7 +406,6 @@ class GroupCoordinator:
                     group_desc=f"{group_name}:device",
                     use_local_synchronization=use_local_synchronization,
                 )
-                _t1 = time.perf_counter()
                 # a group with `gloo` backend, to allow direct coordination
                 # between processes through the CPU.
                 cpu_group = torch.distributed.new_group(
@@ -422,8 +415,6 @@ class GroupCoordinator:
                     group_desc=f"{group_name}:cpu",
                     use_local_synchronization=use_local_synchronization,
                 )
-                _timing_device_s += _t1 - _t0
-                _timing_cpu_s += time.perf_counter() - _t1
             if self.rank in ranks:
                 self.ranks = ranks
                 self.world_size = len(ranks)
@@ -435,16 +426,6 @@ class GroupCoordinator:
 
         assert self.cpu_group is not None
         assert self.device_group is not None
-        logger.info(
-            "[startup-timing] group=%s num_subgroups=%d my_size=%d "
-            "new_group total=%.3fs (device=%.3fs, gloo=%.3fs)",
-            group_name,
-            len(group_ranks),
-            self.world_size,
-            time.perf_counter() - _timing_tic,
-            _timing_device_s,
-            _timing_cpu_s,
-        )
 
         # Import communicators
         self.use_pynccl = use_pynccl
@@ -2541,16 +2522,6 @@ def init_distributed_environment(
             pg_options = get_torch_distributed_pg_options()
 
         # this backend is used for WORLD
-        # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
-        _timing_tic = time.perf_counter()
-        logger.info(
-            "[startup-timing] init_process_group begin rank=%d world_size=%d "
-            "init_method=%s TORCH_DIST_INIT_BARRIER=%s",
-            rank,
-            world_size,
-            distributed_init_method,
-            os.environ.get("TORCH_DIST_INIT_BARRIER"),
-        )
         torch.distributed.init_process_group(
             backend=backend,
             init_method=distributed_init_method,
@@ -2558,11 +2529,6 @@ def init_distributed_environment(
             rank=rank,
             timeout=timeout,
             pg_options=pg_options,
-        )
-        logger.info(
-            "[startup-timing] init_process_group end rank=%d elapsed=%.3fs",
-            rank,
-            time.perf_counter() - _timing_tic,
         )
 
         # Create a global TCPStore for coordination (used by NIXL)
