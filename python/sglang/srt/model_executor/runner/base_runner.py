@@ -263,9 +263,15 @@ class BaseRunner(ABC):
         if mr.device != "cuda":
             return
 
-        self._pre_initialize_flashinfer_allreduce_workspace()
-        self._pre_initialize_fi_a2a_workspace()
-        self._pre_initialize_pcie_ipc_workspace()
+        from sglang.srt.utils.startup_timing import startup_timer
+
+        _role = "draft" if mr.is_draft_worker else "target"
+        with startup_timer(f"warmup.flashinfer_allreduce_workspace({_role})"):
+            self._pre_initialize_flashinfer_allreduce_workspace()
+        with startup_timer(f"warmup.fi_a2a_workspace({_role})"):
+            self._pre_initialize_fi_a2a_workspace()
+        with startup_timer(f"warmup.pcie_ipc_workspace({_role})"):
+            self._pre_initialize_pcie_ipc_workspace()
 
         # Model-owned communication resources may depend on the resolved
         # request pool and must be compiled/allocated before graph capture.
@@ -273,15 +279,24 @@ class BaseRunner(ABC):
             mr.model, "prepare_before_cuda_graph_capture", None
         )
         if prepare_model_resources is not None:
-            prepare_model_resources(mr)
+            with startup_timer(f"warmup.prepare_model_resources({_role})"):
+                prepare_model_resources(mr)
 
         if should_run_flashinfer_autotune(self.model_runner):
             buffers, batch_size = self._autotune_buffers()
             assert buffers is not None, (
                 "_autotune_buffers() must return a reusable buffer set for autotune"
             )
-            self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
-            maybe_flashinfer_autotune_extend(self, decode_num_tokens=batch_size)
+            with startup_timer(
+                f"warmup.flashinfer_autotune({_role}, batch_size={batch_size})"
+            ):
+                self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
+            with startup_timer(f"warmup.flashinfer_autotune_extend({_role})"):
+                maybe_flashinfer_autotune_extend(self, decode_num_tokens=batch_size)
+        else:
+            logger.info(
+                "[startup-timing] warmup.flashinfer_autotune(%s) skipped", _role
+            )
 
         if (
             envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
@@ -293,7 +308,8 @@ class BaseRunner(ABC):
                 pp_parallel_deep_gemm_warmup,
             )
 
-            pp_parallel_deep_gemm_warmup(self)
+            with startup_timer(f"warmup.pp_parallel_deep_gemm_warmup({_role})"):
+                pp_parallel_deep_gemm_warmup(self)
 
     def _pre_initialize_flashinfer_allreduce_workspace(self):
         """Allocate flashinfer allreduce workspaces; must run before CG capture

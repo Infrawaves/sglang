@@ -401,9 +401,13 @@ def capture_cuda_graphs(
 
     """
 
-    model_runner.graph_shared_output = GraphSharedOutput.create_for_model_runner(
-        model_runner
-    )
+    from sglang.srt.utils.startup_timing import startup_timer
+
+    _role = "draft" if model_runner.is_draft_worker else "target"
+    with startup_timer(f"graph_shared_output({_role})"):
+        model_runner.graph_shared_output = GraphSharedOutput.create_for_model_runner(
+            model_runner
+        )
 
     # The eager (no-cuda-graph) phase runner, built AFTER the attention
     # backend so its __init__ can warm up kernels (run-once) and allocate the
@@ -412,10 +416,14 @@ def capture_cuda_graphs(
     # it. Always built: it serves both the fully-disabled case (decode/prefill
     # runners point at it) and the eager fallback when a cg runner can't run a
     # batch.
-    eager_runner = EagerRunner(model_runner, run_warmup=not defer_distributed_setup)
+    with startup_timer(f"eager_runner_total({_role})"):
+        eager_runner = EagerRunner(
+            model_runner, run_warmup=not defer_distributed_setup
+        )
 
     if not defer_distributed_setup:
-        refresh_deep_gemm_layout_memory_budget(model_runner)
+        with startup_timer(f"refresh_deep_gemm_layout_memory_budget({_role})"):
+            refresh_deep_gemm_layout_memory_budget(model_runner)
 
     # cuda-graph capture: prefill before decode, so both coalesce onto the
     # eager buffer allocated above. (capture_prefill_graph routes prefill

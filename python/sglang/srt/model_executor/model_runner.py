@@ -1190,7 +1190,12 @@ class ModelRunner:
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
-            self._prepare_replicated_q_proj()
+            from sglang.srt.utils.startup_timing import startup_timer
+
+            with startup_timer(
+                f"prepare_replicated_q_proj(draft={self.is_draft_worker})"
+            ):
+                self._prepare_replicated_q_proj()
 
     def _prepare_replicated_q_proj(self) -> None:
         # --dcp-replicate-q-proj: gather each rank's attn_tp head-shard of

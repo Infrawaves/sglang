@@ -125,28 +125,35 @@ class EagerRunner(BaseRunner):
         self._eager_max_bs = max_bs
         self._eager_num_tokens_per_req = num_tokens_per_req
         is_encoder_decoder = mr.model_config.is_encoder_decoder
-        self._eager_registry = build_eager_registry(
-            device=mr.device,
-            max_bs=max_bs,
-            max_num_token=max_num_token,
-            cache_loc_dtype=torch.int64,
-            enable_mamba_track=(
-                get_exec().mamba.enable_mamba_extra_buffer
-                and mr.spec_algorithm.is_none()
-            ),
-            is_encoder_decoder=is_encoder_decoder,
-            encoder_len_fill_value=(
-                getattr(mr.model_config.hf_config, "max_source_positions", 0)
-                if is_encoder_decoder
-                else 0
-            ),
-            encoder_lens_dtype=(
-                torch.int64 if torch.device(mr.device).type == "cpu" else torch.int32
-            ),
-        )
+        from sglang.srt.utils.startup_timing import startup_timer
+
+        _role = "draft" if mr.is_draft_worker else "target"
+        with startup_timer(f"eager_registry({_role})"):
+            self._eager_registry = build_eager_registry(
+                device=mr.device,
+                max_bs=max_bs,
+                max_num_token=max_num_token,
+                cache_loc_dtype=torch.int64,
+                enable_mamba_track=(
+                    get_exec().mamba.enable_mamba_extra_buffer
+                    and mr.spec_algorithm.is_none()
+                ),
+                is_encoder_decoder=is_encoder_decoder,
+                encoder_len_fill_value=(
+                    getattr(mr.model_config.hf_config, "max_source_positions", 0)
+                    if is_encoder_decoder
+                    else 0
+                ),
+                encoder_lens_dtype=(
+                    torch.int64
+                    if torch.device(mr.device).type == "cpu"
+                    else torch.int32
+                ),
+            )
         # Eager has no capture step, so warm up here (run-once via mr._kernel_warmed_up).
         if run_warmup:
-            self.warmup()
+            with startup_timer(f"eager_warmup({_role})"):
+                self.warmup()
 
     def _autotune_buffers(self) -> Tuple[Any, int]:
         """Decode-shaped dummy buffers (bs * num_tokens_per_req) for the warmup

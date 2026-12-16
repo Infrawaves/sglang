@@ -1189,9 +1189,13 @@ class Scheduler(
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
-        self.tp_worker.init_attention_backends()
+        from sglang.srt.utils.startup_timing import startup_timer
+
+        with startup_timer("init_attention_backends(target)"):
+            self.tp_worker.init_attention_backends()
         if self.draft_worker is not None:
-            self.draft_worker.init_attention_backends()
+            with startup_timer("init_attention_backends(draft)"):
+                self.draft_worker.init_attention_backends()
 
     # Not DynamicGradMode: tensors created under inference mode here could not
     # be written in place by the no_grad disagg event loops.
