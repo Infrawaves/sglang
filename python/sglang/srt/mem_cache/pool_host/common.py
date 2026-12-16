@@ -174,6 +174,8 @@ def _cuda_host_register(
             chunk_limit_bytes // registration_granularity_bytes
         ) * registration_granularity_bytes
     registered_ranges: list[tuple[int, int]] = []
+    # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+    register_tic = time.perf_counter()
     try:
         offset = 0
         while offset < total:
@@ -201,6 +203,15 @@ def _cuda_host_register(
         if remaining_ranges:
             setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
         raise
+    # Includes first-touch page faults when the allocator did not prefault.
+    logger.info(
+        "[startup-timing] host_buffer_cuda_host_register %.2f GiB at %#x "
+        "num_calls=%d elapsed=%.3fs",
+        total / 2**30,
+        base,
+        len(registered_ranges),
+        time.perf_counter() - register_tic,
+    )
     if total > 0:
         _mlock_host_buffer(buffer)
 
@@ -448,9 +459,29 @@ def alloc_with_host_register(
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
+    # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+    tic = time.perf_counter()
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
+    logger.info(
+        "[startup-timing] host_buffer_allocate allocator=%s dims=%s dtype=%s "
+        "%.2f GiB at %#x elapsed=%.3fs",
+        type(allocator).__name__,
+        tuple(dims),
+        dtype,
+        buffer.numel() * buffer.element_size() / 2**30,
+        buffer.data_ptr(),
+        time.perf_counter() - tic,
+    )
+    tic = time.perf_counter()
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
+    logger.info(
+        "[startup-timing] host_buffer_pin dims=%s pin_memory=%s "
+        "register+mlock elapsed=%.3fs",
+        tuple(dims),
+        pin_memory,
+        time.perf_counter() - tic,
+    )
     return buffer
 
 

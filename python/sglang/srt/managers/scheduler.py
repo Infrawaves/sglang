@@ -756,6 +756,10 @@ class Scheduler(
 
         # Init prefill-decodedisaggregation
         self.init_disaggregation()
+        # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+        from sglang.srt.utils.startup_timing import StartupCheckpoints
+
+        tail_ckpt = StartupCheckpoints("scheduler_init_tail")
         self.maybe_init_disaggregation_pin_source()
 
         # Init overlap schedule
@@ -772,6 +776,7 @@ class Scheduler(
         self.init_dsa_kpool_truncation_align()
         self.init_mamba_truncation_align()
         self.check_truncation_align_fits_chunk()
+        tail_ckpt.mark("pin_source..truncation_align")
 
         self.init_weight_updater()
 
@@ -783,13 +788,16 @@ class Scheduler(
 
         # Init LoRA overlap loader
         self.init_lora_overlap_loader()
+        tail_ckpt.mark("weight_updater..lora_overlap_loader")
 
         # Init the grammar backend for constrained generation
         self.init_grammar_manager()
+        tail_ckpt.mark("grammar_manager")
 
         self.maybe_init_scripted_scheduler_hook()
 
         self.init_request_receiver()
+        tail_ckpt.mark("scripted_hook..request_receiver")
 
         self.init_dp_attn_adapter()
 
@@ -802,6 +810,7 @@ class Scheduler(
         self.init_load_inquirer()
 
         self.init_kv_weight_version_tracker()
+        tail_ckpt.mark("dp_attn_adapter..kv_weight_version_tracker")
 
         self.init_output_streamer()
 
@@ -816,6 +825,7 @@ class Scheduler(
         self.init_internal_state()
 
         self.init_rank_consensus_checker()
+        tail_ckpt.mark("output_streamer..rank_consensus_checker")
 
         self.is_initializing = False
         self.init_startup_timing_summary()

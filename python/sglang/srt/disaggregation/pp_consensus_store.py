@@ -4,6 +4,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from enum import IntEnum
 from typing import Any, Dict, List, Optional, Union
 
@@ -81,7 +82,15 @@ class PPConsensusStore:
             store_info = None
 
         # Broadcast our zmq host and port to other ranks.
+        # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+        # elapsed is mostly the wait for the slowest PP peer to reach this point.
+        tic = time.perf_counter()
         host, port = self._pp_group.broadcast_object(store_info, src=0)
+        logger.info(
+            "[startup-timing] pp_consensus_store_broadcast pp_rank=%d elapsed=%.3fs",
+            self._pp_rank,
+            time.perf_counter() - tic,
+        )
 
         # PP>0 connects to PP0.
         if self._pp_rank > 0:

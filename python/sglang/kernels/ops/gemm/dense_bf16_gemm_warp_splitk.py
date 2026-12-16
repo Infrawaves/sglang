@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import logging
 import math
+import time
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -29,6 +31,8 @@ from cutlass.cute.nvgpu import warp
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
+
+logger = logging.getLogger(__name__)
 
 _MMA_SHAPE = (16, 8, 16)
 _COMPUTE_WARPS = 4
@@ -821,7 +825,24 @@ def _compile(
             )
         )
         stream = _cuda.CUstream(_torch.cuda.current_stream(device).cuda_stream)
-        return cute_ext.compile(kernel, *tensors, stream)
+        # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+        # No device sync here: the first call may run while a CUDA graph is captured.
+        tic = time.perf_counter()
+        compiled = cute_ext.compile(kernel, *tensors, stream)
+        logger.info(
+            "[startup-timing] warp_splitk_compile m=%d n=%d k=%d tactic=%s "
+            "dtype=%s out_dtype=%s pdl=%s bias=%s elapsed=%.3fs",
+            m,
+            n,
+            k,
+            tactic,
+            dtype,
+            out_dtype,
+            use_pdl,
+            has_bias,
+            time.perf_counter() - tic,
+        )
+        return compiled
 
 
 def run_warp_splitk_dense(a, b, out, pdl: bool, tactic: WarpSplitKTactic, bias=None):

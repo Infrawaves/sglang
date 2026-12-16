@@ -21,3 +21,22 @@ def startup_timer(name: str):
         logger.info(
             "[startup-timing] %s end elapsed=%.3fs", name, time.perf_counter() - tic
         )
+
+
+class StartupCheckpoints:
+    """Log the time between consecutive marks of a straight-line CPU init block."""
+
+    def __init__(self, prefix: str):
+        self._prefix = prefix
+        self._start = self._last = time.perf_counter()
+
+    def mark(self, name: str) -> None:
+        now = time.perf_counter()
+        logger.info(
+            "[startup-timing] %s.%s elapsed=%.3fs since_start=%.3fs",
+            self._prefix,
+            name,
+            now - self._last,
+            now - self._start,
+        )
+        self._last = now

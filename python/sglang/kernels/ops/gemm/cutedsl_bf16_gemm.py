@@ -27,6 +27,8 @@ Warp specialization (8 warps, 256 threads/CTA; warp 3 idle):
 from __future__ import annotations
 
 import bisect
+import logging
+import time
 from typing import List, NamedTuple, Optional, Tuple, Type
 
 import cuda.bindings.driver as cuda
@@ -43,6 +45,8 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.srt.utils import is_sm100_supported
 from sglang.srt.utils.common import direct_register_custom_op
+
+logger = logging.getLogger(__name__)
 
 # Tuple format: (cta_m, cta_n, num_ab_stage, use_2cta); cta_k is fixed at
 # 128. Sorted within each use_2cta block by (cta_m, cta_n, num_ab_stage).
@@ -1104,6 +1108,8 @@ def _get_compiled_cute_ext_kernel(
     a_leading: int,
     b_leading: int,
     c_leading: int,
+    trigger_mnk: Optional[Tuple[int, int, int]] = None,
+    trigger_tactic: Optional[int] = None,
 ):
     """Compile (or fetch from cache) a TgvGemmCuteExtKernel for the given
     config + layout pattern. Returns a callable with signature
@@ -1162,10 +1168,35 @@ def _get_compiled_cute_ext_kernel(
     )
     fake_stream = make_fake_stream()
 
+    # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+    # No device sync here: the first call may run while a CUDA graph is captured.
+    tic = time.perf_counter()
     if has_bias:
         compiled = cute_ext.compile(_bmm_bias, gemm, a_, b_, c_, bias_, fake_stream)
     else:
         compiled = cute_ext.compile(_bmm_no_bias, gemm, a_, b_, c_, fake_stream)
+    logger.info(
+        "[startup-timing] tgv_cute_ext_compile trigger_mnk=%s tactic=%s "
+        "cta=(%d,%d,%d) stages=%d 2cta=%s "
+        "pdl=%s bias=%s leading=(%d,%d,%d) dtype=%s c_dtype=%s "
+        "cache_size=%d elapsed=%.3fs",
+        trigger_mnk,
+        trigger_tactic,
+        cta_m,
+        cta_n,
+        cta_k,
+        num_ab_stage,
+        bool(use_2cta),
+        bool(use_pdl),
+        bool(has_bias),
+        a_leading,
+        b_leading,
+        c_leading,
+        dtype,
+        c_dtype,
+        len(_TGV_CUTE_EXT_COMPILE_CACHE) + 1,
+        time.perf_counter() - tic,
+    )
 
     _TGV_CUTE_EXT_COMPILE_CACHE[key] = compiled
     return compiled
@@ -1285,6 +1316,8 @@ def _run_tgv(
         a_leading=a_leading,
         b_leading=b_leading,
         c_leading=c_leading,
+        trigger_mnk=(a.shape[0], b.shape[1], a.shape[1]),
+        trigger_tactic=tactic,
     )
 
     stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)

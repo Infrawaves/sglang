@@ -501,17 +501,34 @@ class CommonKVManager(BaseKVManager):
             # registering: in multi-node prefill, registration targets
             # `dist_init_addr` (rank 0) but each rank's local port may
             # differ when the launcher auto-reserves a free port per host.
+            # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+            tic = time.perf_counter()
             self.bootstrap_port = self._sync_bootstrap_port_across_nodes(
                 self.bootstrap_port
             )
+            logger.info(
+                "[startup-timing] sync_bootstrap_port_across_nodes elapsed=%.3fs",
+                time.perf_counter() - tic,
+            )
+            tic = time.perf_counter()
             self.register_to_bootstrap()
+            logger.info(
+                "[startup-timing] register_to_bootstrap elapsed=%.3fs",
+                time.perf_counter() - tic,
+            )
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
             self.decode_kv_args_table = {}
             self.pp_group = get_parallel().pp_group
             if self.pp_size > 1:
+                tic = time.perf_counter()
                 self.request_status = PPConsensusStore(
                     self.pp_size, self.pp_rank, self.pp_group
+                )
+                logger.info(
+                    "[startup-timing] pp_consensus_store_init pp_rank=%d elapsed=%.3fs",
+                    self.pp_rank,
+                    time.perf_counter() - tic,
                 )
             # If a timeout happens on the prefill side, it means prefill instances
             # fail to receive the KV indices from the decode instance of this request.

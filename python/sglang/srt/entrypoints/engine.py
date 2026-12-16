@@ -2090,6 +2090,10 @@ def _wait_for_scheduler_ready(
     death (e.g. OOM SIGKILL) is detected promptly instead of hanging forever.
     """
     scheduler_infos = []
+    # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+    # Ranks are read in order, so a rank that was ready earlier logs when it is read.
+    # Compare scheduler_e2e in each rank's startup_time for the true per-rank finish.
+    wait_tic = time.perf_counter()
     for i in range(len(scheduler_pipe_readers)):
         while True:
             if scheduler_pipe_readers[i].poll(timeout=5.0):
@@ -2101,6 +2105,14 @@ def _wait_for_scheduler_ready(
                     raise RuntimeError(
                         "Initialization failed. Please see the error messages above."
                     )
+                # The DP controller's ready payload may not carry startup_time.
+                logger.info(
+                    "[startup-timing] scheduler_ready local_rank=%d "
+                    "since_wait_start=%.3fs scheduler_e2e=%s",
+                    i,
+                    time.perf_counter() - wait_tic,
+                    (data.get("startup_time") or {}).get("scheduler_e2e"),
+                )
                 scheduler_infos.append(data)
                 break
 

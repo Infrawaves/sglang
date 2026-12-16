@@ -311,7 +311,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         _validate_efa_allocator_compatibility(
             enable_custom_mem_pool, custom_mem_pool_type
         )
+        # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+        common_init_tic = time.perf_counter()
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+        logger.info(
+            "[startup-timing] mooncake_kv_manager_common_init pp_rank=%d tp_rank=%d "
+            "elapsed=%.3fs",
+            self.pp_rank,
+            self.kv_args.engine_rank,
+            time.perf_counter() - common_init_tic,
+        )
         # Buffer lifetime safety is mandatory on the synchronous Mooncake path,
         # including when the old optional deferred-release flag is unset.
         self.enable_deferred_decode_kv_release = True
@@ -493,7 +502,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         regions = self._registerable_regions()
         if regions:
             ptrs, lens = zip(*regions)
+            # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+            tic = time.perf_counter()
             self.engine.batch_register(list(ptrs), list(lens))
+            logger.info(
+                "[startup-timing] mooncake_batch_register pp_rank=%d tp_rank=%d "
+                "num_regions=%d (kv=%d aux=%d state=%d) total=%.2f GiB "
+                "max_region=%.3f GiB elapsed=%.3fs",
+                self.pp_rank,
+                self.kv_args.engine_rank,
+                len(regions),
+                len(self.kv_args.kv_data_ptrs or []),
+                len(self.kv_args.aux_data_ptrs or []),
+                sum(len(p or []) for p in self.kv_args.state_data_ptrs),
+                sum(lens) / 2**30,
+                max(lens) / 2**30,
+                time.perf_counter() - tic,
+            )
 
     def deregister_buffer_to_engine(self):
         regions = self._registerable_regions()

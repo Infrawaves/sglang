@@ -18,6 +18,8 @@ No torch.compile.
 
 from __future__ import annotations
 
+import logging
+import time
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -60,6 +62,8 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+logger = logging.getLogger(__name__)
 
 
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
@@ -134,14 +138,25 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
+        # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+        # barrier_s is time spent waiting for peer ranks (e.g. a node-local JIT lock).
+        shape_tic = time.perf_counter()
+        barrier_s: list[float] = []
+        warmup_s: list[float] = []
         warmup_out = None
         for _ in range(2):
+            tic = time.perf_counter()
             self._device_module.synchronize()
             self._tp_group.barrier()
+            barrier_s.append(time.perf_counter() - tic)
+            tic = time.perf_counter()
             with self._precarve.measure():
                 warmup_out = forward_fn()
             if post_warmup_hook is not None:
                 post_warmup_hook()
+            self._device_module.synchronize()
+            warmup_s.append(time.perf_counter() - tic)
+        capture_tic = time.perf_counter()
 
         graph = BreakableCUDAGraph(
             self.deduped_cuda_graph, hicache_graph_events=self._hicache_graph_events
@@ -191,6 +206,19 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
         self._capture_inputs[shape_key] = capture_inputs
+        self._device_module.synchronize()
+        now = time.perf_counter()
+        logger.info(
+            "[startup-timing] bcg_capture_one rank=%d size=%d shape_key=%s "
+            "barrier=%s warmup=%s capture=%.3fs total=%.3fs",
+            self._tp_group.rank_in_group,
+            size,
+            shape_key,
+            ",".join(f"{t:.3f}s" for t in barrier_s),
+            ",".join(f"{t:.3f}s" for t in warmup_s),
+            now - capture_tic,
+            now - shape_tic,
+        )
 
     def _output_rows(self, output: Any, cap: int) -> int:
         """Leading-dim row count actually produced by the body, clamped to ``cap``.

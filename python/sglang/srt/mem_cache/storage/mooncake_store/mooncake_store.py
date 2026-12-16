@@ -404,7 +404,17 @@ class MooncakeBaseStore:
         if size == 0:
             # conv-only models have a 0-element ssm state; nothing to register
             return
+        # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+        tic = time.perf_counter()
         ret_code = self.store.register_buffer(ptr, size)
+        logger.info(
+            "[startup-timing] mooncake_store_register_buffer %.2f GiB at %#x "
+            "ret=%s elapsed=%.3fs",
+            size / 2**30,
+            ptr,
+            ret_code,
+            time.perf_counter() - tic,
+        )
         if ret_code != 0:
             logger.error(f"Failed to register buffer, error code: {ret_code}")
             raise RuntimeError(
@@ -724,6 +734,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
+                # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
+                setup_tic = time.perf_counter()
                 while True:
                     try:
                         ret_code = self.store.setup(
@@ -759,6 +771,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         )
                         for key in unsupported_kwargs:
                             setup_kwargs.pop(key, None)
+                logger.info(
+                    "[startup-timing] mooncake_store_setup segment=%.2f GiB "
+                    "reuse_te=%s elapsed=%.3fs",
+                    per_rank_global_segment_size / 2**30,
+                    transfer_engine is not None,
+                    time.perf_counter() - setup_tic,
+                )
             if ret_code:
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"
@@ -768,8 +787,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.local_rank = (
                 storage_config.tp_rank if storage_config is not None else 0
             )
+            warmup_tic = time.perf_counter()
             self.warmup()
-            logger.info("Mooncake store warmup successfully.")
+            logger.info(
+                "Mooncake store warmup successfully. "
+                "[startup-timing] mooncake_store_warmup elapsed=%.3fs",
+                time.perf_counter() - warmup_tic,
+            )
 
             self.enable_storage_metrics = False
             if storage_config is not None:
