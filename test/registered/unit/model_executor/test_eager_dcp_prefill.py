@@ -6,6 +6,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.dcp import layout, planner
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -15,7 +16,6 @@ from sglang.srt.model_executor.runner import eager_runner, prefill_cuda_graph_ru
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
-from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.models.kimi_k3 import (
     KimiK3LinearForCausalLM,
     KimiK31ForConditionalGeneration,
@@ -59,6 +59,7 @@ def _batch(prefix, extend=1, mode=ForwardMode.EXTEND):
         seq_lens_sum=n,
         extend_num_tokens=extend,
         extend_seq_lens=torch.tensor([extend], dtype=torch.int32),
+        extend_seq_lens_cpu=[extend],
         extend_prefix_lens=torch.tensor([prefix], dtype=torch.int32),
         extend_prefix_lens_cpu=[prefix],
     )
@@ -195,6 +196,34 @@ class TestEagerDcpPrefill(CustomTestCase):
         )
         return runner, leaf
 
+    def _metadata_runner(self, *, dsa_impl="prims_ts"):
+        runner, leaf = self._runner(supports_mha=True, dsa_impl=dsa_impl)
+        backend = runner.model_runner.attn_backend
+        leaf.device = "cpu"
+        leaf.attn_dcp_size = get_parallel().attn_dcp_size
+        leaf.physical_page_size = 64
+        leaf.kv_cache_dim = KV_DIM
+        leaf.real_page_span = leaf.physical_page_size * leaf.attn_dcp_size
+        leaf._kv_shard_pool = None
+        leaf._dcp_prefill_window_rows = None
+        leaf.dsa_index_kpool = 1
+        leaf.dsa_index_topk = 2048
+        leaf.dsa_topk_backend = DSATopKBackend.SGL_KERNEL
+        self.enterContext(
+            patch(
+                "sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2",
+                lambda lengths: lengths.new_empty(len(lengths) + 1, 2),
+            )
+        )
+        leaf.dsa_kv_cache_store_fp8 = False
+        leaf.use_fused_topk = True
+        leaf._arange_buf = torch.arange(1024, dtype=torch.int32)
+        leaf.req_to_token_pool = backend.req_to_token_pool
+        leaf.token_to_kv_pool.size = 1024
+        leaf.token_to_kv_pool.page_size = leaf.physical_page_size
+        backend.init_forward_metadata = leaf.init_forward_metadata
+        return runner, leaf
+
     def _execute(self, runner, batch, budget=1):
         with (
             ObserveKvAllocations() as allocs,
@@ -217,10 +246,80 @@ class TestEagerDcpPrefill(CustomTestCase):
                 self.assertEqual(shapes, [])
                 self.assertIsNone(metadata.dcp_kv_buffer)
 
+    def test_rank_major_prefill_defers_flattening_until_seed_export(self):
+        """Fresh and cached prefills need only stripe rows, even with a partial last stripe."""
+        runner, leaf = self._metadata_runner()
+        # Reverse two widened allocator pages so logical IDs differ from slots.
+        table = torch.arange(1024, dtype=torch.int32).view(2, 512).flip(0)
+        leaf.req_to_token_pool.req_to_token = table.view(1, -1)
+        for prefix in (0, 512):
+            with self.subTest(prefix=prefix):
+                batch = _batch(prefix=prefix, extend=521 - prefix)
+                plan, shapes = self._execute(runner, batch)
+                self.assertEqual(shapes, [])
+                self.assertIsNone(plan.dcp_kv_buffer)
+                metadata = leaf.forward_metadata
+                self.assertIsNone(metadata.page_table_1_flattened)
+                self.assertEqual(metadata.dcp_rank_starts.tolist(), [0, 66])
+                self.assertEqual(
+                    metadata.dcp_local_kv_rows.tolist(), list(range(64, 128)) + [0, 1]
+                )
+                ids = torch.tensor([[0, 511, 512, 520, -1]], dtype=torch.int32)
+                seed = leaf.prepare_mtp_seed_indices(ids, batch.forward_mode)
+                self.assertEqual(seed.tolist(), [[512, 1023, 0, 8, -1]])
+
+    def test_short_kv_requires_page_rounded_savings_and_one_receive(self):
+        runner, leaf = self._metadata_runner()
+        # 81 live queries pay for exactly nine pages at half the remap size.
+        for n, extend, window, reorder in (
+            (576, 81, None, True),
+            (577, 89, None, False),
+            (577, 90, 64, False),
+        ):
+            with self.subTest(n=n, extend=extend, window=window):
+                leaf._dcp_prefill_window_rows = window
+                batch = _batch(prefix=n - extend, extend=extend)
+                batch.global_num_tokens_cpu = [extend + 1]
+                self._execute(runner, batch)
+                metadata = leaf.forward_metadata
+                self.assertEqual(len(metadata.dsa_cache_seqlens_int32), extend + 1)
+                self.assertEqual(metadata.dcp_logical_kv_rows is not None, reorder)
+                self.assertEqual(metadata.dcp_prefill_groups is not None, window == 64)
+
+    def test_request_major_prefill_keeps_only_rank_owned_rows(self):
+        self.ctx.override("test", dsa_prefill_backend="trtllm")
+        runner, leaf = self._metadata_runner(dsa_impl="trtllm")
+        self._execute(runner, _batch(prefix=512, extend=9))
+        metadata = leaf.forward_metadata
+        self.assertIsNone(metadata.dcp_rank_starts)
+        self.assertEqual(metadata.page_table_1_flattened.tolist(), list(range(521)))
+        self.assertEqual(metadata.dcp_local_kv_rows.tolist(), list(range(65)))
+
+    def test_non_dcp_fp8_mha_flattens_only_cached_prefixes(self):
+        with get_parallel().override(
+            dcp_size=1, attn_dcp_size=1, dcp_rank=0, attn_dcp_rank=0, dcp_enabled=False
+        ):
+            runner, leaf = self._metadata_runner()
+            for prefix in (64, 0):
+                with self.subTest(prefix=prefix):
+                    self._execute(runner, _batch(prefix=prefix))
+                    self.assertTrue(leaf.use_mha)
+                    metadata = leaf.forward_metadata
+                    self.assertIsNone(metadata.dcp_local_kv_rows)
+                    if prefix:
+                        self.assertEqual(
+                            metadata.page_table_1_flattened.tolist(), list(range(65))
+                        )
+                    else:
+                        self.assertIsNone(metadata.page_table_1_flattened)
+
     def test_short_mha_keeps_local_prefix_ids(self):
-        runner, leaf = self._runner(supports_mha=True)
+        runner, leaf = self._metadata_runner()
         metadata, shapes = self._execute(runner, _batch(prefix=64))
         self.assertTrue(leaf.use_mha)
+        self.assertEqual(
+            leaf.forward_metadata.page_table_1_flattened.tolist(), list(range(65))
+        )
         self.assertEqual(metadata.dcp_local_prefix_kv_indices.tolist(), list(range(8)))
         self.assertEqual(metadata.dcp_kv_indptr.tolist(), [0, 65])
         self.assertEqual(metadata.dcp_kv_indices.tolist(), list(range(65)))
@@ -245,30 +344,14 @@ class TestEagerDcpPrefill(CustomTestCase):
                 self.assertEqual(shapes, [(65, 1, KV_DIM)])
                 self.assertEqual(metadata.dcp_kv_buffer.shape, shapes[0])
 
-    def test_graph_capture_and_replay_keep_the_bucket_payload(self):
-        eager, _ = self._runner()
+    def test_generic_graph_plan_keeps_the_default_kv_payload(self):
+        eager, _ = self._runner(has_dsa=False, prefill_backend="flashinfer")
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner.model_runner = eager.model_runner
-        runner._dcp_extend_active = True
-        runner._dcp_kv_buffers = {}
-        runner._is_full_backend = False
-        runner.use_captured_attn_metadata = False
-        bucket = _batch(prefix=0, extend=8)
-        shape = ShapeKey(size=8)
-        live = _batch(prefix=0, extend=5)
-        with (
-            envs.SGLANG_DSA_DCP_PREFILL_KV_RECV_BUDGET_MB.override(1),
-            forward_context(
-                ForwardContext(attn_backend=eager.model_runner.attn_backend)
-            ),
-        ):
-            runner._init_forward_metadata_for_capture(bucket, shape)
-            captured = bucket.attn_dcp_metadata.dcp_kv_buffer
-            runner._prepare_forward_metadata_for_replay(live, bucket, shape)
-        self.assertEqual(captured.shape, (8, 1, KV_DIM))
-        self.assertIs(live.attn_dcp_metadata.dcp_kv_buffer, captured)
-        self.assertIs(bucket.attn_dcp_metadata, live.attn_dcp_metadata)
-        self.assertEqual(live.attn_dcp_metadata.dcp_kv_indices.tolist(), list(range(5)))
+        with envs.SGLANG_DSA_DCP_PREFILL_KV_RECV_BUDGET_MB.override(1):
+            plan = runner._plan_dcp_metadata(_batch(prefix=0, extend=5))
+        self.assertEqual(plan.dcp_kv_buffer.shape, (5, 1, KV_DIM))
+        self.assertEqual(plan.dcp_kv_indices.tolist(), list(range(5)))
 
 
 if __name__ == "__main__":

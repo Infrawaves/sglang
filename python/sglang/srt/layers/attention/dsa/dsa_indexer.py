@@ -1720,9 +1720,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if batch_size:
             ks, ke = metadata.get_indexer_kvcache_range()
             q_offset = ks.shape[0]
-            tp_split = self._indexer_tp_split(
-                forward_batch=forward_batch, q_offset=q_offset
-            )
+            # HIP owns its DCP row split and needs the receive buffer up front.
+            if not _is_hip:
+                tp_split = self._indexer_tp_split(
+                    forward_batch=forward_batch, q_offset=q_offset
+                )
         # TP only needs the full receive buffer after the last logits chunk dies.
         if tp_split is None and topk_result is None:
             topk_result = torch.full(

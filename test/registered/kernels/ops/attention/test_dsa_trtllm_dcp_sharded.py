@@ -537,11 +537,22 @@ class TestPrimsTsDcpPrefill(CustomTestCase):
                 self.subTest(rank=rank),
                 get_parallel().override(dcp_rank=rank, attn_dcp_rank=rank),
             ):
-                self._check_prefill(rank, lens)
+                self._check_prefill(rank, lens, [min(n, 3) for n in lens])
 
-    def _check_prefill(self, rank, lens):
+    def test_short_kv_prefill(self):
+        # The ragged batch fills 33 logical pages. Stripe gaps spill into a 34th.
+        for rank, lens, extend in (
+            (3, [2051], [2051]),
+            (7, [1, 9, 2102], [1, 9, 287]),
+        ):
+            with (
+                self.subTest(rank=rank),
+                get_parallel().override(dcp_rank=rank, attn_dcp_rank=rank),
+            ):
+                self._check_prefill(rank, lens, extend, logical_kv=True)
+
+    def _check_prefill(self, rank, lens, extend, *, logical_kv=False):
         device = "cuda"
-        extend = [min(n, 3) for n in lens]
         backend, batch = self._make_prefill(rank, lens, extend)
         table = backend.req_to_token_pool.req_to_token
         logical = torch.cat([row[:n] for row, n in zip(table, lens)])
@@ -585,13 +596,21 @@ class TestPrimsTsDcpPrefill(CustomTestCase):
 
         def attend(*, kv_cache, indices, lengths, **kwargs):
             self.assertEqual(len(received), 1)
-            self.assertEqual(kv_cache.data_ptr(), received[0].data_ptr())
+            self.assertEqual(len(received[0]), sum(n + (-n % 8) for n in lens))
             rows = kv_cache.view(torch.int32).reshape(-1, DIM // 4)
-            self.assertEqual(len(rows), len(received[0]) + (-len(received[0]) % PAGE))
-            self.assertFalse(rows[len(received[0]) :].any())
+            count = len(logical) if logical_kv else len(received[0])
+            self.assertEqual(len(rows), count + (-count % PAGE))
+            self.assertFalse(rows[count:].any())
             self.assertTrue(torch.equal(lengths, visible.clamp_max(TOPK)))
             valid = ~tail & (original >= 0)
-            self.assertTrue(torch.equal(indices == -1, ~valid))
+            if logical_kv:
+                self.assertEqual(indices.data_ptr(), ids.data_ptr())
+                self.assertTrue(
+                    torch.equal(rows[:count], logical[:, None].expand_as(rows[:count]))
+                )
+            else:
+                self.assertEqual(kv_cache.data_ptr(), received[0].data_ptr())
+                self.assertTrue(torch.equal(indices == -1, ~valid))
             self.assertTrue(
                 torch.equal(rows[indices[valid], 0], logical[original[valid]])
             )
