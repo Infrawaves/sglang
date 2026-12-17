@@ -19,6 +19,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
@@ -188,6 +189,11 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     # A different skip policy must not reuse previously tuned tactics.
     skip_ops = get_flashinfer_autotune_skip_ops(mr)
     model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
+    if envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get() and not mr.is_draft_worker:
+        extend_tokens = (
+            max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+        )
+        model_key_parts.append(f"extend_tokens={extend_tokens}")
     if mr.is_draft_worker:
         model_key_parts.append(f"draft_quant={mr.model_config.quantization}")
     model_key = "|".join(model_key_parts)
@@ -319,8 +325,87 @@ def _apply_autotune_overrides(tuner: AutoTuner, env: dict[str, str]) -> None:
         )
 
 
+def _is_valid_autotune_cache(cache_path: Path, env: dict[str, str]) -> bool:
+    """Return True iff ``cache_path`` has loadable tactics for ``env``.
+
+    FlashInfer's ``load_configs`` silently ignores a file whose ``_metadata``
+    does not match ``env``, so existence alone is not a cache hit.
+    """
+    if not cache_path.is_file():
+        return False
+    try:
+        configs = json.loads(cache_path.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(configs, dict):
+        return False
+    if configs.get("_metadata") != env:
+        return False
+    return any(not k.startswith("_") for k in configs)
+
+
+def _save_autotune_configs_atomic(tuner: AutoTuner, cache_path: Path) -> None:
+    """Write tactics to a sibling temp file then replace so concurrent readers never see a partial JSON."""
+    tmp_path = cache_path.with_name(
+        f"{cache_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    )
+    try:
+        tuner.save_configs(str(tmp_path))
+        if tmp_path.exists():
+            os.replace(tmp_path, cache_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def try_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
+    """Load persisted tactics without running a dummy forward when opted in.
+
+    Returns True iff valid, TP-consistent cached tactics were loaded and the
+    caller can skip both dummy buffer allocation and the warmup forward.
+    """
+    if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        return False
+    if not envs.SGLANG_FLASHINFER_AUTOTUNE_SKIP_WARMUP_ON_CACHE_HIT.get():
+        return False
+    mr = model_runner
+    if (
+        get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
+        and not mr.is_draft_worker
+    ):
+        # MegaMoE initializes its per-layer capacity profiles during the warmup forward.
+        return False
+
+    from flashinfer.autotuner import AutoTuner, _collect_metadata
+
+    cache_path = flashinfer_autotune_cache_path(mr)
+    sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
+    env = _collect_metadata()
+    if sync_group is not None:
+        _drop_diverged_autotune_cache(cache_path, sync_group, env)
+    if not _is_valid_autotune_cache(cache_path, env):
+        return False
+
+    tuner = AutoTuner.get()
+    tuner.load_configs(str(cache_path))
+    model_config = getattr(mr, "model_config", None)
+    if model_config is not None and is_kimi_k31(model_config.hf_config):
+        _apply_autotune_overrides(tuner, env)
+    logger.info(
+        "FlashInfer autotune skipped (cache hit, dummy forward skipped): %s",
+        cache_path,
+    )
+    return True
+
+
 @contextlib.contextmanager
-def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
+def flashinfer_autotune_context(
+    model_runner: ModelRunner,
+    *,
+    run_lm_head: bool,
+    force_tune: bool = False,
+    _skip_divergence_check: bool = False,
+    _result: Optional[list[bool]] = None,
+):
     from flashinfer import autotune_v2
 
     # The gate below decides on the same inputs load_configs does.
@@ -337,7 +422,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     kimi_k31 = model_config is not None and is_kimi_k31(model_config.hf_config)
     if reuse_cache:
         autotune_cache = cache_path
-        if sync_group is not None:
+        if sync_group is not None and not _skip_divergence_check:
             _drop_diverged_autotune_cache(cache_path, sync_group, env)
         logger.info("Running FlashInfer autotune with cache: %s", autotune_cache)
     else:
@@ -368,7 +453,11 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
         tuner = AutoTuner.get()
         if reuse_cache and autotune_cache.is_file():
             tuner.load_configs(str(autotune_cache))
-            if kimi_k31:
+            if (
+                kimi_k31
+                and not force_tune
+                and _is_valid_autotune_cache(autotune_cache, env)
+            ):
                 # Deterministic restarts: run the warmup outside tuning mode so
                 # every op takes its cached tactic.
                 _apply_autotune_overrides(tuner, env)
@@ -387,6 +476,8 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
                     autotune_cache.unlink(missing_ok=True)
                 torch.cuda.current_stream().wait_stream(mr.forward_stream)
                 logger.info("FlashInfer autotune skipped: reused cached tactics.")
+                if _result is not None:
+                    _result.append(False)
                 return
         mega_context = empty_context()
         if (
@@ -422,19 +513,48 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
         ):
             yield
         if reuse_cache:
-            tuner.save_configs(str(autotune_cache))
+            _save_autotune_configs_atomic(tuner, autotune_cache)
         if kimi_k31:
             _apply_autotune_overrides(tuner, env)
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
     logger.info("FlashInfer autotune completed.")
+    if _result is not None:
+        _result.append(True)
 
 
 def run_flashinfer_autotune_forward(
-    model_runner: ModelRunner, forward_fn: Callable[[], None], *, run_lm_head: bool
-) -> None:
-    """Run flashinfer autotune forward."""
-    with flashinfer_autotune_context(model_runner, run_lm_head=run_lm_head):
+    model_runner: ModelRunner,
+    forward_fn: Callable[[], None],
+    *,
+    run_lm_head: bool,
+    force_tune: bool = False,
+    _skip_cache_load: bool = False,
+) -> bool:
+    """Run flashinfer autotune forward. Returns True if tuning ran."""
+    if not force_tune and not _skip_cache_load:
+        if try_load_flashinfer_autotune_cache(model_runner):
+            return False
+    # Only skip the divergence check when try_load_flashinfer_autotune_cache
+    # actually ran it (both cache reuse and skip-warmup enabled, non-MegaMoE).
+    divergence_already_checked = (
+        _skip_cache_load
+        and envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+        and envs.SGLANG_FLASHINFER_AUTOTUNE_SKIP_WARMUP_ON_CACHE_HIT.get()
+        and not (
+            get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
+            and not model_runner.is_draft_worker
+        )
+    )
+    did_tune: list[bool] = []
+    with flashinfer_autotune_context(
+        model_runner,
+        run_lm_head=run_lm_head,
+        force_tune=force_tune,
+        _skip_divergence_check=divergence_already_checked,
+        _result=did_tune,
+    ):
         forward_fn()
+    return bool(did_tune and did_tune[0])
 
 
 def maybe_flashinfer_autotune_speculative_draft(
@@ -470,7 +590,10 @@ def maybe_flashinfer_autotune_speculative_draft(
 
 
 def maybe_flashinfer_autotune_extend(
-    runner: BaseRunner, *, decode_num_tokens: int
+    runner: BaseRunner,
+    *,
+    decode_num_tokens: int,
+    force_tune: bool = False,
 ) -> None:
     """Also autotune kernels at the prefill token ceiling.
 
@@ -495,7 +618,9 @@ def maybe_flashinfer_autotune_extend(
         # ranks, so a model that has nothing to tune must decline before it.
         prefill_autotune = None
     if prefill_autotune is not None and mr.is_generation and not mr.is_draft_worker:
-        with flashinfer_autotune_context(mr, run_lm_head=False):
+        with flashinfer_autotune_context(
+            mr, run_lm_head=False, force_tune=force_tune
+        ):
             tuned = prefill_autotune(num_tokens, dtype=mr.dtype)
         if tuned:
             return
@@ -552,7 +677,9 @@ def maybe_flashinfer_autotune_extend(
         f"({batch_size} seqs x {per_req} tokens).",
     )
     try:
-        run_flashinfer_autotune_forward(mr, forward_fn, run_lm_head=False)
+        run_flashinfer_autotune_forward(
+            mr, forward_fn, run_lm_head=False, force_tune=force_tune
+        )
     except torch.OutOfMemoryError:
         if _autotune_tactic_sync_group(get_parallel().tp_group) is not None:
             # Tuning is collective: this rank has stopped reducing while its

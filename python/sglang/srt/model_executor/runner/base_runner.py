@@ -45,6 +45,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     maybe_flashinfer_autotune_extend,
     run_flashinfer_autotune_forward,
     should_run_flashinfer_autotune,
+    try_load_flashinfer_autotune_cache,
 )
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -283,16 +284,27 @@ class BaseRunner(ABC):
                 prepare_model_resources(mr)
 
         if should_run_flashinfer_autotune(self.model_runner):
-            buffers, batch_size = self._autotune_buffers()
-            assert buffers is not None, (
-                "_autotune_buffers() must return a reusable buffer set for autotune"
-            )
-            with startup_timer(
-                f"warmup.flashinfer_autotune({_role}, batch_size={batch_size})"
-            ):
-                self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
-            with startup_timer(f"warmup.flashinfer_autotune_extend({_role})"):
-                maybe_flashinfer_autotune_extend(self, decode_num_tokens=batch_size)
+            with startup_timer(f"warmup.flashinfer_autotune_cache_load({_role})"):
+                cache_loaded = try_load_flashinfer_autotune_cache(self.model_runner)
+            if not cache_loaded:
+                buffers, batch_size = self._autotune_buffers()
+                assert buffers is not None, (
+                    "_autotune_buffers() must return a reusable buffer set for autotune"
+                )
+                with startup_timer(
+                    f"warmup.flashinfer_autotune({_role}, batch_size={batch_size})"
+                ):
+                    did_tune = self._flashinfer_autotune(
+                        buffers=buffers,
+                        batch_size=batch_size,
+                        skip_cache_load=True,
+                    )
+                with startup_timer(f"warmup.flashinfer_autotune_extend({_role})"):
+                    maybe_flashinfer_autotune_extend(
+                        self,
+                        decode_num_tokens=batch_size,
+                        force_tune=did_tune,
+                    )
         else:
             logger.info(
                 "[startup-timing] warmup.flashinfer_autotune(%s) skipped", _role
@@ -409,7 +421,9 @@ class BaseRunner(ABC):
             return None
         return max(capture_bs) * tokens_per_req
 
-    def _flashinfer_autotune(self, *, buffers, batch_size):
+    def _flashinfer_autotune(
+        self, *, buffers, batch_size, skip_cache_load: bool = False
+    ) -> bool:
         """Run flashinfer autotune.
 
         buffers / batch_size: a prepared static decode-buffer set and its bs,
@@ -431,8 +445,11 @@ class BaseRunner(ABC):
                 run_ctx=canary_run_ctx,
             )
 
-        run_flashinfer_autotune_forward(
-            self.model_runner, forward_fn, run_lm_head=False
+        return run_flashinfer_autotune_forward(
+            self.model_runner,
+            forward_fn,
+            run_lm_head=False,
+            _skip_cache_load=skip_cache_load,
         )
 
     def _alloc_dummy_decode_buffers(
