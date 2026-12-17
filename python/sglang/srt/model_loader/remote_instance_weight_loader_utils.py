@@ -97,15 +97,27 @@ def try_register_rdma_staging_buffer(model, engine):
 
     device = None
     total = 0
-    for param in model.parameters():
+    for name, param in model.named_parameters():
         if not param.numel():
             continue
         if device is None:
             device = param.device
-        if param.device != device or param.layout != torch.strided:
+        if param.device != device:
+            logger.warning(
+                "Skipping RDMA staging for mixed devices (%s on %s, expected %s).",
+                name,
+                param.device,
+                device,
+            )
+            return None
+        if param.layout != torch.strided:
+            logger.warning(
+                "Skipping RDMA staging for %s with layout %s.", name, param.layout
+            )
             return None
         total += param.numel() * param.element_size()
     if not total:
+        logger.info("Skipping RDMA staging because all parameters are empty.")
         return None
 
     size = min(total, _RDMA_BATCH_BYTES)
@@ -192,6 +204,43 @@ def iter_weight_read_batches(
             length -= size
     if sizes:
         yield destinations, sources, sizes
+
+
+class UnsupportedWeightLayout(ValueError):
+    """A parameter cannot be read or written as a single byte range."""
+
+
+def weight_transfer_layout(name, weight):
+    """Describe the physical order only when the usual contiguous order differs."""
+    import torch
+
+    if not weight.numel():
+        return None
+    if weight.layout != torch.strided:
+        raise UnsupportedWeightLayout(
+            f"Weight {name} has unsupported layout {weight.layout}"
+        )
+    if weight.is_contiguous():
+        return None
+    if not torch.ops.aten.is_non_overlapping_and_dense(weight):
+        raise UnsupportedWeightLayout(
+            f"Weight {name} has gaps or overlapping elements "
+            f"(shape={tuple(weight.shape)}, stride={weight.stride()})"
+        )
+    # Use lists on both sides of the JSON round trip. Offsets are already
+    # included in data_ptr() and need not be identical on different hosts.
+    return [list(weight.shape), list(weight.stride())]
+
+
+WeightInfo = tuple[int, int, int] | tuple[int, int, int, list[list[int]]]
+
+
+def _weight_info(name, weight) -> WeightInfo:
+    layout = weight_transfer_layout(name, weight)
+    info = (weight.data_ptr(), weight.numel(), weight.element_size())
+    # Keep the three-field wire format for contiguous weights. A dense
+    # transpose needs the fourth field to rule out a different byte order.
+    return info if layout is None else (*info, layout)
 
 
 def _iter_manifest_parameters(model):
@@ -456,11 +505,7 @@ def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] =
     weight_mr_dict = {}
     spans = []
     for name, weight in _iter_manifest_parameters(model):
-        weight_mr_dict[name] = (
-            weight.data_ptr(),
-            weight.numel(),
-            weight.element_size(),
-        )
+        weight_mr_dict[name] = _weight_info(name, weight)
         nbytes = weight.numel() * weight.element_size()
         if nbytes:
             spans.append((weight.data_ptr(), nbytes))
@@ -509,7 +554,12 @@ def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] =
     except BaseException:
         # The caller only learns about blocks we return, so a partial registration
         # would stay pinned with nobody holding a handle.
-        deregister_memory_region(transfer_engine, registered_blocks, protocol=protocol)
+        if not deregister_memory_region(
+            transfer_engine, registered_blocks, protocol=protocol
+        ):
+            raise UndrainedWeightRead(
+                "Could not roll back a partial weight registration"
+            )
         raise
 
     logger.debug(
@@ -641,6 +691,12 @@ def register_memory_region_v1(model, transfer_engine):
     seen_blocks = set()
     try:
         for name, weight in _iter_manifest_parameters(model):
+            # This legacy path is used when torch is unavailable.
+            weight_mr_dict[name] = (
+                weight.data_ptr(),
+                weight.numel(),
+                weight.element_size(),
+            )
             size = weight.numel() * weight.element_size()
             block = (weight.data_ptr(), size)
             # One registration per byte range; aliases would otherwise register
@@ -654,15 +710,13 @@ def register_memory_region_v1(model, transfer_engine):
                     )
                 seen_blocks.add(block)
                 registered_blocks.append(block)
-            weight_mr_dict[name] = (
-                weight.data_ptr(),
-                weight.numel(),
-                weight.element_size(),
-            )
     except BaseException:
         # The caller only learns about blocks we return, so a partial
         # registration would stay pinned with nobody holding a handle.
-        deregister_memory_region(transfer_engine, registered_blocks)
+        if not deregister_memory_region(transfer_engine, registered_blocks):
+            raise UndrainedWeightRead(
+                "Could not roll back a partial weight registration"
+            )
         raise
 
     end_tic = time.time()
@@ -678,11 +732,7 @@ def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = 
     # A fused weight may have no parameter at the start of its allocation.
     storages = {}
     for name, weight in _iter_manifest_parameters(model):
-        weight_mr_dict[name] = (
-            weight.data_ptr(),
-            weight.numel(),
-            weight.element_size(),
-        )
+        weight_mr_dict[name] = _weight_info(name, weight)
         if weight.numel():
             storage = weight.untyped_storage()
             base = storage.data_ptr()
@@ -738,7 +788,12 @@ def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = 
     except BaseException:
         # The caller only learns about blocks we return, so a partial
         # registration would stay pinned with nobody holding a handle.
-        deregister_memory_region(transfer_engine, registered_blocks, protocol=protocol)
+        if not deregister_memory_region(
+            transfer_engine, registered_blocks, protocol=protocol
+        ):
+            raise UndrainedWeightRead(
+                "Could not roll back a partial weight registration"
+            )
         raise
 
     end_tic = time.time()

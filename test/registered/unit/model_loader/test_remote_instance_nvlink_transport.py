@@ -536,6 +536,11 @@ class TestReaderRegistrationRelease(CustomTestCase):
 
 
 class _FakeWeight:
+    layout = torch.strided
+
+    def is_contiguous(self):
+        return True
+
     def __init__(self, ptr, numel=8, element_size=2):
         self._ptr, self._numel, self._element_size = ptr, numel, element_size
 
@@ -653,6 +658,33 @@ class TestSnapshotRegistration(CustomTestCase):
                 ),
                 name,
             )
+
+    def test_seed_rejects_gaps_and_overlap_before_registration(self):
+        for view in (self.pool[::2], self.pool[-1:].expand(3)):
+            self.model.invalid = torch.nn.Parameter(view)
+            engine = _RecordingEngine()
+            with (
+                self.subTest(stride=view.stride()),
+                self.assertRaisesRegex(ValueError, "invalid.*gaps or overlapping"),
+            ):
+                register_memory_region_v2(self.model, engine)
+            self.assertEqual(engine.registered, [])
+
+    def test_failed_registration_rollback_blocks_disk_reload(self):
+        from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+            UndrainedWeightRead,
+        )
+
+        engine = _RecordingEngine(fail_on_call=1)
+        engine.batch_unregister_memory = mock.Mock(return_value=-1)
+        engine.unregister_memory = mock.Mock(return_value=-1)
+        with (
+            mock.patch.object(
+                torch.cuda.memory, "memory_snapshot", return_value=self.snapshot
+            ),
+            self.assertRaises(UndrainedWeightRead),
+        ):
+            register_memory_region_v2(self.model, engine, protocol="rdma")
 
     def test_rejected_pool_releases_the_previous_registration(self):
         engine = _RecordingEngine(fail_on_call=1)

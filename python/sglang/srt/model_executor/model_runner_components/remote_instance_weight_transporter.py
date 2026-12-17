@@ -18,15 +18,12 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     MNNVL_PROTOCOL,
     NVLINK_PROTOCOLS,
     RemoteInstanceWeightLoaderBackend,
+    WeightInfo,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
 )
 from sglang.srt.model_loader.weight_mem_pool import weight_mem_pool_requested
-from sglang.srt.runtime_context import (
-    get_model,
-    get_parallel,
-    remote_instance_transfer_engine_enabled,
-)
+from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 from sglang.srt.utils.nvlink_fabric_utils import (
     NvlinkFabricIdentity,
@@ -48,7 +45,7 @@ class _TransportEndpoint:
     engine: Any
     session_id: str
     fabric_identity: Optional[NvlinkFabricIdentity] = None
-    weight_info: Optional[dict[str, tuple[int, int, int]]] = None
+    weight_info: Optional[dict[str, WeightInfo]] = None
 
     def to_payload(self) -> dict:
         return {
@@ -97,7 +94,7 @@ class RemoteInstanceWeightTransporter:
         return endpoint.protocol if endpoint is not None else None
 
     @property
-    def weight_info(self) -> Optional[dict[str, tuple[int, int, int]]]:
+    def weight_info(self) -> Optional[dict[str, WeightInfo]]:
         endpoint = self._primary_endpoint()
         return endpoint.weight_info if endpoint is not None else None
 
@@ -299,7 +296,9 @@ class RemoteInstanceWeightTransporter:
 
     def maybe_register_and_publish_weight_info(self) -> None:
         if (
-            remote_instance_transfer_engine_enabled()
+            # A reader also initializes an engine, but only explicit seeds
+            # have a bootstrap server and need permanent registrations.
+            get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
             # The draft shares the target's rank, the bootstrap server's
             # key, so publishing here would replace the target's manifest.
             and not self.is_draft_worker
