@@ -38,7 +38,7 @@ def warn_if_slow_preprocessing(
         "Slow request %s: %.0f ms (rid=%s%s)",
         what,
         elapsed_ms,
-        getattr(request, "rid", None),
+        getattr(request, "rid", None) or getattr(request, "request_id", None),
         "".join(f", {name}={value}" for name, value in details.items()),
     )
 

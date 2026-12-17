@@ -101,6 +101,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
 )
+from sglang.srt.entrypoints.openai.serving_base import warn_if_slow_preprocessing
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
@@ -120,6 +121,8 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
     resolve_walle_level,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.process_request_preprocessor import _RemoteTraceback
+from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
@@ -205,7 +208,8 @@ _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotati
 class OpenAIServingResponses(OpenAIServingChat):
     """Handler for /v1/responses requests"""
 
-    # Needs a tool server and extra constructor arguments a preprocessor child lacks.
+    # Not instantiated in preprocessor children; _make_request delegates
+    # _process_messages to the child's OpenAIServingChat instance.
     supports_process_preprocessing = False
 
     def __init__(
@@ -519,7 +523,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
             logger.exception("Error in preprocessing prompt inputs")
-            return self.create_error_response(f"{e} {e.__cause__}")
+            cause = None if isinstance(e.__cause__, _RemoteTraceback) else e.__cause__
+            return self.create_error_response(f"{e} {cause}")
 
         try:
             cache_params = self._cache_request_params(request)
@@ -1052,7 +1057,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
-        processed_messages = self._process_messages(
+        processed_messages = await self._run_process_messages(
+            request,
             chat_request,
             is_multimodal,
             output_constrained=request.has_json_schema_constraint(),
@@ -1072,6 +1078,55 @@ class OpenAIServingResponses(OpenAIServingChat):
         engine_prompts = [engine_prompt]
 
         return messages, request_prompts, engine_prompts, processed_messages
+
+    async def _run_process_messages(
+        self,
+        request: ResponsesRequest,
+        chat_request: ChatCompletionRequest,
+        is_multimodal: bool,
+        *,
+        output_constrained: bool,
+    ) -> MessageProcessingResult:
+        preprocessor = getattr(
+            self.tokenizer_manager, "process_request_preprocessor", None
+        )
+        if preprocessor is not None:
+            offloaded = await preprocessor.process_messages(
+                chat_request,
+                is_multimodal,
+                output_constrained=output_constrained,
+            )
+            if offloaded is not None:
+                processed_messages, chat_template_kwargs = offloaded
+                chat_request.chat_template_kwargs = chat_template_kwargs
+                return processed_messages
+
+        run_in_preprocessor = getattr(
+            self.tokenizer_manager, "run_in_request_preprocessor", None
+        )
+        if run_in_preprocessor is None:
+            return self._process_messages(
+                chat_request,
+                is_multimodal,
+                output_constrained=output_constrained,
+            )
+
+        def process_timed():
+            started = monotonic_time()
+            result = self._process_messages(
+                chat_request,
+                is_multimodal,
+                output_constrained=output_constrained,
+            )
+            return result, monotonic_time() - started
+
+        processed_messages, elapsed_s = await run_in_preprocessor(process_timed)
+        warn_if_slow_preprocessing(
+            "responses conversion on the in-process thread",
+            elapsed_s,
+            request,
+        )
+        return processed_messages
 
     def _make_request_with_harmony(
         self,

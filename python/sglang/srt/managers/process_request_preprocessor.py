@@ -408,6 +408,38 @@ def _child_convert(handler_cls: type, request: Any, raw_headers):
     return ("ok", adapted, packed_ids, processed_payload)
 
 
+def _child_process_messages(
+    handler_cls: type,
+    chat_request: Any,
+    is_multimodal: bool,
+    output_constrained: bool,
+):
+    handler = _CHILD_STATE.handler(handler_cls)
+    try:
+        result = handler._process_messages(
+            chat_request,
+            is_multimodal,
+            output_constrained=output_constrained,
+        )
+    except NeedsInProcessConversion as e:
+        return ("fallback", str(e))
+    except Exception as e:
+        return ("error", _portable_exception(e), traceback.format_exc())
+
+    # ResponseTemplateToolDetector attaches a lazy closure that cannot cross IPC.
+    if result.message_start_tool_call_constraint is not None:
+        return (
+            "fallback",
+            "response_template message_start_tool_call_constraint is not picklable",
+        )
+
+    packed_ids = None
+    if isinstance(result.prompt_ids, list):
+        packed_ids = pack_token_ids(result.prompt_ids)
+        result.prompt_ids = []
+    return ("ok", result, packed_ids, chat_request.chat_template_kwargs)
+
+
 # ----------------------------------------------------------------------------
 # Parent (tokenizer worker) side
 # ----------------------------------------------------------------------------
@@ -624,3 +656,75 @@ class ProcessRequestPreprocessor:
         else:
             processed = value
         return adapted, processed
+
+    def _chat_handler_cls(self) -> Optional[type]:
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+
+        if OpenAIServingChat in self._handler_classes:
+            return OpenAIServingChat
+        for cls in self._handler_classes:
+            if issubclass(cls, OpenAIServingChat):
+                return cls
+        return None
+
+    async def process_messages(
+        self,
+        chat_request: Any,
+        is_multimodal: bool,
+        *,
+        output_constrained: bool = False,
+    ) -> Optional[Tuple[Any, Any]]:
+        """Run ``OpenAIServingChat._process_messages`` in a child process.
+
+        Returns ``(processed_messages, chat_template_kwargs)`` or ``None`` when
+        the caller should run the step on the in-process thread instead.
+        """
+        pool = self._pool
+        handler_cls = self._chat_handler_cls()
+        if pool is None or handler_cls is None or not self.ready:
+            if pool is not None and handler_cls is not None and not self.ready:
+                self._warn_once(
+                    "not-ready",
+                    "Request preprocessor processes are not ready yet; converting "
+                    "on the in-process thread until they are.",
+                )
+            return None
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(
+                pool,
+                _child_process_messages,
+                handler_cls,
+                chat_request,
+                is_multimodal,
+                output_constrained,
+            )
+        except BrokenProcessPool as e:
+            self._handle_broken_pool(pool, e)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._warn_once(
+                ("process-messages-error", type(e)),
+                "Out-of-process message processing failed (%r); using the "
+                "in-process thread for this request.",
+                e,
+            )
+            return None
+
+        status = result[0]
+        if status == "fallback":
+            self._warn_once(
+                ("fallback", result[1]),
+                "Request conversion needs the in-process thread: %s",
+                result[1],
+            )
+            return None
+        if status == "error":
+            _, exc, remote_tb = result
+            raise _local_exception(exc) from _RemoteTraceback(remote_tb)
+
+        _, processed, packed_ids, chat_template_kwargs = result
+        if packed_ids is not None:
+            processed.prompt_ids = unpack_token_ids(packed_ids)
+        return processed, chat_template_kwargs
