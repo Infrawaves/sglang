@@ -36,6 +36,7 @@ _MOONCAKE_ERR_ADDRESS_NOT_REGISTERED = -3
 # Dropping the last ticket can itself block in the native destructor.
 _undrained_weight_reads = []
 _RDMA_DRAIN_TIMEOUT_MS = 30_000
+_RDMA_BATCH_BYTES = 256 << 20
 
 
 class UndrainedWeightRead(RuntimeError):
@@ -90,14 +91,84 @@ def read_rdma_weight_batch(
         ) from exc
 
 
-def iter_weight_read_batches(client_ptrs, seed_ptrs, lengths, protocol):
+def try_register_rdma_staging_buffer(model, engine):
+    """Allocate a single receive region on the parameter device."""
+    import torch
+
+    device = None
+    total = 0
+    for param in model.parameters():
+        if not param.numel():
+            continue
+        if device is None:
+            device = param.device
+        if param.device != device or param.layout != torch.strided:
+            return None
+        total += param.numel() * param.element_size()
+    if not total:
+        return None
+
+    size = min(total, _RDMA_BATCH_BYTES)
+    try:
+        buffer = torch.empty(size, dtype=torch.uint8, device=device)
+        # A cached allocation can still have work queued on its owning stream.
+        if buffer.is_cuda:
+            torch.cuda.current_stream(device).synchronize()
+        ret = engine.register_memory(buffer.data_ptr(), size)
+        if ret != 0:
+            raise RuntimeError(f"register_memory returned {ret}")
+    except (RuntimeError, MemoryError) as exc:
+        logger.warning(
+            "RDMA staging unavailable (%s). Registering weight storage directly.",
+            exc,
+        )
+        return None
+    return buffer
+
+
+def read_staged_rdma_weight_batch(buffer, engine, session, targets, sources, sizes):
+    """Pack one RDMA read into the registered buffer, then scatter locally."""
+    import torch
+
+    ptr = buffer.data_ptr()
+    packed = []
+    for size in sizes:
+        packed.append(ptr)
+        ptr += size
+    if ptr - buffer.data_ptr() > buffer.numel():
+        raise ValueError("RDMA batch exceeds the registered staging buffer")
+    # The receive buffer owns the in-flight bytes. Keep it alive on timeout.
+    if not read_rdma_weight_batch(buffer, engine, session, packed, sources, sizes):
+        return False
+    offset = 0
+    for target, size in zip(targets, sizes, strict=True):
+        target.copy_(buffer[offset : offset + size], non_blocking=True)
+        offset += size
+    # The next RDMA write runs outside PyTorch's stream ordering.
+    if buffer.is_cuda:
+        torch.cuda.current_stream(buffer.device).synchronize()
+    return True
+
+
+def release_rdma_staging_buffer(buffer, engine):
+    """Keep the allocation out of the caching allocator if its MR stays live."""
+    blocks = [(buffer.data_ptr(), buffer.numel())]
+    if deregister_memory_region(engine, blocks, protocol="rdma"):
+        return True
+    _undrained_weight_reads.append((buffer, engine, None))
+    return False
+
+
+def iter_weight_read_batches(
+    client_ptrs, seed_ptrs, lengths, protocol, *, staged=False
+):
     """Bound the number of outstanding RDMA slices when a rail fails.
 
     Mooncake can log a redispatch failure per queued 64 KiB slice. Read the
     first slice of actual weights before queuing bulk data, then keep at most
     256 MiB in each synchronous submission. A tensor can span submissions.
     """
-    bulk_bytes = 256 << 20
+    bulk_bytes = _RDMA_BATCH_BYTES
     if protocol != "rdma":
         yield client_ptrs, seed_ptrs, lengths
         return
@@ -105,18 +176,19 @@ def iter_weight_read_batches(client_ptrs, seed_ptrs, lengths, protocol):
     remaining = 64 << 10 if sum(lengths) > bulk_bytes else bulk_bytes
     destinations, sources, sizes = [], [], []
     for dst, src, length in zip(client_ptrs, seed_ptrs, lengths, strict=True):
+        offset = 0
         while length > 0:
             size = min(length, remaining)
-            destinations.append(dst)
-            sources.append(src)
+            # Staged destinations are byte views. Direct reads use addresses.
+            destinations.append(dst[offset : offset + size] if staged else dst + offset)
+            sources.append(src + offset)
             sizes.append(size)
             remaining -= size
             if remaining == 0:
                 yield destinations, sources, sizes
                 destinations, sources, sizes = [], [], []
                 remaining = bulk_bytes
-            dst += size
-            src += size
+            offset += size
             length -= size
     if sizes:
         yield destinations, sources, sizes

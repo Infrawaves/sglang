@@ -52,7 +52,10 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     get_remote_instance_transfer_engine_info_per_rank,
     iter_weight_read_batches,
     read_rdma_weight_batch,
+    read_staged_rdma_weight_batch,
     register_memory_region,
+    release_rdma_staging_buffer,
+    try_register_rdma_staging_buffer,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -3303,7 +3306,11 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             load_config.remote_instance_weight_loader_backend
             == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE
         ):
-            if load_config.remote_instance_weight_loader_transfer_engine is None:
+            engine = load_config.remote_instance_weight_loader_transfer_engine
+            engine_protocol = (
+                load_config.remote_instance_weight_loader_transfer_engine_protocol
+            )
+            if engine is None:
                 raise RuntimeError(
                     "Transfer engine is not initialized for remote instance "
                     "model loader with `transfer_engine` backend. "
@@ -3311,20 +3318,32 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             logger.info(
                 "TransferEngine registering memory regions (this may take a few seconds)..."
             )
-            # register memory region
-            register_tic = time.time()
-            (
-                self.remote_instance_transfer_engine_weight_info,
-                registered_blocks,
-            ) = register_memory_region(
-                model,
-                load_config.remote_instance_weight_loader_transfer_engine,
-                protocol=load_config.remote_instance_weight_loader_transfer_engine_protocol,
-            )
+            register_tic = time.monotonic()
+            staging = None
+            if (
+                engine_protocol == "rdma"
+                and envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.get()
+                and device_config.device.type == "cuda"
+                and _should_release_reader_registration(engine_protocol)
+            ):
+                staging = try_register_rdma_staging_buffer(model, engine)
+            if staging is None:
+                (
+                    self.remote_instance_transfer_engine_weight_info,
+                    registered_blocks,
+                ) = register_memory_region(model, engine, protocol=engine_protocol)
+            else:
+                # A non-None manifest prevents the runner from registering the
+                # reader again as a seed. Never advertise the scratch address.
+                self.remote_instance_transfer_engine_weight_info = {}
+                registered_blocks = [(staging.data_ptr(), staging.numel())]
             logger.info(
                 "TransferEngine memory regions have been successfully registered "
-                "in %.2fs.",
-                time.time() - register_tic,
+                "in %.2fs. mode=%s regions=%d registered=%.2f MiB",
+                time.monotonic() - register_tic,
+                "staged" if staging is not None else "direct",
+                len(registered_blocks),
+                sum(size for _, size in registered_blocks) / (1 << 20),
             )
 
             # transfer weights
@@ -3332,9 +3351,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             try:
                 success = self.load_model_from_remote_instance_by_transfer_engine(
                     model,
-                    load_config.remote_instance_weight_loader_transfer_engine,
+                    engine,
                     f"http://{load_config.remote_instance_weight_loader_seed_instance_ip}:{load_config.remote_instance_weight_loader_seed_instance_service_port}",
                     load_config.tp_rank,
+                    staging=staging,
                 )
             except UndrainedWeightRead:
                 logger.exception("Cannot safely release the RDMA weight buffers.")
@@ -3342,6 +3362,14 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             except Exception:
                 logger.exception("Transfer from the seed instance raised.")
                 success = False
+            if staging is not None and success is not None:
+                # This temporary allocation is never used by post_load_weights.
+                # Release before any collective, including a peer's abort vote.
+                if not release_rdma_staging_buffer(staging, engine):
+                    logger.error("Could not release the RDMA staging buffer.")
+                    success = None
+                staging = None
+                registered_blocks = None
             # Runs before the release below: a rank that succeeded alone still
             # needs its registration freed to have room for the checkpoint.
             success = self._all_ranks_succeeded(success)
@@ -3356,11 +3384,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 success = self._all_ranks_succeeded(success)
             # Unconditional on failure, so the disk fallback has room to load
             # into; otherwise it depends on what the registration cost.
-            engine_protocol = (
-                load_config.remote_instance_weight_loader_transfer_engine_protocol
-            )
             released = True
-            if not success or _should_release_reader_registration(engine_protocol):
+            if registered_blocks is not None and (
+                not success or _should_release_reader_registration(engine_protocol)
+            ):
                 deregister_tic = time.time()
                 released = deregister_memory_region(
                     load_config.remote_instance_weight_loader_transfer_engine,
@@ -3529,7 +3556,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         current_platform.empty_cache()
 
     def load_model_from_remote_instance_by_transfer_engine(
-        self, model, transfer_engine, seed_url, tp_rank
+        self, model, transfer_engine, seed_url, tp_rank, *, staging=None
     ) -> bool:
         parallel = get_parallel()
         rank = compute_global_rank(parallel.tp_size, parallel.pp_rank, tp_rank)
@@ -3569,10 +3596,15 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     f"got ({tensor.numel()}, {tensor.element_size()})"
                 )
                 return False
-            client_ptr = tensor.data_ptr()
             client_len = tensor.numel() * tensor.element_size()
             seed_ptr_list.append(seed_ptr)
-            client_ptr_list.append(client_ptr)
+            if staging is not None and client_len:
+                # Match the physical bytes used by the direct path, including
+                # nonzero storage offsets and packed quantized weight layouts.
+                flat = tensor.detach().as_strided((tensor.numel(),), (1,))
+                client_ptr_list.append(flat.view(torch.uint8))
+            else:
+                client_ptr_list.append(tensor.data_ptr())
             client_len_list.append(client_len)
 
         # load weights from source instance through TransferEngine
@@ -3586,15 +3618,24 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         )
         completed_bytes = 0
         last_progress = transfer_tic
+        read = (
+            read_staged_rdma_weight_batch
+            if staging is not None
+            else read_rdma_weight_batch
+        )
         for destinations, sources, sizes in iter_weight_read_batches(
-            client_ptr_list, seed_ptr_list, client_len_list, protocol
+            client_ptr_list,
+            seed_ptr_list,
+            client_len_list,
+            protocol,
+            staged=staging is not None,
         ):
             batch_tic = time.monotonic()
             batch_bytes = sum(sizes)
             if protocol == "rdma":
                 try:
-                    ok = read_rdma_weight_batch(
-                        model,
+                    ok = read(
+                        staging if staging is not None else model,
                         transfer_engine,
                         seed_transfer_engine_session_id,
                         destinations,

@@ -331,6 +331,9 @@ class Envs:
     # Overrides whether the reader frees its registration. Unset, the transport
     # decides (see deregister_memory_region).
     SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE = EnvBool(True)
+    # Register one reusable GPU buffer on RDMA readers. Trades a local copy
+    # per batch for fewer memory registrations during startup.
+    SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING = EnvBool(False)
     # HCAs for remote-instance weight transfers, same formats MOONCAKE_DEVICE
     # takes and falling back to it when unset. Separate because mooncake store
     # has to match the HCA the rest of the cluster handshakes on, while this

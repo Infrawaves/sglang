@@ -11,6 +11,7 @@ import sglang.srt.model_loader.remote_instance_weight_loader_utils as weight_uti
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.model_runner_components.remote_instance_weight_transporter import (
     RemoteInstanceWeightTransporter,
     _TransportEndpoint,
@@ -305,6 +306,192 @@ class TestRemoteInstanceFallback(CustomTestCase):
                     model, engine, "seed:1", [8], [16], [4]
                 )
             self.assertEqual(pending, [(model, engine, None)])
+
+
+class TestRemoteInstanceRdmaStaging(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.model = torch.nn.Module()
+        self.backing = torch.full((40005,), -1, dtype=torch.int32)
+        self.model.large = torch.nn.Parameter(self.backing[2:-3], requires_grad=False)
+        self.model.empty = torch.nn.Parameter(torch.empty(0))
+        self.model.scalar = torch.nn.Parameter(torch.tensor(-1.0))
+        self.model.tail = torch.nn.Parameter(torch.zeros(11, dtype=torch.bfloat16))
+        self.engine = Mock()
+        self.engine.register_memory.return_value = 0
+        self.engine.batch_unregister_memory.return_value = 0
+        self.cfg = _load_config("transfer_engine")
+        self.cfg.remote_instance_weight_loader_transfer_engine_protocol = "rdma"
+        self.cfg.remote_instance_weight_loader_transfer_engine = self.engine
+        self.cfg.tp_rank = 0
+        self.loader = loader_mod.RemoteInstanceModelLoader(self.cfg)
+        self.seed = weight_utils.SeedTransferEngineInfo(
+            session_id="seed:1234",
+            weights_info_dict={
+                name: (i << 24, t.numel(), t.element_size())
+                for i, (name, t) in enumerate(self.model.named_parameters(), 1)
+            },
+            protocol="rdma",
+        )
+        self.enterContext(
+            get_parallel().override(
+                world_group=Mock(world_size=1),
+                tp_size=1,
+                tp_rank=0,
+                pp_rank=0,
+            )
+        )
+        self.enterContext(
+            envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.override(True)
+        )
+        self.enterContext(envs.SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE.override(True))
+        self.enterContext(patch.object(weight_utils, "_RDMA_BATCH_BYTES", 70001))
+        self.enterContext(
+            patch.object(loader_mod, "_get_quantization_config", return_value=None)
+        )
+        self.enterContext(
+            patch.object(loader_mod, "_initialize_model", return_value=self.model)
+        )
+        self.enterContext(patch.object(loader_mod, "_process_weights_after_loading"))
+        self.enterContext(
+            patch.object(
+                loader_mod,
+                "get_remote_instance_transfer_engine_info_per_rank",
+                return_value=self.seed,
+            )
+        )
+        self.direct = self.enterContext(
+            patch.object(loader_mod, "register_memory_region", return_value=({}, []))
+        )
+        self.disk = self.enterContext(patch.object(self.loader, "_fallback_to_disk"))
+
+    def _load(self):
+        # The real loader selects staging for CUDA. The model, storage views
+        # and copy operations run on CPU in these tests.
+        return self.loader.load_model(
+            model_config=Mock(spec=ModelConfig, dtype=torch.float32),
+            device_config=DeviceConfig("cuda"),
+        )
+
+    def test_byte_exact_across_batches_and_storage_offsets(self):
+        payloads = {
+            i: torch.arange(t.numel() * t.element_size(), dtype=torch.uint8) + i
+            for i, t in enumerate(self.model.parameters(), 1)
+        }
+        staging = torch.empty(70001, dtype=torch.uint8)
+        base = staging.data_ptr()
+        reads = []
+
+        def scatter(session, dst, caps, src, *unused):
+            reads.append(sum(caps))
+            for address, remote, size in zip(dst, src, caps, strict=True):
+                index, offset = divmod(remote, 1 << 24)
+                pos = address - base
+                self.assertGreaterEqual(pos, 0)
+                self.assertLessEqual(pos + size, staging.numel())
+                staging[pos : pos + size].copy_(payloads[index][offset : offset + size])
+            return SimpleNamespace(
+                drained=True, status=SimpleNamespace(name="COMPLETED")
+            )
+
+        self.engine.scatter_transfer_sync_read_with_ticket.side_effect = scatter
+        with patch("torch.empty", return_value=staging):
+            self.assertIs(self._load(), self.model)
+        self.assertEqual(reads, [65536, 70001, 24489])
+        for i, t in enumerate(self.model.parameters(), 1):
+            self.assertTrue(
+                torch.equal(t.detach().reshape(-1).view(torch.uint8), payloads[i])
+            )
+        self.assertEqual(self.backing[:2].tolist(), [-1, -1])
+        self.assertEqual(self.backing[-3:].tolist(), [-1] * 3)
+        self.engine.register_memory.assert_called_once_with(base, 70001)
+        self.engine.batch_unregister_memory.assert_called_once_with([base])
+        self.assertEqual(self.loader.remote_instance_transfer_engine_weight_info, {})
+        self.direct.assert_not_called()
+        self.disk.assert_not_called()
+
+    def test_unconfirmed_read_keeps_staging_registered(self):
+        ticket = SimpleNamespace(drained=False, drain=Mock())
+        self.engine.scatter_transfer_sync_read_with_ticket.return_value = ticket
+        with patch.object(weight_utils, "_undrained_weight_reads", []) as pending:
+            with self.assertRaisesRegex(RuntimeError, "still be in flight"):
+                self._load()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(
+                pending[0][0].data_ptr(), self.engine.register_memory.call_args.args[0]
+            )
+            self.assertIs(pending[0][2], ticket)
+        self.engine.batch_unregister_memory.assert_not_called()
+        self.disk.assert_not_called()
+
+    def test_drained_failure_releases_before_disk(self):
+        self.engine.scatter_transfer_sync_read_with_ticket.return_value = (
+            SimpleNamespace(drained=True, status=SimpleNamespace(name="FAILED_DRAINED"))
+        )
+        self.disk.side_effect = lambda **kwargs: (
+            self.engine.batch_unregister_memory.assert_called_once()
+        )
+        self._load()
+        self.disk.assert_called_once()
+        self.assertTrue(torch.all(self.backing == -1))
+
+    def test_registration_refusal_reverts_to_direct(self):
+        self.engine.register_memory.return_value = -1
+        self.engine.scatter_transfer_sync_read_with_ticket.return_value = (
+            SimpleNamespace(drained=True, status=SimpleNamespace(name="COMPLETED"))
+        )
+        self.assertIs(self._load(), self.model)
+        self.direct.assert_called_once()
+        first = self.engine.scatter_transfer_sync_read_with_ticket.call_args_list[0]
+        self.assertEqual(first.args[1], [self.model.large.data_ptr()])
+
+    def test_cuda_copy_finishes_before_buffer_reuse(self):
+        events = []
+        stream = Mock()
+        stream.synchronize.side_effect = lambda: events.append("synchronized")
+        target = Mock()
+        target.copy_.side_effect = lambda *a, **kw: events.append("copied")
+        buffer = Mock(is_cuda=True, device=torch.device("cuda:0"))
+        buffer.numel.return_value = 4
+        buffer.data_ptr.return_value = 1024
+        buffer.__getitem__ = Mock(return_value=object())
+        with (
+            patch.object(weight_utils, "read_rdma_weight_batch", return_value=True),
+            patch("torch.cuda.current_stream", return_value=stream) as current,
+        ):
+            self.assertTrue(
+                weight_utils.read_staged_rdma_weight_batch(
+                    buffer, self.engine, "seed:1234", [target], [2048], [4]
+                )
+            )
+        current.assert_called_once_with(buffer.device)
+        self.assertEqual(events, ["copied", "synchronized"])
+
+    def test_failed_deregistration_retains_staging(self):
+        with (
+            patch.object(weight_utils, "_undrained_weight_reads", []) as pending,
+            patch.object(weight_utils, "deregister_memory_region", return_value=False),
+            self.assertRaisesRegex(RuntimeError, "still be in flight"),
+        ):
+            self.engine.scatter_transfer_sync_read_with_ticket.return_value = (
+                SimpleNamespace(
+                    drained=True, status=SimpleNamespace(name="FAILED_DRAINED")
+                )
+            )
+            self._load()
+        self.assertEqual(
+            pending[0][0].data_ptr(), self.engine.register_memory.call_args.args[0]
+        )
+        self.disk.assert_not_called()
+
+    def test_persistent_registration_keeps_direct_reads(self):
+        self.engine.scatter_transfer_sync_read_with_ticket.return_value = (
+            SimpleNamespace(drained=True, status=SimpleNamespace(name="COMPLETED"))
+        )
+        with envs.SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE.override(False):
+            self.assertIs(self._load(), self.model)
+        self.direct.assert_called_once()
+        self.engine.register_memory.assert_not_called()
 
 
 class TestRemoteInstanceReadBatching(CustomTestCase):
