@@ -27,6 +27,17 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+    get_current_capture,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
+
+try:
+    from cuda.bindings import runtime as _cuda_rt
+except ImportError:
+    _cuda_rt = None
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +91,23 @@ def parse_dense_dwdp_scopes(raw: Optional[str]) -> FrozenSet[str]:
 
 def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
+
+
+def _same_capture_session(
+    pending_tok: Optional[tuple], current_ctx: Optional[tuple]
+) -> bool:
+    """Return True iff ``pending_tok`` and ``current_ctx`` belong to the same
+    live CUDA graph capture session (same BreakableCUDAGraphCapture instance or
+    same full-graph CUDA capture ID)."""
+    if pending_tok is None or current_ctx is None:
+        return False
+    if pending_tok[0] != current_ctx[0]:
+        return False
+    if pending_tok[0] == "breakable":
+        pending_cap = pending_tok[1]()
+        current_cap = current_ctx[1]()
+        return pending_cap is not None and pending_cap is current_cap
+    return pending_tok[1] == current_ctx[1]
 
 
 class DenseWeightSpec(msgspec.Struct, frozen=True):
@@ -778,6 +806,13 @@ class DenseWeightStream:
             self._pending_replayed: Dict[str, List[bool]] = {
                 stage: [False, False] for stage in self._active_stages
             }
+            # Identifies which capture session (if any) queued the pending slot:
+            #   - None: queued eagerly
+            #   - ("breakable", weakref(capture), seg_idx): BreakableCUDAGraphCapture
+            #   - ("full", capture_id): non-breakable full CUDA graph capture
+            self._pending_capture_token: Dict[str, List[Optional[tuple]]] = {
+                stage: [None, None] for stage in self._active_stages
+            }
 
             self._graphs = self._capture_copy_graphs(self._device_id)
             self._finalized = True
@@ -827,17 +862,36 @@ class DenseWeightStream:
             return
 
         current = torch.cuda.current_stream()
-        if self._is_capturing(current):
-            # Inside an enclosing / breakable / piecewise CUDA graph capture,
-            # skip cross-layer / cross-segment prefetches so a graph break
-            # between prefetch and acquire cannot leave _copy_stream unjoined
-            # or cross capture boundaries; acquire_stage stages in-segment.
-            return
-
-        if self._pending_layer[stage][buf] == layer_idx:
-            return
-
         key = (stage, layer_idx)
+        if self._is_capturing(current):
+            ctx = self._capture_context(current)
+            if ctx is None:
+                # Inside piecewise capture (or when no capture identity is
+                # available), skip cross-call prefetch so a piece boundary
+                # cannot leave _copy_stream unjoined; acquire_stage stages
+                # synchronously in-segment.
+                return
+            if self._pending_layer[stage][buf] == layer_idx and _same_capture_session(
+                self._pending_capture_token[stage][buf], ctx
+            ):
+                return
+            # Record an async fork -> raw 1D cudaMemcpyAsync on _copy_stream
+            # into the active CUDA graph segment. Under BreakableCUDAGraphCapture,
+            # wait_stream registers _copy_stream as forked so any intervening
+            # @eager_on_graph break auto-joins it before ending the segment.
+            self._copy_stream.wait_stream(current)
+            self._launch_raw(self._raw_plans[key])
+            self._pending_layer[stage][buf] = layer_idx
+            self._pending_replayed[stage][buf] = False
+            self._pending_capture_token[stage][buf] = ctx
+            return
+
+        if (
+            self._pending_layer[stage][buf] == layer_idx
+            and self._pending_capture_token[stage][buf] is None
+        ):
+            return
+
         if self._graphs is None:
             # Raw fallback without copy graphs: wait_stream orders WAR after
             # prior readers on current stream and anchors against run-ahead.
@@ -859,6 +913,7 @@ class DenseWeightStream:
             self._pending_replayed[stage][buf] = True
 
         self._pending_layer[stage][buf] = layer_idx
+        self._pending_capture_token[stage][buf] = None
 
     def acquire_stage(self, stage: str, layer_idx: int) -> None:
         """Block current stream until ``(stage, layer_idx)`` staging is ready."""
@@ -870,17 +925,35 @@ class DenseWeightStream:
 
         current = torch.cuda.current_stream()
         if self._is_capturing(current):
-            # Same-segment fork -> copy -> join inside the active capture.
-            # Ignore any pre-capture eager pending state so we never wait on an
-            # external event (which would trigger cudaErrorStreamCaptureIsolation).
-            self._copy_stream.wait_stream(current)
-            self._launch_raw(self._raw_plans[(stage, layer_idx)])
-            current.wait_stream(self._copy_stream)
+            ctx = self._capture_context(current)
+            tok = self._pending_capture_token[stage][buf]
+            if (
+                self._pending_layer[stage][buf] == layer_idx
+                and _same_capture_session(tok, ctx)
+            ):
+                # Under BreakableCUDAGraphCapture, if a graph break occurred
+                # between prefetch (segment tok[2]) and acquire (segment ctx[2]),
+                # _end_current_segment() already auto-joined _copy_stream into
+                # main_stream at the segment boundary, so no join is needed here.
+                if ctx[0] != "breakable" or tok[2] == ctx[2]:
+                    current.wait_stream(self._copy_stream)
+            else:
+                # Not prefetched in this capture session (e.g., eager prefetch
+                # before capture started, aborted prior capture, or piecewise
+                # capture): stage synchronously in-segment without ever waiting
+                # on an external event (avoids cudaErrorStreamCaptureIsolation).
+                self._copy_stream.wait_stream(current)
+                self._launch_raw(self._raw_plans[(stage, layer_idx)])
+                current.wait_stream(self._copy_stream)
             self._pending_layer[stage][buf] = None
             self._pending_replayed[stage][buf] = False
+            self._pending_capture_token[stage][buf] = None
             return
 
-        if self._pending_layer[stage][buf] != layer_idx:
+        if (
+            self._pending_layer[stage][buf] != layer_idx
+            or self._pending_capture_token[stage][buf] is not None
+        ):
             self.prefetch_stage(stage, layer_idx)
 
         if self._pending_replayed[stage][buf]:
@@ -889,6 +962,7 @@ class DenseWeightStream:
             current.wait_stream(self._copy_stream)
         self._pending_layer[stage][buf] = None
         self._pending_replayed[stage][buf] = False
+        self._pending_capture_token[stage][buf] = None
 
     def release_stage(self, stage: str, layer_idx: int) -> None:
         """Mark ``(stage, layer_idx)`` staging slot safe to overwrite (WAR)."""
@@ -938,6 +1012,32 @@ class DenseWeightStream:
         if err:
             self._lib.CUDART_CHECK(err)
         return self._capture_status.value != _CUDA_STREAM_CAPTURE_STATUS_NONE
+
+    def _stream_capture_id(self, stream: torch.cuda.Stream) -> Optional[int]:
+        if _cuda_rt is None:
+            return None
+        stream_ptr = getattr(stream, "cuda_stream", None)
+        if stream_ptr is None:
+            return None
+        res = _cuda_rt.cudaStreamGetCaptureInfo(stream_ptr)
+        if len(res) < 3 or res[0] != _cuda_rt.cudaError_t.cudaSuccess:
+            return None
+        if res[1] == _cuda_rt.cudaStreamCaptureStatus.cudaStreamCaptureStatusNone:
+            return None
+        return int(res[2])
+
+    def _capture_context(self, current: torch.cuda.Stream) -> Optional[tuple]:
+        """Return an async-capture token for ``current``, or ``None`` to force
+        conservative synchronous in-segment staging inside ``acquire_stage``."""
+        bcg = get_current_capture()
+        if bcg is not None:
+            return ("breakable", weakref.ref(bcg), bcg.current_segment_idx)
+        if is_in_tc_piecewise_cuda_graph():
+            return None
+        cap_id = self._stream_capture_id(current)
+        if cap_id is None:
+            return None
+        return ("full", cap_id)
 
     def _capture_copy_graphs(
         self, device_id: int

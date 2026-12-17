@@ -3411,15 +3411,24 @@ class KimiK3DecoderLayer(nn.Module):
             if not forward_batch.forward_mode.is_idle() and hidden_states.shape[0] > 0
             else None
         )
+        prefetch_attn_in_moe = dense_stream is not None
         if dense_stream is not None:
             dense_stream.acquire_shared(self.layer_idx)
-            if (
+            if self._next_dense_attn_layer_idx is not None and (
                 not isinstance(self.mlp, KimiK3MoE)
-                and self._next_dense_attn_layer_idx is not None
+                or (
+                    self.mlp._use_mega_moe
+                    and envs.SGLANG_K3_DENSE_DWDP_PREFETCH_BEFORE_MOE.get()
+                )
             ):
-                # Dense FFN layer (no MegaMoE A2A): overlap next layer's
-                # attention weight pull with this layer's dense MLP GEMMs.
+                # Dense FFN layer (no MoE A2A), or MegaMoE layer with
+                # SGLANG_K3_DENSE_DWDP_PREFETCH_BEFORE_MOE=1: overlap next
+                # layer's attention weight pull with the full FFN/MoE block
+                # (front + MegaMoE + tail + boundaries). WAR-safe because
+                # STAGE_ATTN ping-pong writes (L+1)%2 (last read by L-1), and
+                # acquire_shared(L) above has already joined _copy_stream.
                 dense_stream.prefetch_attn(self._next_dense_attn_layer_idx)
+                prefetch_attn_in_moe = False
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -3440,11 +3449,11 @@ class KimiK3DecoderLayer(nn.Module):
                     else None
                 ),
                 valid_token_count=valid_token_count,
-                prefetch_next_attn=dense_stream is not None,
+                prefetch_next_attn=prefetch_attn_in_moe,
             )
         elif self._ffn_writes_stream:
             mlp_kwargs = (
-                {"prefetch_next_attn": dense_stream is not None}
+                {"prefetch_next_attn": prefetch_attn_in_moe}
                 if isinstance(self.mlp, KimiK3MoE)
                 else {}
             )
@@ -3455,14 +3464,14 @@ class KimiK3DecoderLayer(nn.Module):
             )
         elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
             mlp_kwargs = (
-                {"prefetch_next_attn": dense_stream is not None}
+                {"prefetch_next_attn": prefetch_attn_in_moe}
                 if isinstance(self.mlp, KimiK3MoE)
                 else {}
             )
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True, **mlp_kwargs)
         elif isinstance(self.mlp, KimiK3MoE):
             hidden_states = self.mlp(
-                hidden_states, prefetch_next_attn=dense_stream is not None
+                hidden_states, prefetch_next_attn=prefetch_attn_in_moe
             )
         else:
             hidden_states = self.mlp(hidden_states)

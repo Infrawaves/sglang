@@ -2603,6 +2603,12 @@ class Envs:
     # activation-AG/RS fallback.
     # Scopes: "off" (default), "attn", "shared", "all" (attn + shared).
     SGLANG_K3_DENSE_DWDP = EnvStr("off")
+    # Overlap next-layer STAGE_ATTN weight prefetch with MegaMoE by issuing
+    # prefetch_attn(L+1) right after acquire_shared(L) (before KimiK3MoE runs)
+    # instead of waiting until MegaMoE returns. Copy-engine P2P uses 0 SMs and
+    # combines with MegaMoE A2A below NVLink 5's ceiling on GB300 NVL72; can be
+    # disabled (0) for A/B testing or lower-bandwidth fabrics (e.g. NVLink 4).
+    SGLANG_K3_DENSE_DWDP_PREFETCH_BEFORE_MOE = EnvBool(True)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)
