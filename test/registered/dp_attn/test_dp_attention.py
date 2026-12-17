@@ -187,11 +187,25 @@ class TestDPAttentionDP2TP2VLM(CustomTestCase):
         print(response_json)
         self.assertTrue(response_json["choices"][0]["message"]["content"])
 
-        # image_tokens comes from the prefill's multimodal item offsets, so a
-        # non-zero count is what proves the image reached the vision tower.
-        usage_details = response_json["usage"].get("prompt_tokens_details")
-        self.assertIsNotNone(usage_details, "prompt carried no multimodal tokens")
-        self.assertGreater(usage_details.get("image_tokens", 0), 0)
+        text_only = requests.post(
+            self.base_url + "/v1/chat/completions",
+            json={
+                "model": "default",
+                "messages": [{"role": "user", "content": "What is in this image?"}],
+                "temperature": 0,
+                "max_tokens": 1,
+            },
+        )
+        text_only.raise_for_status()
+        text_prompt_tokens = text_only.json()["usage"]["prompt_tokens"]
+
+        # Expanded image placeholders inflate prompt_tokens above the text-only
+        # baseline, proving the image was tokenized for the vision tower.
+        self.assertGreater(
+            response_json["usage"]["prompt_tokens"],
+            text_prompt_tokens,
+            "prompt carried no multimodal tokens",
+        )
 
 
 if __name__ == "__main__":

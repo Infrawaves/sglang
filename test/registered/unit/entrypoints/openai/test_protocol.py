@@ -173,6 +173,35 @@ class TestChatCompletionRequest(unittest.TestCase):
         )
         self.assertEqual(request.messages[0].content[0].image_url.detail, "auto")
 
+    def test_image_detail_accepts_openai_levels_and_rejects_others(self):
+        """OpenAI's detail levels include "original", which used to get a 400;
+        values outside the levels must still be rejected."""
+
+        def request_with(detail):
+            return ChatCompletionRequest(
+                model="test-model",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "data:,", "detail": detail},
+                            }
+                        ],
+                    }
+                ],
+            )
+
+        for detail in ("auto", "low", "high", "original"):
+            with self.subTest(detail=detail):
+                request = request_with(detail)
+                self.assertEqual(
+                    request.messages[0].content[0].image_url.detail, detail
+                )
+        with self.assertRaises(ValidationError):
+            request_with("foo")
+
     def test_image_url_may_be_a_bare_string(self):
         """A bare-string image_url parses like {"url": ...} in user and tool messages."""
         url = "https://example.com/a.png"
@@ -1044,6 +1073,48 @@ class TestAllowedTools(CustomTestCase):
 
 class TestParsedResponseFieldsProtocol(unittest.TestCase):
     """Test ParsedResponseFields protocol."""
+
+
+class TestAssistantToolCallNames(unittest.TestCase):
+    """A tool call in the conversation history must name its function."""
+
+    def _request(self, function):
+        return ChatCompletionRequest(
+            model="m",
+            messages=[
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": function}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+            ],
+        )
+
+    def test_named_tool_call_accepted(self):
+        request = self._request({"name": "get_weather", "arguments": "{}"})
+        self.assertEqual(request.messages[1].tool_calls[0].function.name, "get_weather")
+
+    def test_nameless_tool_call_rejected(self):
+        for label, function in {
+            "missing": {"arguments": "{}"},
+            "null": {"name": None, "arguments": "{}"},
+            "empty": {"name": "", "arguments": "{}"},
+            "blank": {"name": "   ", "arguments": "{}"},
+        }.items():
+            with self.subTest(case=label):
+                with self.assertRaises(ValidationError) as ctx:
+                    self._request(function)
+                # One request-level error: no failed Union branch beside it.
+                (error,) = ctx.exception.errors()
+                self.assertEqual(error["loc"], ())
+                self.assertEqual(
+                    error["msg"],
+                    "messages[1].tool_calls[0].function.name must be a non-empty string.",
+                )
 
 
 if __name__ == "__main__":

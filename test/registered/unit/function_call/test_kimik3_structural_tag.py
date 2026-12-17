@@ -1,5 +1,4 @@
 import json
-import logging
 import sys
 from unittest.mock import Mock, patch
 
@@ -335,6 +334,26 @@ def test_json_response_frames_reasoning_and_caps_whitespace():
     assert not _accepts(
         capped, RESPONSE_OPEN + '{"a":' + " " * 8 + "1}" + RESPONSE_CLOSE
     )
+
+
+def test_json_thinking_cannot_switch_channels_before_think_close():
+    tag = get_kimik3_json_response_structural_tag(
+        _JSON_ANSWER_SCHEMA, thinking_mode=True
+    )
+    compiled = _TOKEN_COMPILER.compile_structural_tag(tag)
+    # The parser would replay these prefixes as answers even if a valid
+    # think close and a conforming answer arrived later.
+    for prefix in (
+        '{"a":"x"}' + RESPONSE_CLOSE,
+        "plan" + RESPONSE_OPEN,
+        "plan" + TOOLS_OPEN,
+        "plan" + MESSAGE_CLOSE,
+    ):
+        matcher = xgr.GrammarMatcher(compiled)
+        assert not all(
+            matcher.accept_token(t) for t in _encode_with_close_token(prefix)
+        )
+    assert _token_accepts(tag, THINK_CLOSE + RESPONSE_OPEN + '{"a":1}' + RESPONSE_CLOSE)
 
 
 def test_tool_choice_none_rejects_tools_section():
@@ -1260,7 +1279,7 @@ def _resolve(parameters):
     if not walle_installed():
         pytest.skip("walle is not installed")
     return run_on_tool_schema_loop(
-        resolve_kimi_k3_tool_schemas(tools=[_kvv_tool(parameters)])
+        resolve_kimi_k3_tool_schemas(tools=[_kvv_tool(parameters)], level="lite")
     )
 
 

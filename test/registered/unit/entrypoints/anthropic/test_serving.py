@@ -54,7 +54,7 @@ class _FakeOpenAIServingChat:
     def apply_reasoning_enabled(self, chat_request, enabled):
         self.apply_reasoning_calls.append(enabled)
 
-    async def _resolve_kimi_k3_tool_schemas(self, chat_request):
+    async def _resolve_kimi_k3_tool_schemas(self, chat_request, raw_request=None):
         return None
 
     def wrap_reasoning_history(self, text):
@@ -75,7 +75,7 @@ class _FakeNonStreamingErrorOpenAI:
     def _validate_request(self, chat_request):
         return None
 
-    async def _resolve_kimi_k3_tool_schemas(self, chat_request):
+    async def _resolve_kimi_k3_tool_schemas(self, chat_request, raw_request=None):
         return None
 
     def _convert_to_internal_request(self, chat_request, raw_request):
@@ -198,6 +198,55 @@ class TestAnthropicServing(unittest.TestCase):
         if tools is not None:
             overrides["tools"] = tools
         return self._anthropic_request(**overrides)
+
+    def test_nameless_tool_use_is_a_clean_400(self):
+        """A blank tool_use name is a bounded 400, not a logged traceback that
+        echoes the converted request."""
+        messages = [
+            {"role": "user", "content": "weather?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "   ",
+                        "input": {"secret": "A" * 4096},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}
+                ],
+            },
+        ]
+        serving = self._serving()
+        calls = {
+            "messages": lambda: serving.handle_messages(
+                self._anthropic_request(messages=messages, stream=False), object()
+            ),
+            "count_tokens": lambda: serving.handle_count_tokens(
+                AnthropicCountTokensRequest(model="test-model", messages=messages),
+                object(),
+            ),
+        }
+        for endpoint, call in calls.items():
+            with self.subTest(endpoint=endpoint):
+                with self.assertNoLogs(
+                    "sglang.srt.entrypoints.anthropic.serving", level="ERROR"
+                ):
+                    response = asyncio.run(call())
+                self.assertEqual(response.status_code, 400)
+                error = json.loads(response.body)["error"]
+                self.assertEqual(error["type"], "invalid_request_error")
+                self.assertIn(
+                    "tool_calls[0].function.name must be a non-empty string.",
+                    error["message"],
+                )
+                self.assertNotIn("AAAA", error["message"])
+                self.assertNotIn("input_value", error["message"])
 
     def test_messages_preserves_pd_rendezvous_through_native_conversion(self):
         """PD routers inject bootstrap fields into /v1/messages bodies; dropping

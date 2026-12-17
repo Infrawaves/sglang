@@ -121,18 +121,19 @@ class CacheAccountingMetrics:
 
 @lru_cache(maxsize=None)
 def _gt_families(registry):
-    from prometheus_client import Counter, Histogram
+    from prometheus_client import Counter, Gauge, Histogram
 
     return {
         "requests": Counter(
             "sglang:cache_gt_requests_total",
-            "Theoretical 2-hour cache decisions by final status.",
+            "Theoretical prompt-cache decisions by final status.",
             ("role", "status"),
             registry=registry,
         ),
         "tokens": Counter(
             "sglang:cache_gt_tokens_total",
-            "Prompt tokens of ok theoretical 2-hour cache decisions, by kind.",
+            "Prompt tokens of ok theoretical prompt-cache decisions, by kind: hit "
+            "is the 2-hour prefix, hit_window the statistics-window prefix.",
             ("role", "kind"),
             registry=registry,
         ),
@@ -156,13 +157,21 @@ def _gt_families(registry):
             buckets=(0.001, 0.0025, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1),
             registry=registry,
         ),
+        "window": Gauge(
+            "sglang:cache_gt_window_seconds",
+            "Statistics window of the theoretical prompt-cache ledger; workers "
+            "sharing one ledger must report the same value.",
+            ("role",),
+            multiprocess_mode="mostrecent",
+            registry=registry,
+        ),
     }
 
 
 class CacheGtMetrics:
-    """Bounded labels for the shared theoretical 2-hour cache ledger."""
+    """Bounded labels for the shared theoretical prompt-cache ledger."""
 
-    def __init__(self, *, role, registry=None):
+    def __init__(self, *, role, window_hours, registry=None):
         if role not in ("standalone", "decode"):
             raise ValueError("Cache GT metrics require the standalone or decode role")
         if registry is None:
@@ -171,6 +180,7 @@ class CacheGtMetrics:
             registry = REGISTRY
         self.role = role
         self._metrics = _gt_families(registry)
+        self._metrics["window"].labels(role=role).set(window_hours * 3600)
 
     def observe_result(self, result):
         try:
@@ -183,6 +193,7 @@ class CacheGtMetrics:
                 ("concurrent", result.concurrent_tokens),
                 ("hit_1h", result.hit_1h_tokens),
                 ("hit_5m", result.hit_5m_tokens),
+                ("hit_window", result.hit_window_tokens),
             ):
                 self._metrics["tokens"].labels(role=self.role, kind=kind).inc(value)
             self._metrics["uncached"].labels(role=self.role).observe(

@@ -25,22 +25,21 @@ from unittest.mock import Mock, patch
 import xgrammar as xgr
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
+from jsonschema import Draft202012Validator, SchemaError
 from tokenizers import Tokenizer as BackendTokenizer
 from tokenizers import models as tokenizer_models
 from tokenizers import pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from transformers.utils.chat_template_utils import _compile_jinja_template
-from fastapi.responses import StreamingResponse
 from xgrammar import Grammar
-from jsonschema import Draft202012Validator, SchemaError
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import encode_prompt_segments
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
-    Function,
     ChatCompletionResponse,
+    Function,
     MessageProcessingResult,
     StreamOptions,
     Tool,
@@ -60,6 +59,7 @@ from sglang.srt.function_call.kimik3_format import (
     MESSAGE_CLOSE,
     RESPONSE_CLOSE,
     THINK_CLOSE,
+    THINK_OPEN,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
@@ -519,11 +519,14 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertNotIn("X-Sgl-Cached-Tokens", response.model_dump_json())
                 self.assertEqual(body["usage"]["prompt_tokens"], 1919)
                 if cache_usage is not None:
+                    self.assertEqual(body["usage"]["cached_tokens"], 256)
                     self.assertEqual(
                         body["usage"]["prompt_tokens_details"]["cached_tokens"], 256
                     )
                     self.assertEqual(headers["Msh-Usage-Cache-Write-Tokens-5m"], "512")
                     self.assertEqual(headers["Msh-Usage-Cache-Write-Tokens-1h"], "0")
+                else:
+                    self.assertNotIn("cached_tokens", body["usage"])
                 if prefix:
                     self.assertEqual(headers[f"{prefix}-Prompt-Tokens"], "1919")
                 if prefix == "X-Billing":
@@ -584,6 +587,7 @@ class ServingChatTestCase(CustomTestCase):
                 summaries = [frame for frame in frames if not frame.get("choices")]
                 self.assertEqual(len(summaries), int(include_usage))
                 if include_usage:
+                    self.assertEqual(summaries[0]["usage"]["cached_tokens"], 256)
                     self.assertEqual(
                         summaries[0]["usage"]["prompt_tokens_details"]["cached_tokens"],
                         256,
@@ -723,7 +727,9 @@ class ServingChatTestCase(CustomTestCase):
                 ("decode", "X-Sgl"),
                 ("decode", "x-SGL"),
             ):
-                with self.subTest(finish_reason=finish_reason, prefix=prefix, mode=mode):
+                with self.subTest(
+                    finish_reason=finish_reason, prefix=prefix, mode=mode
+                ):
                     with (
                         get_disagg().override(disaggregation_mode=mode),
                         envs.SGLANG_USAGE_HEADER_PREFIX.override(prefix),
@@ -2298,8 +2304,11 @@ class ServingChatTestCase(CustomTestCase):
         response = self.chat._build_chat_response(self.basic_req, ret, created=123)
 
         self.assertEqual(response.usage.prompt_tokens, 2072)
+        self.assertEqual(response.usage.completion_tokens, 1)
         self.assertEqual(response.usage.total_tokens, 2073)
-        self.assertEqual(response.usage.prompt_tokens_details.image_tokens, 2035)
+        dumped_details = response.usage.model_dump()["prompt_tokens_details"]
+        self.assertNotIn("image_tokens", dumped_details)
+        self.assertEqual(dumped_details["cached_tokens"], 0)
 
     def test_kimi_tool_call_keeps_default_reasoning(self):
         self.template_manager.reasoning_config = ReasoningToggleConfig(
@@ -3752,6 +3761,52 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual(
                     kwargs["response_format"]["type"], response_format["type"]
                 )
+
+    def test_kimi_k3_prefilled_json_keeps_marker_literals(self):
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.chat.tool_call_parser = "kimi_k3"
+        self.chat.reasoning_parser = "kimi_k3"
+        schema = {"type": "string"}
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Return JSON"}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": schema, "strict": True},
+            },
+            thinking={"type": "disabled"},
+            stop=["END"],
+        )
+        request._kimi_k3_canonical_response_schema = schema
+        ids = {
+            THINK_OPEN: [900, 910, 902],
+            THINK_CLOSE: [901, 910, 902],
+            TOOLS_OPEN: [900, 911, 902],
+            MESSAGE_CLOSE: [901, 912, 902],
+        }
+        with patch.object(self.chat, "_kimi_k3_marker_stop_ids", side_effect=ids.get):
+            adapted, _ = self.chat._convert_to_internal_request(
+                request, self.fastapi_request
+            )
+        custom = adapted.sampling_params["custom_params"]
+        self.assertIsNone(get_request_conditional_token_ban(custom))
+        self.assertEqual(
+            list(get_request_stop_token_sequences(custom)), [tuple(ids[MESSAGE_CLOSE])]
+        )
+        self.assertFalse(adapted.require_reasoning)
+        self.assertIn("END", adapted.sampling_params["stop"])
+        answer = json.dumps("literal " + THINK_CLOSE + RESPONSE_CLOSE + TOOLS_OPEN)
+        output = answer + RESPONSE_CLOSE + MESSAGE_CLOSE
+        parser = ReasoningParser("kimi_k3", request=request, force_reasoning=False)
+        self.assertEqual(parser.parse_non_stream(output), ("", answer))
+        parser = ReasoningParser("kimi_k3", request=request, force_reasoning=False)
+        pieces = [parser.parse_stream_chunk(c) for c in output]
+        pieces.append(parser.parse_stream_end())
+        self.assertEqual("".join(s for _, s in pieces), answer)
+        self.assertFalse(any(r for r, _ in pieces))
+        self.assertNotIn(TOOLS_OPEN, adapted.sampling_params["stop"])
 
     def test_kimi_k3_stops_reasoning_written_without_thinking(self):
         """Only a prompt that opens the response channel stops on a think close,
@@ -8303,9 +8358,9 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
         self.tm.process_request_preprocessor = None
         schema = {"type": "object", "properties": {"lat": {"type": "number"}}}
         answer = {"content": '{"lat":'}
-        framed = get_kimik3_json_response_structural_tag(schema).model_dump(
-            by_alias=True
-        )
+        framed = get_kimik3_json_response_structural_tag(
+            schema, thinking_mode=True
+        ).model_dump(by_alias=True)
         for last, strict, expected in (
             (answer, {}, HTTPStatus.BAD_REQUEST),
             (answer, {"strict": True}, HTTPStatus.BAD_REQUEST),
@@ -8343,6 +8398,10 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
                 tag = params.get("structural_tag")
                 self.assertEqual(json.loads(tag) if tag is not None else None, expected)
                 self.assertEqual(adapted.require_reasoning, "reasoning_content" in last)
+                self.assertEqual(
+                    get_request_reasoning_in_grammar(params.get("custom_params")),
+                    "reasoning_content" in last,
+                )
 
     def test_partial_usage_reports_the_reopened_channel_as_input(self):
         """Moonshot counts the whole rendered prompt as input and only the
@@ -8466,18 +8525,37 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         the usage accounting header.
         """
         self.tm.server_args.enable_cache_report = False
-        req = self._req(stream_options={"include_usage": True})
-        frames = self._frames(
-            self._stream([self._event(finish={"type": "stop", "matched": None})], req)
-        )
+        for reasoning_tokens, cached_tokens in ((4, 6), (0, 0)):
+            with self.subTest(
+                reasoning_tokens=reasoning_tokens, cached_tokens=cached_tokens
+            ):
+                req = self._req(stream_options={"include_usage": True})
+                frames = self._frames(
+                    self._stream(
+                        [
+                            self._event(
+                                reasoning_tokens=reasoning_tokens,
+                                cached_tokens=cached_tokens,
+                                finish={"type": "stop", "matched": None},
+                            )
+                        ],
+                        req,
+                    )
+                )
 
-        summary = [f for f in frames if f["choices"] == []]
-        self.assertEqual(len(summary), 1, "expected exactly one summary frame")
-        usage = summary[0]["usage"]
-        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], 4)
-        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 6)
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            self.assertIs(type(usage[key]), int, key)
+                summary = [f for f in frames if f["choices"] == []]
+                self.assertEqual(len(summary), 1, "expected exactly one summary frame")
+                usage = summary[0]["usage"]
+                self.assertEqual(
+                    usage["completion_tokens_details"],
+                    {"reasoning_tokens": reasoning_tokens},
+                )
+                self.assertEqual(
+                    usage["prompt_tokens_details"],
+                    {"cached_tokens": cached_tokens},
+                )
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    self.assertIs(type(usage[key]), int, key)
 
     def test_end_frame_usage_matches_summary_frame(self):
         """Per-choice end-frame usage and the summary agree."""
@@ -8499,17 +8577,17 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
             self.assertEqual(end_usage[key], summary_usage[key], key)
 
     def test_other_encodings_keep_the_historical_usage_shape(self):
-        """Other models keep their usage shape except upstream's OpenAI location
-        of reasoning tokens (#46133), present only when there are some."""
+        """Other models report reasoning tokens only in completion_tokens_details."""
         self.chat.chat_encoding_spec = None
         req = self._req(stream_options={"include_usage": True})
         frames = self._frames(
             self._stream([self._event(finish={"type": "stop", "matched": None})], req)
         )
         summary = [f for f in frames if f["choices"] == []][0]
+        self.assertNotIn("reasoning_tokens", summary["usage"])
         self.assertEqual(
             summary["usage"].get("completion_tokens_details"),
-            {"reasoning_tokens": summary["usage"]["reasoning_tokens"]},
+            {"reasoning_tokens": 4},
         )
         # ...and no per-choice usage is bolted onto the end frame either.
         end = [f for f in frames if f["choices"] and f["choices"][0]["finish_reason"]]
@@ -8627,10 +8705,11 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
 
     def test_partial_message_usage_keeps_the_generation_stub_in_place(self):
         """A continued message renders its channel opening as input, which
-        Moonshot reports as input; only other requests move the K3 stub."""
+        Moonshot reports as input; only other requests exclude the generation stub
+        from prompt_tokens."""
         partial = {"role": "assistant", "content": "1, 2,", "partial": True}
         for messages, expected in (
-            ([{"role": "user", "content": "Hi?"}], (10 - self._STUB, 2 + self._STUB)),
+            ([{"role": "user", "content": "Hi?"}], (10 - self._STUB, 2)),
             ([{"role": "user", "content": "Hi?"}, partial], (10, 2)),
         ):
             with self.subTest(messages=messages):
@@ -9452,9 +9531,7 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
 
         end = [c for c in choices if self._is_end_frame(c)]
         self.assertEqual(len(end), 1)
-        self.assertEqual(
-            [e["token"] for e in end[0]["logprobs"]["content"]], ["t2"]
-        )
+        self.assertEqual([e["token"] for e in end[0]["logprobs"]["content"]], ["t2"])
         self._assert_no_logprobs_only_frame(frames)
 
     def test_end_frame_carries_an_empty_logprobs_object_when_nothing_is_left(self):

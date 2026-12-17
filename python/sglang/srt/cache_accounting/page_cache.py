@@ -444,6 +444,11 @@ class RedisPageCacheStore:
                 socket_timeout=self._timeout_seconds,
                 socket_connect_timeout=self._timeout_seconds,
                 decode_responses=False,
+                # redis-py 8 defaults to RESP3, under which every new connection
+                # also sends CLIENT MAINT_NOTIFICATIONS. Only Redis Cloud and
+                # Redis Software implement it; open-source Redis answers ERR.
+                # The scripts' replies are the same under RESP2.
+                protocol=2,
                 retry=Retry(NoBackoff(), 0),
                 username=self._username,
                 password=self._password,
@@ -465,6 +470,16 @@ class RedisPageCacheStore:
                     self._redis_url, retry_on_timeout=False, **kwargs
                 )
         return self._redis
+
+    async def _eval(self, client, *args):
+        if self._cluster:
+            # A new cluster client routes a command before it knows the slots,
+            # so calls made while it loads them all go to one node and get
+            # MOVED; every fifth MOVED makes redis-py close all connections,
+            # failing the calls in flight. initialize() waits for the slots
+            # and returns at once afterwards.
+            await client.initialize()
+        return await client.eval(*args)
 
     async def account(
         self, plan: PageCachePlan, *, rid: str | None = None
@@ -488,7 +503,8 @@ class RedisPageCacheStore:
                 timeout_ms,
             )
             result = await asyncio.wait_for(
-                client.eval(
+                self._eval(
+                    client,
                     _ACCOUNT_LUA,
                     len(plan.page_keys),
                     *plan.page_keys,
@@ -603,7 +619,8 @@ class RedisPageCacheStore:
                 timeout_ms,
             )
             result = await asyncio.wait_for(
-                client.eval(
+                self._eval(
+                    client,
                     _RENEW_LUA,
                     len(plan.page_keys),
                     *plan.page_keys,

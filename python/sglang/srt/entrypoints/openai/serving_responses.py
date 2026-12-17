@@ -46,7 +46,7 @@ from openai.types.responses.response_reasoning_summary_part_done_event import (
     Part as ResponseReasoningSummaryDonePart,
 )
 from openai_harmony import Message as OpenAIMessage
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from sglang.srt.entrypoints.context import (
     ConversationContext,
@@ -70,9 +70,11 @@ from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     CompletionTokensDetails,
     Function,
+    JsonSchemaResponseFormat,
     MessageProcessingResult,
     PromptTokensDetails,
     RequestResponseMetadata,
+    ResponseFormat,
     ResponseOutputMessage,
     ResponsesLifecycleEvent,
     ResponsesRequest,
@@ -102,17 +104,20 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    _log_walle_rejection,
     _walle_http_errors,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
+from sglang.srt.entrypoints.validation_errors import validation_error_message
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimi_k3_tool_schema import (
     KimiK3ToolSchemaInternalError,
     resolve_kimi_k3_response_schema,
+    resolve_walle_level,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -139,6 +144,10 @@ class _MediaInputValidationError(ValueError):
 
 
 class _ToolSchemaValidationError(ValueError):
+    pass
+
+
+class _InputValidationError(ValueError):
     pass
 
 
@@ -478,11 +487,19 @@ class OpenAIServingResponses(OpenAIServingChat):
                     engine_prompts,
                     processed_messages,
                 ) = await self._make_request(
-                    request, prev_response, tokenizer, tool_adapter=tool_adapter
+                    request,
+                    prev_response,
+                    tokenizer,
+                    tool_adapter=tool_adapter,
+                    raw_request=raw_request,
                 )
                 require_reasoning = processed_messages.require_reasoning
 
-        except (_MediaInputValidationError, _ToolSchemaValidationError) as e:
+        except (
+            _MediaInputValidationError,
+            _ToolSchemaValidationError,
+            _InputValidationError,
+        ) as e:
             return self.create_error_response(str(e))
         except HTTPException as e:
             # Preserve upstream HTTP status codes, including server failures.
@@ -531,7 +548,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Responses does not pass through OpenAIServingBase.handle_request.
             raw_request.state.cache_identity = cache_params.get("cache_user_id")
         cache_context: Optional[dict[str, Any]] = {} if cache_params else None
-        physical_usage_headers: dict[str, str] = {}
+        engine_usage_headers: dict[str, str] = {}
 
         request_metadata = RequestResponseMetadata(request_id=request.request_id)
         if raw_request:
@@ -610,7 +627,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         text_format = (
                             request.text.format if request.text is not None else None
                         )
-                        self._frame_kimi_k3_json_response(
+                        framed_json = self._frame_kimi_k3_json_response(
                             sampling_params,
                             processed_messages.tool_call_constraint,
                             processed_messages.require_reasoning,
@@ -622,6 +639,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 )
                             ),
                         )
+                        request._response_parser_json_response_format = framed_json
                         # Same predicate as the parsers' tool_call_parser_active.
                         tool_call_parsing_active = bool(
                             self.tool_call_parser
@@ -630,25 +648,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 self._response_tools_to_chat_tools(request),
                             )
                         )
-                        self._stop_kimi_k3_undeclared_tool_calls(
-                            sampling_params=sampling_params,
-                            tool_call_parsing_active=tool_call_parsing_active,
-                        )
+                        if not framed_json:
+                            self._stop_kimi_k3_undeclared_tool_calls(
+                                sampling_params=sampling_params,
+                                tool_call_parsing_active=tool_call_parsing_active,
+                            )
                         self._keep_kimi_k3_tool_calls_from_client_stops(
                             sampling_params=sampling_params,
                             tool_call_parsing_active=tool_call_parsing_active,
                             server_stop=processed_messages.server_stop,
-                        )
-                    # Match Chat's budget including the reported K3 stub;
-                    # tiny limits keep their original generation budget.
-                    max_new_tokens = sampling_params["max_new_tokens"]
-                    if (
-                        self.chat_encoding_spec == "kimi_k3"
-                        and max_new_tokens is not None
-                        and max_new_tokens > self._KIMI_K3_GENERATION_STUB_TOKENS
-                    ):
-                        sampling_params["max_new_tokens"] = (
-                            max_new_tokens - self._KIMI_K3_GENERATION_STUB_TOKENS
                         )
                     if processed_messages is not None:
                         set_request_reasoning_end_token_ids(
@@ -749,7 +757,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         raw_request=raw_request,
                         priority=request.priority,
                         cache_context=cache_context,
-                        physical_usage_headers=physical_usage_headers,
+                        engine_usage_headers=engine_usage_headers,
                     )
                     generators.append(generator)
             except ValueError as e:
@@ -894,15 +902,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         await result_generator.aclose()
 
                 headers = {"Cache-Control": "no-cache", "Connection": "keep-alive"}
-                if cache_context is not None and cache_context.get("usage") is not None:
-                    snapshot = self._reported_cache_usage(
-                        {
-                            "prompt_tokens": cache_context.get("prompt_tokens", 0),
-                            "cache_usage": cache_context["usage"],
-                        }
-                    )
-                    headers.update(snapshot.response_headers())
-                headers.update(physical_usage_headers)
+                headers.update(engine_usage_headers)
                 try:
                     return StreamingResponse(
                         close_stream(),
@@ -932,8 +932,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     tool_adapter=tool_adapter,
                     cache_context=cache_context,
                 )
-                if isinstance(result, ResponsesResponse) and physical_usage_headers:
-                    result._response_headers.update(physical_usage_headers)
+                if isinstance(result, ResponsesResponse) and engine_usage_headers:
+                    result._response_headers.update(engine_usage_headers)
                 return result
             except HTTPException as e:
                 return self.create_error_response(
@@ -950,6 +950,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         tokenizer: Any,
         *,
         tool_adapter=None,
+        raw_request: Optional[Request] = None,
     ):
         messages = self._construct_input_messages(
             request, prev_response, tool_adapter=tool_adapter
@@ -961,53 +962,70 @@ class OpenAIServingResponses(OpenAIServingChat):
         is_allowed_tools = (
             isinstance(tool_choice, dict) and tool_choice["type"] == "allowed_tools"
         )
-        chat_request = ChatCompletionRequest(
-            model=request.model,
-            messages=messages,
-            stream=request.stream,
-            tools=chat_tools or None,
-            # Preserve an omitted choice: an explicit "none" adds a K3 control
-            # message even without tools, changing the prompt and cache keys.
-            tool_choice=(
-                self._chat_tool_choice(tool_choice)
-                if chat_tools
-                or is_allowed_tools
-                or "tool_choice" in request.model_fields_set
-                else None
-            ),
-            parallel_tool_calls=(
-                request.parallel_tool_calls
-                if request.parallel_tool_calls is not None
-                else True
-            ),
-            stop=request.stop,
-            reasoning_effort=(request.reasoning.effort if request.reasoning else None),
-            chat_template_kwargs=request.chat_template_kwargs,
-        )
+        try:
+            chat_request = ChatCompletionRequest(
+                model=request.model,
+                messages=messages,
+                stream=request.stream,
+                tools=chat_tools or None,
+                # Preserve an omitted choice: an explicit "none" adds a K3 control
+                # message even without tools, changing the prompt and cache keys.
+                tool_choice=(
+                    self._chat_tool_choice(tool_choice)
+                    if chat_tools
+                    or is_allowed_tools
+                    or "tool_choice" in request.model_fields_set
+                    else None
+                ),
+                parallel_tool_calls=(
+                    request.parallel_tool_calls
+                    if request.parallel_tool_calls is not None
+                    else True
+                ),
+                stop=request.stop,
+                reasoning_effort=(
+                    request.reasoning.effort if request.reasoning else None
+                ),
+                chat_template_kwargs=request.chat_template_kwargs,
+                schema_validation_level=request.schema_validation_level,
+            )
+        except ValidationError as e:
+            # The broad handler would log a traceback and echo the whole input.
+            raise _InputValidationError(validation_error_message(e.errors())) from None
         chat_request._template_tools = self._response_tools_to_template_tools(request)
 
         media_error = self._validate_media_content(chat_request)
         if media_error:
             raise _MediaInputValidationError(media_error)
+        text_format = request.text.format if request.text is not None else None
         try:
-            schema_error = await self._resolve_kimi_k3_tool_schemas(chat_request)
+            schema_error = await self._resolve_kimi_k3_tool_schemas(
+                chat_request, raw_request
+            )
             if (
                 not schema_error
                 and self._resolves_kimi_k3_tool_schemas()
-                and request.text is not None
-                and isinstance(request.text.format, ResponseFormatTextJSONSchemaConfig)
-                and isinstance(request.text.format.schema_, dict)
+                and isinstance(text_format, ResponseFormatTextJSONSchemaConfig)
+                and isinstance(text_format.schema_, dict)
             ):
+                level = resolve_walle_level(request.schema_validation_level)
                 with _walle_http_errors():
                     (
                         canonical_response,
                         response_error,
                     ) = await resolve_kimi_k3_response_schema(
-                        schema=request.text.format.schema_,
+                        schema=text_format.schema_,
                         strict=True,
+                        level=level,
                         field_name="text.format",
                     )
                 if response_error is not None:
+                    _log_walle_rejection(
+                        response_error,
+                        requested=request.schema_validation_level,
+                        level=level,
+                        raw_request=raw_request,
+                    )
                     schema_error = response_error
                 else:
                     request._kimi_k3_canonical_response_schema = canonical_response
@@ -1018,6 +1036,20 @@ class OpenAIServingResponses(OpenAIServingChat):
             raise KimiK3ToolSchemaInternalError(str(exc)) from exc
         if schema_error:
             raise _ToolSchemaValidationError(schema_error)
+
+        # Render the original format only after validation. Passing it to the
+        # Chat resolver would validate it twice and report the wrong field.
+        if self.chat_encoding_spec == "kimi_k3" and isinstance(
+            text_format, ResponseFormatTextJSONSchemaConfig
+        ):
+            chat_request.response_format = ResponseFormat(
+                type="json_schema",
+                json_schema=JsonSchemaResponseFormat.model_validate(
+                    text_format.model_dump(
+                        by_alias=True, exclude_unset=True, exclude={"type"}
+                    )
+                ),
+            )
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
         processed_messages = self._process_messages(
@@ -1069,6 +1101,16 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _build_response(
         request, sampling_params, *, output, status, tool_adapter=None, **kwargs
     ):
+        stopped_in_json_string = (
+            status == "completed"
+            and request._response_parser_json_response_format
+            and any(
+                item.type == "message" and item.status == "incomplete"
+                for item in output
+            )
+        )
+        if stopped_in_json_string:
+            status = "incomplete"
         error = None
         if tool_adapter is not None and tool_adapter.builtins:
             fields = tool_adapter.response(
@@ -1082,6 +1124,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         response = ResponsesResponse.from_request(
             request, sampling_params, output=output, status=status, **kwargs
         )
+        if stopped_in_json_string:
+            # from_request assumes incomplete responses hit the token limit.
+            response.incomplete_details = None
         response.error = error
         return response
 
@@ -1267,10 +1312,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "cache_usage": cache_usage,
                 "finish_reason": finish_reason,
             }
-            if self.chat_encoding_spec == "kimi_k3" and self._k3_generation_started(
-                completion_tokens, finish_reason
-            ):
-                completion_tokens += self._KIMI_K3_GENERATION_STUB_TOKENS
             return UsageProcessor.calculate_token_usage(
                 prompt_tokens=self._reported_prompt_tokens(meta_info),
                 completion_tokens=completion_tokens,
@@ -1281,8 +1322,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         # boundary, so repeated or missing stream metadata cannot subtract twice.
         if self.chat_encoding_spec == "kimi_k3":
             raw_completion_tokens = completion_tokens
-            if self._k3_generation_started(raw_completion_tokens, finish_reason):
-                completion_tokens += self._KIMI_K3_GENERATION_STUB_TOKENS
             prompt_tokens = self._reported_prompt_tokens(
                 {
                     "prompt_tokens": prompt_tokens,
@@ -1296,7 +1335,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens or (prompt_tokens + completion_tokens),
-            reasoning_tokens=reasoning_tokens,
             completion_tokens_details=(
                 CompletionTokensDetails(reasoning_tokens=reasoning_tokens)
                 if reasoning_tokens
@@ -1462,8 +1500,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if required_json and content:
                 content, calls = self._parse_required_tool_json(content)
             incomplete_calls = set()
+            incomplete_json = False
         else:
-            reasoning_content, content, calls, incomplete_calls = (
+            reasoning_content, content, calls, incomplete_calls, incomplete_json = (
                 self._parse_text_output(
                     request,
                     final_output,
@@ -1478,6 +1517,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             calls,
             incomplete_calls,
             output_logprobs,
+            incomplete_json=incomplete_json,
         )
 
     def _parse_text_output(
@@ -1487,10 +1527,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools: list[Tool],
         *,
         require_reasoning: bool,
-    ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int]]:
-        """The reasoning, content and calls, and the indices of calls the
-        output cut off."""
+    ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int], bool]:
+        """Parse text and track truncated tool calls and JSON answers."""
         tool_parsing = self._tool_parsing_active(request, chat_tools)
+        incomplete_json = False
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
                 model_type=self.reasoning_parser,
@@ -1505,6 +1545,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_call_parser_active=bool(self.tool_call_parser and tool_parsing),
             )
             reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
+            incomplete_json = reasoning_parser.incomplete_json_string
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
         else:
             reasoning_content = None
@@ -1551,7 +1592,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not detector_owns_format
         ):
             content, calls = self._parse_required_tool_json(content)
-        return reasoning_content, content, calls, incomplete_calls
+        return reasoning_content, content, calls, incomplete_calls, incomplete_json
 
     def _output_items(
         self,
@@ -1561,6 +1602,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         calls: list[ToolCallItem],
         incomplete_calls: set[int],
         output_logprobs: Optional[list],
+        *,
+        incomplete_json: bool = False,
     ) -> list:
         """Output items for the reasoning, the content and the calls."""
         output_items = []
@@ -1586,7 +1629,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 id=f"msg_{random_uuid()}",
                 content=[output_text],
                 role="assistant",
-                status="completed",
+                status="incomplete" if incomplete_json else "completed",
                 type="message",
             )
             output_items.append(message)
@@ -1896,6 +1939,16 @@ class OpenAIServingResponses(OpenAIServingChat):
             ],
         }
 
+    @staticmethod
+    def _replayed_tool_call_name(message: dict) -> str:
+        # The chat encoder looks the name up while rendering the history.
+        name = message.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise _InputValidationError(
+                f"input {message['type']} item: 'name' must be a non-empty string."
+            )
+        return name
+
     @classmethod
     def _normalize_response_message_for_chat(
         cls,
@@ -1941,7 +1994,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 raw = orjson.dumps(raw).decode("utf-8")
             else:
                 raw = "{}"
-            name = message.get("name")
+            name = cls._replayed_tool_call_name(message)
             if tool_call_parser == "muse" and message.get("namespace"):
                 name = f"{message['namespace']}.{name}"
             return cls._chat_tool_call_message(message, name, raw)
@@ -1949,7 +2002,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Replay through the same single-string shim the tool was offered as.
             return cls._chat_tool_call_message(
                 message,
-                message.get("name"),
+                cls._replayed_tool_call_name(message),
                 encode_custom_tool_input(message.get("input") or ""),
             )
         if msg_type in ("function_call_output", "custom_tool_call_output"):
@@ -1986,6 +2039,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "role": "assistant",
                 "reasoning_content": "\n".join(text_parts),
             }
+        # A replayed hosted web_search_call carries the search action (queries,
+        # source URLs) but not the results, which a hosted-search provider
+        # restores by item id. This server runs no hosted search and can restore
+        # nothing, so the item is accepted and renders nothing.
+        if msg_type == "web_search_call":
+            return None
         if msg_type not in (None, "message"):
             raise ValueError(f"Unsupported Responses API input item type: {msg_type!r}")
 
@@ -2695,7 +2754,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             usage=None,
             cache_usage=(cache_context or {}).get("usage"),
         )
-        response_cache_options = initial_response.model_dump().get("prompt_cache_options")
+        response_cache_options = initial_response.model_dump().get(
+            "prompt_cache_options"
+        )
         for event_type in ("response.created", "response.in_progress"):
             yield _send_event(
                 ResponsesLifecycleEvent(type=event_type, response=initial_response)
@@ -2909,7 +2970,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 type="message",
                 role="assistant",
                 content=[text_content],
-                status="completed",
+                status=(
+                    "incomplete"
+                    if reasoning_parser_obj
+                    and reasoning_parser_obj.incomplete_json_string
+                    else "completed"
+                ),
                 phase="final_answer",
             )
             events = [
@@ -3471,20 +3537,17 @@ class OpenAIServingResponses(OpenAIServingChat):
         raw_request: Optional[Request] = None,
         priority: Optional[int] = None,
         cache_context: Optional[dict[str, Any]] = None,
-        physical_usage_headers: Optional[dict[str, str]] = None,
+        engine_usage_headers: Optional[dict[str, str]] = None,
         **kwargs,
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
         orig_priority = priority or 0
         completed_counts = (
-            dict.fromkeys(
-                ("prompt_tokens", "completion_tokens", "reasoning_tokens"), 0
-            )
+            dict.fromkeys(("prompt_tokens", "completion_tokens", "reasoning_tokens"), 0)
             if cache_context is not None
             else None
         )
         completed_usage = None
-        capture_physical_usage = physical_usage_headers is not None
 
         while True:
             # Generate using SGLang's tokenizer manager
@@ -3497,19 +3560,25 @@ class OpenAIServingResponses(OpenAIServingChat):
             turn_usage = None
             try:
                 async for res in generator:
-                    if physical_usage_headers is not None and capture_physical_usage:
+                    if engine_usage_headers is not None:
                         # Even a failed or malformed first event freezes the
                         # snapshot; later tool turns cannot supply HTTP headers.
-                        capture_physical_usage = False
                         meta_info = (
                             res.get("meta_info") if isinstance(res, dict) else None
                         )
                         if isinstance(meta_info, dict):
-                            # HTTP headers describe the initial engine turn;
-                            # built-in tool continuations cannot replace them.
-                            physical_usage_headers.update(
+                            engine_usage_headers.update(
                                 self._physical_cache_headers(meta_info)
                             )
+                            if cache_context is not None and adapted_request.stream:
+                                # K3's public prompt boundary depends on whether
+                                # generation started (including an excluded stop).
+                                usage = self._reported_cache_usage(meta_info)
+                                if usage is not None:
+                                    engine_usage_headers.update(
+                                        usage.response_headers()
+                                    )
+                        engine_usage_headers = None
                     if cache_context is not None and isinstance(res, dict):
                         meta = res.get("meta_info") or {}
                         for name in turn_counts:

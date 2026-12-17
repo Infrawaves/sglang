@@ -72,6 +72,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 from typing_extensions import Literal
 
 try:
@@ -199,23 +200,12 @@ class PromptTokensDetails(BaseModel):
 
     cached_tokens: int = 0
     cache_write_tokens: Optional[int] = Field(default=None, ge=0)
-    # Multimodal prompt token counts (only populated when present in the prompt)
-    image_tokens: Optional[int] = None
-    audio_tokens: Optional[int] = None
-    video_tokens: Optional[int] = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
-        # Keep existing response shapes when optional details are absent.
-        for key in (
-            "cache_write_tokens",
-            "image_tokens",
-            "audio_tokens",
-            "video_tokens",
-        ):
-            if data.get(key) is None:
-                data.pop(key, None)
+        if data.get("cache_write_tokens") is None:
+            data.pop("cache_write_tokens", None)
         return data
 
 
@@ -268,7 +258,6 @@ class UsageInfo(BaseModel):
     completion_tokens: Optional[int] = 0
     # Used to return cached tokens info when --enable-cache-report is set
     prompt_tokens_details: Optional[PromptTokensDetails] = None
-    reasoning_tokens: Optional[int] = 0
     # The OpenAI location of reasoning_tokens; set only when there are some.
     completion_tokens_details: Optional[CompletionTokensDetails] = None
     # Kept on the object for internal protocol adapters, never on the OpenAI wire.
@@ -277,11 +266,13 @@ class UsageInfo(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
+        if data.get("prompt_tokens_details") is None:
+            data.pop("prompt_tokens_details", None)
         # Absent unless a surface fills it (K3 does, per its stream spec), so
         # every other model's usage object keeps its historical shape.
         if data.get("completion_tokens_details") is None:
             data.pop("completion_tokens_details", None)
-        if self.cache_usage is not None:
+        if self.cache_usage is not None and self.cache_usage.read_tokens > 0:
             data["cached_tokens"] = self.cache_usage.read_tokens
         return data
 
@@ -687,7 +678,7 @@ class ChatCompletionMessageContentThinkingPart(BaseModel):
 
 class ChatCompletionMessageContentImageURL(BaseModel):
     url: str
-    detail: Optional[Literal["auto", "low", "high"]] = "auto"
+    detail: Optional[Literal["auto", "low", "high", "original"]] = "auto"
     max_dynamic_patch: Optional[int] = None
     min_dynamic_patch: Optional[int] = None
     max_long_side_pixel: Optional[int] = None
@@ -1156,6 +1147,11 @@ class ChatCompletionRequest(PDRoutingFields):
         repr=False,
         description="User identity supplied by the authenticating gateway for cache isolation.",
     )
+    schema_validation_level: Optional[str] = Field(
+        default=None,
+        description="Walle level for Kimi K3 tool and response schemas: loose, lite, "
+        "strict or ultra. Unset or unknown uses SGLANG_KIMI_K3_WALLE_LEVEL.",
+    )
     # Set by /v1/responses when the request has namespace tools: the chat template
     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
     # drives tool-call parsing.
@@ -1363,6 +1359,32 @@ class ChatCompletionRequest(PDRoutingFields):
             for tool_index, tool in enumerate(tools):
                 cls._validate_dynamic_tool(index, tool_index, tool)
         return values
+
+    # FunctionResponse.name is optional for streaming deltas, but request history
+    # must name each call so the chat template can render it. Checked on the
+    # request, not the message: a message-level error would also report the
+    # failed ChatCompletionMessageUserParam union branch. Upstream
+    # sgl-project/sglang#49475 checks on ChatCompletionMessageGenericParam;
+    # drop that copy when rebasing onto it, or the union noise comes back.
+    @model_validator(mode="after")
+    def validate_assistant_tool_call_names(self):
+        for message_index, message in enumerate(self.messages):
+            if (
+                not isinstance(message, ChatCompletionMessageGenericParam)
+                or message.role != "assistant"
+            ):
+                continue
+            for tool_index, tool_call in enumerate(message.tool_calls or []):
+                name = tool_call.function.name
+                if not isinstance(name, str) or not name.strip():
+                    # PydanticCustomError keeps the "Value error, " prefix out.
+                    raise PydanticCustomError(
+                        "tool_call_name",
+                        "messages[{message_index}].tool_calls[{tool_index}]"
+                        ".function.name must be a non-empty string.",
+                        {"message_index": message_index, "tool_index": tool_index},
+                    )
+        return self
 
     @classmethod
     def _validate_dynamic_tool(cls, index: int, tool_index: int, tool: Any) -> None:
@@ -2387,6 +2409,11 @@ class ResponsesRequest(PDRoutingFields):
         repr=False,
         description="User identity supplied by the authenticating gateway for cache isolation.",
     )
+    schema_validation_level: Optional[str] = Field(
+        default=None,
+        description="Walle level for Kimi K3 tool and response schemas: loose, lite, "
+        "strict or ultra. Unset or unknown uses SGLANG_KIMI_K3_WALLE_LEVEL.",
+    )
     chat_template_kwargs: Optional[Dict[str, Any]] = None
     request_id: str = Field(
         default_factory=lambda: f"resp_{uuid.uuid4().hex}",
@@ -2731,7 +2758,7 @@ class ResponsesResponse(BaseModel):
         reasoning_tokens = (
             usage.completion_tokens_details.reasoning_tokens
             if usage.completion_tokens_details
-            else usage.reasoning_tokens or 0
+            else 0
         )
         return {
             "input_tokens": usage.prompt_tokens,
