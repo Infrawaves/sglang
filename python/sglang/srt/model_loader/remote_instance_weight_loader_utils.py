@@ -31,6 +31,96 @@ _DEREGISTER_BACKOFF_S = 0.5
 # a retry with this -- they are done, not stuck.
 _MOONCAKE_ERR_ADDRESS_NOT_REGISTERED = -3
 
+# A sync timeout can leave DMA queued. Retain the destination storage and the
+# native operation for the lifetime of the failed worker if it cannot drain.
+# Dropping the last ticket can itself block in the native destructor.
+_undrained_weight_reads = []
+_RDMA_DRAIN_TIMEOUT_MS = 30_000
+
+
+class UndrainedWeightRead(RuntimeError):
+    """The worker must exit without unregistering or reusing the destination."""
+
+
+def read_rdma_weight_batch(
+    model, engine, session, destinations, sources, sizes
+) -> bool:
+    """Only return when this batch can no longer touch the receive buffers."""
+    read = getattr(engine, "scatter_transfer_sync_read_with_ticket", None)
+    ticket = None
+    try:
+        if read is None:
+            # Older engines have no completion handle after a sync failure.
+            if (
+                engine.batch_transfer_sync_read(session, destinations, sources, sizes)
+                < 0
+            ):
+                raise RuntimeError("Legacy Mooncake read failed without a drain ticket")
+            return True
+
+        # One contiguous fragment per range. The pointers already include any
+        # offset into a tensor split across consecutive batches.
+        offsets = [[0] for _ in sizes]
+        ticket = read(
+            session,
+            destinations,
+            sizes,
+            sources,
+            sizes,
+            offsets,
+            offsets,
+            [[size] for size in sizes],
+        )
+        if not ticket.drained:
+            logger.warning(
+                "RDMA weight read from %s still in flight (%d bytes). "
+                "Waiting up to %d ms for DMA to drain.",
+                session,
+                sum(sizes),
+                _RDMA_DRAIN_TIMEOUT_MS,
+            )
+            ticket.drain(_RDMA_DRAIN_TIMEOUT_MS)
+        if not ticket.drained:
+            raise RuntimeError("Mooncake still reports outstanding DMA after drain")
+        return ticket.status.name == "COMPLETED"
+    except Exception as exc:
+        _undrained_weight_reads.append((model, engine, ticket))
+        raise UndrainedWeightRead(
+            f"Cannot confirm RDMA completion for {session}. Keeping weight buffers pinned."
+        ) from exc
+
+
+def iter_weight_read_batches(client_ptrs, seed_ptrs, lengths, protocol):
+    """Bound the number of outstanding RDMA slices when a rail fails.
+
+    Mooncake can log a redispatch failure per queued 64 KiB slice. Read the
+    first slice of actual weights before queuing bulk data, then keep at most
+    256 MiB in each synchronous submission. A tensor can span submissions.
+    """
+    bulk_bytes = 256 << 20
+    if protocol != "rdma":
+        yield client_ptrs, seed_ptrs, lengths
+        return
+
+    remaining = 64 << 10 if sum(lengths) > bulk_bytes else bulk_bytes
+    destinations, sources, sizes = [], [], []
+    for dst, src, length in zip(client_ptrs, seed_ptrs, lengths, strict=True):
+        while length > 0:
+            size = min(length, remaining)
+            destinations.append(dst)
+            sources.append(src)
+            sizes.append(size)
+            remaining -= size
+            if remaining == 0:
+                yield destinations, sources, sizes
+                destinations, sources, sizes = [], [], []
+                remaining = bulk_bytes
+            dst += size
+            src += size
+            length -= size
+    if sizes:
+        yield destinations, sources, sizes
+
 
 def _iter_manifest_parameters(model):
     """Every name a parameter answers to, not just the canonical one.

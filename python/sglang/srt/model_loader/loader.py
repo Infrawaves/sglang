@@ -47,8 +47,11 @@ from sglang.srt.kernel_plugins.amd.binding import (
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
+    UndrainedWeightRead,
     deregister_memory_region,
     get_remote_instance_transfer_engine_info_per_rank,
+    iter_weight_read_batches,
+    read_rdma_weight_batch,
     register_memory_region,
 )
 from sglang.srt.runtime_context import (
@@ -3333,12 +3336,24 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     f"http://{load_config.remote_instance_weight_loader_seed_instance_ip}:{load_config.remote_instance_weight_loader_seed_instance_service_port}",
                     load_config.tp_rank,
                 )
+            except UndrainedWeightRead:
+                logger.exception("Cannot safely release the RDMA weight buffers.")
+                success = None
             except Exception:
                 logger.exception("Transfer from the seed instance raised.")
                 success = False
             # Runs before the release below: a rank that succeeded alone still
             # needs its registration freed to have room for the checkpoint.
-            success = self._all_ranks_succeeded(success is True)
+            success = self._all_ranks_succeeded(success)
+            # K3 post-load builds its shared-expert IPC pool collectively.
+            # A reader that failed cannot join that group, so vote first.
+            if success:
+                try:
+                    post_load_weights(model)
+                except Exception:
+                    logger.exception("Post-processing the transferred weights failed.")
+                    success = False
+                success = self._all_ranks_succeeded(success)
             # Unconditional on failure, so the disk fallback has room to load
             # into; otherwise it depends on what the registration cost.
             engine_protocol = (
@@ -3393,20 +3408,30 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         return model.eval()
 
     @staticmethod
-    def _all_ranks_succeeded(local_success: bool) -> bool:
+    def _all_ranks_succeeded(local_success: bool | None) -> bool:
         """True only if every rank loaded from the seed.
 
         SGLang is SPMD, so a rank falling back alone leaves the group serving a
         mix of seed and checkpoint weights, which the barrier after loading does
         not catch.
         """
+        # None means a worker still owns live RDMA buffers. No rank may enter
+        # post-load collectives or start a disk load in that case.
         try:
             group = get_parallel().world_group
-            if group.world_size <= 1:
-                return local_success
-            all_success = group.all_gather_object(local_success)
         except (AssertionError, AttributeError, RuntimeError):
-            return local_success
+            group = None
+        all_success = (
+            group.all_gather_object(local_success)
+            if group is not None and group.world_size > 1
+            else [local_success]
+        )
+        undrained = [rank for rank, ok in enumerate(all_success) if ok is None]
+        if undrained:
+            raise RuntimeError(
+                f"RDMA weight reads may still be in flight on ranks {undrained}. "
+                "Stopping startup before deregistration or disk fallback."
+            )
 
         if not all(all_success):
             failed = [rank for rank, ok in enumerate(all_success) if not ok]
@@ -3552,18 +3577,81 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         # load weights from source instance through TransferEngine
         total_bytes = sum(client_len_list)
-        transfer_tic = time.time()
-        ret = transfer_engine.batch_transfer_sync_read(
-            seed_transfer_engine_session_id,
-            client_ptr_list,
-            seed_ptr_list,
-            client_len_list,
+        transfer_tic = time.monotonic()
+        protocol = (
+            self.load_config.remote_instance_weight_loader_transfer_engine_protocol
+            or endpoint.protocol
+            or envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get()
+            or envs.MOONCAKE_PROTOCOL.get()
         )
-        if ret < 0:
-            logger.error(f"batch transfer failed, error: {ret}")
-            return False
+        completed_bytes = 0
+        last_progress = transfer_tic
+        for destinations, sources, sizes in iter_weight_read_batches(
+            client_ptr_list, seed_ptr_list, client_len_list, protocol
+        ):
+            batch_tic = time.monotonic()
+            batch_bytes = sum(sizes)
+            if protocol == "rdma":
+                try:
+                    ok = read_rdma_weight_batch(
+                        model,
+                        transfer_engine,
+                        seed_transfer_engine_session_id,
+                        destinations,
+                        sources,
+                        sizes,
+                    )
+                except UndrainedWeightRead:
+                    logger.error(
+                        "Unconfirmed RDMA weight read rank=%d seed=%s "
+                        "completed=%d/%d bytes batch=%d bytes after %.3fs",
+                        rank,
+                        seed_transfer_engine_session_id,
+                        completed_bytes,
+                        total_bytes,
+                        batch_bytes,
+                        time.monotonic() - batch_tic,
+                    )
+                    raise
+            else:
+                ok = (
+                    transfer_engine.batch_transfer_sync_read(
+                        seed_transfer_engine_session_id, destinations, sources, sizes
+                    )
+                    >= 0
+                )
+            now = time.monotonic()
+            if not ok:
+                logger.error(
+                    "batch transfer failed (rank=%d, seed=%s, protocol=%s, "
+                    "completed=%d/%d bytes, batch=%d bytes, elapsed=%.3fs)",
+                    rank,
+                    seed_transfer_engine_session_id,
+                    protocol,
+                    completed_bytes,
+                    total_bytes,
+                    batch_bytes,
+                    now - batch_tic,
+                )
+                return False
+            if protocol == "rdma":
+                report = completed_bytes == 0 or now - last_progress >= 10
+                logger.log(
+                    logging.INFO if report else logging.DEBUG,
+                    "RDMA weight read rank=%d seed=%s completed=%d/%d bytes "
+                    "batch=%d bytes in %.3fs",
+                    rank,
+                    seed_transfer_engine_session_id,
+                    completed_bytes + batch_bytes,
+                    total_bytes,
+                    batch_bytes,
+                    now - batch_tic,
+                )
+                if report:
+                    last_progress = now
+            completed_bytes += batch_bytes
 
-        transfer_elapsed = time.time() - transfer_tic
+        transfer_elapsed = time.monotonic() - transfer_tic
         logger.info(
             "Weight transfer over %s done: %.2f GiB in %.2fs (%.2f GiB/s) over "
             "%d tensors.",
@@ -3573,8 +3661,6 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             total_bytes / (1 << 30) / max(transfer_elapsed, 1e-9),
             len(client_len_list),
         )
-
-        post_load_weights(model)
 
         return True
 
