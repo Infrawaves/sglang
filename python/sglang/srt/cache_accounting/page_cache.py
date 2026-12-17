@@ -11,11 +11,15 @@ import asyncio
 import hashlib
 import logging
 import math
+import operator
 import struct
 import time
+from array import array
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 from uuid import uuid4
+
+import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +29,9 @@ _KEY_PREFIX = "sglang:cache:v2"
 _DOMAIN = b"sglang:cache:v2\x00"
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 _TTLS = (300, 3600)
+# Text after the first media item: b"t" + big-endian uint32.
+_TYPED_TEXT = np.dtype([("t", "S1"), ("v", ">u4")])
+_TOKEN_ERROR = "input_ids must contain unsigned 32-bit integer tokens"
 
 
 class CacheAccountingError(RuntimeError):
@@ -115,6 +122,86 @@ def _text(name: str, value: str) -> bytes:
     return struct.pack(">Q", len(encoded)) + encoded
 
 
+def chain_page_digests(
+    input_ids: Sequence[int],
+    domain: bytes,
+    identity: bytes,
+    media_spans: Sequence[CacheMediaSpan] = (),
+    page_size: int = CACHE_BLOCK_SIZE,
+) -> list[bytes]:
+    """Chain digests of the complete pages of ``input_ids``, page by page.
+
+    The ledger (``_DOMAIN`` with the user identity) and the theoretical ledger
+    in gt.py (its own domain, no user identity) share this encoding. Each page
+    digest covers the previous one. Pages before the first media token hash
+    each token as a big-endian uint32, so text-only prefixes keep their keys.
+    The page holding the first media token and every later page are typed, so
+    they cannot alias a crafted sequence of ordinary text tokens: text tokens
+    are b"t" + uint32, a media span opens with b"m" + its length and digest,
+    and each further media token is b"c". Partial final pages are excluded;
+    every non-media token, including the tail, must be an unsigned 32-bit
+    integer.
+    """
+    if type(page_size) is not int or page_size < 1:
+        raise ValueError("page_size must be a positive integer")
+    try:
+        ids = np.asarray(input_ids)
+    except (OverflowError, TypeError) as exc:
+        raise ValueError(_TOKEN_ERROR) from exc
+    if ids.ndim != 1 or (ids.size and ids.dtype.kind not in "iu"):
+        raise ValueError(_TOKEN_ERROR)
+    spans = _validate_media_spans(media_spans, len(ids))
+    covered = np.zeros(len(ids), dtype=bool)
+    for span in spans:
+        covered[span.start : span.end] = True
+    text = ids[~covered]
+    if text.size and (int(text.min()) < 0 or int(text.max()) > 0xFFFFFFFF):
+        raise ValueError(_TOKEN_ERROR)
+
+    previous = hashlib.sha256(domain + identity + struct.pack(">Q", page_size)).digest()
+    first_media = spans[0].start if spans else None
+    digests = []
+    span_index = 0
+    for start in range(0, len(ids) // page_size * page_size, page_size):
+        end = start + page_size
+        # The page holding the first media token and every later page are typed.
+        typed = first_media is not None and first_media < end
+        page_hash = hashlib.sha256(
+            domain + (b"media-page\x00" if typed else b"page\x00") + previous
+        )
+        if not typed:
+            page_hash.update(ids[start:end].astype(">u4").tobytes())
+        else:
+            while span_index < len(spans) and spans[span_index].end <= start:
+                span_index += 1
+            position, index = start, span_index
+            while position < end:
+                span = spans[index] if index < len(spans) else None
+                if span is not None and span.start <= position:
+                    stop = min(span.end, end)
+                    if position == span.start:
+                        page_hash.update(
+                            b"m"
+                            + struct.pack(">Q", span.end - span.start)
+                            + bytes.fromhex(span.digest)
+                        )
+                        position += 1
+                    page_hash.update(b"c" * (stop - position))
+                    position = stop
+                    if stop == span.end:
+                        index += 1
+                else:
+                    stop = min(span.start, end) if span is not None else end
+                    rows = np.empty(stop - position, dtype=_TYPED_TEXT)
+                    rows["t"] = b"t"
+                    rows["v"] = ids[position:stop]
+                    page_hash.update(rows.tobytes())
+                    position = stop
+        previous = page_hash.digest()
+        digests.append(previous)
+    return digests
+
+
 def build_page_cache_plan(
     input_ids: Sequence[int],
     cache_user_id: str,
@@ -146,57 +233,21 @@ def build_page_cache_plan(
     prompt_tokens = len(input_ids)
     if prompt_tokens > _MAX_SAFE_INTEGER:
         raise ValueError("prompt_tokens exceeds Redis Lua integer precision")
-    page_count = prompt_tokens // page_size
     spans = _validate_media_spans(media_spans, prompt_tokens)
-
-    previous = hashlib.sha256(
-        _DOMAIN + identity + struct.pack(">Q", page_size)
-    ).digest()
-    digests = []
-    # Validate tail tokens too: a plan must describe a valid token sequence.
-    page_hash = None
-    span_index = 0
-    media_seen = False
-    typed_page = False
-    for index, token in enumerate(input_ids):
-        while span_index < len(spans) and index >= spans[span_index].end:
-            span_index += 1
-        span = spans[span_index] if span_index < len(spans) else None
-        is_media = span is not None and span.start <= index < span.end
-        if type(token) is not int or (not is_media and not 0 <= token <= 0xFFFFFFFF):
-            raise ValueError("input_ids must contain unsigned 32-bit integer tokens")
-        if index >= page_count * page_size:
-            continue
-        if index % page_size == 0:
-            # Preserve existing text-only keys, including complete text blocks
-            # before the first media item. Typed media pages cannot alias a
-            # crafted sequence of ordinary uint32 text tokens.
-            typed_page = media_seen or (
-                span is not None and span.start < index + page_size
-            )
-            domain = b"media-page\x00" if typed_page else b"page\x00"
-            page_hash = hashlib.sha256(_DOMAIN + domain + previous)
-        if is_media:
-            media_seen = True
-            if index == span.start:
-                page_hash.update(
-                    b"m"
-                    + struct.pack(">Q", span.end - span.start)
-                    + bytes.fromhex(span.digest)
-                )
-            else:
-                page_hash.update(b"c")
-        elif typed_page:
-            page_hash.update(b"t" + struct.pack(">I", token))
-        else:
-            page_hash.update(struct.pack(">I", token))
-        if (index + 1) % page_size == 0:
-            previous = page_hash.digest()
-            digests.append(previous.hex())
-
+    # Tokens must be ints: NumPy conversion alone would also accept bools and
+    # NumPy integers. An array.array holds only ints or floats, and the chain
+    # rejects floats.
+    if not isinstance(input_ids, array) and (
+        operator.countOf(map(type, input_ids), int) != prompt_tokens
+    ):
+        raise ValueError(_TOKEN_ERROR)
+    # Validates tail tokens too: a plan must describe a valid token sequence.
+    digests = chain_page_digests(input_ids, _DOMAIN, identity, spans, page_size)
     if digests:
-        tag = digests[0]
-        page_keys = tuple(f"{_KEY_PREFIX}:{{{tag}}}:page:{d}" for d in digests)
+        tag = digests[0].hex()
+        page_keys = tuple(
+            f"{_KEY_PREFIX}:{{{tag}}}:page:{digest.hex()}" for digest in digests
+        )
     else:
         page_keys = ()
     return PageCachePlan(

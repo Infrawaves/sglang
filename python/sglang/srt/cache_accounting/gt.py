@@ -18,27 +18,22 @@ only: they never change billing or usage, and are exposed through the
 internal ``X-Sgl-Cache-Gt`` header of OpenAI-compatible responses,
 ``meta_info`` of native ``/generate`` responses, and Prometheus metrics.
 
-Blocks are chained exactly like ``page_cache.build_page_cache_plan`` (same text
-and media encodings), with a separate domain and without a user identity. The
-chain is computed page by page instead of token by token.
+Blocks are chained by ``page_cache.chain_page_digests``, the ledger's own
+encoding, with a separate domain and without a user identity.
 """
 
 import asyncio
-import hashlib
 import logging
 import math
-import struct
 import time
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
-
-import numpy as np
 
 from sglang.srt.cache_accounting.page_cache import (
     CACHE_BLOCK_SIZE,
     CacheMediaSpan,
     _text,
-    _validate_media_spans,
+    chain_page_digests,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,84 +52,9 @@ _GT_DOMAIN = b"sglang:cache-gt:v1\x00"
 _ERROR_PAUSE_SECONDS = 5.0
 # Connections opened before the first request needs one (see warm_up).
 _WARM_CONNECTIONS = 4
-# Text after the first media item: b"t" + big-endian uint32, as in page_cache.
-_TYPED_TEXT = np.dtype([("t", "S1"), ("v", ">u4")])
 # Same clock as sglang.srt.observability.req_time_stats.monotonic_time, which
 # stamps GenerateReqInput.received_time.
 _clock = time.perf_counter
-
-
-def chain_page_digests(
-    input_ids: Sequence[int],
-    domain: bytes,
-    identity: bytes,
-    media_spans: Sequence[CacheMediaSpan] = (),
-    page_size: int = CACHE_BLOCK_SIZE,
-) -> list[bytes]:
-    """Page-wise equivalent of ``build_page_cache_plan``'s cumulative encoding.
-
-    With page_cache's ``_DOMAIN`` and its identity bytes, the hex digests equal
-    the ledger's page keys. Partial final pages are excluded; every non-media
-    token, including the tail, must be an unsigned 32-bit integer.
-    """
-    if type(page_size) is not int or page_size < 1:
-        raise ValueError("page_size must be a positive integer")
-    try:
-        ids = np.asarray(input_ids)
-    except (OverflowError, TypeError) as exc:
-        raise ValueError("input_ids must contain integer tokens") from exc
-    if ids.ndim != 1 or (ids.size and ids.dtype.kind not in "iu"):
-        raise ValueError("input_ids must contain integer tokens")
-    spans = _validate_media_spans(media_spans, len(ids))
-    covered = np.zeros(len(ids), dtype=bool)
-    for span in spans:
-        covered[span.start : span.end] = True
-    text = ids[~covered]
-    if text.size and (int(text.min()) < 0 or int(text.max()) > 0xFFFFFFFF):
-        raise ValueError("input_ids must contain unsigned 32-bit integer tokens")
-
-    previous = hashlib.sha256(domain + identity + struct.pack(">Q", page_size)).digest()
-    first_media = spans[0].start if spans else None
-    digests = []
-    span_index = 0
-    for start in range(0, len(ids) // page_size * page_size, page_size):
-        end = start + page_size
-        # The page holding the first media token and every later page are typed.
-        typed = first_media is not None and first_media < end
-        page_hash = hashlib.sha256(
-            domain + (b"media-page\x00" if typed else b"page\x00") + previous
-        )
-        if not typed:
-            page_hash.update(ids[start:end].astype(">u4").tobytes())
-        else:
-            while span_index < len(spans) and spans[span_index].end <= start:
-                span_index += 1
-            position, index = start, span_index
-            while position < end:
-                span = spans[index] if index < len(spans) else None
-                if span is not None and span.start <= position:
-                    stop = min(span.end, end)
-                    if position == span.start:
-                        page_hash.update(
-                            b"m"
-                            + struct.pack(">Q", span.end - span.start)
-                            + bytes.fromhex(span.digest)
-                        )
-                        position += 1
-                    page_hash.update(b"c" * (stop - position))
-                    position = stop
-                    if stop == span.end:
-                        index += 1
-                else:
-                    stop = min(span.start, end) if span is not None else end
-                    rows = np.empty(stop - position, dtype=_TYPED_TEXT)
-                    rows["t"] = b"t"
-                    rows["v"] = ids[position:stop]
-                    page_hash.update(rows.tobytes())
-                    position = stop
-        previous = page_hash.digest()
-        digests.append(previous)
-    return digests
 
 
 def gt_key_prefix(window_hours: int) -> bytes:

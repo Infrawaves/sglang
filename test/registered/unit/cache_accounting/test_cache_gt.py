@@ -7,7 +7,6 @@ The Redis script tests need a disposable Redis >= 6.2 (they FLUSHDB it):
 import asyncio
 import importlib.util
 import os
-import random
 import unittest
 from array import array
 from unittest.mock import patch
@@ -20,14 +19,11 @@ from sglang.srt.cache_accounting.gt import (
     GtResult,
     RedisGtStore,
     build_gt_keys,
-    chain_page_digests,
     format_gt_header,
     gt_key_prefix,
 )
 from sglang.srt.cache_accounting.page_cache import (
-    _DOMAIN,
     CacheMediaSpan,
-    _text,
     build_page_cache_plan,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -44,38 +40,8 @@ _TWO_HOURS_MS = 2 * _HOUR_MS
 _SIX_HOURS_MS = 6 * _HOUR_MS
 
 
-def _random_case(rng):
-    length = rng.choice([0, 1, 255, 256, 257, 511, 512, 1000, 3000])
-    ids = [rng.randrange(0, 1 << 32) for _ in range(length)]
-    spans = []
-    position = 0
-    while length and rng.random() < 0.7:
-        start = position + rng.randrange(0, 600)
-        if start >= length:
-            break
-        end = min(length, start + rng.choice([1, 2, 63, 256, 300, 700]))
-        pad = -rng.randrange(1, 1 << 40)  # media pad ids may lie outside uint32
-        for index in range(start, end):
-            ids[index] = pad
-        spans.append(CacheMediaSpan(start, end, "%064x" % rng.getrandbits(256)))
-        position = end + rng.choice([0, 1, 300])
-    return ids, spans
-
-
 class TestChainDigests(CustomTestCase):
-    def test_page_digests_match_the_ledger_encoding(self):
-        """The page-wise chain is byte-identical to build_page_cache_plan."""
-        rng = random.Random(7)
-        identity = _text("cache_user_id", "user") + _text("namespace", NS)
-        for case in range(300):
-            ids, spans = _random_case(rng)
-            with self.subTest(case=case, length=len(ids), spans=len(spans)):
-                plan = build_page_cache_plan(
-                    ids, "user", NS, 256, 300, media_spans=spans
-                )
-                expected = [key.rsplit(":", 1)[1] for key in plan.page_keys]
-                actual = chain_page_digests(ids, _DOMAIN, identity, spans)
-                self.assertEqual([digest.hex() for digest in actual], expected)
+    """The chain itself is tested with the ledger, in test_page_cache_plan.py."""
 
     def test_keys_are_shared_by_users_and_separate_from_the_ledger(self):
         ids = list(range(1000))
