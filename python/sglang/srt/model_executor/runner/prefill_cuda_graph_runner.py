@@ -337,6 +337,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
     _captured_attn_metadata_max_bs: Optional[int] = None
+    _dcp_active = False
     _dcp_extend_active = False
     dllm_attention = None
 
@@ -344,9 +345,35 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     def _attn_backend_is_dsa(self) -> bool:
         from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
+        # Unwrap hybrid wrappers (e.g. HybridLinearAttnBackend on Kimi-K3.1,
+        # HybridAttnBackend for split prefill/decode backends).
         # DSA sets use_mha=False inside piecewise/breakable graphs, so the MHA
         # companion never runs there and any prefix goes through sparse MLA.
-        return isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend)
+        backend = self.model_runner.attn_backend
+        for attr in ("full_attn_backend", "prefill_backend"):
+            if isinstance(backend, DeepseekSparseAttnBackend):
+                return True
+            inner = getattr(backend, attr, None)
+            if inner is not None:
+                backend = inner
+        return isinstance(backend, DeepseekSparseAttnBackend)
+
+    def _resolve_dcp_extend_active(self) -> bool:
+        """Whether prefill capture/replay must plan attn_dcp_metadata.
+
+        Only breakable graphs run the eager DCP KV gather break, and DSA gathers
+        its own KV cache internally (forcing use_mha=False under BCG), so neither
+        Full CG nor DSA needs the gather buffer plan.
+        """
+        return (
+            self._dcp_active
+            and isinstance(self.backend, BreakableCudaGraphBackend)
+            and hasattr(
+                self.model_runner.model,
+                "prepare_context_parallel_metadata_for_dcp",
+            )
+            and not self._attn_backend_is_dsa
+        )
 
     def __init__(self, model_runner: ModelRunner):
         if get_schedule().enable_mixed_chunk:
@@ -733,12 +760,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 None,
             )
 
-        # DCP extend attention reads KV through a gather buffer in attn_dcp_metadata;
-        # capture keeps one bucket-sized buffer per shape and replay reuses it.
-        self._dcp_extend_active = get_parallel().attn_dcp_size > 1 and hasattr(
-            model_runner.model, "prepare_context_parallel_metadata_for_dcp"
-        )
-        self._dcp_kv_buffers: Dict[ShapeKey, torch.Tensor] = {}
+        # DCP extend attention reads KV through a gather buffer in attn_dcp_metadata.
+        self._dcp_active = get_parallel().attn_dcp_size > 1
+        self._dcp_extend_active = self._resolve_dcp_extend_active()
 
         # --- aiter chip info pre-warming (AMD) -------------------------
         maybe_pre_warm_aiter_chip_info()
@@ -1339,11 +1363,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         and stash the returned per-bucket metadata object; otherwise fall
         back to the generic eager init that BCG/TC_PIECEWISE use today."""
         if self._dcp_extend_active:
-            # Zero-prefix capture batch: its gather buffer is bucket-sized, so
-            # it doubles as the replay buffer for this shape.
-            metadata = self._plan_dcp_metadata(forward_batch)
-            forward_batch.attn_dcp_metadata = metadata
-            self._dcp_kv_buffers[shape_key] = metadata.dcp_kv_buffer
+            forward_batch.attn_dcp_metadata = self._plan_dcp_metadata(forward_batch)
         attn_backend = self.model_runner.attn_backend
         with forward_context(
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
@@ -1373,10 +1393,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         real seq_lens / prefix_lens; the captured kernels read the
         updated state at replay."""
         if self._dcp_extend_active:
-            # The gather and the attention are breaks reading the live batch: plan
-            # live indices, but use the bucket-sized buffer (k_nope/k_pe are padded).
+            # The gather and the attention are breaks reading the live batch, so
+            # its plan (live-sized buffer, prefix included) serves any prefix.
             metadata = self._plan_dcp_metadata(forward_batch)
-            metadata.dcp_kv_buffer = self._dcp_kv_buffers[shape_key]
             forward_batch.attn_dcp_metadata = metadata
             static_forward_batch.attn_dcp_metadata = metadata
         attn_backend = self.model_runner.attn_backend
@@ -1506,9 +1525,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # flag is FullCG-only, so this is inert for the BreakableCG vote path.
         if self._has_uncapturable_chunked_prefix(prefix_lens):
             return False
-        # Under DCP only fresh prefills replay; a prefix hit needs the cross-rank
-        # prefix KV all-gather with per-batch shapes, which stays eager.
-        if self._dcp_extend_active and prefix_lens is not None and any(prefix_lens):
+        # Full prefill CUDA graphs skip _init_forward_metadata_for_capture and
+        # cannot run the eager DCP KV gather break or consume a per-batch buffer.
+        if self._is_full_backend and (self._dcp_active or self._dcp_extend_active):
             return False
         # tc_piecewise captures with ForwardMode.EXTEND and spec_info=None.
         if is_target_verify:

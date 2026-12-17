@@ -433,11 +433,11 @@ class _GtStore:
         self.release = asyncio.Event()
         self.calls = 0
 
-    async def account(self, keys, *, elapsed_ms):
+    async def account(self, keys, *, elapsed_ms, window_ms):
         self.calls += 1
         self.called.set()
         await self.release.wait()
-        return (len(keys), len(keys), 0, len(keys), 0)
+        return (len(keys), len(keys), 0, len(keys), len(keys), 0)
 
     async def aclose(self):
         pass
@@ -497,7 +497,16 @@ class TestCacheGtWiring(unittest.IsolatedAsyncioTestCase):
         first = await anext(stream)
         self.assertEqual(
             first["meta_info"]["cache_gt"],
-            {"st": "ok", "p": 512, "h": 512, "c": 0, "h1": 512, "m5": 0},
+            {
+                "st": "ok",
+                "p": 512,
+                "h": 512,
+                "c": 0,
+                "h1": 512,
+                "m5": 0,
+                "w": 6,
+                "hw": 512,
+            },
         )
         await self._publish(state, 2, {"type": "length"})
         final = await anext(stream)

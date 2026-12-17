@@ -1,4 +1,4 @@
-"""Unit tests for the shared theoretical 2-hour prompt-cache ledger.
+"""Unit tests for the shared theoretical prompt-cache ledger.
 
 The Redis script tests need a disposable Redis >= 6.2 (they FLUSHDB it):
     SGLANG_TEST_REDIS_URL=redis://127.0.0.1:6379/15 python -m pytest <this file>
@@ -15,7 +15,6 @@ from unittest.mock import patch
 from sglang.srt.cache_accounting import gt
 from sglang.srt.cache_accounting.gt import (
     GT_KEY_PREFIX,
-    GT_WINDOW_MS,
     CacheGtAccountant,
     CacheGtError,
     GtResult,
@@ -23,6 +22,7 @@ from sglang.srt.cache_accounting.gt import (
     build_gt_keys,
     chain_page_digests,
     format_gt_header,
+    gt_key_prefix,
 )
 from sglang.srt.cache_accounting.page_cache import (
     _DOMAIN,
@@ -38,6 +38,10 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 NS = '{"deployment":"test","model":"m"}'
 _REDIS_URL = os.environ.get("SGLANG_TEST_REDIS_URL")
 _HAS_REDIS = importlib.util.find_spec("redis") is not None
+_MINUTE_MS = 60_000
+_HOUR_MS = 3_600_000
+_TWO_HOURS_MS = 2 * _HOUR_MS
+_SIX_HOURS_MS = 6 * _HOUR_MS
 
 
 def _random_case(rng):
@@ -86,6 +90,21 @@ class TestChainDigests(CustomTestCase):
         ledger_prefixes = {bytes.fromhex(key.rsplit(":", 1)[1])[:16] for key in ledger}
         self.assertFalse({key[len(GT_KEY_PREFIX) :] for key in keys} & ledger_prefixes)
 
+    def test_each_window_keeps_its_own_keys(self):
+        """The 2-hour window keeps the first version's keys; other windows
+        never share keys with it or with each other."""
+        self.assertEqual(gt_key_prefix(2), GT_KEY_PREFIX)
+        self.assertEqual(gt_key_prefix(6), b"g6h:")
+        self.assertEqual(gt_key_prefix(24), b"g24h:")
+        ids = list(range(600))
+        two_hours = build_gt_keys(ids, NS)
+        six_hours = build_gt_keys(ids, NS, prefix=gt_key_prefix(6))
+        self.assertEqual(
+            [key[len(b"g6h:") :] for key in six_hours],
+            [key[len(GT_KEY_PREFIX) :] for key in two_hours],
+        )
+        self.assertFalse(set(two_hours) & set(six_hours))
+
     def test_a_longer_prompt_extends_the_same_chain(self):
         ids = list(range(2000))
         self.assertEqual(build_gt_keys(ids, NS)[:3], build_gt_keys(ids[:900], NS))
@@ -127,6 +146,13 @@ class TestHeader(CustomTestCase):
         self.assertEqual(
             format_gt_header(ok), "v=1;st=ok;p=1000;h=768;c=256;h1=512;m5=256"
         )
+        windowed = GtResult(
+            "ok", 1100, 512, 256, 512, 256, window_hours=6, hit_window_tokens=1024
+        ).to_meta()
+        self.assertEqual(
+            format_gt_header(windowed),
+            "v=1;st=ok;p=1100;h=512;c=256;h1=512;m5=256;w=6;hw=1024",
+        )
         for status in ("late", "err", "media", "skip"):
             self.assertEqual(
                 format_gt_header(GtResult(status).to_meta()), f"v=1;st={status}"
@@ -138,6 +164,8 @@ class TestHeader(CustomTestCase):
             {"st": "ok", "p": 1},
             {"st": "ok", "p": -1, "h": 0, "c": 0, "h1": 0, "m5": 0},
             {"st": "ok", "p": True, "h": 0, "c": 0, "h1": 0, "m5": 0},
+            {"st": "ok", "p": 1, "h": 0, "c": 0, "h1": 0, "m5": 0, "w": 6},
+            {"st": "ok", "p": 1, "h": 0, "c": 0, "h1": 0, "m5": 0, "hw": 0},
         ):
             with self.subTest(meta=meta):
                 self.assertIsNone(format_gt_header(meta))
@@ -158,8 +186,8 @@ class _FakeStore:
         if self.warm_error is not None:
             raise self.warm_error
 
-    async def account(self, keys, *, elapsed_ms):
-        self.calls.append((tuple(keys), elapsed_ms))
+    async def account(self, keys, *, elapsed_ms, window_ms):
+        self.calls.append((tuple(keys), elapsed_ms, window_ms))
         if self.delay:
             await asyncio.sleep(self.delay)
         if self.error is not None:
@@ -187,7 +215,7 @@ class _Metrics:
 
 
 def _all_hit(keys):
-    return (len(keys), len(keys), 0, len(keys), len(keys))
+    return (len(keys), len(keys), 0, len(keys), len(keys), len(keys))
 
 
 class TestAccountant(CustomTestCase):
@@ -215,16 +243,30 @@ class TestAccountant(CustomTestCase):
 
     def test_ok_result_reaches_the_first_output(self):
         async def case():
-            store = _FakeStore(result=lambda keys: (len(keys), 3, 1, 2, 1))
+            store = _FakeStore(result=lambda keys: (len(keys), 4, 1, 3, 2, 1))
             metrics = _Metrics()
-            accountant = CacheGtAccountant(store, wait_seconds=1.0, metrics=metrics)
+            accountant = CacheGtAccountant(
+                store, wait_seconds=1.0, window_hours=12, metrics=metrics
+            )
             request = await self._text_request(accountant, 1100, gt._clock() - 3.0)
             self.assertEqual(
                 await self._decide(accountant, request, 1100),
-                {"st": "ok", "p": 1100, "h": 768, "c": 256, "h1": 512, "m5": 256},
+                {
+                    "st": "ok",
+                    "p": 1100,
+                    "h": 768,
+                    "c": 256,
+                    "h1": 512,
+                    "m5": 256,
+                    "w": 12,
+                    "hw": 1024,
+                },
             )
-            keys, elapsed_ms = store.calls[0]
-            self.assertEqual(keys, build_gt_keys(list(range(1100)), NS))
+            keys, elapsed_ms, window_ms = store.calls[0]
+            self.assertEqual(
+                keys, build_gt_keys(list(range(1100)), NS, prefix=gt_key_prefix(12))
+            )
+            self.assertEqual(window_ms, 12 * _HOUR_MS)
             self.assertGreaterEqual(elapsed_ms, 3000)
             self.assertLess(elapsed_ms, 60000)
             self.assertIsNone(request.keys_task, "keys are released with the decision")
@@ -232,26 +274,44 @@ class TestAccountant(CustomTestCase):
 
         self._run(case())
 
-    def test_elapsed_time_is_capped_at_the_window(self):
-        async def case():
+    def test_elapsed_time_is_capped_at_two_hours_in_every_window(self):
+        async def case(window_hours, waited_hours):
             store = _FakeStore(result=_all_hit)
-            accountant = CacheGtAccountant(store, wait_seconds=1.0)
+            accountant = CacheGtAccountant(
+                store, wait_seconds=1.0, window_hours=window_hours
+            )
             # A native /generate client can supply received_time itself.
             request = await self._text_request(
-                accountant, 512, arrival=gt._clock() - 3 * 3600
+                accountant, 512, arrival=gt._clock() - waited_hours * 3600
             )
             await self._decide(accountant, request, 512)
-            self.assertEqual(store.calls[0][1], GT_WINDOW_MS)
+            return store.calls[0][1:]
 
-        self._run(case())
+        # Concurrent blocks are those of a 2-hour ledger, whatever the window.
+        for window_hours in (2, 6, 24):
+            for waited_hours in (1.5, 3, 30):
+                with self.subTest(window_hours=window_hours, waited=waited_hours):
+                    elapsed_ms, window_ms = self._run(case(window_hours, waited_hours))
+                    self.assertEqual(window_ms, window_hours * _HOUR_MS)
+                    expected = min(int(waited_hours * _HOUR_MS), _TWO_HOURS_MS)
+                    self.assertGreaterEqual(elapsed_ms, expected)
+                    self.assertLess(elapsed_ms, expected + 60000)
+
+    def test_rejects_windows_outside_2_to_24_whole_hours(self):
+        for window_hours in (1, 25, 6.0, True, "6"):
+            with self.subTest(window_hours=window_hours):
+                with self.assertRaises(ValueError):
+                    CacheGtAccountant(
+                        _FakeStore(), wait_seconds=0, window_hours=window_hours
+                    )
 
     def test_late_result_is_bounded_and_later_outputs_get_it(self):
         async def case():
             release = asyncio.Event()
 
             class BlockingStore(_FakeStore):
-                async def account(self, keys, *, elapsed_ms):
-                    self.calls.append((tuple(keys), elapsed_ms))
+                async def account(self, keys, *, elapsed_ms, window_ms):
+                    self.calls.append((tuple(keys), elapsed_ms, window_ms))
                     await release.wait()
                     return _all_hit(keys)
 
@@ -447,7 +507,16 @@ class TestAccountant(CustomTestCase):
             short = await self._text_request(accountant, 100)
             self.assertEqual(
                 await self._decide(accountant, short, 100),
-                {"st": "ok", "p": 100, "h": 0, "c": 0, "h1": 0, "m5": 0},
+                {
+                    "st": "ok",
+                    "p": 100,
+                    "h": 0,
+                    "c": 0,
+                    "h1": 0,
+                    "m5": 0,
+                    "w": 6,
+                    "hw": 0,
+                },
             )
             self.assertEqual((len(store.calls), metrics.redis), (1, ["error"]))
 
@@ -466,7 +535,7 @@ class TestAccountant(CustomTestCase):
     def test_multimodal_keys_come_from_the_final_input(self):
         async def case():
             store = _FakeStore(result=_all_hit)
-            accountant = CacheGtAccountant(store, wait_seconds=1.0)
+            accountant = CacheGtAccountant(store, wait_seconds=1.0, window_hours=6)
             ids = list(range(700))
             for index in range(100, 400):
                 ids[index] = -3
@@ -483,7 +552,10 @@ class TestAccountant(CustomTestCase):
             )
             self.assertEqual(result["st"], "ok")
             self.assertEqual(
-                store.calls[0][0], build_gt_keys(ids, NS, [CacheMediaSpan(*spans[0])])
+                store.calls[0][0],
+                build_gt_keys(
+                    ids, NS, [CacheMediaSpan(*spans[0])], prefix=gt_key_prefix(6)
+                ),
             )
             for bad in (
                 None,
@@ -563,9 +635,16 @@ class TestAccountant(CustomTestCase):
     def test_store_without_redis_fails_closed(self):
         async def case():
             store = RedisGtStore("redis://127.0.0.1:1/0", timeout_seconds=0.2)
-            self.assertEqual(await store.account((), elapsed_ms=0), (0, 0, 0, 0, 0))
+            self.assertEqual(
+                await store.account((), elapsed_ms=0, window_ms=_TWO_HOURS_MS),
+                (0, 0, 0, 0, 0, 0),
+            )
             with self.assertRaises(CacheGtError):
-                await store.account(build_gt_keys(list(range(256)), NS), elapsed_ms=0)
+                await store.account(
+                    build_gt_keys(list(range(256)), NS),
+                    elapsed_ms=0,
+                    window_ms=_TWO_HOURS_MS,
+                )
             await store.aclose()
 
         self._run(case())
@@ -587,13 +666,13 @@ class TestAccountant(CustomTestCase):
 
         async def script(*, keys, args):
             script_calls.append(len(keys))
-            return [len(keys), 0, 0, 0, 0]
+            return [len(keys), 0, 0, 0, 0, 0]
 
         async def case(info):
             store = RedisGtStore("redis://unused")
             store._redis, store._script = _Redis(info), script
             keys = build_gt_keys(list(range(256)), NS)
-            return await store.account(keys, elapsed_ms=0)
+            return await store.account(keys, elapsed_ms=0, window_ms=_TWO_HOURS_MS)
 
         with self.assertRaisesRegex(CacheGtError, "Redis Cluster is unsupported"):
             self._run(case({"cluster_enabled": 1}))
@@ -601,8 +680,33 @@ class TestAccountant(CustomTestCase):
         # A standalone Redis, or an ACL that denies INFO, still runs the script.
         for info in ({"cluster_enabled": 0}, NoPermissionError("NOPERM")):
             with self.subTest(info=info):
-                self.assertEqual(self._run(case(info)), (1, 0, 0, 0, 0))
+                self.assertEqual(self._run(case(info)), (1, 0, 0, 0, 0, 0))
         self.assertEqual(script_calls, [1, 1])
+
+    def test_store_rejects_inconsistent_script_results(self):
+        """Only 5m <= 1h <= 2h <= window prefixes, with concurrent blocks
+        within the 2-hour one, are reported."""
+
+        async def case(result):
+            async def script(*, keys, args):
+                return result
+
+            store = RedisGtStore("redis://unused")
+            store._standalone_checked = True
+            store._redis, store._script = object(), script
+            keys = build_gt_keys(list(range(512)), NS)
+            return await store.account(keys, elapsed_ms=0, window_ms=_SIX_HOURS_MS)
+
+        self.assertEqual(self._run(case([2, 2, 1, 1, 1, 0])), (2, 2, 1, 1, 1, 0))
+        for result in (
+            [2, 1, 0, 2, 0, 0],  # the 2-hour prefix beyond the window's
+            [2, 2, 2, 1, 1, 1],  # concurrent blocks beyond the 2-hour prefix
+            [2, 2, 0, 1, 2, 0],  # the 1-hour prefix beyond the 2-hour one
+            [2, 2, 0, 2, 2],  # five counts: a script without the window prefix
+        ):
+            with self.subTest(result=result):
+                with self.assertRaisesRegex(CacheGtError, "invalid result"):
+                    self._run(case(result))
 
     @unittest.skipUnless(_HAS_REDIS, "needs redis-py")
     def test_a_failed_call_never_reuses_its_connections(self):
@@ -631,11 +735,11 @@ class TestAccountant(CustomTestCase):
             store._redis, store._script = old, readonly
             keys = build_gt_keys(list(range(256)), NS)
             with self.assertRaisesRegex(CacheGtError, "ReadOnlyError"):
-                await store.account(keys, elapsed_ms=0)
+                await store.account(keys, elapsed_ms=0, window_ms=_TWO_HOURS_MS)
             self.assertTrue(old.closed)
             # The next call connects through the URL (nothing listens there).
             with self.assertRaisesRegex(CacheGtError, "ConnectionError"):
-                await store.account(keys, elapsed_ms=0)
+                await store.account(keys, elapsed_ms=0, window_ms=_TWO_HOURS_MS)
             self.assertEqual(script_calls, [1])
             await store.aclose()
 
@@ -658,7 +762,7 @@ class TestAccountant(CustomTestCase):
             raise ConnectionError("Connection closed by server.")
 
         async def fine(*, keys, args):
-            return [len(keys), 0, 0, 0, 0]
+            return [len(keys), 0, 0, 0, 0, 0]
 
         async def case():
             store = RedisGtStore("redis://unused")
@@ -666,14 +770,19 @@ class TestAccountant(CustomTestCase):
             old, newer = _Client(), _Client()
             store._redis, store._script = old, broken
             keys = build_gt_keys(list(range(256)), NS)
-            in_flight = asyncio.create_task(store.account(keys, elapsed_ms=0))
+            in_flight = asyncio.create_task(
+                store.account(keys, elapsed_ms=0, window_ms=_TWO_HOURS_MS)
+            )
             await asyncio.sleep(0)
             store._redis, store._script = newer, fine  # reconnected meanwhile
             failing.set()
             with self.assertRaisesRegex(CacheGtError, "ConnectionError"):
                 await in_flight
             self.assertFalse(newer.closed)
-            self.assertEqual(await store.account(keys, elapsed_ms=0), (1, 0, 0, 0, 0))
+            self.assertEqual(
+                await store.account(keys, elapsed_ms=0, window_ms=_TWO_HOURS_MS),
+                (1, 0, 0, 0, 0, 0),
+            )
 
         self._run(case())
 
@@ -688,49 +797,185 @@ class TestRedisGtStore(CustomTestCase):
         self.addCleanup(self.redis.close)
         self.addCleanup(self.redis.flushdb)
 
-    def _account(self, keys, elapsed_ms=0):
+    def _account(self, keys, elapsed_ms=0, window_ms=_TWO_HOURS_MS):
         async def run():
             store = RedisGtStore(_REDIS_URL, timeout_seconds=2.0)
             try:
-                return await store.account(keys, elapsed_ms=elapsed_ms)
+                return await store.account(
+                    keys, elapsed_ms=elapsed_ms, window_ms=window_ms
+                )
             finally:
                 await store.aclose()
 
         return asyncio.run(run())
 
+    def _now_ms(self):
+        seconds, microseconds = self.redis.time()
+        return seconds * 1000 + microseconds // 1000
+
+    def _seen(self, key, window_ms, age_ms, entered_ms):
+        """Store a block as the script leaves it after its last appearance
+        age_ms ago; a block older than the window is gone."""
+        if age_ms < window_ms:
+            self.redis.set(key, entered_ms, px=window_ms - age_ms)
+
     def test_first_request_writes_and_repeats_hit(self):
         keys = build_gt_keys(list(range(1024)), NS)
-        self.assertEqual(self._account(keys), (4, 0, 0, 0, 0))
+        self.assertEqual(self._account(keys), (4, 0, 0, 0, 0, 0))
         for key in keys:
-            self.assertGreater(self.redis.pttl(key), GT_WINDOW_MS - 10000)
-        self.assertEqual(self._account(keys), (4, 4, 0, 4, 4))
-        self.assertEqual(self._account(keys[:1]), (1, 1, 0, 1, 1))
+            self.assertGreater(self.redis.pttl(key), _TWO_HOURS_MS - 10000)
+        self.assertEqual(self._account(keys), (4, 4, 0, 4, 4, 4))
+        self.assertEqual(self._account(keys[:1]), (1, 1, 0, 1, 1, 1))
         longer = build_gt_keys(list(range(2048)), NS)
-        self.assertEqual(self._account(longer), (8, 4, 0, 4, 4))
+        self.assertEqual(self._account(longer), (8, 4, 0, 4, 4, 4))
 
     def test_blocks_written_after_arrival_count_as_concurrent(self):
         keys = build_gt_keys(list(range(768)), NS)
         self._account(keys[:2])  # another request wrote two blocks just now
-        self.assertEqual(self._account(keys, elapsed_ms=60000), (3, 2, 2, 2, 2))
-        self.assertEqual(self._account(keys), (3, 3, 0, 3, 3))
+        self.assertEqual(self._account(keys, elapsed_ms=60000), (3, 2, 2, 2, 2, 2))
+        self.assertEqual(self._account(keys), (3, 3, 0, 3, 3, 3))
 
     def test_last_appearance_selects_the_1h_and_5m_prefixes(self):
         keys = build_gt_keys(list(range(1024)), NS)
         self._account(keys)
-        self.redis.pexpire(keys[1], GT_WINDOW_MS - 10 * 60000)
-        self.redis.pexpire(keys[2], GT_WINDOW_MS - 70 * 60000)
-        self.redis.pexpire(keys[3], GT_WINDOW_MS - 70 * 60000)
-        self.assertEqual(self._account(keys), (4, 4, 0, 2, 1))
+        self.redis.pexpire(keys[1], _TWO_HOURS_MS - 10 * _MINUTE_MS)
+        self.redis.pexpire(keys[2], _TWO_HOURS_MS - 70 * _MINUTE_MS)
+        self.redis.pexpire(keys[3], _TWO_HOURS_MS - 70 * _MINUTE_MS)
+        self.assertEqual(self._account(keys), (4, 4, 0, 4, 2, 1))
         for key in keys:
-            self.assertGreater(self.redis.pttl(key), GT_WINDOW_MS - 10000)
+            self.assertGreater(self.redis.pttl(key), _TWO_HOURS_MS - 10000)
+
+    def test_a_longer_window_reports_each_prefix_within_it(self):
+        keys = build_gt_keys(list(range(1024)), NS, prefix=gt_key_prefix(6))
+        self._account(keys, window_ms=_SIX_HOURS_MS)
+        ages = (10 * _MINUTE_MS, 90 * _MINUTE_MS, 3 * _HOUR_MS, 5 * _HOUR_MS)
+        for key, age in zip(keys, ages):
+            self.redis.pexpire(key, _SIX_HOURS_MS - age)
+        self.assertEqual(
+            self._account(keys, window_ms=_SIX_HOURS_MS), (4, 4, 0, 2, 1, 0)
+        )
+        for key in keys:  # every block is renewed for the whole window
+            self.assertGreater(self.redis.pttl(key), _SIX_HOURS_MS - 10000)
+
+    def test_each_prefix_ends_at_its_first_older_block(self):
+        keys = build_gt_keys(list(range(768)), NS, prefix=gt_key_prefix(6))
+        now = self._now_ms()
+        # Out of order, as only an eviction leaves them: the third is newer.
+        ages = (10 * _MINUTE_MS, 3 * _HOUR_MS, 30 * _MINUTE_MS)
+        for key, age in zip(keys, ages):
+            self._seen(key, _SIX_HOURS_MS, age, entered_ms=now - 30 * _HOUR_MS)
+        self.assertEqual(
+            self._account(keys, window_ms=_SIX_HOURS_MS), (3, 3, 0, 1, 1, 0)
+        )
+        # As in a 2-hour ledger, every block after the 2-hour prefix entered it.
+        self.assertEqual(
+            self._account(keys, elapsed_ms=60000, window_ms=_SIX_HOURS_MS),
+            (3, 3, 2, 3, 3, 3),
+        )
+
+    def test_concurrent_blocks_are_counted_within_the_2h_prefix(self):
+        keys = build_gt_keys(list(range(768)), NS, prefix=gt_key_prefix(6))
+        self._account(keys, window_ms=_SIX_HOURS_MS)  # another request, just now
+        # Last seen 3 hours ago, although its first write is recent.
+        self.redis.pexpire(keys[2], _SIX_HOURS_MS - 3 * _HOUR_MS)
+        self.assertEqual(
+            self._account(keys, elapsed_ms=60000, window_ms=_SIX_HOURS_MS),
+            (3, 3, 2, 2, 2, 2),
+        )
+
+    def test_a_block_back_after_2_hours_counts_as_concurrent_in_every_window(self):
+        """Request A arrives; B, with the same prompt, reaches its first output
+        first and brings back a block last seen 3 hours ago. As in a 2-hour
+        ledger, A counts it as concurrent whatever the window."""
+        for hours in (2, 6, 24):
+            with self.subTest(window_hours=hours):
+                self.redis.flushdb()
+                window_ms = hours * _HOUR_MS
+                keys = build_gt_keys(list(range(768)), NS, prefix=gt_key_prefix(hours))
+                now = self._now_ms()
+                for key, age in zip(keys, (10 * _MINUTE_MS, 3 * _HOUR_MS)):
+                    self._seen(key, window_ms, age, entered_ms=now - age)
+                b = self._account(keys, window_ms=window_ms)
+                a = self._account(keys, elapsed_ms=60000, window_ms=window_ms)
+                self.assertEqual(b, (3, 1 if hours == 2 else 2, 0, 1, 1, 0))
+                self.assertEqual(a, (3, 3, 2, 3, 3, 3))
+
+    def test_the_2_hour_and_window_boundaries(self):
+        """A block last seen just inside 2 hours keeps its entry time; blocks
+        past 2 hours, up to the end of the window, are window hits only and
+        enter the 2-hour prefix again."""
+        for hours in (2, 6, 24):
+            with self.subTest(window_hours=hours):
+                self.redis.flushdb()
+                window_ms = hours * _HOUR_MS
+                keys = build_gt_keys(list(range(768)), NS, prefix=gt_key_prefix(hours))
+                now = self._now_ms()
+                ages = (
+                    _TWO_HOURS_MS - 1000,
+                    _TWO_HOURS_MS + 1000,
+                    max(window_ms, 3 * _HOUR_MS) - 1000,  # gone in a 2-hour window
+                )
+                for key, age in zip(keys, ages):
+                    self._seen(key, window_ms, age, entered_ms=now - 30 * _HOUR_MS)
+                self.assertEqual(
+                    self._account(keys, window_ms=window_ms),
+                    (3, 1 if hours == 2 else 3, 0, 1, 0, 0),
+                )
+                for key in keys:  # every block is renewed for the whole window
+                    self.assertGreater(self.redis.pttl(key), window_ms - 10000)
+                # For a request that arrived a minute ago, only the blocks past
+                # 2 hours entered the 2-hour prefix after it.
+                self.assertEqual(
+                    self._account(keys, elapsed_ms=60000, window_ms=window_ms),
+                    (3, 3, 2, 3, 3, 3),
+                )
+
+    def test_redis_commands_per_call(self):
+        """TIME, PTTL and one GETEX or SET per hit, PTTL for the first miss and
+        SET per miss: a longer window changes only the number of hits."""
+
+        def calls():
+            stats = self.redis.info("commandstats")
+            return {
+                name: stats.get(f"cmdstat_{name}", {}).get("calls", 0)
+                for name in ("time", "pttl", "getex", "set")
+            }
+
+        for hours in (2, 6, 24):
+            with self.subTest(window_hours=hours):
+                self.redis.flushdb()
+                window_ms = hours * _HOUR_MS
+                keys = build_gt_keys(list(range(1280)), NS, prefix=gt_key_prefix(hours))
+                now = self._now_ms()
+                ages = (10 * _MINUTE_MS, 30 * _MINUTE_MS, 3 * _HOUR_MS)
+                for key, age in zip(keys, ages):
+                    self._seen(key, window_ms, age, entered_ms=now - age)
+                hits = 2 if hours == 2 else 3
+                before = calls()
+                self.assertEqual(
+                    self._account(keys, window_ms=window_ms), (5, hits, 0, 2, 2, 0)
+                )
+                after = calls()
+                self.assertEqual(
+                    {name: after[name] - before[name] for name in after},
+                    {"time": 1, "pttl": hits + 1, "getex": 2, "set": 3},
+                )
+
+    def test_the_script_rejects_windows_outside_2_to_24_whole_hours(self):
+        keys = build_gt_keys(list(range(256)), NS)
+        for window_ms in (_HOUR_MS, 25 * _HOUR_MS, _TWO_HOURS_MS + 1):
+            with self.subTest(window_ms=window_ms):
+                with self.assertRaisesRegex(CacheGtError, "ResponseError"):
+                    self._account(keys, window_ms=window_ms)
+        self.assertEqual(self.redis.dbsize(), 0)
 
     def test_a_missing_block_ends_the_prefix_and_is_rewritten(self):
         keys = build_gt_keys(list(range(1024)), NS)
         self._account(keys)
         self.redis.delete(keys[1])
-        self.assertEqual(self._account(keys), (4, 1, 0, 1, 1))
+        self.assertEqual(self._account(keys), (4, 1, 0, 1, 1, 1))
         self.assertTrue(all(self.redis.exists(key) for key in keys))
-        self.assertEqual(self._account(keys), (4, 4, 0, 4, 4))
+        self.assertEqual(self._account(keys), (4, 4, 0, 4, 4, 4))
 
     def test_warm_up_connects_and_loads_the_script_before_requests(self):
         """The first concurrent requests neither connect nor hit NOSCRIPT, and
@@ -754,8 +999,8 @@ class TestRedisGtStore(CustomTestCase):
                 await store.warm_up()
                 warmed = server_counts()
                 results = await asyncio.gather(
-                    store.account(keys, elapsed_ms=0),
-                    store.account(keys[:1], elapsed_ms=0),
+                    store.account(keys, elapsed_ms=0, window_ms=_TWO_HOURS_MS),
+                    store.account(keys[:1], elapsed_ms=0, window_ms=_TWO_HOURS_MS),
                 )
                 return before, warmed, server_counts(), results
             finally:
@@ -781,8 +1026,8 @@ class TestRedisGtStore(CustomTestCase):
                         self.redis.client_kill_filter(_id=client["id"])
                 await asyncio.sleep(0.2)  # the loop sees the closed sockets
                 return await asyncio.gather(
-                    store.account(keys, elapsed_ms=0),
-                    store.account(keys[:1], elapsed_ms=0),
+                    store.account(keys, elapsed_ms=0, window_ms=_TWO_HOURS_MS),
+                    store.account(keys[:1], elapsed_ms=0, window_ms=_TWO_HOURS_MS),
                 )
             finally:
                 await store.aclose()
@@ -792,11 +1037,19 @@ class TestRedisGtStore(CustomTestCase):
 
     def test_foreign_values_are_treated_as_missing(self):
         keys = build_gt_keys(list(range(512)), NS)
-        self.redis.set(keys[0], b"not-a-number", px=GT_WINDOW_MS)
+        self.redis.set(keys[0], b"not-a-number", px=_TWO_HOURS_MS)
         self.redis.set(keys[1], b"123")  # no TTL
-        self.assertEqual(self._account(keys), (2, 0, 0, 0, 0))
+        self.assertEqual(self._account(keys), (2, 0, 0, 0, 0, 0))
         for key in keys:
-            self.assertGreater(self.redis.pttl(key), GT_WINDOW_MS - 10000)
+            self.assertGreater(self.redis.pttl(key), _TWO_HOURS_MS - 10000)
+        # Also past the 2-hour prefix, where the script writes the block anyway.
+        keys = build_gt_keys(list(range(512)), NS, prefix=gt_key_prefix(6))
+        self._seen(keys[0], _SIX_HOURS_MS, 10 * _MINUTE_MS, self._now_ms())
+        self.redis.set(keys[1], b"not-a-number", px=_SIX_HOURS_MS - 3 * _HOUR_MS)
+        self.assertEqual(
+            self._account(keys, window_ms=_SIX_HOURS_MS), (2, 1, 0, 1, 1, 0)
+        )
+        self.assertGreater(self.redis.pttl(keys[1]), _SIX_HOURS_MS - 10000)
 
 
 if __name__ == "__main__":

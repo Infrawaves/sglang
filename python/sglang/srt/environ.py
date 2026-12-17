@@ -374,6 +374,10 @@ class Envs:
     # Name prefix of the usage accounting response headers on the kimi_k3 chat
     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
+    # Statistics window, in whole hours from 2 to 24, of the theoretical
+    # prompt-cache ledger (--cache-gt-redis-url). Workers sharing that Redis
+    # must use the same value; each window keeps its own keys.
+    SGLANG_CACHE_GT_WINDOW_HOURS = EnvInt(6)
     DISABLE_OPENAPI_DOC = EnvBool(False)
     SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is

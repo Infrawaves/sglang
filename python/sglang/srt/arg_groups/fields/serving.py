@@ -358,13 +358,15 @@ class Serving(msgspec.Struct):
     cache_gt_redis_url: A[
         Optional[str],
         "Standalone Redis URL without credentials or query parameters (redis:// or "
-        "rediss://) for the shared theoretical 2-hour prompt-cache ledger on "
+        "rediss://) for the shared theoretical prompt-cache ledger on "
         "decode/standalone workers; unset disables it. It must not be the cache "
         "accounting Redis and needs Redis 6.2 or newer. Results reach the internal "
         "X-Sgl-Cache-Gt header of OpenAI-compatible responses, meta_info of native "
         "/generate responses, and metrics; never usage or billing. Set "
         "SGLANG_CACHE_GT_REDIS_USERNAME/PASSWORD in the environment for "
-        "authentication. Prefill ignores it.",
+        "authentication, and SGLANG_CACHE_GT_WINDOW_HOURS for the statistics window "
+        "(2-24 hours, default 6; the same on every worker sharing the Redis). The "
+        "2-hour hit is always reported as well. Prefill ignores it.",
     ] = None
     cache_gt_timeout: A[
         float, "Timeout in seconds for each theoretical prompt-cache Redis operation."
