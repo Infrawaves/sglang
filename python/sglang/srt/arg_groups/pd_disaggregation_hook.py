@@ -364,7 +364,19 @@ def handle_encoder_disaggregation(server_args: Any):
             "Cannot set --encoder-only and --disaggregation-mode prefill/decode together"
         )
 
-    if cfg.language_only and len(cfg.encoder_urls) == 0:
+    if cfg.encoder_router_url:
+        if not cfg.language_only:
+            raise ValueError(
+                "--encoder-router-url is only used by --language-only prefill "
+                "workers; encoders register with the router via "
+                "--encoder-register-urls."
+            )
+        if len(cfg.encoder_urls) == 0:
+            logger.warning(
+                "--encoder-router-url is set without --encoder-urls: prefill has "
+                "no static encoders to fall back to while the router is unreachable."
+            )
+    elif cfg.language_only and len(cfg.encoder_urls) == 0:
         logger.info(
             "--language-only is set without --encoder-urls. Encoders are "
             "expected to register dynamically via the "
@@ -400,6 +412,11 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
+    if cfg.encoder_router_url and cfg.encoder_transfer_backend != "zmq_to_tokenizer":
+        raise ValueError(
+            "--encoder-router-url requires --encoder-transfer-backend "
+            f"zmq_to_tokenizer, got {cfg.encoder_transfer_backend}."
+        )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",

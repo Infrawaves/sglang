@@ -26,6 +26,7 @@ import zmq
 import zmq.asyncio
 
 import sglang.srt.disaggregation.encoder.server as server_module
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.server import (
     ENCODER_MAX_BATCH_SIZE,
@@ -532,6 +533,10 @@ class EncoderScheduler:
                 # (causing _retire_abandoned_encode to call abandon_request).
                 for p in group:
                     self._mark_dispatched(p)
+                    stage = p.request.get(stage_metrics.STAGE_KEY)
+                    if stage is not None:
+                        stage["e_queue_ms"] = stage_metrics.ms(start - p.submit_time)
+                        stage["e_batch_size"] = len(group)
                 for sock in self.send_sockets:
                     sock_send(
                         sock,
@@ -618,6 +623,12 @@ class EncoderScheduler:
                     if p.future.done():
                         continue
                     self._mark_dispatched(p)
+                    stage = req.get(stage_metrics.STAGE_KEY)
+                    if stage is not None:
+                        stage["e_queue_ms"] = stage_metrics.ms(
+                            time.time() - p.submit_time
+                        )
+                        stage["e_batch_size"] = 1
                     for sock in self.send_sockets:
                         sock_send(sock, wrap_as_pickle(req))
                     result = await _run_dispatched_encode(self.encoder, req, modality)
@@ -689,6 +700,11 @@ class DPDispatcher:
         # pending_futures for reply routing, but must not inflate user-request
         # pending_counts or sglang:encoder_dp_pending_requests.
         self._broadcast_req_ids: Set[str] = set()
+        # Encodes whose req_id is already mapped (so /release can find the
+        # rank) but whose push to the worker has not completed. Metadata waits
+        # and destination registrations share the worker's PUSH socket and
+        # must not be routed until the encode itself is on it.
+        self._encode_pushing: Set[str] = set()
         # Per-rank forward-progress tracking for non-blocking /health checks:
         # _rank_busy_since[r] holds the monotonic timestamp since rank r has
         # been continuously busy without completing a request (refreshed on every
@@ -813,6 +829,7 @@ class DPDispatcher:
     def _drop_pending_and_mapping(self, rank: int, req_id: str) -> None:
         # dispatch / broadcast failure: no follow-up /send expected.
         self.pending_futures[rank].pop(req_id, None)
+        self._encode_pushing.discard(req_id)
         self._broadcast_req_ids.discard(req_id)
         self.req_id_to_rank.pop(req_id, None)
         self._release_inflight_patches(req_id)
@@ -980,6 +997,7 @@ class DPDispatcher:
 
         future = asyncio.get_running_loop().create_future()
         self.pending_futures[rank][req_id] = future
+        self._encode_pushing.add(req_id)
         self.req_id_to_rank[req_id] = rank
         if self._rank_busy_since[rank] is None:
             self._rank_busy_since[rank] = time.monotonic()
@@ -1012,6 +1030,7 @@ class DPDispatcher:
                     self._drop_pending_and_mapping(rank, req_id)
                     self._mapping_condition.notify_all()
                     raise
+                self._encode_pushing.discard(req_id)
                 self._mapping_condition.notify_all()
             # An alive-but-stuck worker (NCCL deadlock etc.) wouldn't trip
             # the watchdog, so bound the wait explicitly.
@@ -1117,7 +1136,9 @@ class DPDispatcher:
         req_id = request["req_id"]
         deadline = time.monotonic() + min(5.0, server_module.ENCODER_REQ_TIMEOUT)
         async with self._mapping_condition:
-            while req_id not in self.req_id_to_rank:
+            while (
+                req_id not in self.req_id_to_rank or req_id in self._encode_pushing
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {
@@ -1184,7 +1205,9 @@ class DPDispatcher:
         req_id = request["req_id"]
         deadline = time.monotonic() + min(5.0, server_module.ENCODER_REQ_TIMEOUT)
         async with self._mapping_condition:
-            while req_id not in self.req_id_to_rank:
+            while (
+                req_id not in self.req_id_to_rank or req_id in self._encode_pushing
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {
@@ -1756,6 +1779,12 @@ async def execute_encode_pipeline(
     if time_stats_json:
         time_stats.decode_json(time_stats_json)
     request["enter_time"] = time.time()
+    stage = request.get(stage_metrics.STAGE_KEY)
+    if stage is not None and "e_t_handler" in stage:
+        stage["e_dispatch_ms"] = stage_metrics.ms(
+            request["enter_time"] - stage.pop("e_t_handler")
+        )
+    encode_start = time.perf_counter()
     modality = Modality.from_str(request["modality"])
     modality_str = modality.name.lower()
     time_stats.modality = modality_str
@@ -1849,6 +1878,10 @@ async def execute_encode_pipeline(
         raise MMError(error_msg, code=error_code or HTTPStatus.INTERNAL_SERVER_ERROR)
 
     time_stats.set_mm_encode_end_time()
+    if stage is not None:
+        stage["e_encode_ms"] = stage_metrics.ms(time.perf_counter() - encode_start)
+        stage["e_tokens"] = int(embedding_len)
+        stage["e_out_bytes"] = int(nbytes)
     try:
         # Publish the actual result for every backend. ZMQ does not consume this
         # early and removes it when its synchronous send releases the request.
@@ -1865,7 +1898,10 @@ async def execute_encode_pipeline(
             )
             content = request
         else:
+            send_start = time.perf_counter()
             await _push_embedding_to_prefill(enc, request)
+            if stage is not None:
+                stage["e_send_ms"] = stage_metrics.ms(time.perf_counter() - send_start)
             content = None
     except Exception as e:
         time_stats.trace_ctx.abort(abort_info={"reason": str(e)})
@@ -2006,6 +2042,8 @@ async def _dp_worker_handle_request(
             "_dp_type": dp_type,
             "content": content,
         }
+        if dp_type == "encode" and request.get(stage_metrics.STAGE_KEY) is not None:
+            envelope["_epd_stage"] = request[stage_metrics.STAGE_KEY]
         if dp_type == "send" and request.get("_dp_send_key") is not None:
             envelope["_dp_send_key"] = request["_dp_send_key"]
         if (

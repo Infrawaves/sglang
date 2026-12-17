@@ -1018,7 +1018,9 @@ class CudaVmmFeatureTransport:
             # Per-worker placement; policy above reads the bags.
             base_gpu_id=server_args.base_gpu_id,
             consumer_count=get_vmm_feature_consumer_count(),
-            allow_posix_fallback=get_parallel().nnodes == 1,
+            # Local POSIX_FD works whenever every consumer rank (PP0's TP group)
+            # shares node 0 with the tokenizer, including multi-node PP>1.
+            allow_posix_fallback=determine_tensor_transport_mode() != "default",
         )
         self._publisher_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,

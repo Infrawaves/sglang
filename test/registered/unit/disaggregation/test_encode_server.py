@@ -536,6 +536,44 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
 
         asyncio.run(run())
 
+    def test_control_request_waits_until_encode_is_pushed(self):
+        async def run():
+            dispatcher = self._make_dispatcher()
+            sent = []
+
+            async def send(_socket, payload):
+                sent.append(unwrap_from_pickle(payload)["_dp_type"])
+
+            # Mapped but still being pushed: a destination registration must
+            # not reach the worker's PUSH socket ahead of the encode.
+            dispatcher.req_id_to_rank["req"] = 0
+            dispatcher._encode_pushing.add("req")
+            with patch(
+                "sglang.srt.disaggregation.encoder.runtime.async_sock_send",
+                side_effect=send,
+            ):
+                task = asyncio.create_task(
+                    dispatcher.dispatch_register_destinations(
+                        {
+                            "req_id": "req",
+                            "receive_url": "tcp://127.0.0.1:5000",
+                            "receive_count": 1,
+                        }
+                    )
+                )
+                await asyncio.sleep(0.01)
+                self.assertEqual(sent, [])
+
+                async with dispatcher._mapping_condition:
+                    dispatcher._encode_pushing.discard("req")
+                    dispatcher._mapping_condition.notify_all()
+                await asyncio.sleep(0.01)
+                self.assertEqual(sent, ["register_destinations"])
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(run())
+
     def test_worker_marks_running_encode_abandoned(self):
         async def run():
             async def encode():

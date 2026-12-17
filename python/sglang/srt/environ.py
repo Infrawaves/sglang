@@ -2142,6 +2142,27 @@ class Envs:
     # Maximum patches per grouped video /encode_bin task before slicing into
     # sub-groups across multiple E ranks/instances (<= 0 falls back to 90000).
     SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES = EnvInt(90000)
+    # Control-plane encoder router (--encoder-router-url). P calls /allocate and
+    # /release with this timeout; after FAIL_THRESHOLD consecutive router
+    # failures P bypasses the router for COOLDOWN_S and dials --encoder-urls.
+    SGLANG_ENCODER_ROUTER_TIMEOUT_S = EnvFloat(0.5)
+    SGLANG_ENCODER_ROUTER_FAIL_THRESHOLD = EnvInt(3)
+    SGLANG_ENCODER_ROUTER_COOLDOWN_S = EnvFloat(10.0)
+    # Router lease lifetime = item timeout + this grace; reclaims leases of a
+    # crashed P. Router /health probe interval (load calibration period).
+    SGLANG_ENCODER_ROUTER_LEASE_GRACE_S = EnvFloat(5.0)
+    SGLANG_ENCODER_ROUTER_HEALTH_CHECK_INTERVAL = EnvFloat(2.0)
+    # Soft per-encoder inflight patch watermark for proactive router overflow
+    # shedding (enabled by default at 1_000_000 patches/E; set 0 to disable).
+    # When every healthy candidate encoder has load >= this threshold and P
+    # signals allow_overflow_reject=True (i.e. --epd-enable-local-fallback is
+    # on), /allocate immediately returns 503 (error="encoder_overloaded") so P
+    # falls back locally without waiting.
+    SGLANG_ENCODER_ROUTER_MAX_INFLIGHT_PATCHES = EnvInt(1_000_000)
+    # Opt-in EPD per-stage timing on E and P: one "EPD_STAGE <json>" log line
+    # per encode request / item / materialization plus the
+    # sglang:epd_stage_seconds histogram. Off: no extra work on any path.
+    SGLANG_EPD_STAGE_METRICS = EnvBool(False)
     # Linked opt-in local fallback for EPD --language-only canary rollout.
     # Default False omits vision_tower/mm_projector (~0.9 GiB/rank saved).
     SGLANG_EPD_ENABLE_LOCAL_FALLBACK = EnvBool(False)

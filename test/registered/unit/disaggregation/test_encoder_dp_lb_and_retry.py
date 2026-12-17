@@ -25,6 +25,7 @@ from sglang.srt.disaggregation.encoder import http_server
 from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
+    EncodedItemResult,
     EncodeItemSpec,
     EncoderBootstrapServer,
     EncoderItemError,
@@ -839,6 +840,9 @@ def test_dp_health_singleflight_ttl_cache_and_instant_dead_rank_503():
         ranks_alive = True
 
         class FakeDispatcher:
+            inflight_patches = [0]
+            pending_counts = [0]
+
             @property
             def all_ranks_alive(self) -> bool:
                 return ranks_alive
@@ -1112,7 +1116,7 @@ def test_receiver_routes_to_least_inflight_encoder_url():
             time_stats_json=None,
         ):
             chosen.append(url)
-            return SimpleNamespace(
+            return EncodedItemResult(
                 item_index=spec.item_index,
                 embedding=torch.zeros(1, 2),
                 grid_thw=(1, 2, 2),

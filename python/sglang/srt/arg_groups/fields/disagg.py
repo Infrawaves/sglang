@@ -162,6 +162,16 @@ class Disagg(msgspec.Struct):
         List[str],
         "One or more EncoderBootstrapServer URLs to register this encoder with on startup, for dynamic encoder discovery. Example: --encoder-register-urls http://prefill0:8997 http://prefill1:8997. Used with --encoder-only servers.",
     ] = msgspec.field(default_factory=list)
+    encoder_router_url: A[
+        Optional[str],
+        "URL of the control-plane encoder router (python -m "
+        "sglang.srt.disaggregation.encoder.router) used by --language-only prefill "
+        "workers. Each encode item asks the router for the least-loaded encoder "
+        "and a lease, then posts its media directly to that encoder; media never "
+        "passes through the router. Encoders register with the router via "
+        "--encoder-register-urls. When the router is unreachable, prefill falls "
+        "back to --encoder-urls. Requires --encoder-transfer-backend zmq_to_tokenizer.",
+    ] = None
     enable_adaptive_dispatch_to_encoder: A[
         bool,
         "When enabled, adaptively dispatch: multi-image requests go to encoder in language_only epd mode, single-image requests are processed locally.",

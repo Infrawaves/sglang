@@ -83,6 +83,7 @@ from sglang.srt.cache_accounting.metrics import CacheAccountingMetrics, CacheGtM
 from sglang.srt.cache_accounting.multimodal import prepare_media_digests
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder import stage_metrics as epd_stage_metrics
 from sglang.srt.disaggregation.encoder.receiver import (
     EncodeItemSpec,
     EncoderItemError,
@@ -1112,11 +1113,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # list.  Pre-populated with static --encoder-urls so the legacy
             # CLI flag still works (alongside dynamic registrations).
             self.encoder_urls: List[str] = list(get_disagg().encoder_urls)
-            self.encoder_bootstrap_server = EncoderBootstrapServer(
-                host=get_serving().host,
-                port=get_disagg().encoder_bootstrap_port,
-                urls=self.encoder_urls,
-            )
+            # With --encoder-router-url, encoders register with the router and
+            # only the router probes them; --encoder-urls stays a static
+            # fallback list, so no per-P bootstrap server or probe loop runs.
+            if not get_disagg().encoder_router_url:
+                self.encoder_bootstrap_server = EncoderBootstrapServer(
+                    host=get_serving().host,
+                    port=get_disagg().encoder_bootstrap_port,
+                    urls=self.encoder_urls,
+                )
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
@@ -3329,114 +3334,172 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         req_key = f"{recv_req.rid}:{recv_req.ticket}:{recv_req.materialization_id}"
         local_fallback_enabled = self._epd_local_fallback_enabled()
-        raw_results = await self.mm_receiver.encode_and_recv_items(
-            req_key,
-            specs,
-            media_proc_cfg_hash=cfg_hash,
-            time_stats_json=time_stats_json,
-            return_exceptions=local_fallback_enabled,
-        )
+        early_fallback_tasks: Dict[int, asyncio.Task] = {}
 
-        emb_by_index: Dict[int, torch.Tensor] = {}
-        grid_by_index: Dict[int, tuple[int, int, int]] = {}
-        fallback_indices: List[int] = []
-
-        for spec, res in zip(specs, raw_results):
-            sub_indices = spec_to_indices[spec.item_index]
-            if isinstance(res, BaseException):
-                # Never swallow CancelledError / KeyboardInterrupt / SystemExit.
-                if not isinstance(res, Exception):
-                    raise res
-                status_code = getattr(res, "status_code", None)
-                # Client media errors (400 / 422) never fall back locally.
-                if status_code in (
-                    int(HTTPStatus.BAD_REQUEST),
-                    int(HTTPStatus.UNPROCESSABLE_ENTITY),
-                ):
-                    raise res
-                if not local_fallback_enabled:
-                    raise res
-                fallback_indices.extend(sub_indices)
-                reason = f"http_{status_code}" if status_code is not None else type(res).__name__
-                self._inc_epd_local_fallback_metric(reason, len(sub_indices))
-                logger.warning(
-                    "EPD remote encode failed for rid=%s indices=%s (%s); "
-                    "falling back to local P-side vision",
-                    recv_req.rid,
-                    sub_indices,
-                    res,
-                )
-                continue
-
-            grid_rows = self._normalize_grid_rows(res.grid_thw, len(sub_indices))
-            if len(sub_indices) == 1:
-                idx = sub_indices[0]
-                emb_by_index[idx] = res.embedding
-                grid_by_index[idx] = grid_rows[0]
-                continue
-
-            # Split concatenated video-group embedding back into per-chunk tensors.
-            emb = res.embedding
-            if emb.ndim != 2:
-                emb = emb.reshape(-1, emb.shape[-1])
-            expected_counts = [
-                int(demand.artifacts[idx].resize_config.num_tokens)
-                for idx in sub_indices
+        async def _materialize_sub_indices_locally(
+            sub_indices: List[int],
+        ) -> Dict[int, Any]:
+            local_items: Dict[int, Any] = {}
+            img_idxs = [
+                idx for idx in sub_indices if demand.item_modality_at(idx) != "video"
             ]
-            if emb.shape[0] != sum(expected_counts):
-                raise RuntimeError(
-                    f"EPD video group embedding rows {emb.shape[0]} != "
-                    f"expected sum {sum(expected_counts)} for rid={recv_req.rid}"
+            vid_idxs = [
+                idx for idx in sub_indices if demand.item_modality_at(idx) == "video"
+            ]
+            if img_idxs:
+                img_out = await self.mm_processor.materialize_images_async(
+                    demand, img_idxs
                 )
-            splits = emb.split(expected_counts, dim=0)
-            for idx, chunk_emb, chunk_grid in zip(sub_indices, splits, grid_rows):
-                emb_by_index[idx] = chunk_emb.contiguous()
-                grid_by_index[idx] = chunk_grid
+                for idx, item in zip(img_idxs, img_out.mm_items):
+                    local_items[idx] = item
+            if vid_idxs:
+                vid_out = await self.mm_processor.materialize_video_chunks_async(
+                    demand, vid_idxs
+                )
+                for idx, item in zip(vid_idxs, vid_out.mm_items):
+                    local_items[idx] = item
+            return local_items
 
-        if not fallback_indices:
-            embeddings = [emb_by_index[idx] for idx in indices]
-            grid_thws = [grid_by_index[idx] for idx in indices]
-            return self.mm_processor.build_precomputed_demand_output(
-                demand, indices, embeddings, grid_thws
+        def _on_item_error(spec: EncodeItemSpec, exc: Exception) -> None:
+            if not local_fallback_enabled:
+                return
+            status_code = getattr(exc, "status_code", None)
+            if status_code in (
+                int(HTTPStatus.BAD_REQUEST),
+                int(HTTPStatus.UNPROCESSABLE_ENTITY),
+            ):
+                return
+            if spec.item_index in early_fallback_tasks:
+                return
+            sub_indices = spec_to_indices[spec.item_index]
+            early_fallback_tasks[spec.item_index] = asyncio.create_task(
+                _materialize_sub_indices_locally(sub_indices)
             )
 
-        # Partial or full local fallback: keep succeeded remote embeddings and
-        # materialize only the failed indices locally on P.
-        item_by_index: Dict[int, Any] = {}
-        succeeded_indices = [idx for idx in indices if idx in emb_by_index]
-        if succeeded_indices:
-            remote_out = self.mm_processor.build_precomputed_demand_output(
-                demand,
-                succeeded_indices,
-                [emb_by_index[idx] for idx in succeeded_indices],
-                [grid_by_index[idx] for idx in succeeded_indices],
+        try:
+            raw_results = await self.mm_receiver.encode_and_recv_items(
+                req_key,
+                specs,
+                media_proc_cfg_hash=cfg_hash,
+                time_stats_json=time_stats_json,
+                return_exceptions=local_fallback_enabled,
+                allow_overflow_reject=local_fallback_enabled,
+                on_item_error=_on_item_error if local_fallback_enabled else None,
             )
-            for idx, item in zip(succeeded_indices, remote_out.mm_items):
-                item_by_index[idx] = item
 
-        failed_image_indices = [
-            idx for idx in fallback_indices if demand.item_modality_at(idx) != "video"
-        ]
-        failed_video_indices = [
-            idx for idx in fallback_indices if demand.item_modality_at(idx) == "video"
-        ]
-        if failed_image_indices:
-            img_out = await self.mm_processor.materialize_images_async(
-                demand, failed_image_indices
-            )
-            for idx, item in zip(failed_image_indices, img_out.mm_items):
-                item_by_index[idx] = item
-        if failed_video_indices:
-            vid_out = await self.mm_processor.materialize_video_chunks_async(
-                demand, failed_video_indices
-            )
-            for idx, item in zip(failed_video_indices, vid_out.mm_items):
-                item_by_index[idx] = item
+            emb_by_index: Dict[int, torch.Tensor] = {}
+            grid_by_index: Dict[int, tuple[int, int, int]] = {}
+            fallback_specs: List[int] = []
+            fallback_indices: List[int] = []
 
-        return MultimodalProcessorOutput(
-            mm_items=[item_by_index[idx] for idx in indices],
-            im_token_id=self.mm_processor.mm_tokens.image_token_id,
-        )
+            for spec, res in zip(specs, raw_results):
+                sub_indices = spec_to_indices[spec.item_index]
+                if isinstance(res, BaseException):
+                    # Never swallow CancelledError / KeyboardInterrupt / SystemExit.
+                    if not isinstance(res, Exception):
+                        raise res
+                    status_code = getattr(res, "status_code", None)
+                    # Client media errors (400 / 422) never fall back locally.
+                    if status_code in (
+                        int(HTTPStatus.BAD_REQUEST),
+                        int(HTTPStatus.UNPROCESSABLE_ENTITY),
+                    ):
+                        raise res
+                    if not local_fallback_enabled:
+                        raise res
+                    fallback_specs.append(spec.item_index)
+                    fallback_indices.extend(sub_indices)
+                    reason = (
+                        getattr(res, "fallback_reason", None)
+                        or (
+                            f"http_{status_code}"
+                            if status_code is not None
+                            else type(res).__name__
+                        )
+                    )
+                    self._inc_epd_local_fallback_metric(reason, len(sub_indices))
+                    logger.warning(
+                        "EPD remote encode failed for rid=%s indices=%s (%s); "
+                        "falling back to local P-side vision",
+                        recv_req.rid,
+                        sub_indices,
+                        res,
+                    )
+                    continue
+
+                grid_rows = self._normalize_grid_rows(res.grid_thw, len(sub_indices))
+                if len(sub_indices) == 1:
+                    idx = sub_indices[0]
+                    emb_by_index[idx] = res.embedding
+                    grid_by_index[idx] = grid_rows[0]
+                    continue
+
+                # Split concatenated video-group embedding back into per-chunk tensors.
+                emb = res.embedding
+                if emb.ndim != 2:
+                    emb = emb.reshape(-1, emb.shape[-1])
+                expected_counts = [
+                    int(demand.artifacts[idx].resize_config.num_tokens)
+                    for idx in sub_indices
+                ]
+                if emb.shape[0] != sum(expected_counts):
+                    raise RuntimeError(
+                        f"EPD video group embedding rows {emb.shape[0]} != "
+                        f"expected sum {sum(expected_counts)} for rid={recv_req.rid}"
+                    )
+                splits = emb.split(expected_counts, dim=0)
+                for idx, chunk_emb, chunk_grid in zip(sub_indices, splits, grid_rows):
+                    emb_by_index[idx] = chunk_emb.contiguous()
+                    grid_by_index[idx] = chunk_grid
+
+            if not fallback_indices:
+                embeddings = [emb_by_index[idx] for idx in indices]
+                grid_thws = [grid_by_index[idx] for idx in indices]
+                return self.mm_processor.build_precomputed_demand_output(
+                    demand, indices, embeddings, grid_thws
+                )
+
+            # Partial or full local fallback: keep succeeded remote embeddings and
+            # materialize only the failed indices locally on P. Items whose local
+            # materialization started early via _on_item_error overlap with
+            # in-flight remote encodings and are collected here.
+            item_by_index: Dict[int, Any] = {}
+            succeeded_indices = [idx for idx in indices if idx in emb_by_index]
+            if succeeded_indices:
+                remote_out = self.mm_processor.build_precomputed_demand_output(
+                    demand,
+                    succeeded_indices,
+                    [emb_by_index[idx] for idx in succeeded_indices],
+                    [grid_by_index[idx] for idx in succeeded_indices],
+                )
+                for idx, item in zip(succeeded_indices, remote_out.mm_items):
+                    item_by_index[idx] = item
+
+            remaining_fallback_indices: List[int] = []
+            for spec_idx in fallback_specs:
+                early_task = early_fallback_tasks.pop(spec_idx, None)
+                if early_task is not None:
+                    item_by_index.update(await early_task)
+                else:
+                    remaining_fallback_indices.extend(spec_to_indices[spec_idx])
+
+            if remaining_fallback_indices:
+                item_by_index.update(
+                    await _materialize_sub_indices_locally(remaining_fallback_indices)
+                )
+
+            return MultimodalProcessorOutput(
+                mm_items=[item_by_index[idx] for idx in indices],
+                im_token_id=self.mm_processor.mm_tokens.image_token_id,
+            )
+        finally:
+            if early_fallback_tasks:
+                pending = list(early_fallback_tasks.values())
+                early_fallback_tasks.clear()
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 
     async def _materialize_images(self, recv_req: MaterializeImagesReq) -> None:
         """Answer one MaterializeImagesReq with features or an error, exactly once.
@@ -3452,6 +3515,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         prepared = []
         pending_handles = []
+        # Stage timings (SGLANG_EPD_STAGE_METRICS=1): same breakdown for the
+        # remote EPD path and the local P-side path, so G0 and G1 compare 1:1.
+        stage = epd_stage_metrics.new_record()
+        t_start = time.perf_counter()
+        t_materialized = t_finalized = t_prepared = t_start
         try:
             demand = self._live_mm_demand(recv_req)
             if demand is None:
@@ -3462,15 +3530,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 mm_inputs = await self.mm_processor.materialize_images_async(
                     demand, list(recv_req.image_indices)
                 )
+            t_materialized = time.perf_counter()
             # Same identity finalization as the full path in _tokenize_one_request.
             self.mm_processor.finalize_cache_identities(mm_inputs)
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
                 await self.mm_processor.hash_executor.set_pad_values(
                     mm_inputs.mm_items
                 )
+            t_finalized = time.perf_counter()
             prepared = await self.cuda_vmm_feature_transport.prepare_for_dispatch_async(
                 (mm_inputs,)
             )
+            t_prepared = time.perf_counter()
             if self._live_mm_demand(recv_req) is None:
                 raise _MMDemandGone()
             reply.mm_inputs = mm_inputs
@@ -3521,6 +3592,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             dispatched = True
 
         try:
+            t_send = time.perf_counter()
             reply.wrap_pickle_fields()
             send_future = self._dispatch_to_scheduler(reply)
             await await_zmq_send(
@@ -3530,6 +3602,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
                 ),
             )
+            if stage is not None:
+                t_end = time.perf_counter()
+                ms = epd_stage_metrics.ms
+                stage.update(
+                    rid=recv_req.rid,
+                    mode="epd" if self._epd_demand_enabled() else "local",
+                    n_items=len(recv_req.image_indices),
+                    ok=reply.error_msg is None,
+                    p_materialize_ms=ms(t_materialized - t_start),
+                    p_finalize_ms=ms(t_finalized - t_materialized),
+                    p_transport_prepare_ms=ms(t_prepared - t_finalized),
+                    p_send_scheduler_ms=ms(t_end - t_send),
+                    p_demand_total_ms=ms(t_end - t_start),
+                )
+                epd_stage_metrics.emit("p_tok", stage)
         finally:
             if not dispatched:
                 try:

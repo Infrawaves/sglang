@@ -79,6 +79,8 @@ def _get_precomputed_embedding(
     prefix_length: List[int],
     extend_length: List[int],
     items_offset_list: List[List[Tuple[int, int]]],
+    *,
+    target_device: Optional[torch.device] = None,
 ) -> Optional[torch.Tensor]:
     """
     If all extend-overlapping items have precomputed_embeddings, return their concatenation.
@@ -146,25 +148,60 @@ def _get_precomputed_embedding(
             return None
 
         precomputed_embeddings = [
-            tensor for chunks in precomputed_embeddings for tensor in chunks
+            tensor.reshape(-1, tensor.shape[-1])
+            for chunks in precomputed_embeddings
+            for tensor in chunks
         ]
-        # Normalize device across chunks before concat.
-        target_device = next(
-            (t.device for t in precomputed_embeddings if t.is_cuda),
-            precomputed_embeddings[0].device,
+        # Prefer the caller's target device (typically input_ids.device on CUDA)
+        # so multi-item CPU embeddings copy directly into one contiguous GPU
+        # buffer instead of concatenating hundreds of MB on CPU per TP rank
+        # before a second pageable H2D copy in _scatter_mm_embedding.
+        resolved_device = (
+            target_device
+            if target_device is not None
+            else next(
+                (t.device for t in precomputed_embeddings if t.is_cuda),
+                precomputed_embeddings[0].device,
+            )
         )
+        if len(precomputed_embeddings) == 1:
+            only = precomputed_embeddings[0]
+            if only.device != resolved_device:
+                only = only.to(
+                    resolved_device,
+                    non_blocking=only.is_cpu and only.is_pinned(),
+                )
+            return only
+        if resolved_device.type == "cuda":
+            common_dtype = precomputed_embeddings[0].dtype
+            for t in precomputed_embeddings[1:]:
+                if t.dtype != common_dtype:
+                    common_dtype = torch.promote_types(common_dtype, t.dtype)
+            total_rows = sum(t.shape[0] for t in precomputed_embeddings)
+            hidden = precomputed_embeddings[0].shape[-1]
+            result = torch.empty(
+                (total_rows, hidden),
+                device=resolved_device,
+                dtype=common_dtype,
+            )
+            offset = 0
+            for t in precomputed_embeddings:
+                rows = t.shape[0]
+                if rows == 0:
+                    continue
+                src = t if t.dtype == common_dtype else t.to(dtype=common_dtype)
+                result[offset : offset + rows].copy_(
+                    src,
+                    non_blocking=(src.device == resolved_device)
+                    or (src.is_cpu and src.is_pinned()),
+                )
+                offset += rows
+            return result
         precomputed_embeddings = [
-            t if t.device == target_device else t.to(target_device, non_blocking=True)
+            t if t.device == resolved_device else t.to(resolved_device, non_blocking=True)
             for t in precomputed_embeddings
         ]
-        result = (
-            precomputed_embeddings[0]
-            if len(precomputed_embeddings) == 1
-            else torch.concat(precomputed_embeddings)
-        )
-        # some models embedding is 3-dim, reshape it to 2-dim (similar to get_embedding_chunk)
-        result = result.reshape(-1, result.shape[-1])
-        return result
+        return torch.concat(precomputed_embeddings)
     return None
 
 
@@ -840,7 +877,12 @@ def get_embedding_and_mask(
 
     # 1. Get embedding
     embedding = _get_precomputed_embedding(
-        embedding_items, items_size, prefix_length, extend_length, items_offset_list
+        embedding_items,
+        items_size,
+        prefix_length,
+        extend_length,
+        items_offset_list,
+        target_device=input_ids.device,
     )
     if embedding is None:
         embedding, input_ids = _get_chunked_prefill_embedding(

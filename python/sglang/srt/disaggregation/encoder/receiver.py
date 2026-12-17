@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import errno
 import itertools
+import json
 import logging
 import random
 import threading
@@ -15,7 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import IntEnum
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import aiohttp
 import numpy as np
@@ -28,6 +29,7 @@ from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse, Response
 from transformers import PretrainedConfig
 
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.disaggregation.encoder.wire import (
     ENCODE_BIN_CONTENT_TYPE,
     pack_encode_bin,
@@ -171,14 +173,15 @@ class EncoderBootstrapServer:
 
         @asynccontextmanager
         async def lifespan(fast_api_app: FastAPI):
-            task: Optional[asyncio.Task] = None
-            if self._health_check_interval > 0:
-                task = asyncio.create_task(self._health_check_loop())
+            tasks = [
+                asyncio.create_task(coro) for coro in self._background_coroutines()
+            ]
             try:
                 yield
             finally:
-                if task is not None:
+                for task in tasks:
                     task.cancel()
+                for task in tasks:
                     try:
                         await task
                     except (asyncio.CancelledError, Exception):
@@ -219,10 +222,21 @@ class EncoderBootstrapServer:
         async def _list():
             return {"encoder_urls": self.list_urls()}
 
+        self._install_routes(self.app)
+
         self.thread = threading.Thread(
             target=self._run_server, daemon=True, name="EncoderBootstrap"
         )
         self.thread.start()
+
+    def _background_coroutines(self) -> list:
+        """Coroutines run on the server's event loop for its lifetime."""
+        if self._health_check_interval > 0:
+            return [self._health_check_loop()]
+        return []
+
+    def _install_routes(self, app: FastAPI) -> None:
+        """Hook for subclasses to add routes before the server thread starts."""
 
     # ------------------------------------------------------------------ #
     # In-process API (thread-safe; safe to call from any thread)         #
@@ -359,84 +373,88 @@ class EncoderBootstrapServer:
         # synchronized thundering herd of /health checks on the same millisecond.
         first_delay = random.uniform(0.0, self._health_check_interval)
         first_iteration = True
-        while True:
-            try:
-                if first_iteration:
-                    first_iteration = False
-                    if first_delay > 0:
-                        await asyncio.sleep(first_delay)
-                else:
-                    await asyncio.sleep(self._health_check_interval)
-                now = time.time()
-                with self._lock:
-                    expired = []
-                    if self._evicted_ttl > 0:
-                        static_urls = getattr(self, "_static_urls", ())
-                        expired = [
-                            url
-                            for url, ts in self._evicted_urls.items()
-                            if url not in static_urls and now - ts >= self._evicted_ttl
-                        ]
-                        for url in expired:
-                            self._evicted_urls.pop(url, None)
-                            self._health_fail_counts.pop(url, None)
-                            if hasattr(self, "_req_fail_timestamps"):
-                                self._req_fail_timestamps.pop(url, None)
-                    candidates = list(
-                        dict.fromkeys(self._urls + list(self._evicted_urls))
-                    )
-                if expired:
-                    logger.warning(
-                        f"Health check permanently dropped {len(expired)} "
-                        f"encoder(s) after {self._evicted_ttl}s unhealthy: "
-                        f"{expired}"
-                    )
-                if not candidates:
-                    continue
-                async with ClientSession(timeout=timeout) as session:
+        # Reuse one persistent ClientSession across probe intervals so TCP
+        # keep-alive connections to E /health are preserved instead of opening
+        # and closing fresh sockets every tick.
+        async with ClientSession(timeout=timeout) as session:
+            while True:
+                try:
+                    if first_iteration:
+                        first_iteration = False
+                        if first_delay > 0:
+                            await asyncio.sleep(first_delay)
+                    else:
+                        await asyncio.sleep(self._health_check_interval)
+                    now = time.time()
+                    with self._lock:
+                        expired = []
+                        if self._evicted_ttl > 0:
+                            static_urls = getattr(self, "_static_urls", ())
+                            expired = [
+                                url
+                                for url, ts in self._evicted_urls.items()
+                                if url not in static_urls
+                                and now - ts >= self._evicted_ttl
+                            ]
+                            for url in expired:
+                                self._evicted_urls.pop(url, None)
+                                self._health_fail_counts.pop(url, None)
+                                if hasattr(self, "_req_fail_timestamps"):
+                                    self._req_fail_timestamps.pop(url, None)
+                        candidates = list(
+                            dict.fromkeys(self._urls + list(self._evicted_urls))
+                        )
+                    if expired:
+                        logger.warning(
+                            f"Health check permanently dropped {len(expired)} "
+                            f"encoder(s) after {self._evicted_ttl}s unhealthy: "
+                            f"{expired}"
+                        )
+                    if not candidates:
+                        continue
                     results = await asyncio.gather(
                         *(self._probe(session, url) for url in candidates),
                         return_exceptions=True,
                     )
-                evicted, revived = [], []
-                with self._lock:
-                    for url, ok in zip(candidates, results):
-                        if ok is True:
-                            self._health_fail_counts.pop(url, None)
-                            if url in self._evicted_urls:
-                                self._evicted_urls.pop(url, None)
-                                if hasattr(self, "_req_fail_timestamps"):
-                                    self._req_fail_timestamps.pop(url, None)
-                                if url not in self._urls:
-                                    self._urls.append(url)
-                                revived.append(url)
-                        else:
-                            if url in self._evicted_urls:
-                                continue
-                            count = self._health_fail_counts.get(url, 0) + 1
-                            self._health_fail_counts[url] = count
-                            if count >= self._health_fail_threshold:
-                                if url in self._urls:
-                                    self._urls.remove(url)
-                                self._evicted_urls[url] = now
+                    evicted, revived = [], []
+                    with self._lock:
+                        for url, ok in zip(candidates, results):
+                            if ok is True:
                                 self._health_fail_counts.pop(url, None)
-                                if hasattr(self, "_req_fail_timestamps"):
-                                    self._req_fail_timestamps.pop(url, None)
-                                evicted.append(url)
-                if revived:
-                    logger.info(
-                        f"Health check revived {len(revived)} encoder(s): {revived}"
-                    )
-                if evicted:
-                    logger.warning(
-                        f"Health check evicted {len(evicted)} encoder(s) after "
-                        f"{self._health_fail_threshold} consecutive failures "
-                        f"(will re-add when healthy): {evicted}"
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.error(f"Health check loop error: {e}", exc_info=True)
+                                if url in self._evicted_urls:
+                                    self._evicted_urls.pop(url, None)
+                                    if hasattr(self, "_req_fail_timestamps"):
+                                        self._req_fail_timestamps.pop(url, None)
+                                    if url not in self._urls:
+                                        self._urls.append(url)
+                                    revived.append(url)
+                            else:
+                                if url in self._evicted_urls:
+                                    continue
+                                count = self._health_fail_counts.get(url, 0) + 1
+                                self._health_fail_counts[url] = count
+                                if count >= self._health_fail_threshold:
+                                    if url in self._urls:
+                                        self._urls.remove(url)
+                                    self._evicted_urls[url] = now
+                                    self._health_fail_counts.pop(url, None)
+                                    if hasattr(self, "_req_fail_timestamps"):
+                                        self._req_fail_timestamps.pop(url, None)
+                                    evicted.append(url)
+                    if revived:
+                        logger.info(
+                            f"Health check revived {len(revived)} encoder(s): {revived}"
+                        )
+                    if evicted:
+                        logger.warning(
+                            f"Health check evicted {len(evicted)} encoder(s) after "
+                            f"{self._health_fail_threshold} consecutive failures "
+                            f"(will re-add when healthy): {evicted}"
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Health check loop error: {e}", exc_info=True)
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                          #
@@ -565,6 +583,27 @@ class EncoderItemError(Exception):
         self.status_code = int(status_code)
 
 
+class EncoderOverloadedError(EncoderItemError):
+    """Raised when the control-plane router proactively sheds an item because
+    every healthy candidate encoder has reached ``max_inflight_patches``.
+
+    Callers with ``--epd-enable-local-fallback`` treat this as an immediate
+    overflow signal to materialize locally without retries or breaker eviction.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        min_load_patches: Optional[int] = None,
+        max_inflight_patches: Optional[int] = None,
+    ):
+        super().__init__(message, int(HTTPStatus.SERVICE_UNAVAILABLE))
+        self.min_load_patches = min_load_patches
+        self.max_inflight_patches = max_inflight_patches
+        self.fallback_reason = "router_overloaded"
+
+
 @dataclass
 class EncodeItemSpec:
     """One logical media unit dispatched to an encoder via ``POST /encode_bin``."""
@@ -588,6 +627,8 @@ class EncodedItemResult:
     embedding: torch.Tensor
     grid_thw: Any
     modality: Modality
+    # Per-item stage timings, set only with SGLANG_EPD_STAGE_METRICS=1.
+    stage: Optional[Dict[str, Any]] = None
 
 
 class EmbeddingData:
@@ -2869,6 +2910,15 @@ class MMReceiverHTTP(MMReceiverBase):
             encode_urls=encode_urls,
             bootstrap_server=bootstrap_server,
         )
+        router_url = get_disagg().encoder_router_url
+        # Control-plane encoder router (--encoder-router-url); None dials
+        # encode_urls directly. While the router breaker is open
+        # (_router_open_until in the future) items use encode_urls as well.
+        self.router_url: Optional[str] = router_url.rstrip("/") if router_url else None
+        self._router_failures = 0
+        self._router_open_until = 0.0
+        self._router_breaker_open = False
+        self._router_probe_inflight = False
 
     def _ensure_tokenizer_recv_loop(self) -> int:
         """Bind a persistent ZMQ PULL socket on the tokenizer and start its router."""
@@ -2971,13 +3021,19 @@ class MMReceiverHTTP(MMReceiverBase):
                 continue
 
             try:
+                materialize_start = time.perf_counter()
                 buffer = parts[1].buffer if hasattr(parts[1], "buffer") else parts[1]
-                # Clone so ZMQ can reclaim the frame buffer immediately.
-                recv_obj.embedding = (
-                    torch.frombuffer(buffer, dtype=recv_obj.dtype)
-                    .reshape(recv_obj.shape)
-                    .clone()
+                # zmq.Frame.buffer is a writable memoryview whose refcount keeps
+                # the libzmq zmq_msg_t alive independently of the socket. Avoid a
+                # full CPU memcpy on the tokenizer event loop unless the backing
+                # buffer is read-only (e.g. plain bytes in tests).
+                embedding = torch.frombuffer(buffer, dtype=recv_obj.dtype).reshape(
+                    recv_obj.shape
                 )
+                if isinstance(buffer, bytes) or getattr(buffer, "readonly", False):
+                    embedding = embedding.clone()
+                recv_obj.embedding = embedding
+                recv_obj._epd_materialize_s = time.perf_counter() - materialize_start
             except Exception as exc:
                 fut.set_exception(
                     EncoderItemError(
@@ -3078,7 +3134,8 @@ class MMReceiverHTTP(MMReceiverBase):
         body: bytes,
         part_req_id: str,
         timeout_s: float,
-    ) -> None:
+    ) -> Optional[Dict[str, Any]]:
+        """POST one item; returns E's stage record when stage metrics are on."""
         client_timeout = aiohttp.ClientTimeout(total=timeout_s)
         try:
             async with session.post(
@@ -3088,8 +3145,15 @@ class MMReceiverHTTP(MMReceiverBase):
                 timeout=client_timeout,
             ) as resp:
                 if resp.status == HTTPStatus.OK:
-                    await resp.read()
-                    return
+                    payload = await resp.read()
+                    if stage_metrics.enabled() and payload:
+                        try:
+                            parsed = json.loads(payload)
+                        except ValueError:
+                            return None
+                        if isinstance(parsed, dict):
+                            return parsed.get("epd_stage")
+                    return None
                 try:
                     err = await resp.json()
                     msg = err.get("message", "Unknown error")
@@ -3135,6 +3199,11 @@ class MMReceiverHTTP(MMReceiverBase):
             time_stats_json=time_stats_json,
         )
         session = self._get_http_session()
+        track = stage_metrics.enabled()
+        post_start = time.perf_counter()
+        arrival: List[float] = []
+        if track:
+            recv_fut.add_done_callback(lambda _f: arrival.append(time.perf_counter()))
         http_task = asyncio.create_task(
             self._post_encode_bin_once(session, url, body, part_req_id, timeout_s)
         )
@@ -3173,11 +3242,33 @@ class MMReceiverHTTP(MMReceiverBase):
                     await asyncio.wait_for(http_task, timeout=min(remaining, 1.0))
                 except Exception:
                     pass
+            stage = None
+            if track:
+                e_stage = None
+                if (
+                    http_task.done()
+                    and not http_task.cancelled()
+                    and http_task.exception() is None
+                ):
+                    e_stage = http_task.result()
+                stage = {
+                    "url": url,
+                    "p_remote_wait_ms": stage_metrics.ms(
+                        (arrival[0] if arrival else time.perf_counter()) - post_start
+                    ),
+                    "p_upload_bytes": len(body),
+                    "p_embedding_bytes": int(recv_obj.embedding.nbytes),
+                    "e": e_stage,
+                }
+                materialize_s = getattr(recv_obj, "_epd_materialize_s", None)
+                if materialize_s is not None:
+                    stage["p_recv_materialize_ms"] = stage_metrics.ms(materialize_s)
             return EncodedItemResult(
                 item_index=spec.item_index,
                 embedding=recv_obj.embedding,
                 grid_thw=recv_obj.get_grid(),
                 modality=recv_obj.modality,
+                stage=stage,
             )
         finally:
             self._active_parts.pop(part_req_id, None)
@@ -3218,6 +3309,308 @@ class MMReceiverHTTP(MMReceiverBase):
             return min(float(recv_cap), max(0.05, fixed_timeout))
         return max(0.05, fixed_timeout)
 
+    def _router_available(self) -> bool:
+        router_url = getattr(self, "router_url", None)
+        if not router_url:
+            return False
+        open_until = getattr(self, "_router_open_until", 0.0)
+        breaker_open = getattr(self, "_router_breaker_open", False) or open_until > 0.0
+        if not breaker_open:
+            return True
+        if time.monotonic() < open_until:
+            return False
+        return not getattr(self, "_router_probe_inflight", False)
+
+    def _try_acquire_router_slot(self) -> Tuple[bool, bool]:
+        """Return ``(use_router, is_half_open_probe)``.
+
+        After the circuit breaker cooldown expires, only one coroutine probes
+        ``/allocate`` (half-open); concurrent callers keep dialing
+        ``--encoder-urls`` directly so a hung router cannot stall the whole
+        request wave every cooldown interval.
+        """
+        router_url = getattr(self, "router_url", None)
+        if not router_url:
+            return False, False
+        open_until = getattr(self, "_router_open_until", 0.0)
+        breaker_open = getattr(self, "_router_breaker_open", False) or open_until > 0.0
+        if not breaker_open:
+            return True, False
+        if time.monotonic() < open_until:
+            return False, False
+        if getattr(self, "_router_probe_inflight", False):
+            return False, False
+        self._router_probe_inflight = True
+        return True, True
+
+    def _record_router_result(self, ok: bool, *, is_probe: bool = False) -> None:
+        if ok:
+            self._router_failures = 0
+            self._router_breaker_open = False
+            self._router_open_until = 0.0
+            return
+        cooldown_s = max(0.0, float(envs.SGLANG_ENCODER_ROUTER_COOLDOWN_S.get()))
+        if is_probe:
+            self._router_breaker_open = True
+            self._router_open_until = time.monotonic() + cooldown_s
+            self._router_failures = 0
+            logger.warning(
+                "Encoder router %s half-open probe failed; keeping direct "
+                "--encoder-urls fallback for %.1fs",
+                self.router_url,
+                cooldown_s,
+            )
+            return
+        self._router_failures = getattr(self, "_router_failures", 0) + 1
+        threshold = max(1, int(envs.SGLANG_ENCODER_ROUTER_FAIL_THRESHOLD.get()))
+        if self._router_failures >= threshold:
+            self._router_breaker_open = True
+            self._router_open_until = time.monotonic() + cooldown_s
+            self._router_failures = 0
+            logger.warning(
+                "Encoder router %s failed %d consecutive allocations; dialing "
+                "--encoder-urls directly for %.1fs",
+                self.router_url,
+                threshold,
+                cooldown_s,
+            )
+
+    async def _router_allocate(
+        self,
+        part_req_id: str,
+        patch_count: int,
+        timeout_s: float,
+        exclude_urls,
+        *,
+        is_probe: bool = False,
+        allow_overflow_reject: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """``POST /allocate`` on the router.
+
+        Returns the router's JSON body: ``{encoder_url, lease_id, ...}`` on
+        success, ``{overloaded: True, ...}`` on proactive watermark shedding,
+        or ``{healthy_count}`` when it has no encoder to offer.
+        Returns None when the router itself failed (counted by the breaker).
+        """
+        session = self._get_http_session()
+        try:
+            try:
+                async with session.post(
+                    f"{self.router_url}/allocate",
+                    json={
+                        "req_id": part_req_id,
+                        "patch_count": int(patch_count),
+                        "timeout_s": float(timeout_s),
+                        "exclude_urls": sorted(exclude_urls),
+                        "allow_overflow_reject": bool(allow_overflow_reject),
+                    },
+                    timeout=aiohttp.ClientTimeout(
+                        total=float(envs.SGLANG_ENCODER_ROUTER_TIMEOUT_S.get())
+                    ),
+                ) as resp:
+                    body = await resp.json(content_type=None)
+                    status = resp.status
+            except Exception as exc:
+                logger.warning(
+                    "Encoder router %s /allocate failed for %s: %s",
+                    self.router_url,
+                    part_req_id,
+                    exc,
+                )
+                self._record_router_result(False, is_probe=is_probe)
+                return None
+            if (
+                status == HTTPStatus.OK
+                and isinstance(body, dict)
+                and body.get("encoder_url")
+            ):
+                self._record_router_result(True, is_probe=is_probe)
+                return body
+            if (
+                status == HTTPStatus.SERVICE_UNAVAILABLE
+                and isinstance(body, dict)
+                and body.get("error") == "encoder_overloaded"
+            ):
+                self._record_router_result(True, is_probe=is_probe)
+                return {
+                    "overloaded": True,
+                    "healthy_count": int(body.get("healthy_count") or 0),
+                    "min_load_patches": body.get("min_load_patches"),
+                    "max_inflight_patches": body.get("max_inflight_patches"),
+                }
+            if (
+                status == HTTPStatus.SERVICE_UNAVAILABLE
+                and isinstance(body, dict)
+                and body.get("error") == "no_encoder_available"
+            ):
+                self._record_router_result(True, is_probe=is_probe)
+                return {"healthy_count": int(body.get("healthy_count") or 0)}
+            logger.warning(
+                "Encoder router %s /allocate returned %s for %s: %s",
+                self.router_url,
+                status,
+                part_req_id,
+                body,
+            )
+            self._record_router_result(False, is_probe=is_probe)
+            return None
+        finally:
+            if is_probe:
+                self._router_probe_inflight = False
+
+    def _fire_and_forget_router_release(
+        self, lease_id: str, outcome: Optional[str]
+    ) -> None:
+        """Best-effort ``POST /release`` of a router lease; its TTL covers loss."""
+        session = self._get_http_session()
+        router_url = self.router_url
+        payload: Dict[str, Any] = {"lease_id": lease_id}
+        if outcome is not None:
+            payload["outcome"] = outcome
+
+        async def _send_release() -> None:
+            try:
+                async with session.post(
+                    f"{router_url}/release",
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(
+                        total=float(envs.SGLANG_ENCODER_ROUTER_TIMEOUT_S.get())
+                    ),
+                ):
+                    pass
+            except Exception:
+                logger.debug(
+                    "Best-effort router /release failed for lease %s", lease_id
+                )
+
+        task = asyncio.create_task(_send_release())
+        bg = getattr(self, "_release_bg_tasks", None)
+        if bg is None:
+            bg = set()
+            self._release_bg_tasks = bg
+        bg.add(task)
+        task.add_done_callback(bg.discard)
+
+    @staticmethod
+    def _may_retry_same_encoder(
+        failures: int, max_retries: int, last_error: Optional[EncoderItemError]
+    ) -> bool:
+        return (
+            failures <= max_retries
+            and last_error is not None
+            and int(last_error.status_code)
+            in (
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+                int(HTTPStatus.GATEWAY_TIMEOUT),
+            )
+        )
+
+    async def _pick_static_url(
+        self,
+        tried_failed: set,
+        failures: int,
+        max_retries: int,
+        last_error: Optional[EncoderItemError],
+    ) -> str:
+        """Least-inflight untried URL from the local list (bootstrap or --encoder-urls)."""
+        healthy_urls = self._list_healthy_urls()
+        if not healthy_urls:
+            raise last_error or EncoderItemError(
+                "No healthy encoder URLs available.",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+        untried = [u for u in healthy_urls if u not in tried_failed]
+        if untried:
+            inflight = self._inflight_patches_by_url
+            min_load = min(inflight.get(u, 0) for u in untried)
+            best = [u for u in untried if inflight.get(u, 0) == min_load]
+            return random.choice(best)
+        if len(healthy_urls) == 1 and self._may_retry_same_encoder(
+            failures, max_retries, last_error
+        ):
+            await asyncio.sleep(random.uniform(0.05, 0.15))
+            return healthy_urls[0]
+        raise last_error or EncoderItemError(
+            "All healthy encoders failed for item.",
+            int(HTTPStatus.SERVICE_UNAVAILABLE),
+        )
+
+    async def _pick_encoder(
+        self,
+        part_req_id: str,
+        patch_weight: int,
+        timeout_s: float,
+        tried_failed: set,
+        failures: int,
+        max_retries: int,
+        last_error: Optional[EncoderItemError],
+        *,
+        allow_overflow_reject: bool = False,
+    ) -> Tuple[str, Optional[str]]:
+        """Return ``(encoder_url, router_lease_id)`` for the next attempt.
+
+        With a reachable router the router chooses among encoders not yet
+        tried for this item. The local list is used when the router is
+        disabled, its breaker is open, it just failed, or it has no encoder
+        registered (e.g. right after a router restart, before encoder
+        heartbeats re-register). Proactive overflow rejections raise
+        :class:`EncoderOverloadedError` immediately without falling back to
+        static encoder URLs.
+        """
+        use_router, is_probe = self._try_acquire_router_slot()
+        if use_router:
+            allocation = await self._router_allocate(
+                part_req_id,
+                patch_weight,
+                timeout_s,
+                tried_failed,
+                is_probe=is_probe,
+                allow_overflow_reject=allow_overflow_reject,
+            )
+            if allocation is not None and allocation.get("overloaded"):
+                min_load = allocation.get("min_load_patches")
+                watermark = allocation.get("max_inflight_patches")
+                raise EncoderOverloadedError(
+                    f"All healthy encoders overloaded on router {self.router_url} "
+                    f"(min_load_patches={min_load}, max_inflight_patches={watermark})",
+                    min_load_patches=min_load,
+                    max_inflight_patches=watermark,
+                )
+            if (
+                allocation is not None
+                and not allocation.get("encoder_url")
+                and allocation.get("healthy_count") == 1
+                and tried_failed
+                and self._may_retry_same_encoder(failures, max_retries, last_error)
+            ):
+                # The only encoder already failed transiently: retry it.
+                await asyncio.sleep(random.uniform(0.05, 0.15))
+                allocation = await self._router_allocate(
+                    part_req_id,
+                    patch_weight,
+                    timeout_s,
+                    (),
+                    allow_overflow_reject=allow_overflow_reject,
+                )
+                if allocation is not None and allocation.get("overloaded"):
+                    min_load = allocation.get("min_load_patches")
+                    watermark = allocation.get("max_inflight_patches")
+                    raise EncoderOverloadedError(
+                        f"All healthy encoders overloaded on router {self.router_url} "
+                        f"(min_load_patches={min_load}, max_inflight_patches={watermark})",
+                        min_load_patches=min_load,
+                        max_inflight_patches=watermark,
+                    )
+            if allocation is not None and allocation.get("encoder_url"):
+                return allocation["encoder_url"].rstrip("/"), allocation["lease_id"]
+            if allocation is not None and allocation.get("healthy_count", 0) > 0:
+                raise last_error or EncoderItemError(
+                    "All healthy encoders failed for item.",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                )
+        url = await self._pick_static_url(tried_failed, failures, max_retries, last_error)
+        return url, None
+
     async def _encode_one_with_retry(
         self,
         req_id: str,
@@ -3226,54 +3619,40 @@ class MMReceiverHTTP(MMReceiverBase):
         *,
         media_proc_cfg_hash: Optional[str] = None,
         time_stats_json: Optional[str] = None,
+        allow_overflow_reject: bool = False,
     ) -> EncodedItemResult:
         max_retries = max(0, int(envs.SGLANG_ENCODER_MAX_RETRIES.get()))
         timeout_s = self._resolve_item_timeout()
         tried_failed: set[str] = set()
         last_error: Optional[EncoderItemError] = None
         bootstrap = getattr(self, "bootstrap_server", None)
+        inflight = getattr(self, "_inflight_patches_by_url", None)
+        if inflight is None:
+            inflight = {}
+            self._inflight_patches_by_url = inflight
+        patch_weight = max(1, int(getattr(spec, "patch_count", 0) or 0))
 
         attempt = 0
         failures = 0
 
         while True:
-            healthy_urls = self._list_healthy_urls()
-            if not healthy_urls:
-                raise last_error or EncoderItemError(
-                    "No healthy encoder URLs available.",
-                    int(HTTPStatus.SERVICE_UNAVAILABLE),
-                )
-
-            untried = [u for u in healthy_urls if u not in tried_failed]
-            if untried:
-                inflight = getattr(self, "_inflight_patches_by_url", None)
-                if inflight is None:
-                    inflight = {}
-                    self._inflight_patches_by_url = inflight
-                min_load = min(inflight.get(u, 0) for u in untried)
-                best = [u for u in untried if inflight.get(u, 0) == min_load]
-                url = random.choice(best)
-            elif (
-                len(healthy_urls) == 1
-                and failures <= max_retries
-                and last_error is not None
-                and int(last_error.status_code)
-                in (
-                    int(HTTPStatus.SERVICE_UNAVAILABLE),
-                    int(HTTPStatus.GATEWAY_TIMEOUT),
-                )
-            ):
-                await asyncio.sleep(random.uniform(0.05, 0.15))
-                url = healthy_urls[0]
-            else:
-                raise last_error or EncoderItemError(
-                    "All healthy encoders failed for item.",
-                    int(HTTPStatus.SERVICE_UNAVAILABLE),
-                )
-
             part_req_id = f"{req_id}:{spec.item_index}#a{attempt}"
             attempt += 1
-            patch_weight = max(1, int(getattr(spec, "patch_count", 0) or 0))
+            pick_start = time.perf_counter()
+            url, lease_id = await self._pick_encoder(
+                part_req_id,
+                patch_weight,
+                timeout_s,
+                tried_failed,
+                failures,
+                max_retries,
+                last_error,
+                allow_overflow_reject=allow_overflow_reject,
+            )
+            pick_ms = stage_metrics.ms(time.perf_counter() - pick_start)
+            # Router outcome: "success" / "failure" feed its breaker; None only
+            # drops the lease (client errors, cancellation, backpressure).
+            outcome: Optional[str] = None
             inflight[url] = inflight.get(url, 0) + patch_weight
             try:
                 result = await self._dispatch_and_wait_item(
@@ -3285,8 +3664,13 @@ class MMReceiverHTTP(MMReceiverBase):
                     media_proc_cfg_hash=media_proc_cfg_hash,
                     time_stats_json=time_stats_json,
                 )
+                outcome = "success"
                 if bootstrap is not None:
                     bootstrap.record_request_success(url)
+                if result.stage is not None:
+                    result.stage["p_pick_ms"] = pick_ms
+                    result.stage["attempts"] = attempt
+                    result.stage["router"] = lease_id is not None
                 return result
             except asyncio.CancelledError:
                 self._fire_and_forget_release(url, part_req_id)
@@ -3306,6 +3690,8 @@ class MMReceiverHTTP(MMReceiverBase):
                 if is_backpressure:
                     status = int(HTTPStatus.SERVICE_UNAVAILABLE)
                     err = EncoderItemError(err.message, status)
+                else:
+                    outcome = "failure"
                 last_error = err
                 # Timeout / connection / 5xx: release abandoned attempt on old E,
                 # record request failure for circuit breaker, and fail over.
@@ -3335,6 +3721,8 @@ class MMReceiverHTTP(MMReceiverBase):
                     inflight[url] = rem
                 else:
                     inflight.pop(url, None)
+                if lease_id is not None:
+                    self._fire_and_forget_router_release(lease_id, outcome)
 
     async def encode_and_recv_items(
         self,
@@ -3344,6 +3732,8 @@ class MMReceiverHTTP(MMReceiverBase):
         media_proc_cfg_hash: Optional[str] = None,
         time_stats_json: Optional[str] = None,
         return_exceptions: bool = False,
+        allow_overflow_reject: bool = False,
+        on_item_error: Optional[Callable[[EncodeItemSpec, Exception], None]] = None,
     ) -> List[Any]:
         """Encode a demand subset of items via ``POST /encode_bin`` + persistent ZMQ PULL.
 
@@ -3352,13 +3742,18 @@ class MMReceiverHTTP(MMReceiverBase):
         When ``return_exceptions=True``, returns a mixed list of
         ``EncodedItemResult`` and ``Exception`` (used by local fallback so
         succeeded sibling items are retained and only failed items fall back).
+        When ``allow_overflow_reject=True``, the router may proactively shed
+        items with :class:`EncoderOverloadedError` when all encoders are above
+        its inflight patch watermark, and ``on_item_error`` (if provided) is
+        invoked as soon as an item fails so local fallback can overlap with
+        in-flight sibling remote encodings.
         When ``return_exceptions=False``, any item failure cancels all
         remaining in-flight sibling tasks so each accepted sibling immediately
         fires ``POST /release`` instead of leaking encoder capacity.
         """
         if not specs:
             return []
-        if not self._list_healthy_urls():
+        if not self._router_available() and not self._list_healthy_urls():
             err = EncoderItemError(
                 "No healthy encoder URLs available.",
                 int(HTTPStatus.SERVICE_UNAVAILABLE),
@@ -3367,28 +3762,78 @@ class MMReceiverHTTP(MMReceiverBase):
                 return [err for _ in specs]
             raise err
         embedding_port = self._ensure_tokenizer_recv_loop()
-        tasks = [
-            asyncio.create_task(
-                self._encode_one_with_retry(
+        items_start = time.perf_counter()
+
+        async def _run_item(spec: EncodeItemSpec) -> EncodedItemResult:
+            try:
+                return await self._encode_one_with_retry(
                     req_id,
                     spec,
                     embedding_port,
                     media_proc_cfg_hash=media_proc_cfg_hash,
                     time_stats_json=time_stats_json,
+                    allow_overflow_reject=allow_overflow_reject,
                 )
-            )
-            for spec in specs
-        ]
+            except Exception as exc:
+                if on_item_error is not None:
+                    on_item_error(spec, exc)
+                raise
+
+        tasks = [asyncio.create_task(_run_item(spec)) for spec in specs]
         if return_exceptions:
-            return list(await asyncio.gather(*tasks, return_exceptions=True))
+            results = list(await asyncio.gather(*tasks, return_exceptions=True))
+            self._emit_items_stage(req_id, specs, results, items_start)
+            return results
         try:
-            return list(await asyncio.gather(*tasks))
+            results = list(await asyncio.gather(*tasks))
+            self._emit_items_stage(req_id, specs, results, items_start)
+            return results
         except BaseException:
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
+
+    @staticmethod
+    def _emit_items_stage(req_id, specs, results, items_start: float) -> None:
+        """One EPD_STAGE record per request: wall time plus each item's stages."""
+        if not stage_metrics.enabled():
+            return
+        items = []
+        for spec, res in zip(specs, results):
+            stage = getattr(res, "stage", None)
+            items.append(
+                {
+                    "item": spec.item_index,
+                    "modality": spec.modality.name.lower(),
+                    "patches": spec.patch_count,
+                    "ok": stage is not None,
+                    **(stage or {}),
+                }
+            )
+            if stage is not None:
+                flat = {k: v for k, v in stage.items() if k.endswith("_ms")}
+                for k, v in (stage.get("e") or {}).items():
+                    if k.endswith("_ms"):
+                        flat[k] = v
+                stage_metrics.observe("p", flat, spec.modality.name.lower())
+        critical = max(
+            (it for it in items if it["ok"]),
+            key=lambda it: it.get("p_remote_wait_ms", 0.0),
+            default=None,
+        )
+        stage_metrics.emit(
+            "p",
+            {
+                "req_id": req_id,
+                "n_items": len(specs),
+                "p_items_wall_ms": stage_metrics.ms(time.perf_counter() - items_start),
+                "critical_item": critical["item"] if critical else None,
+                "items": items,
+            },
+            observe_fields=False,
+        )
 
     # For zmq_to_scheduler and mooncake
     def process_waiting_requests(self, recv_reqs):

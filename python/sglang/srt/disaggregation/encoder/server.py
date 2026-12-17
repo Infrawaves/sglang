@@ -22,6 +22,7 @@ from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
@@ -1762,7 +1763,18 @@ class MMEncoder:
                 with torch.inference_mode():
                     mm_embedding: torch.Tensor = ctx.get_feature_fn(mm_items)
                     if not keep_on_gpu:
-                        mm_embedding = mm_embedding.cpu()
+                        if stage_metrics.enabled() and mm_embedding.is_cuda:
+                            # .cpu() blocks on the stream anyway; syncing first
+                            # only splits that wait into ViT forward vs D2H.
+                            torch.cuda.current_stream(mm_embedding.device).synchronize()
+                            vit_end = time.perf_counter()
+                            mm_embedding = mm_embedding.cpu()
+                            self._epd_forward_timing = (
+                                vit_end - forward_start,
+                                time.perf_counter() - vit_end,
+                            )
+                        else:
+                            mm_embedding = mm_embedding.cpu()
                 if len(mm_embedding.shape) != 2:
                     mm_embedding = mm_embedding.reshape(-1, mm_embedding.shape[-1])
                 if encoder_metrics_collector is not None and not ctx.is_health_check:
@@ -2257,17 +2269,33 @@ class MMEncoder:
         )
         keep_on_gpu = self.use_mooncake and not is_health_check
         use_global_cache = self.mm_global_cache is not None and not is_health_check
+        stages = [req.get(stage_metrics.STAGE_KEY) for req in requests]
+        track_stages = any(stage is not None for stage in stages)
         try:
             if self.rank == 0:
                 async with encode_state_condition:
                     encode_state_condition.notify_all()
+            prepare_start = time.perf_counter()
             ctx = await self._prepare_encode_context_on_all_ranks(
                 requests,
                 modality,
                 use_global_cache=use_global_cache,
                 is_health_check=is_health_check,
             )
+            compute_start = time.perf_counter()
+            self._epd_forward_timing = None
             mm_embedding = await self._compute_embedding(ctx, keep_on_gpu=keep_on_gpu)
+            if track_stages:
+                compute_end = time.perf_counter()
+                for stage in stages:
+                    if stage is None:
+                        continue
+                    # Batch-level stages: every request in a fused batch waits for all.
+                    stage["e_preprocess_ms"] = stage_metrics.ms(compute_start - prepare_start)
+                    stage["e_compute_ms"] = stage_metrics.ms(compute_end - compute_start)
+                    if self._epd_forward_timing is not None:
+                        stage["e_vit_ms"] = stage_metrics.ms(self._epd_forward_timing[0])
+                        stage["e_d2h_ms"] = stage_metrics.ms(self._epd_forward_timing[1])
 
             if self.profiler is not None:
                 for _ in requests:

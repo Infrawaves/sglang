@@ -59,6 +59,7 @@ from sglang.srt.configs.model_config import ModelConfig  # noqa: E402
 from sglang.srt.disaggregation.encoder.receiver import (  # noqa: E402
     EncodedItemResult,
     EncoderItemError,
+    EncoderOverloadedError,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
@@ -820,6 +821,102 @@ def test_400_client_error_never_falls_back_locally(monkeypatch):
             assert len(sent) == 1
             assert sent[0].error_msg is not None
             assert sent[0].status_code == int(HTTPStatus.BAD_REQUEST)
+        finally:
+            reset_context()
+
+    asyncio.run(_run())
+
+
+def test_router_overloaded_item_overlaps_local_fallback_with_remote_item(monkeypatch):
+    """When router sheds item 1 with EncoderOverloadedError via on_item_error,
+    local materialization starts immediately while item 0 is still running on E."""
+    monkeypatch.delenv("SGLANG_EPD_ENABLE_LOCAL_FALLBACK", raising=False)
+    png0 = _png_bytes(28, 28, seed=31)
+    png1 = _png_bytes(28, 28, seed=32)
+    req_input = SimpleNamespace(
+        audio_data=None, video_data=None, mm_content_hashes=None, mm_hashes=None
+    )
+
+    async def _run():
+        proc = _make_k3_processor(language_only=True)
+        try:
+            _meta, demand = await proc.process_mm_metadata_async(
+                [
+                    ImageData(
+                        url="data:image/png;base64," + base64.b64encode(png0).decode()
+                    ),
+                    ImageData(
+                        url="data:image/png;base64," + base64.b64encode(png1).decode()
+                    ),
+                ],
+                [1, _IMAGE_TOKEN_ID, 2, _IMAGE_TOKEN_ID, 3],
+                req_input,
+                max_req_input_len=4096,
+                ticket=1,
+            )
+            n_tok0 = demand.artifacts[0].resize_config.num_tokens
+            grid0 = tuple(demand.artifacts[0].grid_thw)
+            remote_emb0 = torch.full((n_tok0, 8), 5.0, dtype=torch.float32)
+
+            tm, sent = _build_tm(proc, local_fallback=True)
+            _register_demand_state(tm, "rid-overlap", demand)
+
+            local_started = asyncio.Event()
+            orig_materialize = proc.materialize_images_async
+
+            async def _spy_materialize(dem, idxs):
+                local_started.set()
+                return await orig_materialize(dem, idxs)
+
+            proc.materialize_images_async = _spy_materialize
+
+            async def _fake_encode(req_key, specs, **kwargs):
+                assert kwargs.get("allow_overflow_reject") is True
+                on_err = kwargs.get("on_item_error")
+                assert callable(on_err)
+                shed_err = EncoderOverloadedError(
+                    "router overloaded",
+                    min_load_patches=1000000,
+                    max_inflight_patches=1000000,
+                )
+                # Item 1 is shed immediately by router -> triggers early local fallback.
+                on_err(specs[1], shed_err)
+                # Item 0 only finishes AFTER item 1's local materialization has started.
+                # If local fallback waited for encode_and_recv_items to return, this would time out.
+                await asyncio.wait_for(local_started.wait(), timeout=2.0)
+                return [
+                    EncodedItemResult(
+                        item_index=0,
+                        embedding=remote_emb0,
+                        grid_thw=torch.tensor([list(grid0)], dtype=torch.int64),
+                        modality=Modality.IMAGE,
+                    ),
+                    shed_err,
+                ]
+
+            tm.mm_receiver.encode_and_recv_items = AsyncMock(side_effect=_fake_encode)
+            before_ov = _counter_value("router_overloaded")
+
+            with patch(
+                "sglang.srt.managers.tokenizer_manager.wrap_shm_features",
+                lambda _reply: None,
+            ):
+                await tm._materialize_images(
+                    MaterializeImagesReq(
+                        rid="rid-overlap",
+                        ticket=1,
+                        materialization_id=1,
+                        image_indices=[0, 1],
+                    )
+                )
+
+            assert _counter_value("router_overloaded") == before_ov + 1.0
+            assert len(sent) == 1
+            reply = sent[0]
+            assert reply.error_msg is None
+            assert len(reply.mm_inputs.mm_items) == 2
+            assert reply.mm_inputs.mm_items[0].precomputed_embeddings is not None
+            assert reply.mm_inputs.mm_items[1].feature is not None
         finally:
             reset_context()
 

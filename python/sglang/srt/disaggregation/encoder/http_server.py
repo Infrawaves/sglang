@@ -24,6 +24,7 @@ from fastapi import Body, FastAPI, Request
 from fastapi.responses import ORJSONResponse, Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.runtime import (
     DPDispatcher,
@@ -102,6 +103,27 @@ def reset_health_cache() -> None:
     _health_cache_dispatcher = None
     _health_inflight_task = None
     _health_inflight_dispatcher = None
+
+
+def _load_snapshot() -> dict:
+    """Current encoder load, read without touching the encode path."""
+    if dp_dispatcher is not None:
+        return {
+            "inflight_patches": int(sum(dp_dispatcher.inflight_patches)),
+            "pending_requests": int(sum(dp_dispatcher.pending_counts)),
+        }
+    if encoder_scheduler is not None:
+        return {
+            "inflight_patches": int(encoder_scheduler.inflight_patches),
+            "pending_requests": int(encoder_scheduler.pending_queue.qsize()),
+        }
+    return {"inflight_patches": 0, "pending_requests": 0}
+
+
+def _healthy_response() -> Response:
+    # The body carries real load so the encoder router can recalibrate its
+    # lease ledger on every probe; status-only probes ignore it.
+    return ORJSONResponse(content=_load_snapshot(), status_code=200)
 
 
 def is_health_check_request(rid: Optional[str]) -> bool:
@@ -372,6 +394,8 @@ async def handle_encode_bin_request(raw_request: Request):
                     "req_id": None,
                 },
             )
+    stage = stage_metrics.new_record()
+    read_start = time.perf_counter() if stage is not None else 0.0
     try:
         body = await raw_request.body()
         if len(body) > MAX_REQUEST_BYTES:
@@ -386,7 +410,25 @@ async def handle_encode_bin_request(raw_request: Request):
                 "req_id": None,
             },
         )
+    if stage is not None:
+        stage["e_body_read_ms"] = stage_metrics.ms(time.perf_counter() - read_start)
+        stage["e_in_bytes"] = len(body)
+        request[stage_metrics.STAGE_KEY] = stage
     return await handle_encode_request(request)
+
+
+def _finish_stage(request: dict, stage: Optional[dict], elapsed_s: float, content):
+    """Close E's stage record; zmq backends return it to P as the response body."""
+    if stage is None:
+        return content
+    stage.pop("e_t_handler", None)
+    stage["e_handler_ms"] = stage_metrics.ms(elapsed_s)
+    stage_metrics.emit(
+        "e",
+        {"req_id": request.get("req_id"), "patches": request.get("patch_count"), **stage},
+        modality=str(request.get("modality", "image")).lower(),
+    )
+    return {"epd_stage": stage} if content is None else content
 
 
 @app.post("/release")
@@ -428,6 +470,10 @@ async def handle_encode_request(request: dict):
     req_id = request["req_id"]
     start_time = time.monotonic()
     time_stats_json = request.pop("time_stats_json", None)
+    stage = stage_metrics.request_record(request)
+    if stage is not None:
+        # Wall clock: a DP worker on this host measures dispatch latency from it.
+        stage["e_t_handler"] = time.time()
     if dp_dispatcher is not None:
         if time_stats_json:
             request = dict(request)
@@ -465,6 +511,9 @@ async def handle_encode_request(request: dict):
             f"modality={request.get('modality', 'image')}"
         )
         content = result.get("content")
+        if stage is not None and isinstance(result.get("_epd_stage"), dict):
+            stage.update(result["_epd_stage"])
+        content = _finish_stage(request, stage, elapsed, content)
         return ORJSONResponse(content=content)
 
     try:
@@ -481,6 +530,7 @@ async def handle_encode_request(request: dict):
             f"[{req_id}] /encode completed in {elapsed:.3f}s, "
             f"modality={request.get('modality', 'image')}"
         )
+        content = _finish_stage(request, stage, elapsed, content)
         return ORJSONResponse(content=content)
     except asyncio.TimeoutError:
         return ORJSONResponse(
@@ -748,7 +798,7 @@ async def health_generate():
             _health_cache_dispatcher is dp_dispatcher
             and time.monotonic() < _health_cache_ok_until
         ):
-            return Response(status_code=200)
+            return _healthy_response()
         # Process-liveness (proc.sentinel) can't see a worker that's alive but
         # wedged (hung GPU / NCCL deadlock / stalled ZMQ). Coalesce concurrent
         # probes via singleflight into one broadcast across all ranks.
@@ -768,7 +818,7 @@ async def health_generate():
             if _health_cache_dispatcher is dp_dispatcher:
                 _health_cache_ok_until = 0.0
             return Response(status_code=503)
-        return Response(status_code=200)
+        return _healthy_response()
     if encoder is None:
         return Response(status_code=503)
 
@@ -777,7 +827,7 @@ async def health_generate():
     # fail with 503.
     try:
         if check_encoder_busy_or_wedged(encoder, sched=encoder_scheduler):
-            return Response(status_code=200)
+            return _healthy_response()
     except MMError as e:
         logger.error(f"Encoder health check failed: {e}")
         return Response(status_code=503)
@@ -791,7 +841,7 @@ async def health_generate():
         modality = Modality.AUDIO
     else:
         # No processor available, fall back to liveness check only
-        return Response(status_code=200)
+        return _healthy_response()
 
     # uuid keeps rids unique across workers; a bare time.time() can collide.
     req_id = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
@@ -814,7 +864,7 @@ async def health_generate():
         encoder._encode_lock_first_seen_locked_monotonic = None
         owns_dispatch_lock = True
         if encoder.has_pending_embeddings():
-            return Response(status_code=200)
+            return _healthy_response()
         for socket in send_sockets:
             sock_send(socket, wrap_as_pickle(dummy_request))
 
@@ -846,7 +896,7 @@ async def health_generate():
             logger.error(f"Encoder health check failed: {error_msg}")
             return Response(status_code=503)
 
-        return Response(status_code=200)
+        return _healthy_response()
 
     except asyncio.TimeoutError:
         logger.error(f"Encoder health check timed out after {HEALTH_CHECK_TIMEOUT}s")
