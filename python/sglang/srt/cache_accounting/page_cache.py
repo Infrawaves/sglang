@@ -17,7 +17,7 @@ import struct
 import time
 from array import array
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from uuid import uuid4
 
 import numpy as np
@@ -36,6 +36,8 @@ _TOKEN_ERROR = "input_ids must contain unsigned 32-bit integer tokens"
 # Bound each Python-to-native conversion independently of the ledger page size.
 _TEXT_CHUNK_SIZE = 64 * 1024
 _PAGE_DIGEST = re.compile(r"[0-9a-f]{64}")
+_MEDIA_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
+_TextWriter = Callable[[Any, int, int, bool], None]
 
 
 class CacheAccountingError(RuntimeError):
@@ -97,8 +99,7 @@ def _validate_media_spans(
             or type(span.end) is not int
             or not previous_end <= span.start < span.end <= prompt_tokens
             or not isinstance(span.digest, str)
-            or len(span.digest) != 64
-            or any(c not in "0123456789abcdefABCDEF" for c in span.digest)
+            or not _MEDIA_DIGEST.fullmatch(span.digest)
         ):
             raise ValueError("Invalid multimodal cache span")
         previous_end = span.end
@@ -147,6 +148,95 @@ def _pack_text_ids(tokens: list[int]) -> array:
     return packed
 
 
+def _token_array(input_ids: Sequence[int]) -> np.ndarray:
+    try:
+        ids = np.asarray(input_ids)
+    except (OverflowError, TypeError) as exc:
+        raise ValueError(_TOKEN_ERROR) from exc
+    if ids.ndim != 1 or (ids.size and ids.dtype.kind not in "iu"):
+        raise ValueError(_TOKEN_ERROR)
+    return ids
+
+
+def _native_text_writer(
+    ids: np.ndarray, spans: tuple[CacheMediaSpan, ...], page_size: int
+) -> _TextWriter:
+    """Validate all text, including the partial tail, then reuse one page per format."""
+    # Avoid gathering a copy of every text token. Zero is in range and
+    # lets both reductions handle a prompt containing only media.
+    text_mask: bool | np.ndarray = True
+    if spans:
+        text_mask = np.ones(len(ids), dtype=bool)
+        for span in spans:
+            text_mask[span.start : span.end] = False
+    if ids.size and (
+        int(ids.min(where=text_mask, initial=0)) < 0
+        or int(ids.max(where=text_mask, initial=0)) > 0xFFFFFFFF
+    ):
+        raise ValueError(_TOKEN_ERROR)
+
+    # Allocate scratch space before hashing. Every untyped run is a full page.
+    size = page_size if len(ids) >= page_size else 0
+    plain = np.empty(size, dtype=">u4")
+    if spans:
+        rows = np.empty(size, dtype=_TYPED_TEXT)
+        rows["t"] = b"t"
+        values = rows["v"]
+
+    def write_text(page_hash, start: int, end: int, typed: bool) -> None:
+        if typed:
+            values[: end - start] = ids[start:end]
+            page_hash.update(rows[: end - start])
+        else:
+            plain[:] = ids[start:end]
+            page_hash.update(plain)
+
+    return write_text
+
+
+def _billing_text_writer(
+    ids: Sequence[int], spans: tuple[CacheMediaSpan, ...], page_size: int
+) -> _TextWriter:
+    tokens = ids
+    try:
+        if not spans and type(ids) is list and len(ids) > _TEXT_CHUNK_SIZE:
+            tokens = _pack_text_ids(ids)
+        elif not isinstance(ids, array):
+            _check_token_types(ids)
+        return _native_text_writer(_token_array(tokens), spans, page_size)
+    except MemoryError:
+        # Drop any packed copy before retrying from the original input.
+        # No page has been hashed and no Redis operation has started.
+        del tokens
+
+    logger.warning("Cache ledger allocation failed, encoding text token by token")
+    # Packing may have failed before validating the tail. NumPy treats bytes
+    # as one scalar, even though iterating over them would yield integers.
+    if isinstance(ids, bytes):
+        raise ValueError(_TOKEN_ERROR)
+    index = 0
+    for pos, token in enumerate(ids):
+        while index < len(spans) and spans[index].end <= pos:
+            index += 1
+        media = index < len(spans) and spans[index].start <= pos
+        if type(token) is not int or (not media and not 0 <= token <= 0xFFFFFFFF):
+            raise ValueError(_TOKEN_ERROR)
+    if spans and not isinstance(ids, (array, memoryview)):
+        # Untyped sequences must infer an integer dtype. Mixing signed int64
+        # with uint64-only values would promote the entire sequence to float.
+        low, high = min(ids), max(ids)
+        if low < -(1 << 63) or low < (1 << 63) <= high or high >= (1 << 64):
+            raise ValueError(_TOKEN_ERROR)
+
+    def write_text(page_hash, start: int, end: int, typed: bool) -> None:
+        for pos in range(start, end):
+            if typed:
+                page_hash.update(b"t")
+            page_hash.update(struct.pack(">I", ids[pos]))
+
+    return write_text
+
+
 def chain_page_digests(
     input_ids: Sequence[int],
     domain: bytes,
@@ -169,31 +259,25 @@ def chain_page_digests(
     """
     if type(page_size) is not int or page_size < 1:
         raise ValueError("page_size must be a positive integer")
-    try:
-        ids = np.asarray(input_ids)
-    except (OverflowError, TypeError) as exc:
-        raise ValueError(_TOKEN_ERROR) from exc
-    if ids.ndim != 1 or (ids.size and ids.dtype.kind not in "iu"):
-        raise ValueError(_TOKEN_ERROR)
+    ids = _token_array(input_ids)
     spans = _validate_media_spans(media_spans, len(ids))
-    # Avoid gathering a copy of every text token. Zero is in range and
-    # lets both reductions handle a prompt containing only media.
-    text_mask: bool | np.ndarray = True
-    if spans:
-        text_mask = np.ones(len(ids), dtype=bool)
-        for span in spans:
-            text_mask[span.start : span.end] = False
-    if ids.size and (
-        int(ids.min(where=text_mask, initial=0)) < 0
-        or int(ids.max(where=text_mask, initial=0)) > 0xFFFFFFFF
-    ):
-        raise ValueError(_TOKEN_ERROR)
+    write_text = _native_text_writer(ids, spans, page_size)
+    return _chain_pages(len(ids), domain, identity, spans, page_size, write_text)
 
+
+def _chain_pages(
+    length: int,
+    domain: bytes,
+    identity: bytes,
+    spans: tuple[CacheMediaSpan, ...],
+    page_size: int,
+    write_text: _TextWriter,
+) -> list[bytes]:
     previous = hashlib.sha256(domain + identity + struct.pack(">Q", page_size)).digest()
     first_media = spans[0].start if spans else None
     digests = []
     span_index = 0
-    for start in range(0, len(ids) // page_size * page_size, page_size):
+    for start in range(0, length // page_size * page_size, page_size):
         end = start + page_size
         # The page holding the first media token and every later page are typed.
         typed = first_media is not None and first_media < end
@@ -201,7 +285,7 @@ def chain_page_digests(
             domain + (b"media-page\x00" if typed else b"page\x00") + previous
         )
         if not typed:
-            page_hash.update(ids[start:end].astype(">u4").tobytes())
+            write_text(page_hash, start, end, typed)
         else:
             while span_index < len(spans) and spans[span_index].end <= start:
                 span_index += 1
@@ -223,10 +307,7 @@ def chain_page_digests(
                         index += 1
                 else:
                     stop = min(span.start, end) if span is not None else end
-                    rows = np.empty(stop - position, dtype=_TYPED_TEXT)
-                    rows["t"] = b"t"
-                    rows["v"] = ids[position:stop]
-                    page_hash.update(rows.tobytes())
+                    write_text(page_hash, position, stop, typed)
                     position = stop
         previous = page_hash.digest()
         digests.append(previous)
@@ -265,12 +346,14 @@ def build_page_cache_plan(
     if prompt_tokens > _MAX_SAFE_INTEGER:
         raise ValueError("prompt_tokens exceeds Redis Lua integer precision")
     spans = _validate_media_spans(media_spans, prompt_tokens)
-    if not spans and type(input_ids) is list and prompt_tokens > _TEXT_CHUNK_SIZE:
-        input_ids = _pack_text_ids(input_ids)
-    elif not isinstance(input_ids, array):
-        _check_token_types(input_ids)
-    # Validates tail tokens too: a plan must describe a valid token sequence.
-    digests = chain_page_digests(input_ids, _DOMAIN, identity, spans, page_size)
+    digests = _chain_pages(
+        prompt_tokens,
+        _DOMAIN,
+        identity,
+        spans,
+        page_size,
+        _billing_text_writer(input_ids, spans, page_size),
+    )
     if digests:
         tag = digests[0].hex()
         page_keys = tuple(

@@ -12,6 +12,7 @@ import struct
 import unittest
 from array import array
 from dataclasses import replace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -177,6 +178,70 @@ class TestPagePlan(CustomTestCase):
                 self.assertRaisesRegex(ValueError, TOKEN_ERROR),
             ):
                 build_page_cache_plan(ids, "user", NS, 256, 300, [span])
+
+    def test_allocation_failure_preserves_the_billing_keys(self):
+        # A full text page, two typed pages with a cross-page span, and a tail.
+        ids = array("q", range(800))
+        ids[300:600] = array("q", [1 << 45]) * 300
+        spans = [CacheMediaSpan(300, 600, "ab" * 32)]
+        expected = _reference_keys(ids, spans)
+        for allocator in ("asarray", "ones", "empty"):
+            with (
+                self.subTest(allocator=allocator),
+                patch.object(np, allocator, side_effect=MemoryError),
+            ):
+                plan = build_page_cache_plan(ids, "user", NS, 256, 3600, spans)
+                self.assertEqual(plan.page_keys, expected)
+                self.assertEqual(plan.ttl_seconds, 3600)
+                with self.assertRaisesRegex(ValueError, TOKEN_ERROR):
+                    build_page_cache_plan(
+                        _replaced(ids, -1, -1), "user", NS, 256, 3600, spans
+                    )
+
+    def test_failed_array_conversion_does_not_relax_input_checks(self):
+        span = CacheMediaSpan(0, 1, "ff" * 32)
+        for ids in (b"abc", [1 << 70, 1], [-(1 << 70), 1], [1 << 63, 1]):
+            with self.subTest(ids=ids):
+                with self.assertRaisesRegex(ValueError, TOKEN_ERROR):
+                    build_page_cache_plan(ids, "user", NS, 256, 300, [span])
+                with (
+                    patch.object(np, "asarray", side_effect=MemoryError),
+                    self.assertRaisesRegex(ValueError, TOKEN_ERROR),
+                ):
+                    build_page_cache_plan(ids, "user", NS, 256, 300, [span])
+
+    def test_long_text_packing_failure_keeps_checks_and_page_chain(self):
+        ids = list(range(65537))
+        with patch(
+            "sglang.srt.cache_accounting.page_cache._pack_text_ids",
+            side_effect=MemoryError,
+        ):
+            plan = build_page_cache_plan(ids, "user", NS, 256, 300)
+            self.assertEqual(plan.page_keys, _reference_keys(ids))
+            for bad in (True, -1, 1 << 32):
+                with (
+                    self.subTest(bad=bad),
+                    self.assertRaisesRegex(ValueError, TOKEN_ERROR),
+                ):
+                    build_page_cache_plan(_replaced(ids, -1, bad), "user", NS, 256, 300)
+
+    def test_invalid_spans_rejected_by_both_entry_points(self):
+        ids = array("q", range(512))
+        first = CacheMediaSpan(0, 257, "aB" * 32)
+        for spans in (
+            [first, CacheMediaSpan(256, 300, "cd" * 32)],
+            [replace(first, digest="0" * 63 + "g")],
+            [replace(first, digest=first.digest + "\n")],
+        ):
+            with self.subTest(spans=spans):
+                with self.assertRaisesRegex(
+                    ValueError, "Invalid multimodal cache span"
+                ):
+                    build_page_cache_plan(ids, "user", NS, 256, 300, spans)
+                with self.assertRaisesRegex(
+                    ValueError, "Invalid multimodal cache span"
+                ):
+                    chain_page_digests(ids, b"domain", b"identity", spans)
 
     def test_redis_page_keys_require_full_lowercase_digests(self):
         plan = build_page_cache_plan(list(range(512)), "user", NS, 256, 300)
