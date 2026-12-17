@@ -52,7 +52,17 @@ import traceback
 from array import array
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -427,8 +437,6 @@ def _child_process_messages(
             is_multimodal,
             output_constrained=output_constrained,
         )
-    except NeedsInProcessConversion as e:
-        return ("fallback", str(e))
     except Exception as e:
         return _child_error(e)
 
@@ -452,7 +460,7 @@ def _child_process_messages(
 
 
 class ProcessRequestPreprocessor:
-    """Runs serving handlers' ``_convert_to_internal_request`` in child processes."""
+    """Runs serving handlers' ``_convert_to_internal_request`` and ``_process_messages`` in child processes."""
 
     def __init__(
         self,
@@ -462,6 +470,7 @@ class ProcessRequestPreprocessor:
         handler_classes: Sequence[type],
         num_processes: int,
     ):
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
         from sglang.srt.runtime_context import get_context
 
         self._num_processes = max(1, int(num_processes))
@@ -470,7 +479,9 @@ class ProcessRequestPreprocessor:
             for cls in handler_classes
             if getattr(cls, "supports_process_preprocessing", False)
         )
-        self._chat_handler_cls = self._select_chat_handler_cls(self._handler_classes)
+        self._chat_handler_cls = (
+            OpenAIServingChat if OpenAIServingChat in self._handler_classes else None
+        )
         self._expected_fingerprint = compute_preprocessing_fingerprint(
             tokenizer_manager.tokenizer, template_manager
         )
@@ -604,22 +615,11 @@ class ProcessRequestPreprocessor:
 
     # -- requests ----------------------------------------------------------------
 
-    @staticmethod
-    def _select_chat_handler_cls(handler_classes: Sequence[type]) -> Optional[type]:
-        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
-
-        if OpenAIServingChat in handler_classes:
-            return OpenAIServingChat
-        for cls in handler_classes:
-            if issubclass(cls, OpenAIServingChat):
-                return cls
-        return None
-
     async def _run_in_pool(
         self,
         *,
         fn: Any,
-        args: Tuple[Any, ...],
+        args: Union[Tuple[Any, ...], Callable[[], Tuple[Any, ...]]],
         error_key: str,
         error_label: str,
     ) -> Optional[Tuple[Any, ...]]:
@@ -633,7 +633,10 @@ class ProcessRequestPreprocessor:
                 )
             return None
         try:
-            result = await asyncio.get_running_loop().run_in_executor(pool, fn, *args)
+            call_args = args() if callable(args) else args
+            result = await asyncio.get_running_loop().run_in_executor(
+                pool, fn, *call_args
+            )
         except BrokenProcessPool as e:
             self._handle_broken_pool(pool, e)
             return None
@@ -675,19 +678,9 @@ class ProcessRequestPreprocessor:
         """
         if type(handler) not in self._handler_classes:
             return None
-        try:
-            headers = snapshot_headers(raw_request)
-        except Exception as e:
-            self._warn_once(
-                ("convert-error", type(e)),
-                "Out-of-process request conversion failed (%r); using the "
-                "in-process thread for this request.",
-                e,
-            )
-            return None
         result = await self._run_in_pool(
             fn=_child_convert,
-            args=(type(handler), request, headers),
+            args=lambda: (type(handler), request, snapshot_headers(raw_request)),
             error_key="convert-error",
             error_label="request conversion",
         )
