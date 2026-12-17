@@ -162,7 +162,7 @@ def test_fixed_timeout_and_accounting_conservation_on_all_exit_paths():
                     await dispatcher.dispatch(_req("send-fail", 2048))
             assert dispatcher.inflight_patches == [0, 0]
 
-            # Path B: timeout drops accounting and triggers _release_abandoned_encode.
+            # Path B: timeout notifies worker and holds accounting until worker ack/completion.
             released: list[tuple[int, str]] = []
             with (
                 patch.object(encoder_runtime, "async_sock_send", AsyncMock()),
@@ -174,11 +174,15 @@ def test_fixed_timeout_and_accounting_conservation_on_all_exit_paths():
             ):
                 res = await dispatcher.dispatch(_req("timeout-req", 1024, timeout_s=0.05))
             assert res["_error_code"] == int(HTTPStatus.GATEWAY_TIMEOUT)
-            assert dispatcher.inflight_patches == [0, 0]
             assert released and released[0][1] == "timeout-req"
+            assert sum(dispatcher.inflight_patches) == 1024
+            dispatcher._handle_result_msg(
+                {"req_id": "timeout-req", "_dp_type": "encode", "content": None}
+            )
+            assert dispatcher.inflight_patches == [0, 0]
 
         with envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.override(5.0):
-            # Path C: explicit /release drops accounting cleanly.
+            # Path C: explicit /release keeps load live until worker confirms cancel/completion.
             with (
                 patch.object(encoder_runtime, "async_sock_send", AsyncMock()),
                 patch.object(http_server, "dp_dispatcher", dispatcher),
@@ -191,6 +195,16 @@ def test_fixed_timeout_and_accounting_conservation_on_all_exit_paths():
                 res_rel = await t_rel
                 assert res_rel["_error_code"] == int(HTTPStatus.GATEWAY_TIMEOUT)
                 assert dispatcher.release("unknown-id") is False
+                # Duplicate /release while GPU still running must not zero accounting early.
+                assert dispatcher.release("rel-req") is False
+                assert sum(dispatcher.inflight_patches) == 3072
+                dispatcher._handle_result_msg(
+                    {
+                        "req_id": "rel-req",
+                        "_dp_type": encoder_runtime._DP_RELEASE_ACK,
+                        "cancelled": True,
+                    }
+                )
             assert dispatcher.inflight_patches == [0, 0]
 
             # Path D: worker death zeroes rank accounting.
@@ -1261,3 +1275,58 @@ def test_bootstrap_heartbeat_registration_and_eviction_guard():
     assert calls[0]["url"] == "http://p1:8997/register_encoder_url"
     assert calls[2]["json"] == {"url": "http://10.0.0.2:8100"}
     assert calls[3]["json"] == {"url": "http://10.0.0.2:8100", "heartbeat": True}
+
+
+def test_dp_release_holds_load_and_health_skip_until_worker_ack_or_completion():
+    from sglang.srt.managers.io_struct import unwrap_from_pickle
+
+    async def run():
+        dispatcher = _make_dispatcher(dp_size=2)
+        push_gate = asyncio.Event()
+        sent_order: list[tuple[object, str]] = []
+
+        async def _fake_send(sock, payload):
+            msg = unwrap_from_pickle(payload)
+            dp_type = msg.get("_dp_type", "encode")
+            if sock is dispatcher.dispatch_sockets[0]:
+                await push_gate.wait()
+            sent_order.append((sock, dp_type))
+
+        with patch.object(encoder_runtime, "async_sock_send", side_effect=_fake_send):
+            t1 = asyncio.create_task(dispatcher.dispatch(_req("gpu-busy", 50000)))
+            await asyncio.sleep(0)
+            # /release arrives while encode is still being pushed on dispatch_sockets[0].
+            assert dispatcher.release("gpu-busy") is True
+            res = await t1
+            assert res["_error_code"] == int(HTTPStatus.GATEWAY_TIMEOUT)
+            await asyncio.sleep(0.01)
+            # Release notification must not overtake the in-flight encode push.
+            assert sent_order == []
+            push_gate.set()
+            await asyncio.sleep(0.02)
+            assert [t for _, t in sent_order] == [
+                "encode",
+                encoder_runtime._DP_RELEASE_AFTER_ENCODE,
+            ]
+
+        # While GPU is still running the abandoned encode, rank 0 keeps its
+        # inflight_patches and is skipped by select_health_probe_ranks().
+        assert dispatcher.inflight_patches == [50000, 0]
+        assert dispatcher._rank_busy_since[0] is not None
+        probe_ranks, wedged_ranks = dispatcher.select_health_probe_ranks()
+        assert probe_ranks == [1]
+        assert wedged_ranks == []
+        # Next dispatch steers to idle rank 1 instead of busy rank 0.
+        assert dispatcher._select_rank() == 1
+
+        # Once the worker completes the GPU forward, accounting clears cleanly.
+        dispatcher._handle_result_msg(
+            {"req_id": "gpu-busy", "_dp_type": "encode", "content": None}
+        )
+        assert dispatcher.inflight_patches == [0, 0]
+        assert dispatcher._rank_busy_since[0] is None
+        probe_ranks, wedged_ranks = dispatcher.select_health_probe_ranks()
+        assert probe_ranks == [0, 1]
+        assert wedged_ranks == []
+
+    asyncio.run(run())

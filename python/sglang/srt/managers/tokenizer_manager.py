@@ -1114,8 +1114,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # CLI flag still works (alongside dynamic registrations).
             self.encoder_urls: List[str] = list(get_disagg().encoder_urls)
             # With --encoder-router-url, encoders register with the router and
-            # only the router probes them; --encoder-urls stays a static
-            # fallback list, so no per-P bootstrap server or probe loop runs.
+            # only the router runs continuous /health probes; no per-P HTTP
+            # bootstrap server is started. MMReceiverHTTP maintains a local
+            # sliding-window circuit breaker + lazy /health revival loop for
+            # static --encoder-urls fallback when the router is unavailable.
             if not get_disagg().encoder_router_url:
                 self.encoder_bootstrap_server = EncoderBootstrapServer(
                     host=get_serving().host,

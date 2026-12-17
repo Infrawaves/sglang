@@ -17,7 +17,7 @@ import sys
 import time
 import traceback
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Dict, List, Optional, Set, Tuple
@@ -208,6 +208,8 @@ _BATCHABLE_MODALITIES = {Modality.IMAGE, Modality.AUDIO}
 _SCHEDULABLE_MODALITIES = {Modality.IMAGE, Modality.AUDIO, Modality.VIDEO}
 _KIMI_K3_DEFAULT_ENCODER_MAX_BATCH_SIZE = 2
 _DP_RELEASE_AFTER_ENCODE = "release_after_encode"
+_DP_RELEASE_ACK = "release_ack"
+_DP_WORKER_RECENT_REQ_CAP = 4096
 
 
 def _has_mm_leaf(items) -> bool:
@@ -713,6 +715,14 @@ class DPDispatcher:
         # Ranks that suffered a request timeout must pass a real health_encode
         # (or complete a subsequent encode) before busy-skipping resumes.
         self._rank_needs_health_probe: Set[int] = set()
+        # Requests whose caller future was retired (via /release, timeout, or
+        # cancellation) while the worker may still be running synchronous GPU
+        # ViT work. Load and busy accounting stay live until the worker either
+        # confirms queued cancellation (_DP_RELEASE_ACK) or finishes the encode.
+        self._abandoned_inflight_by_rank: List[Set[str]] = [
+            set() for _ in range(dp_size)
+        ]
+        self._abandoned_req_to_rank: Dict[str, Tuple[int, float]] = {}
         self._dead_ranks: Set[int] = set()
         # req_id -> monotonic ts a mooncake mapping has waited for its /send.
         self._pending_send_at: Dict[str, float] = {}
@@ -747,6 +757,12 @@ class DPDispatcher:
             1 for k in self.pending_futures[rank] if k not in self._broadcast_req_ids
         )
 
+    def _rank_has_active_work(self, rank: int) -> bool:
+        return (
+            self._rank_user_pending_count(rank) > 0
+            or bool(self._abandoned_inflight_by_rank[rank])
+        )
+
     @property
     def pending_counts(self) -> List[int]:
         return [self._rank_user_pending_count(r) for r in range(self.dp_size)]
@@ -769,7 +785,7 @@ class DPDispatcher:
             if rank in self._rank_needs_health_probe:
                 probe_ranks.append(rank)
                 continue
-            if self._rank_user_pending_count(rank) > 0:
+            if self._rank_has_active_work(rank):
                 busy_since = self._rank_busy_since[rank]
                 if busy_since is not None and (now - busy_since) >= budget_s:
                     wedged_ranks.append(rank)
@@ -827,21 +843,73 @@ class DPDispatcher:
             task.add_done_callback(self.background_tasks.discard)
 
     def _drop_pending_and_mapping(self, rank: int, req_id: str) -> None:
-        # dispatch / broadcast failure: no follow-up /send expected.
+        # dispatch / broadcast failure (before reaching worker): no follow-up expected.
         self.pending_futures[rank].pop(req_id, None)
         self._encode_pushing.discard(req_id)
         self._broadcast_req_ids.discard(req_id)
         self.req_id_to_rank.pop(req_id, None)
+        self._abandoned_inflight_by_rank[rank].discard(req_id)
+        self._abandoned_req_to_rank.pop(req_id, None)
         self._release_inflight_patches(req_id)
-        if self._rank_user_pending_count(rank) == 0:
+        if not self._rank_has_active_work(rank):
             self._rank_busy_since[rank] = None
         self._update_pending_gauge()
 
+    def _abandon_dispatched_encode(
+        self, rank: int, req_id: str, *, notify: bool = True
+    ) -> None:
+        """Retire caller state while keeping rank load/busy live until worker ack."""
+        self.pending_futures[rank].pop(req_id, None)
+        self._broadcast_req_ids.discard(req_id)
+        self.req_id_to_rank.pop(req_id, None)
+        self._pending_send_at.pop(req_id, None)
+        if rank not in self._dead_ranks and req_id in self.req_id_to_patches:
+            self._abandoned_inflight_by_rank[rank].add(req_id)
+            self._abandoned_req_to_rank[req_id] = (rank, time.monotonic())
+            if self._rank_busy_since[rank] is None:
+                self._rank_busy_since[rank] = time.monotonic()
+            self._update_pending_gauge()
+            if notify:
+                self._release_abandoned_encode(rank, req_id)
+            return
+        self._release_inflight_patches(req_id)
+        if not self._rank_has_active_work(rank):
+            self._rank_busy_since[rank] = None
+        self._update_pending_gauge()
+        if notify and rank not in self._dead_ranks:
+            self._release_abandoned_encode(rank, req_id)
+
+    def _retire_abandoned_accounting(
+        self, req_id: str, *, clear_probe: bool = False
+    ) -> Optional[int]:
+        """Release load & busy state once the worker confirms cancel or completion."""
+        entry = self._abandoned_req_to_rank.pop(req_id, None)
+        if entry is None:
+            return None
+        rank, _ = entry
+        self._abandoned_inflight_by_rank[rank].discard(req_id)
+        self._release_inflight_patches(req_id)
+        if clear_probe:
+            self._rank_needs_health_probe.discard(rank)
+        self._rank_busy_since[rank] = (
+            time.monotonic() if self._rank_has_active_work(rank) else None
+        )
+        self._update_pending_gauge()
+        return rank
+
     def release(self, req_id: str) -> bool:
-        """Explicitly retire an active encode request via ``POST /release``."""
+        """Explicitly retire an active encode request via ``POST /release``.
+
+        Resolves the caller's pending future immediately, while keeping rank
+        ``inflight_patches`` and ``_rank_busy_since`` live until the worker
+        acknowledges queued cancellation (``_DP_RELEASE_ACK``) or finishes an
+        already-running GPU ViT forward.
+        """
         rank = self.req_id_to_rank.get(req_id)
         if rank is None:
-            self._release_inflight_patches(req_id)
+            # Never clear accounting for an already-abandoned GPU-running req.
+            if req_id not in self._abandoned_req_to_rank:
+                self._release_inflight_patches(req_id)
             return False
         future = self.pending_futures[rank].pop(req_id, None)
         if future is not None and not future.done():
@@ -855,14 +923,7 @@ class DPDispatcher:
                     "_error_code": int(HTTPStatus.GATEWAY_TIMEOUT),
                 }
             )
-        self._release_inflight_patches(req_id)
-        self.req_id_to_rank.pop(req_id, None)
-        self._pending_send_at.pop(req_id, None)
-        if self._rank_user_pending_count(rank) == 0:
-            self._rank_busy_since[rank] = None
-        self._update_pending_gauge()
-        if rank not in self._dead_ranks:
-            self._release_abandoned_encode(rank, req_id)
+        self._abandon_dispatched_encode(rank, req_id, notify=True)
         return True
 
     def _release_abandoned_encode(self, rank: int, req_id: str) -> None:
@@ -870,6 +931,18 @@ class DPDispatcher:
 
         async def notify_worker() -> None:
             try:
+                # Wait until _dispatch_single finishes pushing the encode onto
+                # dispatch_sockets[rank] so release does not needlessly outrun it.
+                if req_id in self._encode_pushing:
+                    async with self._mapping_condition:
+                        while req_id in self._encode_pushing:
+                            await self._mapping_condition.wait()
+                    # If the push failed, _drop_pending_and_mapping already cleared it.
+                    if (
+                        req_id not in self._abandoned_req_to_rank
+                        and req_id not in self.req_id_to_rank
+                    ):
+                        return
                 await async_sock_send(
                     self.release_sockets[rank],
                     wrap_as_pickle(
@@ -940,6 +1013,9 @@ class DPDispatcher:
         for req_id, (mapped_rank, _) in list(self.req_id_to_patches.items()):
             if mapped_rank == rank:
                 self.req_id_to_patches.pop(req_id, None)
+        for req_id in list(self._abandoned_inflight_by_rank[rank]):
+            self._abandoned_req_to_rank.pop(req_id, None)
+        self._abandoned_inflight_by_rank[rank].clear()
         self.inflight_patches[rank] = 0
         self._rank_busy_since[rank] = None
         self._rank_needs_health_probe.discard(rank)
@@ -1038,8 +1114,9 @@ class DPDispatcher:
         except asyncio.TimeoutError:
             self._rank_needs_health_probe.add(rank)
             if dispatched:
-                self._release_abandoned_encode(rank, req_id)
-            self._drop_pending_and_mapping(rank, req_id)
+                self._abandon_dispatched_encode(rank, req_id, notify=True)
+            else:
+                self._drop_pending_and_mapping(rank, req_id)
             return self._timeout_envelope(
                 req_id,
                 "encode",
@@ -1047,8 +1124,9 @@ class DPDispatcher:
             )
         except BaseException:
             if dispatched:
-                self._release_abandoned_encode(rank, req_id)
-            self._drop_pending_and_mapping(rank, req_id)
+                self._abandon_dispatched_encode(rank, req_id, notify=True)
+            else:
+                self._drop_pending_and_mapping(rank, req_id)
             raise
 
     async def dispatch(self, request: dict) -> dict:
@@ -1358,7 +1436,7 @@ class DPDispatcher:
                 if (
                     dp_type == "health_encode"
                     and rank not in self._rank_needs_health_probe
-                    and self._rank_user_pending_count(rank) > 0
+                    and self._rank_has_active_work(rank)
                 ):
                     continue
                 req_id = f"_broadcast_{batch_id}_{rank}"
@@ -1477,114 +1555,123 @@ class DPDispatcher:
                     type(msg).__name__,
                 )
                 continue
-            req_id = msg.get("req_id", "")
-            dp_type = msg.get("_dp_type", "encode")
-            if dp_type == "send":
-                key = msg.get("_dp_send_key")
-                if key is None:
-                    # Workers always echo the key; never fall back to req_id,
-                    # which would wrongly resolve the encode future.
-                    logger.warning(
-                        f"_result_listener: send envelope without _dp_send_key "
-                        f"for req_id={req_id}, dropping"
-                    )
-                    continue
-            elif dp_type == "register_destinations":
-                key = msg.get("_dp_register_key")
-                if key is None:
-                    logger.warning(
-                        f"_result_listener: URL registration envelope without "
-                        f"_dp_register_key for req_id={req_id}, dropping"
-                    )
-                    continue
-            elif dp_type == "wait_metadata":
-                key = msg.get("_dp_metadata_key")
-                if key is None:
-                    logger.warning(
-                        f"_result_listener: metadata envelope without "
-                        f"_dp_metadata_key for req_id={req_id}, dropping"
-                    )
-                    continue
-            else:
-                key = req_id
-            rank = self.req_id_to_rank.get(req_id)
-            if rank is None or key not in self.pending_futures[rank]:
+            self._handle_result_msg(msg)
+
+    def _handle_result_msg(self, msg: dict) -> None:
+        req_id = msg.get("req_id", "")
+        dp_type = msg.get("_dp_type", "encode")
+        if dp_type == _DP_RELEASE_ACK:
+            self._retire_abandoned_accounting(req_id, clear_probe=False)
+            return
+        if dp_type == "send":
+            key = msg.get("_dp_send_key")
+            if key is None:
+                # Workers always echo the key; never fall back to req_id,
+                # which would wrongly resolve the encode future.
                 logger.warning(
-                    f"_result_listener: no pending future for "
-                    f"req_id={req_id}, dp_type={dp_type}, key={key}, dropping"
+                    f"_result_listener: send envelope without _dp_send_key "
+                    f"for req_id={req_id}, dropping"
                 )
-                continue
-            future = self.pending_futures[rank].pop(key)
-            self._broadcast_req_ids.discard(key)
-            if dp_type == "encode":
-                self._release_inflight_patches(req_id)
+                return
+        elif dp_type == "register_destinations":
+            key = msg.get("_dp_register_key")
+            if key is None:
+                logger.warning(
+                    f"_result_listener: URL registration envelope without "
+                    f"_dp_register_key for req_id={req_id}, dropping"
+                )
+                return
+        elif dp_type == "wait_metadata":
+            key = msg.get("_dp_metadata_key")
+            if key is None:
+                logger.warning(
+                    f"_result_listener: metadata envelope without "
+                    f"_dp_metadata_key for req_id={req_id}, dropping"
+                )
+                return
+        else:
+            key = req_id
+        rank = self.req_id_to_rank.get(req_id)
+        if rank is None or key not in self.pending_futures[rank]:
+            if dp_type == "encode" and req_id in self._abandoned_req_to_rank:
+                # Abandoned encode finally finished on the worker GPU: retire
+                # its patch and busy accounting now that the rank is actually free.
+                self._retire_abandoned_accounting(req_id, clear_probe=True)
+                return
+            logger.warning(
+                f"_result_listener: no pending future for "
+                f"req_id={req_id}, dp_type={dp_type}, key={key}, dropping"
+            )
+            return
+        future = self.pending_futures[rank].pop(key)
+        self._broadcast_req_ids.discard(key)
+        if dp_type == "encode":
+            self._release_inflight_patches(req_id)
+            self._rank_needs_health_probe.discard(rank)
+            self._rank_busy_since[rank] = (
+                time.monotonic() if self._rank_has_active_work(rank) else None
+            )
+        elif dp_type == "health_encode":
+            if not msg.get("_error"):
                 self._rank_needs_health_probe.discard(rank)
-                self._rank_busy_since[rank] = (
-                    time.monotonic()
-                    if self._rank_user_pending_count(rank) > 0
-                    else None
-                )
-            elif dp_type == "health_encode":
-                if not msg.get("_error"):
-                    self._rank_needs_health_probe.discard(rank)
-            elif dp_type in ("send", "register_destinations", "wait_metadata"):
-                if self._rank_user_pending_count(rank) == 0:
-                    self._rank_busy_since[rank] = None
-            self._update_pending_gauge()
-            # Each decoder TP rank sends against the same req_id, so dropping the
-            # mapping on the first /send leaves the siblings unroutable. Refresh
-            # the timestamp instead and let the stale-mapping sweep evict it.
-            register_prefix = f"{req_id}_register_"
-            has_pending_registration = any(
+        elif dp_type in ("send", "register_destinations", "wait_metadata"):
+            if not self._rank_has_active_work(rank):
+                self._rank_busy_since[rank] = None
+        self._update_pending_gauge()
+        # Each decoder TP rank sends against the same req_id, so dropping the
+        # mapping on the first /send leaves the siblings unroutable. Refresh
+        # the timestamp instead and let the stale-mapping sweep evict it.
+        register_prefix = f"{req_id}_register_"
+        has_pending_registration = any(
+            pending_key.startswith(register_prefix)
+            for pending_key in self.pending_futures[rank]
+        )
+        metadata_prefix = f"{req_id}_metadata_"
+        has_pending_metadata = any(
+            pending_key.startswith(metadata_prefix)
+            for pending_key in self.pending_futures[rank]
+        )
+        keep_mapping = (
+            dp_type in ("send", "register_destinations", "wait_metadata")
+            or (dp_type == "encode" and msg.get("content") is not None)
+            or has_pending_registration
+            or has_pending_metadata
+        )
+        if dp_type == "send" or (
+            dp_type == "encode" and msg.get("content") is not None
+        ):
+            self._pending_send_at[req_id] = time.monotonic()
+        if not keep_mapping:
+            self.req_id_to_rank.pop(req_id, None)
+        try:
+            future.set_result(msg)
+
+        except asyncio.InvalidStateError:
+            logger.warning(
+                f"_result_listener: future already done for "
+                f"req_id={req_id}, dp_type={dp_type}, key={key}"
+            )
+
+        if dp_type == "register_destinations":
+            encode_still_pending = req_id in self.pending_futures[rank]
+            other_registration_pending = any(
                 pending_key.startswith(register_prefix)
                 for pending_key in self.pending_futures[rank]
             )
-            metadata_prefix = f"{req_id}_metadata_"
-            has_pending_metadata = any(
+            if not encode_still_pending and not other_registration_pending:
+                self.req_id_to_rank.pop(req_id, None)
+        elif dp_type == "wait_metadata":
+            encode_still_pending = req_id in self.pending_futures[rank]
+            other_metadata_pending = any(
                 pending_key.startswith(metadata_prefix)
                 for pending_key in self.pending_futures[rank]
             )
-            keep_mapping = (
-                dp_type in ("send", "register_destinations", "wait_metadata")
-                or (dp_type == "encode" and msg.get("content") is not None)
-                or has_pending_registration
-                or has_pending_metadata
-            )
-            if dp_type == "send" or (
-                dp_type == "encode" and msg.get("content") is not None
+            if (
+                not encode_still_pending
+                and not other_metadata_pending
+                and req_id not in self._pending_send_at
             ):
-                self._pending_send_at[req_id] = time.monotonic()
-            if not keep_mapping:
                 self.req_id_to_rank.pop(req_id, None)
-            try:
-                future.set_result(msg)
-
-            except asyncio.InvalidStateError:
-                logger.warning(
-                    f"_result_listener: future already done for "
-                    f"req_id={req_id}, dp_type={dp_type}, key={key}"
-                )
-
-            if dp_type == "register_destinations":
-                encode_still_pending = req_id in self.pending_futures[rank]
-                other_registration_pending = any(
-                    pending_key.startswith(register_prefix)
-                    for pending_key in self.pending_futures[rank]
-                )
-                if not encode_still_pending and not other_registration_pending:
-                    self.req_id_to_rank.pop(req_id, None)
-            elif dp_type == "wait_metadata":
-                encode_still_pending = req_id in self.pending_futures[rank]
-                other_metadata_pending = any(
-                    pending_key.startswith(metadata_prefix)
-                    for pending_key in self.pending_futures[rank]
-                )
-                if (
-                    not encode_still_pending
-                    and not other_metadata_pending
-                    and req_id not in self._pending_send_at
-                ):
-                    self.req_id_to_rank.pop(req_id, None)
 
     async def _cleanup_stale_mappings(self) -> None:
         # Evict req_id->rank mappings whose /send never came. The worker frees
@@ -1603,6 +1690,19 @@ class DPDispatcher:
                 logger.warning(
                     f"Evicted {len(stale)} stale encoder DP /send mapping(s) "
                     f"with no /send within {ttl}s"
+                )
+            abandoned_ttl = max(2.0 * float(server_module.ENCODER_REQ_TIMEOUT), ttl)
+            stale_abandoned = [
+                rid
+                for rid, (_rk, ts) in list(self._abandoned_req_to_rank.items())
+                if now - ts > abandoned_ttl
+            ]
+            for rid in stale_abandoned:
+                self._retire_abandoned_accounting(rid, clear_probe=False)
+            if stale_abandoned:
+                logger.warning(
+                    f"Reclaimed {len(stale_abandoned)} abandoned encoder DP "
+                    f"accounting entry(ies) with no worker ack within {abandoned_ttl:.1f}s"
                 )
 
 
@@ -2100,18 +2200,23 @@ async def _retire_abandoned_encode(
     encode_task: Optional[asyncio.Task],
     req_id: str,
     sched: Optional[EncoderScheduler] = None,
-) -> None:
-    """Retire an abandoned request, skipping queued ViT work when still pending."""
+) -> bool:
+    """Retire an abandoned request, skipping queued ViT work when still pending.
+
+    Returns ``True`` if the request was cancelled while still queued (before
+    GPU ViT execution started), ``False`` otherwise.
+    """
     try:
         if sched is not None and sched.cancel_queued(req_id):
             await enc.release_request(req_id)
-            return
+            return True
         if encode_task is None or not encode_task.done():
             await enc.abandon_request(req_id)
         else:
             await enc.release_request(req_id)
     except Exception:
         logger.exception("Failed to release abandoned encoder DP request %s", req_id)
+    return False
 
 
 async def run_dp_worker(
@@ -2167,6 +2272,53 @@ async def run_dp_worker(
     inflight: Set[asyncio.Task] = set()
     encode_tasks: Dict[str, asyncio.Task] = {}
     release_tasks: Set[asyncio.Task] = set()
+    # Cross-socket race guards:
+    # - pre_released_req_ids: /release arrived on release_sock ahead of its
+    #   encode envelope on recv_sock -> drop the encode before ViT runs.
+    # - completed_req_ids: recently finished encodes so a late /release still
+    #   replies with an idempotent _DP_RELEASE_ACK.
+    pre_released_req_ids: OrderedDict[str, None] = OrderedDict()
+    completed_req_ids: OrderedDict[str, None] = OrderedDict()
+
+    def _remember_bounded(store: OrderedDict, req_id: str) -> None:
+        store[req_id] = None
+        store.move_to_end(req_id)
+        while len(store) > _DP_WORKER_RECENT_REQ_CAP:
+            store.popitem(last=False)
+
+    async def _send_release_ack(req_id: str, *, cancelled: bool) -> None:
+        envelope = {
+            "req_id": req_id,
+            "_dp_type": _DP_RELEASE_ACK,
+            "cancelled": cancelled,
+        }
+        try:
+            async with send_lock:
+                await async_sock_send(send_sock, wrap_as_pickle(envelope))
+        except Exception:
+            logger.error(
+                f"DP worker {dp_rank} failed to send release ack for req_id={req_id}",
+                exc_info=True,
+            )
+
+    async def _handle_release_msg(req_id: str) -> None:
+        encode_task = encode_tasks.get(req_id)
+        cancelled_queued = await _retire_abandoned_encode(
+            enc, encode_task, req_id, sched=sched
+        )
+        if cancelled_queued:
+            await _send_release_ack(req_id, cancelled=True)
+            return
+        if encode_task is not None and not encode_task.done():
+            # GPU forward is already running; its completion envelope will clear
+            # dispatcher inflight_patches and _rank_busy_since when GPU finishes.
+            return
+        if req_id in completed_req_ids:
+            await _send_release_ack(req_id, cancelled=False)
+            return
+        # /release overtook the encode across independent ZMQ sockets: record it
+        # so the main recv loop drops the encode before running ViT.
+        _remember_bounded(pre_released_req_ids, req_id)
 
     async def listen_for_releases() -> None:
         # Cleanup must not wait behind the bounded encode queue: under a
@@ -2183,9 +2335,7 @@ async def run_dp_worker(
                 logger.error(f"DP worker {dp_rank} received malformed release request")
                 continue
             req_id = request["req_id"]
-            task = asyncio.create_task(
-                _retire_abandoned_encode(enc, encode_tasks.get(req_id), req_id, sched=sched)
-            )
+            task = asyncio.create_task(_handle_release_msg(req_id))
             release_tasks.add(task)
             task.add_done_callback(release_tasks.discard)
 
@@ -2222,6 +2372,15 @@ async def run_dp_worker(
                     )
                     continue
                 dp_type = request.pop("_dp_type", "encode")
+                if dp_type == "encode":
+                    req_id = request.get("req_id")
+                    if req_id and pre_released_req_ids.pop(req_id, None) is not None:
+                        ack_task = asyncio.create_task(
+                            _send_release_ack(req_id, cancelled=True)
+                        )
+                        release_tasks.add(ack_task)
+                        ack_task.add_done_callback(release_tasks.discard)
+                        continue
 
                 async def _run(req=request, t=dp_type):
                     try:
@@ -2244,6 +2403,7 @@ async def run_dp_worker(
                     ) -> None:
                         if encode_tasks.get(request_id) is completed_task:
                             encode_tasks.pop(request_id, None)
+                        _remember_bounded(completed_req_ids, request_id)
                         enc.clear_abandoned_request(request_id)
 
                     task.add_done_callback(forget_encode_task)

@@ -2919,6 +2919,13 @@ class MMReceiverHTTP(MMReceiverBase):
         self._router_open_until = 0.0
         self._router_breaker_open = False
         self._router_probe_inflight = False
+        # Local circuit-breaker + lazy /health revival for static fallback URLs
+        # when bootstrap_server is None (e.g. --encoder-router-url mode), plus
+        # last-known healthy URLs discovered via the router.
+        self._local_fail_timestamps: Dict[str, deque] = {}
+        self._local_evicted_urls: Dict[str, float] = {}
+        self._local_revival_task: Optional[asyncio.Task] = None
+        self._router_known_urls: List[str] = []
 
     def _ensure_tokenizer_recv_loop(self) -> int:
         """Bind a persistent ZMQ PULL socket on the tokenizer and start its router."""
@@ -2951,7 +2958,121 @@ class MMReceiverHTTP(MMReceiverBase):
         bootstrap = getattr(self, "bootstrap_server", None)
         if bootstrap is not None and hasattr(bootstrap, "list_urls"):
             return [u.rstrip("/") for u in bootstrap.list_urls()]
-        return [u.rstrip("/") for u in list(self.encode_urls)]
+        evicted = getattr(self, "_local_evicted_urls", None) or {}
+        raw_urls = list(self.encode_urls) if self.encode_urls else list(
+            getattr(self, "_router_known_urls", ())
+        )
+        return [
+            norm
+            for norm in dict.fromkeys(u.rstrip("/") for u in raw_urls)
+            if norm not in evicted
+        ]
+
+    def _remember_router_url(self, url: str) -> None:
+        norm = url.rstrip("/")
+        known = getattr(self, "_router_known_urls", None)
+        if known is None:
+            known = []
+            self._router_known_urls = known
+        if norm not in known:
+            known.append(norm)
+
+    def _record_local_url_success(self, url: str) -> None:
+        norm = url.rstrip("/")
+        fail_ts = getattr(self, "_local_fail_timestamps", None)
+        if fail_ts is not None:
+            fail_ts.pop(norm, None)
+        evicted = getattr(self, "_local_evicted_urls", None)
+        if evicted is not None:
+            evicted.pop(norm, None)
+
+    def _record_local_url_failure(
+        self, url: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Sliding-window local breaker for static fallback when bootstrap_server is None."""
+        interval = float(envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL.get())
+        if interval <= 0:
+            return False
+        norm = url.rstrip("/")
+        fail_ts = getattr(self, "_local_fail_timestamps", None)
+        if fail_ts is None:
+            fail_ts = {}
+            self._local_fail_timestamps = fail_ts
+        evicted = getattr(self, "_local_evicted_urls", None)
+        if evicted is None:
+            evicted = {}
+            self._local_evicted_urls = evicted
+        if norm in evicted:
+            return False
+        threshold = max(1, int(envs.SGLANG_ENCODER_FAIL_EVICT_THRESHOLD.get()))
+        window_s = max(0.0, float(envs.SGLANG_ENCODER_FAIL_EVICT_WINDOW_S.get()))
+        ts = time.monotonic() if now is None else float(now)
+        dq = fail_ts.setdefault(norm, deque())
+        cutoff = ts - window_s
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        dq.append(ts)
+        if len(dq) < threshold:
+            return False
+        fail_ts.pop(norm, None)
+        evicted[norm] = ts
+        logger.warning(
+            "Local static-fallback breaker evicted encoder %s after %d failures "
+            "within %.1fs (will revive via /health)",
+            norm,
+            threshold,
+            window_s,
+        )
+        self._ensure_local_revival_loop()
+        return True
+
+    def _ensure_local_revival_loop(self) -> None:
+        task = getattr(self, "_local_revival_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._local_revival_task = loop.create_task(self._local_revival_loop())
+
+    async def _local_revival_loop(self) -> None:
+        """Probe locally-evicted static fallback encoders until all revive."""
+        while True:
+            evicted = getattr(self, "_local_evicted_urls", None)
+            if not evicted:
+                return
+            interval = float(envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL.get())
+            if interval <= 0:
+                return
+            await asyncio.sleep(interval)
+            urls = list(evicted.keys())
+            if not urls:
+                return
+            timeout_s = float(envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT.get())
+            session = self._get_http_session()
+            timeout = aiohttp.ClientTimeout(total=timeout_s)
+
+            async def _probe_one(u: str) -> bool:
+                try:
+                    async with session.get(f"{u}/health", timeout=timeout) as resp:
+                        return resp.status == 200
+                except Exception:
+                    return False
+
+            results = await asyncio.gather(
+                *(_probe_one(u) for u in urls), return_exceptions=True
+            )
+            for u, ok in zip(urls, results):
+                if ok is True:
+                    evicted.pop(u, None)
+                    fail_ts = getattr(self, "_local_fail_timestamps", None)
+                    if fail_ts is not None:
+                        fail_ts.pop(u, None)
+                    logger.info(
+                        "Local static-fallback breaker revived encoder %s via /health",
+                        u,
+                    )
 
     async def _tokenizer_recv_loop(self) -> None:
         """Route incoming 2-frame ZMQ embeddings by exact part_req_id."""
@@ -3068,6 +3189,12 @@ class MMReceiverHTTP(MMReceiverBase):
         if hasattr(self, "_release_bg_tasks"):
             await asyncio.gather(*list(self._release_bg_tasks), return_exceptions=True)
             self._release_bg_tasks.clear()
+        revival_task = getattr(self, "_local_revival_task", None)
+        if revival_task is not None and not revival_task.done():
+            revival_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await revival_task
+        self._local_revival_task = None
         session = getattr(self, "_http_session", None)
         if session is not None and not session.closed:
             await session.close()
@@ -3602,7 +3729,9 @@ class MMReceiverHTTP(MMReceiverBase):
                         max_inflight_patches=watermark,
                     )
             if allocation is not None and allocation.get("encoder_url"):
-                return allocation["encoder_url"].rstrip("/"), allocation["lease_id"]
+                chosen_url = allocation["encoder_url"].rstrip("/")
+                self._remember_router_url(chosen_url)
+                return chosen_url, allocation["lease_id"]
             if allocation is not None and allocation.get("healthy_count", 0) > 0:
                 raise last_error or EncoderItemError(
                     "All healthy encoders failed for item.",
@@ -3667,6 +3796,8 @@ class MMReceiverHTTP(MMReceiverBase):
                 outcome = "success"
                 if bootstrap is not None:
                     bootstrap.record_request_success(url)
+                else:
+                    self._record_local_url_success(url)
                 if result.stage is not None:
                     result.stage["p_pick_ms"] = pick_ms
                     result.stage["attempts"] = attempt
@@ -3702,8 +3833,11 @@ class MMReceiverHTTP(MMReceiverBase):
                     self._fire_and_forget_release(url, part_req_id)
                 tried_failed.add(url)
                 failures += 1
-                if bootstrap is not None and not is_backpressure:
-                    bootstrap.record_request_failure(url)
+                if not is_backpressure:
+                    if bootstrap is not None:
+                        bootstrap.record_request_failure(url)
+                    else:
+                        self._record_local_url_failure(url)
                 logger.warning(
                     "Encoder %s failed (%d) for %s (failure %d/%d): %s",
                     url,

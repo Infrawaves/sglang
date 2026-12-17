@@ -420,6 +420,13 @@ def test_encoder_health_body_reports_inflight_patches():
             await asyncio.gather(*tasks, return_exceptions=True)
             # Let worker-release notifications run while send is still mocked.
             await asyncio.sleep(0.01)
+            # Worker confirms queued cancellation -> inflight_patches clears.
+            dispatcher._handle_result_msg(
+                {"req_id": "v", "_dp_type": encoder_runtime._DP_RELEASE_ACK, "cancelled": True}
+            )
+            dispatcher._handle_result_msg(
+                {"req_id": "i", "_dp_type": encoder_runtime._DP_RELEASE_ACK, "cancelled": True}
+            )
         http_server.reset_health_cache()
         assert dispatcher.inflight_patches == [0]
 
@@ -526,5 +533,97 @@ def test_p_router_overflow_sheds_without_static_fallback_or_breaker():
             await receiver.close_tokenizer_receiver()
             router.close()
             await e_runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_p_static_fallback_evicts_dead_encoder_and_revives_via_health():
+    """With --encoder-router-url (bootstrap_server=None), static fallback must
+    still evict a failing encoder and revive it automatically via /health."""
+
+    async def run():
+        emb_ok = torch.full((4, 8), 7.0, dtype=torch.float32)
+        e1_alive = {"value": False}
+        e1_hits: list[str] = []
+
+        async def handle_e1_encode(request: aiohttp.web.Request):
+            req = unpack_encode_bin(await request.read())
+            e1_hits.append(req["req_id"])
+            if not e1_alive["value"]:
+                return aiohttp.web.json_response({"status": "error"}, status=503)
+            meta = EmbeddingData(
+                req_id=req["req_id"],
+                num_parts=1,
+                part_idx=0,
+                grid_dim=torch.tensor([[1, 2, 2]], dtype=torch.int64),
+                modality=Modality.IMAGE,
+                embedding=emb_ok,
+            )
+            push = zmq.asyncio.Context.instance().socket(zmq.PUSH)
+            push.setsockopt(zmq.LINGER, 1000)
+            try:
+                push.connect(f"tcp://{req['prefill_host']}:{req['embedding_port']}")
+                await push.send_multipart(
+                    [pickle.dumps(meta.copy_without_embedding()), emb_ok.contiguous().numpy()]
+                )
+            finally:
+                push.close(linger=1000)
+            return aiohttp.web.json_response({"status": "ok"})
+
+        async def handle_e1_health(_request: aiohttp.web.Request):
+            return aiohttp.web.json_response(
+                {"status": "ok" if e1_alive["value"] else "down"},
+                status=200 if e1_alive["value"] else 503,
+            )
+
+        e1_app = aiohttp.web.Application()
+        e1_app.router.add_post("/encode_bin", handle_e1_encode)
+        e1_app.router.add_get("/health", handle_e1_health)
+
+        async def e2_behavior(_req):
+            return {"status": 200, "embedding": emb_ok}
+
+        e2_app, e2_ids = _make_mock_e_server(e2_behavior)
+        r1, url1 = await _serve(e1_app)
+        r2, url2 = await _serve(e2_app)
+        # Router breaker already open -> P uses static fallback with bootstrap_server=None.
+        receiver = _make_bare_receiver([url1, url2], "http://127.0.0.1:1")
+        receiver._router_breaker_open = True
+        receiver._router_open_until = time.monotonic() + 60.0
+        try:
+            with (
+                envs.SGLANG_ENCODER_FAIL_EVICT_THRESHOLD.override(2),
+                envs.SGLANG_ENCODER_FAIL_EVICT_WINDOW_S.override(30.0),
+                envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL.override(0.05),
+                envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT.override(0.5),
+                patch(
+                    "sglang.srt.disaggregation.encoder.receiver.random.choice",
+                    side_effect=lambda seq: seq[0],
+                ),
+            ):
+                # First two requests hit failing e1 (load=0) and fail over to e2,
+                # reaching the threshold=2 and evicting e1 locally.
+                for i in range(2):
+                    [res] = await receiver.encode_and_recv_items(f"fail-{i}", [_spec()])
+                    assert torch.equal(res.embedding, emb_ok)
+                assert len(e1_hits) == 2
+                assert url1 not in receiver._list_healthy_urls()
+
+                # Third request must skip evicted e1 completely and go straight to e2.
+                [res] = await receiver.encode_and_recv_items("after-evict", [_spec()])
+                assert torch.equal(res.embedding, emb_ok)
+                assert len(e1_hits) == 2
+                assert e2_ids[-1] == "after-evict:0#a0"
+
+                # Bring e1 back: lazy /health revival loop automatically restores it.
+                e1_alive["value"] = True
+                deadline = time.monotonic() + 2.0
+                while url1 not in receiver._list_healthy_urls() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                assert url1 in receiver._list_healthy_urls()
+        finally:
+            await receiver.close_tokenizer_receiver()
+            await r1.cleanup()
+            await r2.cleanup()
 
     asyncio.run(run())
