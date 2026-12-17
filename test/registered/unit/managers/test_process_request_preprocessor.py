@@ -10,6 +10,7 @@ import signal
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -25,10 +26,14 @@ from sglang.srt.entrypoints.openai.protocol import (  # noqa: E402
     MessageProcessingResult,
     ResponsesRequest,
 )
+from sglang.srt.entrypoints.openai.serving_base import (  # noqa: E402
+    warn_if_slow_preprocessing,
+)
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat  # noqa: E402
 from sglang.srt.entrypoints.openai.serving_responses import (  # noqa: E402
     OpenAIServingResponses,
 )
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.function_call.kimi_k3_tool_schema import (  # noqa: E402
     KimiK3ToolSchemaInternalError,
 )
@@ -96,8 +101,8 @@ class GilHeavyServingChat(OpenAIServingChat):
     ):
         _hold_gil()
         return super()._process_messages(
-            request,
-            is_multimodal,
+            request=request,
+            is_multimodal=is_multimodal,
             output_constrained=output_constrained,
             prompt_only=prompt_only,
         )
@@ -109,35 +114,40 @@ class GilHeavyServingResponses(OpenAIServingResponses):
     ):
         _hold_gil()
         return super()._process_messages(
-            request,
-            is_multimodal,
+            request=request,
+            is_multimodal=is_multimodal,
             output_constrained=output_constrained,
             prompt_only=prompt_only,
         )
 
 
 class CtkMutatingServingChat(OpenAIServingChat):
-    """Applies a server default into chat_template_kwargs during _process_messages."""
-
     def __init__(self, tokenizer_manager, template_manager):
-        super().__init__(tokenizer_manager, template_manager)
+        super().__init__(
+            tokenizer_manager=tokenizer_manager, template_manager=template_manager
+        )
         self.default_chat_template_kwargs = {"server_default": "from_child"}
 
 
 class ErrorRaisingServingChat(OpenAIServingChat):
-    """Raises a ValueError during _process_messages to verify 400 error sanitization."""
-
     def _process_messages(
         self, request, is_multimodal, *, output_constrained=False, prompt_only=False
     ):
         raise ValueError("synthetic child failure")
 
 
-class MultimodalOpenAIServingChat(OpenAIServingChat):
-    """Uses openai content format so input_image parts populate ImageData."""
+class ChainedErrorRaisingServingChat(OpenAIServingChat):
+    def _process_messages(
+        self, request, is_multimodal, *, output_constrained=False, prompt_only=False
+    ):
+        raise ValueError("outer child failure") from ValueError("inner detail")
 
+
+class MultimodalOpenAIServingChat(OpenAIServingChat):
     def __init__(self, tokenizer_manager, template_manager):
-        super().__init__(tokenizer_manager, template_manager)
+        super().__init__(
+            tokenizer_manager=tokenizer_manager, template_manager=template_manager
+        )
         self.template_manager = SimpleNamespace(
             chat_template_name=template_manager.chat_template_name,
             completion_template_name=template_manager.completion_template_name,
@@ -308,9 +318,23 @@ class TestHelpers(CustomTestCase):
         self.assertEqual(len(logs.output), 1)
         self.assertIn("not ready yet", logs.output[0])
 
-    def test_child_process_messages_packs_prompt_ids_and_returns_ctk(self):
-        """Large prompt_ids must cross IPC as int64 array and carry back mutated chat_template_kwargs."""
+    def test_warn_if_slow_preprocessing_logs_responses_request_id(self):
+        request = ResponsesRequest(
+            model="tiny", input="hello", request_id="resp_slow_123"
+        )
+        with envs.SGLANG_LOG_SLOW_PREPROCESSING_MS.override(10):
+            with self.assertLogs(
+                "sglang.srt.entrypoints.openai.serving_base", level="WARNING"
+            ) as logs:
+                warn_if_slow_preprocessing(
+                    what="responses conversion on the in-process thread",
+                    elapsed_s=0.05,
+                    request=request,
+                )
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("rid=resp_slow_123", logs.output[0])
 
+    def test_child_process_messages_packs_prompt_ids_and_returns_ctk(self):
         class Handler:
             def _process_messages(
                 self, request, is_multimodal, *, output_constrained=False
@@ -329,7 +353,10 @@ class TestHelpers(CustomTestCase):
         state = SimpleNamespace(handler=lambda cls: Handler())
         with mock.patch.object(prp, "_CHILD_STATE", state):
             status, processed, packed, ctk = prp._child_process_messages(
-                Handler, _chat_request(), False, False
+                handler_cls=Handler,
+                chat_request=_chat_request(),
+                is_multimodal=False,
+                output_constrained=False,
             )
         self.assertEqual(status, "ok")
         self.assertEqual(processed.prompt_ids, [])
@@ -338,7 +365,7 @@ class TestHelpers(CustomTestCase):
         self.assertEqual(ctk, {"merged": True})
 
     def test_child_process_messages_non_picklable_lambda_falls_back(self):
-        """ResponseTemplateToolDetector attaches a local closure that must trigger thread fallback instead of pickle error."""
+        """ResponseTemplateToolDetector attaches a local closure that must fall back instead of failing pickle."""
 
         class Handler:
             def _process_messages(
@@ -358,40 +385,49 @@ class TestHelpers(CustomTestCase):
         state = SimpleNamespace(handler=lambda cls: Handler())
         with mock.patch.object(prp, "_CHILD_STATE", state):
             status, reason = prp._child_process_messages(
-                Handler, _chat_request(), False, False
+                handler_cls=Handler,
+                chat_request=_chat_request(),
+                is_multimodal=False,
+                output_constrained=False,
             )
         self.assertEqual(status, "fallback")
         self.assertIn("message_start_tool_call_constraint", reason)
 
     def test_child_process_messages_error_propagation(self):
-        """ValueError and KimiK3ToolSchemaInternalError must preserve their exact exception classes across IPC."""
-
-        for exc_cls, msg in (
-            (ValueError, "bad template"),
-            (KimiK3ToolSchemaInternalError, "walle internal"),
+        for exc_cls, msg, cause in (
+            (ValueError, "bad template", None),
+            (ValueError, "bad tool json", ValueError("invalid json at col 6")),
+            (KimiK3ToolSchemaInternalError, "walle internal", None),
         ):
 
             class Handler:
-                def __init__(self, error_cls, error_msg):
+                def __init__(self, error_cls, error_msg, error_cause):
                     self._error_cls = error_cls
                     self._error_msg = error_msg
+                    self._error_cause = error_cause
 
                 def _process_messages(
                     self, request, is_multimodal, *, output_constrained=False
                 ):
+                    if self._error_cause is not None:
+                        raise self._error_cls(self._error_msg) from self._error_cause
                     raise self._error_cls(self._error_msg)
 
-            handler_inst = Handler(exc_cls, msg)
+            handler_inst = Handler(error_cls=exc_cls, error_msg=msg, error_cause=cause)
             state = SimpleNamespace(handler=lambda cls, inst=handler_inst: inst)
             with mock.patch.object(prp, "_CHILD_STATE", state):
-                status, exc, remote_tb = prp._child_process_messages(
-                    Handler, _chat_request(), False, False
+                status, exc, remote_tb, original_cause = prp._child_process_messages(
+                    handler_cls=Handler,
+                    chat_request=_chat_request(),
+                    is_multimodal=False,
+                    output_constrained=False,
                 )
             self.assertEqual(status, "error")
             rehydrated = prp._local_exception(exc)
             self.assertIs(type(rehydrated), exc_cls)
             self.assertEqual(str(rehydrated), msg)
             self.assertIn(exc_cls.__name__, remote_tb)
+            self.assertEqual(original_cause, str(cause) if cause is not None else None)
 
 
 # ----------------------------------------------------------------------------
@@ -453,6 +489,25 @@ def _wait(predicate, timeout=_READY_TIMEOUT_S):
     return False
 
 
+async def _max_loop_lag(coro_fn):
+    lags = []
+    done = asyncio.Event()
+
+    async def ticker():
+        while not done.is_set():
+            t = time.perf_counter()
+            await asyncio.sleep(0.001)
+            lags.append(time.perf_counter() - t - 0.001)
+
+    task = asyncio.create_task(ticker())
+    await asyncio.sleep(0.05)
+    lags.clear()
+    await coro_fn()
+    done.set()
+    await task
+    return max(lags)
+
+
 class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -492,6 +547,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
             K3ToolServingChat,
             CtkMutatingServingChat,
             ErrorRaisingServingChat,
+            ChainedErrorRaisingServingChat,
             MultimodalOpenAIServingChat,
         )
         cls.tokenizer_manager.maybe_start_process_request_preprocessor(
@@ -619,32 +675,14 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         _hold_gil()
         gil_hold_s = time.perf_counter() - started
 
-        async def max_loop_lag(convert):
-            lags = []
-            done = asyncio.Event()
-
-            async def ticker():
-                while not done.is_set():
-                    t = time.perf_counter()
-                    await asyncio.sleep(0.001)
-                    lags.append(time.perf_counter() - t - 0.001)
-
-            task = asyncio.create_task(ticker())
-            await asyncio.sleep(0.05)
-            lags.clear()
-            await convert()
-            done.set()
-            await task
-            return max(lags)
-
         async def run():
             request = _chat_request()
-            in_thread = await max_loop_lag(
+            in_thread = await _max_loop_lag(
                 lambda: self.tokenizer_manager.run_in_request_preprocessor(
                     handler._convert_to_internal_request, request, _RawRequest({})
                 )
             )
-            in_process = await max_loop_lag(
+            in_process = await _max_loop_lag(
                 lambda: handler._run_request_conversion(
                     _chat_request(), _RawRequest({})
                 )
@@ -674,7 +712,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         self.assertGreater(len(adapted.input_ids), 0)
 
     def _responses_handler(self, cls=OpenAIServingResponses):
-        return cls(self.tokenizer_manager, self.template_manager)
+        return self._handler(cls)
 
     def _responses_request(self, **kwargs) -> ResponsesRequest:
         kwargs.setdefault("model", self.tokenizer_manager.served_model_name)
@@ -682,14 +720,43 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         return ResponsesRequest(**kwargs)
 
     def _swap_chat_handler_cls(self, chat_cls):
-        return mock.patch.object(
-            self.preprocessor,
-            "_handler_classes",
-            (chat_cls,),
-        )
+        return mock.patch.object(self.preprocessor, "_chat_handler_cls", chat_cls)
+
+    @contextmanager
+    def _forbid_thread_fallback(self):
+        async def fail_fallback(*_args, **_kwargs):
+            raise AssertionError("unexpected fallback to in-process thread")
+
+        with mock.patch.object(
+            self.tokenizer_manager,
+            "run_in_request_preprocessor",
+            side_effect=fail_fallback,
+        ):
+            yield
+
+    @contextmanager
+    def _thread_mode_only(self):
+        with mock.patch.object(
+            self.tokenizer_manager, "process_request_preprocessor", None
+        ):
+            yield
+
+    @contextmanager
+    def _inline_mode_only(self):
+        async def run_inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with (
+            self._thread_mode_only(),
+            mock.patch.object(
+                self.tokenizer_manager,
+                "run_in_request_preprocessor",
+                side_effect=run_inline,
+            ),
+        ):
+            yield
 
     def test_responses_make_request_matches_in_process(self):
-        """Process mode, thread mode, and direct _process_messages must produce identical ResponsesRequest prompts and chat_template_kwargs."""
         handler = self._responses_handler()
         tools = [
             {
@@ -724,25 +791,23 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                 req_thread = self._responses_request(**kwargs)
                 req_direct = self._responses_request(**kwargs)
 
-                res_proc = await handler._make_request(
-                    req_proc, None, self.tokenizer_manager.tokenizer
-                )
-                with mock.patch.object(
-                    self.tokenizer_manager, "process_request_preprocessor", None
-                ):
-                    res_thread = await handler._make_request(
-                        req_thread, None, self.tokenizer_manager.tokenizer
+                with self._forbid_thread_fallback():
+                    res_proc = await handler._make_request(
+                        request=req_proc,
+                        prev_response=None,
+                        tokenizer=self.tokenizer_manager.tokenizer,
                     )
-                with (
-                    mock.patch.object(
-                        self.tokenizer_manager, "process_request_preprocessor", None
-                    ),
-                    mock.patch.object(
-                        self.tokenizer_manager, "run_in_request_preprocessor", None
-                    ),
-                ):
+                with self._thread_mode_only():
+                    res_thread = await handler._make_request(
+                        request=req_thread,
+                        prev_response=None,
+                        tokenizer=self.tokenizer_manager.tokenizer,
+                    )
+                with self._inline_mode_only():
                     res_direct = await handler._make_request(
-                        req_direct, None, self.tokenizer_manager.tokenizer
+                        request=req_direct,
+                        prev_response=None,
+                        tokenizer=self.tokenizer_manager.tokenizer,
                     )
 
                 self.assertEqual(res_proc[0], res_direct[0], kwargs)
@@ -758,11 +823,15 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                 if kwargs.get("input") is long_text:
                     self.assertGreaterEqual(len(res_proc[3].prompt_ids), 500)
 
-            # Verify child-side chat_template_kwargs mutations propagate onto ResponsesRequest.
             req_ctk = self._responses_request(chat_template_kwargs={"caller": 1})
-            with self._swap_chat_handler_cls(CtkMutatingServingChat):
+            with (
+                self._forbid_thread_fallback(),
+                self._swap_chat_handler_cls(CtkMutatingServingChat),
+            ):
                 await handler._make_request(
-                    req_ctk, None, self.tokenizer_manager.tokenizer
+                    request=req_ctk,
+                    prev_response=None,
+                    tokenizer=self.tokenizer_manager.tokenizer,
                 )
             self.assertEqual(
                 req_ctk.chat_template_kwargs,
@@ -772,7 +841,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         asyncio.run(run())
 
     def test_responses_process_mode_k3_tools_and_canonical_schema(self):
-        """Canonical K3 tool parameters resolved in parent must drive child structural tag generation identically to in-process."""
+        """Canonical K3 tool parameters resolved in parent must drive child structural tag generation."""
         from xgrammar import Grammar
         from xgrammar.testing import _is_grammar_accept_string
 
@@ -809,27 +878,27 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
 
         async def run():
             with (
+                self._forbid_thread_fallback(),
                 mock.patch.object(
                     handler, "_resolve_kimi_k3_tool_schemas", side_effect=fake_resolve
                 ),
                 self._swap_chat_handler_cls(K3ToolServingChat),
             ):
                 _, _, _, proc_msg = await handler._make_request(
-                    req_proc, None, self.tokenizer_manager.tokenizer
+                    request=req_proc,
+                    prev_response=None,
+                    tokenizer=self.tokenizer_manager.tokenizer,
                 )
             with (
                 mock.patch.object(
                     handler, "_resolve_kimi_k3_tool_schemas", side_effect=fake_resolve
                 ),
-                mock.patch.object(
-                    self.tokenizer_manager, "process_request_preprocessor", None
-                ),
-                mock.patch.object(
-                    self.tokenizer_manager, "run_in_request_preprocessor", None
-                ),
+                self._inline_mode_only(),
             ):
                 _, _, _, direct_msg = await handler._make_request(
-                    req_direct, None, self.tokenizer_manager.tokenizer
+                    request=req_direct,
+                    prev_response=None,
+                    tokenizer=self.tokenizer_manager.tokenizer,
                 )
             return proc_msg, direct_msg
 
@@ -854,65 +923,52 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         self.assertFalse(_is_grammar_accept_string(direct_grammar, invalid))
 
     def test_responses_process_mode_error_does_not_leak_remote_traceback(self):
-        """Child ValueError in create_responses must return HTTP 400 with the message and without leaking _RemoteTraceback."""
+        """Child errors in create_responses must keep original __cause__ text without leaking _RemoteTraceback."""
         handler = self._responses_handler()
-        request = self._responses_request()
 
-        async def run():
-            with self._swap_chat_handler_cls(ErrorRaisingServingChat):
-                return await handler.create_responses(request)
+        async def run(chat_cls):
+            with self._swap_chat_handler_cls(chat_cls):
+                return await handler.create_responses(self._responses_request())
 
-        resp = asyncio.run(run())
-        self.assertEqual(resp.status_code, 400)
-        body = json.loads(resp.body)
-        message = body["error"]["message"]
-        self.assertEqual(message, "synthetic child failure None")
-        self.assertNotIn("Traceback", message)
-        self.assertNotIn("_child_process_messages", message)
+        unchained = asyncio.run(run(ErrorRaisingServingChat))
+        self.assertEqual(unchained.status_code, 400)
+        unchained_msg = json.loads(unchained.body)["error"]["message"]
+        self.assertEqual(unchained_msg, "synthetic child failure None")
+        self.assertNotIn("Traceback", unchained_msg)
+        self.assertNotIn("_child_process_messages", unchained_msg)
+
+        chained = asyncio.run(run(ChainedErrorRaisingServingChat))
+        self.assertEqual(chained.status_code, 400)
+        chained_msg = json.loads(chained.body)["error"]["message"]
+        self.assertEqual(chained_msg, "outer child failure inner detail")
+        self.assertNotIn("Traceback", chained_msg)
+        self.assertNotIn("_child_process_messages", chained_msg)
 
     def test_responses_process_mode_event_loop_stays_responsive(self):
-        """Responses _make_request must not stall the event loop in process mode when _process_messages holds the GIL."""
         handler = self._responses_handler(GilHeavyServingResponses)
         _gil_text()
         started = time.perf_counter()
         _hold_gil()
         gil_hold_s = time.perf_counter() - started
 
-        async def max_loop_lag(coro_fn):
-            lags = []
-            done = asyncio.Event()
-
-            async def ticker():
-                while not done.is_set():
-                    t = time.perf_counter()
-                    await asyncio.sleep(0.001)
-                    lags.append(time.perf_counter() - t - 0.001)
-
-            task = asyncio.create_task(ticker())
-            await asyncio.sleep(0.05)
-            lags.clear()
-            await coro_fn()
-            done.set()
-            await task
-            return max(lags)
-
         async def run():
-            with mock.patch.object(
-                self.tokenizer_manager, "process_request_preprocessor", None
-            ):
-                in_thread = await max_loop_lag(
+            with self._thread_mode_only():
+                in_thread = await _max_loop_lag(
                     lambda: handler._make_request(
-                        self._responses_request(),
-                        None,
-                        self.tokenizer_manager.tokenizer,
+                        request=self._responses_request(),
+                        prev_response=None,
+                        tokenizer=self.tokenizer_manager.tokenizer,
                     )
                 )
-            with self._swap_chat_handler_cls(GilHeavyServingChat):
-                in_process = await max_loop_lag(
+            with (
+                self._forbid_thread_fallback(),
+                self._swap_chat_handler_cls(GilHeavyServingChat),
+            ):
+                in_process = await _max_loop_lag(
                     lambda: handler._make_request(
-                        self._responses_request(),
-                        None,
-                        self.tokenizer_manager.tokenizer,
+                        request=self._responses_request(),
+                        prev_response=None,
+                        tokenizer=self.tokenizer_manager.tokenizer,
                     )
                 )
             return in_thread, in_process
@@ -922,7 +978,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         self.assertLess(in_process, gil_hold_s / 2, (in_process, gil_hold_s))
 
     def test_responses_broken_pool_falls_back_to_thread(self):
-        """Killing preprocessor children mid-flight must fall back to the in-process thread and restart the pool for Responses."""
+        """A broken preprocessor pool killed before submission must fall back to the thread and restart."""
         handler = self._responses_handler()
         pool = self.preprocessor._pool
         for pid in list(pool._processes):
@@ -930,18 +986,20 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
 
         async def make():
             return await handler._make_request(
-                self._responses_request(), None, self.tokenizer_manager.tokenizer
+                request=self._responses_request(),
+                prev_response=None,
+                tokenizer=self.tokenizer_manager.tokenizer,
             )
 
         _, _, _, fallback_msg = asyncio.run(make())
         self.assertGreater(len(fallback_msg.prompt_ids), 0)
         self.assertTrue(_wait(lambda: self.preprocessor._pool is not pool))
         self.assertTrue(_wait(lambda: self.preprocessor.ready))
-        _, _, _, recovered_msg = asyncio.run(make())
+        with self._forbid_thread_fallback():
+            _, _, _, recovered_msg = asyncio.run(make())
         self.assertEqual(recovered_msg.prompt_ids, fallback_msg.prompt_ids)
 
     def test_responses_multimodal_refs_survive_process_mode(self):
-        """input_image references collected into MessageProcessingResult.image_data must round-trip identically across child IPC."""
         handler = self._responses_handler()
         image_url = "https://example.com/test.png"
         mm_input = [
@@ -955,7 +1013,8 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         ]
 
         openai_template_manager = MultimodalOpenAIServingChat(
-            self.tokenizer_manager, self.template_manager
+            tokenizer_manager=self.tokenizer_manager,
+            template_manager=self.template_manager,
         ).template_manager
 
         async def run():
@@ -965,24 +1024,20 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                 ),
                 mock.patch.object(handler, "template_manager", openai_template_manager),
             ):
-                with self._swap_chat_handler_cls(MultimodalOpenAIServingChat):
-                    _, _, _, proc_msg = await handler._make_request(
-                        self._responses_request(input=mm_input),
-                        None,
-                        self.tokenizer_manager.tokenizer,
-                    )
                 with (
-                    mock.patch.object(
-                        self.tokenizer_manager, "process_request_preprocessor", None
-                    ),
-                    mock.patch.object(
-                        self.tokenizer_manager, "run_in_request_preprocessor", None
-                    ),
+                    self._forbid_thread_fallback(),
+                    self._swap_chat_handler_cls(MultimodalOpenAIServingChat),
                 ):
+                    _, _, _, proc_msg = await handler._make_request(
+                        request=self._responses_request(input=mm_input),
+                        prev_response=None,
+                        tokenizer=self.tokenizer_manager.tokenizer,
+                    )
+                with self._inline_mode_only():
                     _, _, _, direct_msg = await handler._make_request(
-                        self._responses_request(input=mm_input),
-                        None,
-                        self.tokenizer_manager.tokenizer,
+                        request=self._responses_request(input=mm_input),
+                        prev_response=None,
+                        tokenizer=self.tokenizer_manager.tokenizer,
                     )
             return proc_msg, direct_msg
 

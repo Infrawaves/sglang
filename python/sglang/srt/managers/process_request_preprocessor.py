@@ -102,9 +102,10 @@ class _RemoteError(Exception):
 
 
 class _RemoteTraceback(Exception):
-    def __init__(self, tb: str):
+    def __init__(self, tb: str, original_cause: Optional[str] = None):
         super().__init__(tb)
         self.tb = tb
+        self.original_cause = original_cause
 
     def __str__(self) -> str:
         return self.tb
@@ -386,6 +387,11 @@ def _child_warmup(handler_classes: Sequence[type]):
     return fingerprint, os.getpid()
 
 
+def _child_error(exc: Exception) -> Tuple[Any, ...]:
+    original_cause = str(exc.__cause__) if exc.__cause__ is not None else None
+    return ("error", _portable_exception(exc), traceback.format_exc(), original_cause)
+
+
 def _child_convert(handler_cls: type, request: Any, raw_headers):
     handler = _CHILD_STATE.handler(handler_cls)
     raw_request = None if raw_headers is None else _HeadersOnlyRequest(raw_headers)
@@ -395,7 +401,7 @@ def _child_convert(handler_cls: type, request: Any, raw_headers):
     except NeedsInProcessConversion as e:
         return ("fallback", str(e))
     except Exception as e:
-        return ("error", _portable_exception(e), traceback.format_exc())
+        return _child_error(e)
 
     if processed is request and snapshot is not None:
         processed_payload = ("changes", _collect_request_changes(request, snapshot))
@@ -424,7 +430,7 @@ def _child_process_messages(
     except NeedsInProcessConversion as e:
         return ("fallback", str(e))
     except Exception as e:
-        return ("error", _portable_exception(e), traceback.format_exc())
+        return _child_error(e)
 
     # ResponseTemplateToolDetector attaches a lazy closure that cannot cross IPC.
     if result.message_start_tool_call_constraint is not None:
@@ -464,6 +470,7 @@ class ProcessRequestPreprocessor:
             for cls in handler_classes
             if getattr(cls, "supports_process_preprocessing", False)
         )
+        self._chat_handler_cls = self._select_chat_handler_cls(self._handler_classes)
         self._expected_fingerprint = compute_preprocessing_fingerprint(
             tokenizer_manager.tokenizer, template_manager
         )
@@ -597,18 +604,28 @@ class ProcessRequestPreprocessor:
 
     # -- requests ----------------------------------------------------------------
 
-    async def convert(
-        self, handler: Any, request: Any, raw_request: Any
-    ) -> Optional[Tuple[Any, Any]]:
-        """``handler._convert_to_internal_request(request, raw_request)`` in a child.
+    @staticmethod
+    def _select_chat_handler_cls(handler_classes: Sequence[type]) -> Optional[type]:
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 
-        Returns None when the caller should run the conversion in-process instead.
-        Conversion errors are re-raised here with the same type the in-process
-        path would raise (ValueError, HTTPException, ...).
-        """
+        if OpenAIServingChat in handler_classes:
+            return OpenAIServingChat
+        for cls in handler_classes:
+            if issubclass(cls, OpenAIServingChat):
+                return cls
+        return None
+
+    async def _run_in_pool(
+        self,
+        *,
+        fn: Any,
+        args: Tuple[Any, ...],
+        error_key: str,
+        error_label: str,
+    ) -> Optional[Tuple[Any, ...]]:
         pool = self._pool
-        if pool is None or not self.accepts(handler):
-            if pool is not None and type(handler) in self._handler_classes:
+        if pool is None or not self.ready:
+            if pool is not None:
                 self._warn_once(
                     "not-ready",
                     "Request preprocessor processes are not ready yet; converting "
@@ -616,10 +633,7 @@ class ProcessRequestPreprocessor:
                 )
             return None
         try:
-            headers = snapshot_headers(raw_request)
-            result = await asyncio.get_running_loop().run_in_executor(
-                pool, _child_convert, type(handler), request, headers
-            )
+            result = await asyncio.get_running_loop().run_in_executor(pool, fn, *args)
         except BrokenProcessPool as e:
             self._handle_broken_pool(pool, e)
             return None
@@ -627,9 +641,10 @@ class ProcessRequestPreprocessor:
             raise
         except Exception as e:
             self._warn_once(
-                ("convert-error", type(e)),
-                "Out-of-process request conversion failed (%r); using the "
+                (error_key, type(e)),
+                "Out-of-process %s failed (%r); using the "
                 "in-process thread for this request.",
+                error_label,
                 e,
             )
             return None
@@ -643,8 +658,41 @@ class ProcessRequestPreprocessor:
             )
             return None
         if status == "error":
-            _, exc, remote_tb = result
-            raise _local_exception(exc) from _RemoteTraceback(remote_tb)
+            _, exc, remote_tb, original_cause = result
+            raise _local_exception(exc) from _RemoteTraceback(
+                remote_tb, original_cause=original_cause
+            )
+        return result
+
+    async def convert(
+        self, handler: Any, request: Any, raw_request: Any
+    ) -> Optional[Tuple[Any, Any]]:
+        """``handler._convert_to_internal_request(request, raw_request)`` in a child.
+
+        Returns None when the caller should run the conversion in-process instead.
+        Conversion errors are re-raised here with the same type the in-process
+        path would raise (ValueError, HTTPException, ...).
+        """
+        if type(handler) not in self._handler_classes:
+            return None
+        try:
+            headers = snapshot_headers(raw_request)
+        except Exception as e:
+            self._warn_once(
+                ("convert-error", type(e)),
+                "Out-of-process request conversion failed (%r); using the "
+                "in-process thread for this request.",
+                e,
+            )
+            return None
+        result = await self._run_in_pool(
+            fn=_child_convert,
+            args=(type(handler), request, headers),
+            error_key="convert-error",
+            error_label="request conversion",
+        )
+        if result is None:
+            return None
 
         _, adapted, packed_ids, (kind, value) = result
         if packed_ids is not None:
@@ -656,16 +704,6 @@ class ProcessRequestPreprocessor:
         else:
             processed = value
         return adapted, processed
-
-    def _chat_handler_cls(self) -> Optional[type]:
-        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
-
-        if OpenAIServingChat in self._handler_classes:
-            return OpenAIServingChat
-        for cls in self._handler_classes:
-            if issubclass(cls, OpenAIServingChat):
-                return cls
-        return None
 
     async def process_messages(
         self,
@@ -679,50 +717,17 @@ class ProcessRequestPreprocessor:
         Returns ``(processed_messages, chat_template_kwargs)`` or ``None`` when
         the caller should run the step on the in-process thread instead.
         """
-        pool = self._pool
-        handler_cls = self._chat_handler_cls()
-        if pool is None or handler_cls is None or not self.ready:
-            if pool is not None and handler_cls is not None and not self.ready:
-                self._warn_once(
-                    "not-ready",
-                    "Request preprocessor processes are not ready yet; converting "
-                    "on the in-process thread until they are.",
-                )
+        handler_cls = self._chat_handler_cls
+        if handler_cls is None:
             return None
-        try:
-            result = await asyncio.get_running_loop().run_in_executor(
-                pool,
-                _child_process_messages,
-                handler_cls,
-                chat_request,
-                is_multimodal,
-                output_constrained,
-            )
-        except BrokenProcessPool as e:
-            self._handle_broken_pool(pool, e)
+        result = await self._run_in_pool(
+            fn=_child_process_messages,
+            args=(handler_cls, chat_request, is_multimodal, output_constrained),
+            error_key="process-messages-error",
+            error_label="message processing",
+        )
+        if result is None:
             return None
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            self._warn_once(
-                ("process-messages-error", type(e)),
-                "Out-of-process message processing failed (%r); using the "
-                "in-process thread for this request.",
-                e,
-            )
-            return None
-
-        status = result[0]
-        if status == "fallback":
-            self._warn_once(
-                ("fallback", result[1]),
-                "Request conversion needs the in-process thread: %s",
-                result[1],
-            )
-            return None
-        if status == "error":
-            _, exc, remote_tb = result
-            raise _local_exception(exc) from _RemoteTraceback(remote_tb)
 
         _, processed, packed_ids, chat_template_kwargs = result
         if packed_ids is not None:

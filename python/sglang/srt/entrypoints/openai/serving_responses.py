@@ -523,7 +523,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
             logger.exception("Error in preprocessing prompt inputs")
-            cause = None if isinstance(e.__cause__, _RemoteTraceback) else e.__cause__
+            cause = (
+                e.__cause__.original_cause
+                if isinstance(e.__cause__, _RemoteTraceback)
+                else e.__cause__
+            )
             return self.create_error_response(f"{e} {cause}")
 
         try:
@@ -1058,9 +1062,9 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
         processed_messages = await self._run_process_messages(
-            request,
-            chat_request,
-            is_multimodal,
+            request=request,
+            chat_request=chat_request,
+            is_multimodal=is_multimodal,
             output_constrained=request.has_json_schema_constraint(),
         )
         # ``_process_messages`` merges server defaults into the temporary Chat
@@ -1081,35 +1085,23 @@ class OpenAIServingResponses(OpenAIServingChat):
 
     async def _run_process_messages(
         self,
+        *,
         request: ResponsesRequest,
         chat_request: ChatCompletionRequest,
         is_multimodal: bool,
-        *,
         output_constrained: bool,
     ) -> MessageProcessingResult:
-        preprocessor = getattr(
-            self.tokenizer_manager, "process_request_preprocessor", None
-        )
+        preprocessor = self.tokenizer_manager.process_request_preprocessor
         if preprocessor is not None:
             offloaded = await preprocessor.process_messages(
-                chat_request,
-                is_multimodal,
+                chat_request=chat_request,
+                is_multimodal=is_multimodal,
                 output_constrained=output_constrained,
             )
             if offloaded is not None:
                 processed_messages, chat_template_kwargs = offloaded
                 chat_request.chat_template_kwargs = chat_template_kwargs
                 return processed_messages
-
-        run_in_preprocessor = getattr(
-            self.tokenizer_manager, "run_in_request_preprocessor", None
-        )
-        if run_in_preprocessor is None:
-            return self._process_messages(
-                chat_request,
-                is_multimodal,
-                output_constrained=output_constrained,
-            )
 
         def process_timed():
             started = monotonic_time()
@@ -1120,11 +1112,14 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
             return result, monotonic_time() - started
 
-        processed_messages, elapsed_s = await run_in_preprocessor(process_timed)
-        warn_if_slow_preprocessing(
-            "responses conversion on the in-process thread",
+        (
+            processed_messages,
             elapsed_s,
-            request,
+        ) = await self.tokenizer_manager.run_in_request_preprocessor(process_timed)
+        warn_if_slow_preprocessing(
+            what="responses conversion on the in-process thread",
+            elapsed_s=elapsed_s,
+            request=request,
         )
         return processed_messages
 
