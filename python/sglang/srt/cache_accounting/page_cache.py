@@ -12,6 +12,7 @@ import hashlib
 import logging
 import math
 import operator
+import re
 import struct
 import time
 from array import array
@@ -32,6 +33,9 @@ _TTLS = (300, 3600)
 # Text after the first media item: b"t" + big-endian uint32.
 _TYPED_TEXT = np.dtype([("t", "S1"), ("v", ">u4")])
 _TOKEN_ERROR = "input_ids must contain unsigned 32-bit integer tokens"
+# Bound each Python-to-native conversion independently of the ledger page size.
+_TEXT_CHUNK_SIZE = 64 * 1024
+_PAGE_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 class CacheAccountingError(RuntimeError):
@@ -122,6 +126,27 @@ def _text(name: str, value: str) -> bytes:
     return struct.pack(">Q", len(encoded)) + encoded
 
 
+def _check_token_types(tokens: Sequence[int]) -> None:
+    # Both NumPy and array would silently coerce bools and NumPy integers.
+    if operator.countOf(map(type, tokens), int) != len(tokens):
+        raise ValueError(_TOKEN_ERROR)
+
+
+def _pack_text_ids(tokens: list[int]) -> array:
+    """Limit GIL holds while a worker converts a long list of Python ints."""
+    # Text tokens fit in uint32. Media padding may need int64 and never
+    # passes through this conversion.
+    packed = array(np.dtype(np.uint32).char)
+    for start in range(0, len(tokens), _TEXT_CHUNK_SIZE):
+        chunk = tokens[start : start + _TEXT_CHUNK_SIZE]
+        _check_token_types(chunk)
+        try:
+            packed += array(packed.typecode, chunk)
+        except OverflowError as exc:
+            raise ValueError(_TOKEN_ERROR) from exc
+    return packed
+
+
 def chain_page_digests(
     input_ids: Sequence[int],
     domain: bytes,
@@ -151,11 +176,17 @@ def chain_page_digests(
     if ids.ndim != 1 or (ids.size and ids.dtype.kind not in "iu"):
         raise ValueError(_TOKEN_ERROR)
     spans = _validate_media_spans(media_spans, len(ids))
-    covered = np.zeros(len(ids), dtype=bool)
-    for span in spans:
-        covered[span.start : span.end] = True
-    text = ids[~covered]
-    if text.size and (int(text.min()) < 0 or int(text.max()) > 0xFFFFFFFF):
+    # Avoid gathering a copy of every text token. Zero is in range and
+    # lets both reductions handle a prompt containing only media.
+    text_mask: bool | np.ndarray = True
+    if spans:
+        text_mask = np.ones(len(ids), dtype=bool)
+        for span in spans:
+            text_mask[span.start : span.end] = False
+    if ids.size and (
+        int(ids.min(where=text_mask, initial=0)) < 0
+        or int(ids.max(where=text_mask, initial=0)) > 0xFFFFFFFF
+    ):
         raise ValueError(_TOKEN_ERROR)
 
     previous = hashlib.sha256(domain + identity + struct.pack(">Q", page_size)).digest()
@@ -234,13 +265,10 @@ def build_page_cache_plan(
     if prompt_tokens > _MAX_SAFE_INTEGER:
         raise ValueError("prompt_tokens exceeds Redis Lua integer precision")
     spans = _validate_media_spans(media_spans, prompt_tokens)
-    # Tokens must be ints: NumPy conversion alone would also accept bools and
-    # NumPy integers. An array.array holds only ints or floats, and the chain
-    # rejects floats.
-    if not isinstance(input_ids, array) and (
-        operator.countOf(map(type, input_ids), int) != prompt_tokens
-    ):
-        raise ValueError(_TOKEN_ERROR)
+    if not spans and type(input_ids) is list and prompt_tokens > _TEXT_CHUNK_SIZE:
+        input_ids = _pack_text_ids(input_ids)
+    elif not isinstance(input_ids, array):
+        _check_token_types(input_ids)
     # Validates tail tokens too: a plan must describe a valid token sequence.
     digests = chain_page_digests(input_ids, _DOMAIN, identity, spans, page_size)
     if digests:
@@ -430,7 +458,7 @@ def _validate_plan(plan: PageCachePlan) -> None:
     if not isinstance(first, str) or not first.startswith(prefix):
         raise ValueError("invalid page key")
     tag, separator, _ = first[len(prefix) :].partition("}:page:")
-    if not separator or len(tag) != 64 or any(c not in "0123456789abcdef" for c in tag):
+    if not separator or not _PAGE_DIGEST.fullmatch(tag):
         raise ValueError("invalid page hash tag")
     base = f"{_KEY_PREFIX}:{{{tag}}}:page:"
     if len(set(plan.page_keys)) != pages:
@@ -438,8 +466,7 @@ def _validate_plan(plan: PageCachePlan) -> None:
     for key in plan.page_keys:
         if not isinstance(key, str) or not key.startswith(base):
             raise ValueError("all page keys must share one Redis Cluster hash tag")
-        digest = key[len(base) :]
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        if not _PAGE_DIGEST.fullmatch(key, len(base)):
             raise ValueError("invalid page key digest")
 
 

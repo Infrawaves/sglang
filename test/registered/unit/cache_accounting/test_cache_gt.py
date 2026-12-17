@@ -441,9 +441,7 @@ class TestAccountant(CustomTestCase):
         now = [1000.0]
 
         async def case():
-            store = _FakeStore(
-                result=_all_hit, warm_error=CacheGtError("TimeoutError")
-            )
+            store = _FakeStore(result=_all_hit, warm_error=CacheGtError("TimeoutError"))
             metrics = _Metrics()
             accountant = CacheGtAccountant(store, wait_seconds=1.0, metrics=metrics)
             with self.assertLogs(gt.logger, level="WARNING") as logs:

@@ -11,6 +11,7 @@ import random
 import struct
 import unittest
 from array import array
+from dataclasses import replace
 
 import numpy as np
 
@@ -19,6 +20,7 @@ from sglang.srt.cache_accounting.page_cache import (
     _KEY_PREFIX,
     CacheMediaSpan,
     _text,
+    _validate_plan,
     build_page_cache_plan,
     chain_page_digests,
 )
@@ -136,6 +138,61 @@ def _random_case(rng):
 
 
 class TestPagePlan(CustomTestCase):
+    def test_long_text_keeps_the_chain_across_packing_boundaries(self):
+        # A page straddles each 64K packing boundary. Include a partial tail.
+        ids = list(range(4 * 65536 + 257))
+        ids[65535:65537] = [0xFFFFFFFF, 0]
+        plan = build_page_cache_plan(ids, "user", NS, 257, 300)
+        expected = _reference_keys(ids, page_size=257)
+        self.assertEqual(len(plan.page_keys), len(expected))
+        for index, key in enumerate(plan.page_keys):
+            self.assertEqual(key, expected[index], f"page {index}")
+        self.assertEqual(plan.prompt_tokens, len(ids))
+
+    def test_long_text_rejects_invalid_tokens_before_and_after_packing(self):
+        ids = [1] * (4 * 65536 + 1)
+        for index, token in (
+            (65535, True),
+            (65536, np.int64(7)),
+            (65537, -1),
+            (-1, False),
+            (-1, 1 << 32),
+            (-1, 1 << 63),
+        ):
+            with self.subTest(index=index, token=token):
+                with self.assertRaises(ValueError) as raised:
+                    build_page_cache_plan(
+                        _replaced(ids, index, token), "user", NS, 256, 300
+                    )
+                self.assertEqual(str(raised.exception), TOKEN_ERROR)
+
+    def test_only_media_positions_are_exempt_from_the_uint32_limit(self):
+        ids = array("q", [-1, 1 << 40] * 257)
+        full = CacheMediaSpan(0, len(ids), "AB" * 32)
+        plan = build_page_cache_plan(ids, "user", NS, 256, 300, [full])
+        self.assertEqual(plan.page_keys, _reference_keys(ids, [full]))
+        for span in (replace(full, start=1), replace(full, end=len(ids) - 1)):
+            with (
+                self.subTest(span=span),
+                self.assertRaisesRegex(ValueError, TOKEN_ERROR),
+            ):
+                build_page_cache_plan(ids, "user", NS, 256, 300, [span])
+
+    def test_redis_page_keys_require_full_lowercase_digests(self):
+        plan = build_page_cache_plan(list(range(512)), "user", NS, 256, 300)
+        _validate_plan(plan)
+        first, second = plan.page_keys
+        tag, digest = _TEXT_PAGES[:2]
+        for bad in ("a" * 63, "a" * 65, "A" * 64, "0" * 63 + "g", "a" * 64 + "\n"):
+            with self.subTest(bad=bad):
+                invalid_tag = tuple(key.replace(tag, bad, 1) for key in plan.page_keys)
+                with self.assertRaisesRegex(ValueError, "invalid page hash tag"):
+                    _validate_plan(replace(plan, page_keys=invalid_tag))
+                with self.assertRaisesRegex(ValueError, "invalid page key digest"):
+                    _validate_plan(
+                        replace(plan, page_keys=(first, second.replace(digest, bad)))
+                    )
+
     def test_page_keys_match_the_token_by_token_encoding(self):
         rng = random.Random(7)
         for case in range(300):
@@ -186,9 +243,7 @@ class TestPagePlan(CustomTestCase):
             spans = []
             for start, end in bounds:
                 ids[start:end] = [-12345] * (end - start)
-                spans.append(
-                    CacheMediaSpan(start, end, "%064x" % rng.getrandbits(256))
-                )
+                spans.append(CacheMediaSpan(start, end, "%064x" % rng.getrandbits(256)))
             for tokens in (ids, array("q", ids)):
                 with self.subTest(name=name, type=type(tokens).__name__):
                     plan = build_page_cache_plan(
@@ -262,9 +317,7 @@ class TestPagePlan(CustomTestCase):
         tokens = _replaced(range(600), 5, 5.0)
         backwards = CacheMediaSpan(400, 300, "ab" * 32)
         with self.assertRaises(ValueError) as raised:
-            build_page_cache_plan(
-                tokens, "user", NS, 256, 300, media_spans=[backwards]
-            )
+            build_page_cache_plan(tokens, "user", NS, 256, 300, media_spans=[backwards])
         self.assertEqual(str(raised.exception), "Invalid multimodal cache span")
 
 
