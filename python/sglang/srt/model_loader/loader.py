@@ -49,6 +49,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     UndrainedWeightRead,
     UnsupportedWeightLayout,
+    WeightRegistrationRollbackError,
     deregister_memory_region,
     get_remote_instance_transfer_engine_info_per_rank,
     iter_weight_read_batches,
@@ -56,7 +57,9 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     read_staged_rdma_weight_batch,
     register_memory_region,
     release_rdma_staging_buffer,
+    retain_reader_buffers,
     try_register_rdma_staging_buffer,
+    weight_layouts_match,
     weight_transfer_layout,
 )
 from sglang.srt.runtime_context import (
@@ -3369,6 +3372,12 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 )
             except UnsupportedWeightLayout as exc:
                 logger.warning("Cannot transfer weights from the seed. %s", exc)
+            except WeightRegistrationRollbackError:
+                logger.exception(
+                    "Could not roll back the reader's weight registration."
+                )
+                retain_reader_buffers(model, engine)
+                success = None
             except UndrainedWeightRead:
                 logger.exception("Cannot safely release the RDMA weight buffers.")
                 success = None
@@ -3400,7 +3409,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     or load_config.remote_instance_weight_loader_start_seed_via_transfer_engine
                 ):
                     if not self._release_reader(
-                        engine, registered_blocks, engine_protocol
+                        model, engine, registered_blocks, engine_protocol
                     ):
                         success = None
                     registered_blocks = None
@@ -3409,7 +3418,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 # A peer can fail after our own post-load succeeded. Release
                 # even persistent reader registrations before loading from disk.
                 released = registered_blocks is None or self._release_reader(
-                    engine, registered_blocks, engine_protocol
+                    model, engine, registered_blocks, engine_protocol
                 )
                 self._all_ranks_succeeded(True if released else None)
                 # The skeleton holds a full copy of the weights, which will
@@ -3444,9 +3453,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         return model.eval()
 
     @staticmethod
-    def _release_reader(engine, blocks, protocol: str) -> bool:
+    def _release_reader(model, engine, blocks, protocol: str) -> bool:
         start = time.monotonic()
         if not deregister_memory_region(engine, blocks, protocol=protocol):
+            retain_reader_buffers(model, engine)
             logger.error("Could not release the reader's weight registration.")
             return False
         logger.info(
@@ -3614,7 +3624,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             except UnsupportedWeightLayout as exc:
                 logger.warning("Cannot transfer weights from the seed. %s", exc)
                 return False
-            if seed_layout != local_layout:
+            if not weight_layouts_match(seed_layout, local_layout):
                 logger.error(
                     "Weight storage layout does not match the seed for %s.", name
                 )

@@ -672,7 +672,7 @@ class TestSnapshotRegistration(CustomTestCase):
 
     def test_failed_registration_rollback_blocks_disk_reload(self):
         from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-            UndrainedWeightRead,
+            WeightRegistrationRollbackError,
         )
 
         engine = _RecordingEngine(fail_on_call=1)
@@ -682,7 +682,7 @@ class TestSnapshotRegistration(CustomTestCase):
             mock.patch.object(
                 torch.cuda.memory, "memory_snapshot", return_value=self.snapshot
             ),
-            self.assertRaises(UndrainedWeightRead),
+            self.assertRaises(WeightRegistrationRollbackError),
         ):
             register_memory_region_v2(self.model, engine, protocol="rdma")
 
@@ -915,6 +915,112 @@ class TestServableProtocolsUnderTheFabricPool(CustomTestCase):
             )
 
 
+class TestSecondarySeedTransports(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.model_executor.model_runner_components import (
+            remote_instance_weight_transporter as transport,
+        )
+        from sglang.srt.runtime_context import get_context
+
+        self.enterContext(
+            get_context().override_server_args(
+                load_format="remote_instance",
+                remote_instance_weight_loader_backend="transfer_engine",
+                remote_instance_weight_loader_start_seed_via_transfer_engine=True,
+                remote_instance_weight_loader_seed_instance_ip=_SEED_HOST,
+                remote_instance_weight_loader_seed_instance_service_port=30000,
+            )
+        )
+        self.enterContext(envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.override(None))
+        self.enterContext(envs.MOONCAKE_PROTOCOL.override("rdma"))
+        self.enterContext(envs.SGLANG_REMOTE_INSTANCE_WEIGHT_MEM_POOL.override(None))
+        self.enterContext(
+            mock.patch.object(transport, "get_local_ip_auto", return_value="10.1.1.5")
+        )
+        self.enterContext(
+            mock.patch.object(
+                transport, "get_nvlink_fabric_identity", return_value=None
+            )
+        )
+        self.enterContext(
+            mock.patch.object(transport, "get_ib_devices_for_gpu", return_value=None)
+        )
+        self.probe = self.enterContext(
+            mock.patch.object(
+                transport.RemoteInstanceWeightTransporter, "_probe_seed_protocol"
+            )
+        )
+        self.sender = _transporter(_FakeModel([]), ())
+        self.built = []
+        self.refuse = set()
+
+        class Engine:
+            def initialize(engine, host, handshake, protocol, devices):
+                self.built.append(protocol)
+                engine.port = 16000 + len(self.built)
+                return -1 if protocol in self.refuse else 0
+
+            def get_rpc_port(engine):
+                return engine.port
+
+        self.enterContext(
+            mock.patch.dict(
+                sys.modules, {"mooncake.engine": SimpleNamespace(TransferEngine=Engine)}
+            )
+        )
+
+    def _load_and_publish(self, upstream):
+        self.probe.return_value = upstream
+        self.sender.init_engine()
+        self.assertEqual(self.sender.protocol, upstream)
+        self.assertEqual(self.built, [upstream])
+        reader_engine = self.sender.engine
+        from sglang.srt.model_executor.model_runner_components import (
+            remote_instance_weight_transporter as transport,
+        )
+
+        with mock.patch.object(transport.threading, "Thread") as thread:
+            self.sender.maybe_register_and_publish_weight_info()
+            thread.return_value.start.assert_called_once()
+        self.assertIs(self.sender.endpoints[upstream].engine, reader_engine)
+        with (
+            mock.patch("torch.cuda.set_device"),
+            mock.patch.object(
+                transport, "register_memory_region", return_value=(_WEIGHTS, [(1, 4)])
+            ),
+            mock.patch("requests.put", return_value=mock.Mock(status_code=200)) as put,
+        ):
+            thread.call_args.kwargs["target"]()
+        return put.call_args.kwargs["json"]["transfer_engine_info"]
+
+    def test_local_reader_can_serve_remote_peers(self):
+        info = self._load_and_publish("nvlink_intra")
+        self.assertEqual(info["protocol"], "rdma")
+        self.assertEqual([e["protocol"] for e in info["alternates"]], ["nvlink_intra"])
+        self.assertEqual(self.built, ["nvlink_intra", "rdma"])
+
+    def test_rdma_reader_can_serve_local_peers(self):
+        info = self._load_and_publish("rdma")
+        self.assertEqual(info["protocol"], "rdma")
+        self.assertEqual([e["protocol"] for e in info["alternates"]], ["nvlink_intra"])
+        self.assertEqual(self.built, ["rdma", "nvlink_intra"])
+
+    def test_explicit_protocol_applies_to_both_roles(self):
+        with envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.override("nvlink_intra"):
+            info = self._load_and_publish("nvlink_intra")
+        self.probe.assert_not_called()
+        self.assertEqual(info["protocol"], "nvlink_intra")
+        self.assertEqual(info["alternates"], [])
+        self.assertEqual(self.built, ["nvlink_intra"])
+
+    def test_optional_transport_refusal_keeps_working_endpoint(self):
+        self.refuse.add("rdma")
+        info = self._load_and_publish("nvlink_intra")
+        self.assertEqual(info["protocol"], "nvlink_intra")
+        self.assertEqual(info["alternates"], [])
+
+
 class TestSeedWithdrawsUnservableMnnvl(CustomTestCase):
     """mooncake answers a fabric-handle refusal with success after registering
     nothing, so `ret == 0` does not mean the seed can serve. Advertising anyway
@@ -977,6 +1083,27 @@ class TestPerEndpointRegistrationIsolation(CustomTestCase):
         with mock.patch.object(t, "register_memory_region", side_effect=register):
             transporter._register_each_endpoint()
         return tuple(transporter.endpoints)
+
+    def test_rollback_failure_withdraws_only_the_failed_endpoint(self):
+        from sglang.srt.model_loader import remote_instance_weight_loader_utils as u
+
+        transporter = _transporter(_FakeModel([]), ("rdma", "nvlink_intra"))
+
+        def register(model, engine, protocol=None):
+            if protocol == "rdma":
+                raise u.WeightRegistrationRollbackError("rollback failed")
+            return (_WEIGHTS, [(0x1000, 0x1000)])
+
+        with (
+            mock.patch.object(u, "_undrained_weight_reads", []) as pending,
+            self.assertLogs(level="ERROR") as logs,
+        ):
+            endpoints = self._register_with(transporter, register)
+        self.assertEqual(endpoints, ("nvlink_intra",))
+        self.assertEqual(transporter.weight_info, _WEIGHTS)
+        self.assertIn("rollback failed", logs.output[0])
+        self.assertIn("protocol=rdma", logs.output[0])
+        self.assertEqual(pending, [])
 
     def test_one_transports_refusal_does_not_take_the_others(self):
         transporter = _transporter(_FakeModel([]), ("nvlink_intra", "nvlink", "rdma"))

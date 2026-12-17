@@ -460,6 +460,49 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
                 self.assertIs(self._load(), self.disk.return_value)
                 self.engine.scatter_transfer_sync_read_with_ticket.assert_not_called()
 
+    def test_singleton_stride_does_not_change_transposed_bytes(self):
+        # Both tensors cover a single dense range. The offset and the stride
+        # of the size-one dimension can differ between the two hosts.
+        src = torch.arange(12.0).as_strided((4, 1, 3), (1, 12, 4))
+        storage = torch.full((16,), -1.0)
+        model = torch.nn.Module()
+        model.w = torch.nn.Parameter(storage.as_strided((4, 1, 3), (1, 0, 4), 2))
+        self.seed.weights_info_dict["w"] = weight_utils._weight_info("w", src)
+        staging = torch.empty(src.nbytes, dtype=torch.uint8)
+
+        def scatter(session, dst, caps, remote, *args):
+            self.assertEqual(remote, [src.data_ptr()])
+            self.assertEqual(dst, [staging.data_ptr()])
+            self.assertEqual(caps, [src.nbytes])
+            staging.copy_(torch.arange(12.0).view(torch.uint8))
+            return SimpleNamespace(
+                drained=True, status=SimpleNamespace(name="COMPLETED")
+            )
+
+        self.engine.scatter_transfer_sync_read_with_ticket.side_effect = scatter
+        self.assertTrue(
+            self.loader.load_model_from_remote_instance_by_transfer_engine(
+                model, self.engine, "http://seed:30000", 0, staging=staging
+            )
+        )
+        self.assertTrue(torch.equal(model.w, src))
+        self.assertEqual(storage[:2].tolist(), [-1.0, -1.0])
+        self.assertEqual(storage[-2:].tolist(), [-1.0, -1.0])
+        for strides in ([2, 0, 4], [1, 0], [1, 0, 4, 1]):
+            with self.subTest(strides=strides):
+                self.seed.weights_info_dict["w"] = (
+                    src.data_ptr(),
+                    12,
+                    4,
+                    [[4, 1, 3], strides],
+                )
+                self.assertFalse(
+                    self.loader.load_model_from_remote_instance_by_transfer_engine(
+                        model, self.engine, "http://seed:30000", 0, staging=staging
+                    )
+                )
+        self.engine.scatter_transfer_sync_read_with_ticket.assert_called_once()
+
     def test_staging_uses_resolved_protocol(self):
         self.engine.scatter_transfer_sync_read_with_ticket.return_value = (
             SimpleNamespace(drained=True, status=SimpleNamespace(name="COMPLETED"))
@@ -562,6 +605,21 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
                         },
                     )
 
+    def test_registration_rollback_failure_retains_reader_until_exit(self):
+        self.direct.side_effect = weight_utils.WeightRegistrationRollbackError("pinned")
+        group = Mock(world_size=2)
+        group.all_gather_object.side_effect = lambda vote: [vote, True]
+        with (
+            patch.object(weight_utils, "_undrained_weight_reads", []) as pending,
+            get_parallel().override(world_group=group),
+            envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.override(False),
+            self.assertRaisesRegex(RuntimeError, r"registered on ranks \[0\]"),
+        ):
+            self._load()
+        self.assertEqual(pending, [(self.model, self.engine, None)])
+        self.engine.scatter_transfer_sync_read_with_ticket.assert_not_called()
+        self.disk.assert_not_called()
+
     def test_failed_direct_release_stops_every_rank_before_fallback(self):
         self.direct.return_value = ({"old": (1234, 1, 4)}, [(1234, 4)])
         for read_ok in (False, True):
@@ -587,6 +645,9 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
                     get_parallel().override(world_group=group),
                     envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.override(False),
                     patch.object(
+                        weight_utils, "_undrained_weight_reads", []
+                    ) as pending,
+                    patch.object(
                         loader_mod,
                         "deregister_memory_region",
                         return_value=not local_failure,
@@ -594,6 +655,9 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
                     self.assertRaisesRegex(RuntimeError, "registered on ranks"),
                 ):
                     self._load()
+                self.assertEqual(
+                    pending, [(self.model, self.engine, None)] if local_failure else []
+                )
                 self.disk.assert_not_called()
                 self.assertIsNone(
                     self.loader.remote_instance_transfer_engine_weight_info

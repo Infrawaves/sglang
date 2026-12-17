@@ -19,6 +19,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     NVLINK_PROTOCOLS,
     RemoteInstanceWeightLoaderBackend,
     WeightInfo,
+    WeightRegistrationRollbackError,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
 )
@@ -128,27 +129,31 @@ class RemoteInstanceWeightTransporter:
             return
         # Assigned by the driver at boot, so it is fixed for the process.
         self.fabric_identity = get_nvlink_fabric_identity(self.gpu_id)
-        for protocol in self._protocols_to_serve():
-            endpoint = self._build_endpoint(TransferEngine, protocol)
+        if get_model().remote_instance_weight_loader_seed_instance_ip is None:
+            protocols = self._protocols_to_serve()
+        else:
+            # The loader must see only the endpoint selected for its upstream.
+            # A secondary seed adds other transports after loading finishes.
+            protocols = (
+                envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get()
+                or self._probe_seed_protocol()
+                or envs.MOONCAKE_PROTOCOL.get(),
+            )
+        self._add_endpoints(TransferEngine, protocols)
+
+    def _add_endpoints(self, engine_cls, protocols: tuple[str, ...]) -> None:
+        for protocol in protocols:
+            if protocol in self.endpoints:
+                continue
+            endpoint = self._build_endpoint(engine_cls, protocol)
             if endpoint is not None:
-                self.endpoints[endpoint.protocol] = endpoint
+                self.endpoints[protocol] = endpoint
 
     def _protocols_to_serve(self) -> tuple[str, ...]:
-        # A client needs the one transport that reaches its seed; a seed cannot
-        # know which clients will arrive, so it serves every one it can.
         configured = envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get()
         if configured:
             return (configured,)
-        seed_protocol = self._probe_seed_protocol()
-        if seed_protocol is not None:
-            return (seed_protocol,)
-        if self._is_seed():
-            return (*self._servable_nvlink_protocols(), envs.MOONCAKE_PROTOCOL.get())
-        return (envs.MOONCAKE_PROTOCOL.get(),)
-
-    def _is_seed(self) -> bool:
-        # A seed has no seed of its own to point at.
-        return get_model().remote_instance_weight_loader_seed_instance_ip is None
+        return (*self._servable_nvlink_protocols(), envs.MOONCAKE_PROTOCOL.get())
 
     def _servable_nvlink_protocols(self) -> tuple[str, ...]:
         # nvlink_intra is CUDA IPC, so only the client knows whether it landed on
@@ -190,7 +195,6 @@ class RemoteInstanceWeightTransporter:
     def _build_endpoint(
         self, transfer_engine_cls, protocol: str
     ) -> Optional[_TransportEndpoint]:
-        engine = transfer_engine_cls()
         local_ip = get_local_ip_auto()
         # Resolved per rank: these accept a {gpu_id: devices} mapping mooncake
         # cannot parse, and it would take every NIC on every rank instead.
@@ -207,8 +211,13 @@ class RemoteInstanceWeightTransporter:
             )
             ib_device = None
         try:
+            engine = transfer_engine_cls()
             with self._mooncake_transport_env(protocol):
-                engine.initialize(local_ip, "P2PHANDSHAKE", protocol, ib_device or "")
+                result = engine.initialize(
+                    local_ip, "P2PHANDSHAKE", protocol, ib_device or ""
+                )
+                if result not in (0, None):
+                    raise RuntimeError(f"TransferEngine.initialize returned {result}")
         except Exception:
             # A build without this transport compiled in refuses it here.
             logger.warning(
@@ -310,6 +319,10 @@ class RemoteInstanceWeightTransporter:
             and self.engine is not None
             and self.weight_info is None
         ):
+            # Build missing transports on the runner thread. Mooncake reads
+            # process-wide environment variables while installing a transport.
+            if get_model().remote_instance_weight_loader_seed_instance_ip is not None:
+                self._add_endpoints(type(self.engine), self._protocols_to_serve())
             # Off the startup path: ibv_reg_mr runs once per NIC per block,
             # ~90s over 16 NICs, and none of it is needed for this rank to
             # serve. A client arriving before it lands disk-loads.
@@ -357,6 +370,17 @@ class RemoteInstanceWeightTransporter:
                 endpoint.weight_info, blocks = register_memory_region(
                     self.model, endpoint.engine, protocol=endpoint.protocol
                 )
+            except WeightRegistrationRollbackError:
+                # Nothing has been published on this endpoint. Dropping it
+                # permits native teardown while the runner still owns the model.
+                del self.endpoints[protocol]
+                logger.exception(
+                    "Weight registration rollback failed for rank=%s, protocol=%s. "
+                    "Withdrawing this endpoint. Some regions may remain registered.",
+                    self.rank,
+                    protocol,
+                )
+                continue
             except Exception:
                 del self.endpoints[protocol]
                 logger.warning(

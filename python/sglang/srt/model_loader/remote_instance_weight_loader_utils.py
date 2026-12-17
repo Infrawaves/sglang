@@ -39,8 +39,17 @@ _RDMA_DRAIN_TIMEOUT_MS = 30_000
 _RDMA_BATCH_BYTES = 256 << 20
 
 
+class WeightRegistrationRollbackError(RuntimeError):
+    """A partial registration could not be released before any read began."""
+
+
 class UndrainedWeightRead(RuntimeError):
     """The worker must exit without unregistering or reusing the destination."""
+
+
+def retain_reader_buffers(model, engine):
+    """Keep a failed reader's registered storage alive until the worker exits."""
+    _undrained_weight_reads.append((model, engine, None))
 
 
 def read_rdma_weight_batch(
@@ -167,7 +176,7 @@ def release_rdma_staging_buffer(buffer, engine):
     blocks = [(buffer.data_ptr(), buffer.numel())]
     if deregister_memory_region(engine, blocks, protocol="rdma"):
         return True
-    _undrained_weight_reads.append((buffer, engine, None))
+    retain_reader_buffers(buffer, engine)
     return False
 
 
@@ -230,6 +239,24 @@ def weight_transfer_layout(name, weight):
     # Use lists on both sides of the JSON round trip. Offsets are already
     # included in data_ptr() and need not be identical on different hosts.
     return [list(weight.shape), list(weight.stride())]
+
+
+def weight_layouts_match(seed, local) -> bool:
+    """A size-one dimension never contributes to a tensor's address."""
+    if seed is None or local is None:
+        return seed is local
+    shape, strides = local
+    return (
+        isinstance(seed, (tuple, list))
+        and len(seed) == 2
+        and seed[0] == shape
+        and isinstance(seed[1], (tuple, list))
+        and len(seed[1]) == len(strides)
+        and all(
+            size == 1 or src == dst
+            for size, src, dst in zip(shape, seed[1], strides, strict=True)
+        )
+    )
 
 
 WeightInfo = tuple[int, int, int] | tuple[int, int, int, list[list[int]]]
@@ -467,6 +494,15 @@ def _registration_failure_hint() -> str:
     )
 
 
+def _rollback_registration(engine, blocks, protocol=None):
+    # No DMA was submitted. A reader must stop before disk fallback, whereas
+    # a seed can withdraw this endpoint and let the engine tear down its MRs.
+    if not deregister_memory_region(engine, blocks, protocol=protocol):
+        raise WeightRegistrationRollbackError(
+            f"Could not roll back {len(blocks)} weight region(s) on protocol={protocol}"
+        )
+
+
 def register_memory_region(model, transfer_engine, protocol: Optional[str] = None):
     if importlib.util.find_spec("torch") is None:
         return register_memory_region_v1(model, transfer_engine)
@@ -552,14 +588,7 @@ def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] =
                 )
             registered_blocks.append((base, size))
     except BaseException:
-        # The caller only learns about blocks we return, so a partial registration
-        # would stay pinned with nobody holding a handle.
-        if not deregister_memory_region(
-            transfer_engine, registered_blocks, protocol=protocol
-        ):
-            raise UndrainedWeightRead(
-                "Could not roll back a partial weight registration"
-            )
+        _rollback_registration(transfer_engine, registered_blocks, protocol)
         raise
 
     logger.debug(
@@ -711,12 +740,7 @@ def register_memory_region_v1(model, transfer_engine):
                 seen_blocks.add(block)
                 registered_blocks.append(block)
     except BaseException:
-        # The caller only learns about blocks we return, so a partial
-        # registration would stay pinned with nobody holding a handle.
-        if not deregister_memory_region(transfer_engine, registered_blocks):
-            raise UndrainedWeightRead(
-                "Could not roll back a partial weight registration"
-            )
+        _rollback_registration(transfer_engine, registered_blocks)
         raise
 
     end_tic = time.time()
@@ -786,14 +810,7 @@ def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = 
                 )
             registered_blocks.append(weight_block)
     except BaseException:
-        # The caller only learns about blocks we return, so a partial
-        # registration would stay pinned with nobody holding a handle.
-        if not deregister_memory_region(
-            transfer_engine, registered_blocks, protocol=protocol
-        ):
-            raise UndrainedWeightRead(
-                "Could not roll back a partial weight registration"
-            )
+        _rollback_registration(transfer_engine, registered_blocks, protocol)
         raise
 
     end_tic = time.time()
