@@ -1,12 +1,20 @@
-"""Unit tests for RemoteInstanceModelLoader construction - no server, no weights."""
+"""CPU tests for remote-instance loader configuration and weight transfers."""
 
 import unittest
+from unittest.mock import Mock, patch
+
+import torch
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.model_executor.model_runner_components.remote_instance_weight_transporter import (
+    RemoteInstanceWeightTransporter,
+    _TransportEndpoint,
+)
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
 )
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -71,6 +79,75 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
             with self.subTest(backend=backend):
                 loader = loader_mod.RemoteInstanceModelLoader(_load_config(backend))
                 self.assertFalse(loader.load_config.model_loader_extra_config)
+
+
+class TestRemoteInstancePipelineRanks(CustomTestCase):
+    def test_stages_sharing_a_tp_rank_keep_distinct_manifests(self):
+        """PP1 used to overwrite PP0's embedding with its own output head."""
+        stages = (("embed_tokens", "rdma"), ("lm_head", "tcp"))
+        manifests = {}
+
+        def publish(url, *, json, timeout):
+            info = json["transfer_engine_info"]
+            manifests[json["tp_rank"]] = [
+                info["session_id"],
+                info["weights_info_dict"],
+                info["protocol"],
+            ]
+            return Mock(status_code=200)
+
+        def fetch(url, *, params):
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "remote_instance_transfer_engine_info": manifests[params["rank"]]
+            }
+            return response
+
+        with (
+            get_context().override_server_args(
+                tp_size=8,
+                pp_size=2,
+                remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
+                remote_instance_weight_loader_seed_instance_service_port=30000,
+            ),
+            patch("requests.put", side_effect=publish),
+            patch("requests.get", side_effect=fetch),
+            patch.dict("os.environ", SGLANG_HOST_IP="127.0.0.1"),
+        ):
+            for pp, (name, protocol) in enumerate(stages):
+                with get_parallel().override(pp_rank=pp, tp_rank=3):
+                    seed = RemoteInstanceWeightTransporter(get_model=Mock(), gpu_id=3)
+                seed.endpoints[protocol] = _TransportEndpoint(
+                    protocol=protocol,
+                    engine=None,
+                    session_id=f"seed:{1000 + pp}",
+                    weight_info={name: (1234, 1, 4)},
+                )
+                seed._register_to_engine_info_bootstrap()
+            self.assertEqual(set(manifests), {3, 11})
+
+            for pp, (name, protocol) in enumerate(stages):
+                with get_parallel().override(pp_rank=pp, tp_rank=3):
+                    model = torch.nn.Module()
+                    model.register_parameter(name, torch.nn.Parameter(torch.zeros(1)))
+                    client = RemoteInstanceWeightTransporter(
+                        get_model=Mock(return_value=model), gpu_id=3
+                    )
+                    self.assertEqual(client._probe_seed_protocol(), protocol)
+                    config = LoadConfig(
+                        load_format=LoadFormat.REMOTE_INSTANCE,
+                        remote_instance_weight_loader_backend="transfer_engine",
+                        remote_instance_weight_loader_transfer_engine_protocol=protocol,
+                        tp_rank=3,
+                    )
+                    loader = loader_mod.RemoteInstanceModelLoader(config)
+                    engine = Mock()
+                    engine.batch_transfer_sync_read.return_value = 0
+                    self.assertTrue(
+                        loader.load_model_from_remote_instance_by_transfer_engine(
+                            model, engine, "http://127.0.0.1:30000", config.tp_rank
+                        )
+                    )
 
 
 if __name__ == "__main__":

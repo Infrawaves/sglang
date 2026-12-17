@@ -12,12 +12,14 @@ from types import SimpleNamespace
 from unittest import mock
 
 import msgspec
+import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     SeedTransferEngineInfo,
     _parse_seed_transfer_engine_info,
     deregister_memory_region,
+    register_memory_region_v2,
 )
 from sglang.srt.utils import nvlink_fabric_utils
 from sglang.srt.utils.nvlink_fabric_utils import (
@@ -130,9 +132,12 @@ class TestQueryFabricInfo(CustomTestCase):
                 state=3, status=0, cliqueId=0, clusterUuid=bytes(16)
             )
         )
-        with mock.patch.object(
-            nvlink_fabric_utils, "_open_nvml_handle", return_value="h"
-        ), mock.patch.dict(sys.modules, {"pynvml": standalone}):
+        with (
+            mock.patch.object(
+                nvlink_fabric_utils, "_open_nvml_handle", return_value="h"
+            ),
+            mock.patch.dict(sys.modules, {"pynvml": standalone}),
+        ):
             self.assertIsNone(get_nvlink_fabric_identity(gpu_id=0))
 
 
@@ -595,6 +600,70 @@ class _RecordingEngine:
         return 0
 
 
+class TestSnapshotRegistration(CustomTestCase):
+    """K3 shared-expert views in a cudaMalloc pool were advertised to readers
+    even though the PyTorch snapshot omitted their entire allocation.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.model = torch.nn.Module()
+        self.pool = torch.empty(24)
+        self.model.gate_up = torch.nn.Parameter(self.pool[:16])
+        self.model.down = torch.nn.Parameter(self.pool[16:])
+        self.model.alias = self.model.down
+        # A view with no parameter at the allocator block's base.
+        self.cached = torch.empty(32)
+        self.model.other = torch.nn.Parameter(self.cached[4:])
+        self.snapshot = [
+            {
+                "blocks": [
+                    {
+                        "address": self.cached.data_ptr(),
+                        "size": self.cached.nbytes,
+                        "state": "active_allocated",
+                    }
+                ]
+            }
+        ]
+
+    def test_mixed_allocations_cover_all_aliases_and_offsets(self):
+        engine = _RecordingEngine()
+        with mock.patch.object(
+            torch.cuda.memory, "memory_snapshot", return_value=self.snapshot
+        ):
+            manifest, blocks = register_memory_region_v2(self.model, engine)
+
+        self.assertCountEqual(
+            engine.registered,
+            [
+                (self.cached.data_ptr(), self.cached.nbytes),
+                (self.pool.data_ptr(), self.pool.nbytes),
+            ],
+        )
+        self.assertEqual(blocks, engine.registered)
+        self.assertEqual(manifest["alias"], manifest["down"])
+        for name, weight in self.model.named_parameters(remove_duplicate=False):
+            ptr, count, itemsize = manifest[name]
+            self.assertEqual(ptr, weight.data_ptr())
+            self.assertTrue(
+                any(
+                    base <= ptr and ptr + count * itemsize <= base + size
+                    for base, size in blocks
+                ),
+                name,
+            )
+
+    def test_rejected_pool_releases_the_previous_registration(self):
+        engine = _RecordingEngine(fail_on_call=1)
+        with mock.patch.object(
+            torch.cuda.memory, "memory_snapshot", return_value=self.snapshot
+        ):
+            with self.assertRaisesRegex(RuntimeError, "register memory failed"):
+                register_memory_region_v2(self.model, engine)
+        self.assertEqual(engine.deregistered, [self.cached.data_ptr()])
+
+
 class TestVmmRegistration(CustomTestCase):
     """Pooled weights are invisible to the snapshot walk, which reads the caching
     allocator's segments, so every transport reaches them through the allocations
@@ -772,11 +841,8 @@ def _transporter(model, endpoints):
 
     from sglang.srt.runtime_context import get_parallel
 
-    # tp_rank is read from the published topology (upstream made it init=False).
-    with get_parallel().override(tp_rank=0):
-        transporter = RemoteInstanceWeightTransporter(
-            get_model=lambda: model, gpu_id=0
-        )
+    with get_parallel().override(tp_size=1, pp_rank=0, tp_rank=0):
+        transporter = RemoteInstanceWeightTransporter(get_model=lambda: model, gpu_id=0)
     transporter.endpoints = {
         protocol: _TransportEndpoint(
             protocol=protocol, engine=_RecordingEngine(), session_id="10.1.1.4:16000"

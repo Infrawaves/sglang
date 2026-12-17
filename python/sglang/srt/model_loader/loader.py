@@ -144,6 +144,7 @@ from sglang.srt.utils import (
     rank0_log,
     set_weight_attrs,
 )
+from sglang.srt.weight_cache.protocol import compute_global_rank
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -3505,8 +3506,9 @@ class RemoteInstanceModelLoader(BaseModelLoader):
     def load_model_from_remote_instance_by_transfer_engine(
         self, model, transfer_engine, seed_url, tp_rank
     ) -> bool:
-        # get remote weights metadata from source instance
-        seed_info = get_remote_instance_transfer_engine_info_per_rank(seed_url, tp_rank)
+        parallel = get_parallel()
+        rank = compute_global_rank(parallel.tp_size, parallel.pp_rank, tp_rank)
+        seed_info = get_remote_instance_transfer_engine_info_per_rank(seed_url, rank)
         if seed_info is None:
             logger.error("Cannot get transfer engine session or weight info.")
             return False

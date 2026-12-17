@@ -32,6 +32,7 @@ from sglang.srt.utils.nvlink_fabric_utils import (
     NvlinkFabricIdentity,
     get_nvlink_fabric_identity,
 )
+from sglang.srt.weight_cache.protocol import compute_global_rank
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +66,20 @@ class _TransportEndpoint:
 @dataclass(slots=True, kw_only=True)
 class RemoteInstanceWeightTransporter:
     get_model: Callable[[], torch.nn.Module]
-    # Registration may run after the runner's construction scope has exited.
-    tp_rank: int = field(init=False, default_factory=lambda: get_parallel().tp_rank)
     gpu_id: int
+    rank: int = field(init=False)
     is_draft_worker: bool = False
     endpoints: dict[str, _TransportEndpoint] = field(default_factory=dict)
     fabric_identity: Optional[NvlinkFabricIdentity] = None
     _nixl_manager: Optional[Any] = None
+
+    def __post_init__(self):
+        # Capture the shard before the runner's construction scope exits.
+        # TP ranks repeat across pipeline stages, which own different weights.
+        parallel = get_parallel()
+        self.rank = compute_global_rank(
+            parallel.tp_size, parallel.pp_rank, parallel.tp_rank
+        )
 
     @property
     def engine(self) -> Optional[Any]:
@@ -241,7 +249,7 @@ class RemoteInstanceWeightTransporter:
             return None
 
         seed_info = get_remote_instance_transfer_engine_info_per_rank(
-            f"http://{seed_ip}:{seed_port}", self.tp_rank
+            f"http://{seed_ip}:{seed_port}", self.rank
         )
         if seed_info is None or seed_info.protocol is None:
             return None
@@ -292,7 +300,7 @@ class RemoteInstanceWeightTransporter:
     def maybe_register_and_publish_weight_info(self) -> None:
         if (
             remote_instance_transfer_engine_enabled()
-            # The draft shares the target's tp_rank, the bootstrap server's
+            # The draft shares the target's rank, the bootstrap server's
             # key, so publishing here would replace the target's manifest.
             and not self.is_draft_worker
             # ModelExpress owns TransferEngine memory registration and metadata
@@ -308,7 +316,7 @@ class RemoteInstanceWeightTransporter:
             # serve. A client arriving before it lands disk-loads.
             threading.Thread(
                 target=self._register_and_publish_weight_info,
-                name=f"weight-mr-register-tp{self.tp_rank}",
+                name=f"weight-mr-register-{self.rank}",
                 daemon=True,
             ).start()
 
@@ -322,17 +330,17 @@ class RemoteInstanceWeightTransporter:
             self._drop_endpoints_that_registered_nothing()
             if not self.endpoints:
                 logger.error(
-                    "No transport could register the weights for tp_rank=%s; "
+                    "No transport could register the weights for rank=%s; "
                     "this instance will not be usable as a remote-instance seed.",
-                    self.tp_rank,
+                    self.rank,
                 )
                 return
             self._register_to_engine_info_bootstrap()
         except Exception:
             logger.exception(
-                "Failed to register weight memory for tp_rank=%s; this instance "
+                "Failed to register weight memory for rank=%s; this instance "
                 "will not be usable as a remote-instance seed.",
-                self.tp_rank,
+                self.rank,
             )
 
     def _register_each_endpoint(self) -> None:
@@ -353,10 +361,10 @@ class RemoteInstanceWeightTransporter:
             except Exception:
                 del self.endpoints[protocol]
                 logger.warning(
-                    "Not offering %s for tp_rank=%s: registering the weights "
+                    "Not offering %s for rank=%s: registering the weights "
                     "with it failed.",
                     protocol,
-                    self.tp_rank,
+                    self.rank,
                     exc_info=True,
                 )
                 continue
@@ -365,11 +373,11 @@ class RemoteInstanceWeightTransporter:
                 # the walk could not see where they live.
                 del self.endpoints[protocol]
                 logger.error(
-                    "Not offering %s for tp_rank=%s: the weights registered as "
+                    "Not offering %s for rank=%s: the weights registered as "
                     "zero regions, so nothing was published for a client to "
                     "read.",
                     protocol,
-                    self.tp_rank,
+                    self.rank,
                 )
 
     def _drop_endpoints_that_registered_nothing(self) -> None:
@@ -386,13 +394,13 @@ class RemoteInstanceWeightTransporter:
             return
         del self.endpoints[MNNVL_PROTOCOL]
         logger.error(
-            "Not offering %s for tp_rank=%s: the weights are not "
+            "Not offering %s for rank=%s: the weights are not "
             "cuMemCreate-backed, so mooncake registered no fabric handle for "
             "them (its own log says 'not allocated by cuMemCreate'). Serving "
             "%s instead. Set SGLANG_REMOTE_INSTANCE_WEIGHT_MEM_POOL=NVLINK to "
             "allocate the weights from a fabric-capable pool.",
             MNNVL_PROTOCOL,
-            self.tp_rank,
+            self.rank,
             tuple(self.endpoints) or "nothing",
         )
 
@@ -450,7 +458,7 @@ class RemoteInstanceWeightTransporter:
         # still lands on one it can reach.
         primary = self._primary_endpoint()
         if primary is None:
-            logger.error("No transfer engine to publish for tp_rank=%s.", self.tp_rank)
+            logger.error("No transfer engine to publish for rank=%s.", self.rank)
             return
         info = primary.to_payload()
         info["alternates"] = [
@@ -458,21 +466,22 @@ class RemoteInstanceWeightTransporter:
             for protocol, endpoint in self.endpoints.items()
             if protocol != primary.protocol
         ]
-        payload = {"tp_rank": self.tp_rank, "transfer_engine_info": info}
+        # Keep the legacy wire key. For PP=1 the value is still the TP rank.
+        payload = {"tp_rank": self.rank, "transfer_engine_info": info}
 
         try:
             resp = http_requests.put(url, json=payload, timeout=5)
             if resp.status_code == 200:
                 logger.info(
-                    f"Registered transfer engine info for tp_rank={self.tp_rank} "
+                    f"Registered transfer engine info for rank={self.rank} "
                     f"with bootstrap server at {bootstrap_na}"
                 )
             else:
                 logger.error(
-                    f"Failed to register transfer engine info for tp_rank={self.tp_rank}: "
+                    f"Failed to register transfer engine info for rank={self.rank}: "
                     f"{resp.status_code}, {resp.text}"
                 )
         except Exception as e:
             logger.error(
-                f"Failed to register transfer engine info for tp_rank={self.tp_rank}: {e}"
+                f"Failed to register transfer engine info for rank={self.rank}: {e}"
             )

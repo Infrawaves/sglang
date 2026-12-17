@@ -264,7 +264,7 @@ def register_memory_region(model, transfer_engine, protocol: Optional[str] = Non
     vmm = register_memory_region_vmm(model, transfer_engine, protocol=protocol)
     if vmm is not None:
         return vmm
-    return register_memory_region_v2(model, transfer_engine)
+    return register_memory_region_v2(model, transfer_engine, protocol=protocol)
 
 
 def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] = None):
@@ -508,49 +508,57 @@ def register_memory_region_v1(model, transfer_engine):
     return weight_mr_dict, registered_blocks
 
 
-def register_memory_region_v2(model, transfer_engine):
+def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = None):
     start_tic = time.time()
 
     weight_mr_dict = {}
-    weight_addr_set = set()
+    # Keep the view pointers for reads, but register their backing storage once.
+    # A fused weight may have no parameter at the start of its allocation.
+    storages = {}
     for name, weight in _iter_manifest_parameters(model):
         weight_mr_dict[name] = (
             weight.data_ptr(),
             weight.numel(),
             weight.element_size(),
         )
-        weight_addr_set.add(weight.data_ptr())
+        if weight.numel():
+            storage = weight.untyped_storage()
+            base = storage.data_ptr()
+            storages[base] = max(storages.get(base, 0), storage.nbytes())
 
     import torch
 
     memory_snapshot = torch.cuda.memory.memory_snapshot()
     weight_blocks_for_reg_mr = []
-    # Blocks in each segment have continuous physical addresses,
-    # so they can be merged for memory registration.
+    # Merge adjacent weight blocks only within the same allocator segment.
     for segment in memory_snapshot:
-        current_weight_block = None
-        blocks = segment.get("blocks", [])
-        for block in blocks:
-            address = block.get("address", -1)
-            size = block.get("size", -1)
-            state = block.get("state", "")
-            if address < 0 or size < 0 or state == "":
+        previous_end = None
+        for block in segment.get("blocks", []):
+            address = block.get("address")
+            if block.get("state") != "active_allocated" or address not in storages:
                 continue
-            # Only register active allocated memory blocks that hold weights.
-            if state == "active_allocated":
-                if address in weight_addr_set:
-                    if current_weight_block is None:
-                        current_weight_block = (address, size)
-                    elif current_weight_block[0] + current_weight_block[1] == address:
-                        current_weight_block = (
-                            current_weight_block[0],
-                            current_weight_block[1] + size,
-                        )
-                    else:
-                        weight_blocks_for_reg_mr.append(current_weight_block)
-                        current_weight_block = (address, size)
-        if current_weight_block is not None:
-            weight_blocks_for_reg_mr.append(current_weight_block)
+            size = block["size"]
+            if size < storages.pop(address):
+                raise RuntimeError(
+                    f"CUDA block at {address:#x} is smaller than its weight storage"
+                )
+            if address == previous_end:
+                start, length = weight_blocks_for_reg_mr[-1]
+                weight_blocks_for_reg_mr[-1] = (start, length + size)
+            else:
+                weight_blocks_for_reg_mr.append((address, size))
+            previous_end = address + size
+
+    # K3 shared experts use a raw cudaMalloc IPC pool, invisible to PyTorch.
+    # Register each external storage separately in the same rollback scope.
+    if storages:
+        logger.info(
+            "Registering %d weight storage(s) outside the PyTorch allocator "
+            "snapshot (%.2f GiB).",
+            len(storages),
+            sum(storages.values()) / (1 << 30),
+        )
+        weight_blocks_for_reg_mr.extend(storages.items())
 
     # Register merged memory blocks that hold weights.
     registered_blocks = []
@@ -568,7 +576,7 @@ def register_memory_region_v2(model, transfer_engine):
     except BaseException:
         # The caller only learns about blocks we return, so a partial
         # registration would stay pinned with nobody holding a handle.
-        deregister_memory_region(transfer_engine, registered_blocks)
+        deregister_memory_region(transfer_engine, registered_blocks, protocol=protocol)
         raise
 
     end_tic = time.time()
