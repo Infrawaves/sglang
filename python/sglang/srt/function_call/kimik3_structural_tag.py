@@ -754,9 +754,9 @@ def _tool_calls_tag(call_tags: List[TagFormat], parallel_tool_calls: bool) -> Ta
     return TagFormat(begin=TOOLS_OPEN, content=content, end=TOOLS_CLOSE)
 
 
-# Response text admits no control token: an exclude list of known markers would
+# Channel text admits no control token: an exclude list of known markers would
 # miss the near-misses the model emits (<|close|>Message, a stray TOOLS_CLOSE).
-_RESPONSE_TEXT = AnyTextFormat(excludes=["<|open|>", _CLOSE_TOKEN])
+_CHANNEL_TEXT = AnyTextFormat(excludes=["<|open|>", _CLOSE_TOKEN])
 
 
 def _response(content: Format) -> OrFormat:
@@ -770,13 +770,11 @@ def _response(content: Format) -> OrFormat:
     )
 
 
-_RESPONSE = _response(_RESPONSE_TEXT)
+_RESPONSE = _response(_CHANNEL_TEXT)
 # A model that wanted a tool otherwise closes an empty response block when no
 # tool may be called, and the client gets no content.
 _NONEMPTY_RESPONSE = _response(
-    SequenceFormat(
-        elements=[RegexFormat(pattern=r"[^ \t\r\n<]|<[^|<]"), _RESPONSE_TEXT]
-    )
+    SequenceFormat(elements=[RegexFormat(pattern=r"[^ \t\r\n<]|<[^|<]"), _CHANNEL_TEXT])
 )
 
 # K3 emits MESSAGE_CLOSE before EOS, and EOS is masked until the grammar
@@ -1006,11 +1004,13 @@ def get_kimik3_json_response_structural_tag(
     answer = _response(
         JSONSchemaFormat(json_schema=json_schema, max_whitespace_cnt=max_whitespace_cnt)
     )
-    return StructuralTag(
-        format=_with_reasoning(
-            SequenceFormat(elements=[answer, _OPTIONAL_MESSAGE_CLOSE]), thinking_mode
-        )
-    )
+    elements: List[Format] = []
+    if thinking_mode:
+        # The prompt already opened think. A response close inside free
+        # reasoning would make the parser return that text as the answer.
+        elements.append(TagFormat(begin="", content=_CHANNEL_TEXT, end=THINK_CLOSE))
+    elements.extend([answer, _OPTIONAL_MESSAGE_CLOSE])
+    return StructuralTag(format=SequenceFormat(elements=elements))
 
 
 def _select_tools(

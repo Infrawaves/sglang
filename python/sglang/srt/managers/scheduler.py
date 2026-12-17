@@ -4094,6 +4094,8 @@ class Scheduler(
     def _retry_storage_prefetch(
         self, req: Req, storage_hit_end: Optional[int] = None
     ) -> None:
+        self.tree_cache.pop_prefetch_storage_kv_end(req.cache_request_handle)
+        req.storage_kv_end_hint = None
         req.storage_prefetch_retry_attempts += 1
         max_attempts = get_memory().hicache_storage_prefetch_retry_max_attempts
         if req.storage_prefetch_retry_attempts >= max_attempts:
@@ -5079,6 +5081,11 @@ class Scheduler(
                     # Cache-mode host memory is a resident L2 tier. Buffer mode
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
+                kv_end = self.tree_cache.pop_prefetch_storage_kv_end(
+                    req.cache_request_handle
+                )
+                if kv_end is not None:
+                    req.storage_kv_end_hint = kv_end
 
             req.init_next_round_input(self.tree_cache)
             if adder.should_defer(req):

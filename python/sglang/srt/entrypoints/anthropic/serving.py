@@ -53,6 +53,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.entrypoints.validation_errors import validation_error_message
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 if TYPE_CHECKING:
@@ -202,6 +203,12 @@ class AnthropicServing:
             chat_request = self._convert_to_chat_completion_request(request)
         except asyncio.CancelledError:
             raise
+        except ValidationError as e:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message=validation_error_message(e.errors()),
+            )
         except Exception as e:
             logger.exception("Error converting Anthropic request: %s", e)
             return self._error_response(
@@ -557,6 +564,7 @@ class AnthropicServing:
             "max_tokens": anthropic_request.max_tokens,
             "stream": anthropic_request.stream or False,
             "cache_salt": anthropic_request.cache_salt,
+            "schema_validation_level": anthropic_request.schema_validation_level,
             **anthropic_request.pd_routing_kwargs(),
         }
 
@@ -743,7 +751,7 @@ class AnthropicServing:
                 error_type="invalid_request_error",
                 message=error_msg,
             )
-        schema_error = await self._kimi_k3_tool_schema_error(chat_request)
+        schema_error = await self._kimi_k3_tool_schema_error(chat_request, raw_request)
         if schema_error is not None:
             return schema_error
 
@@ -814,7 +822,7 @@ class AnthropicServing:
                 error_type="invalid_request_error",
                 message=error_msg,
             )
-        schema_error = await self._kimi_k3_tool_schema_error(chat_request)
+        schema_error = await self._kimi_k3_tool_schema_error(chat_request, raw_request)
         if schema_error is not None:
             return schema_error
 
@@ -1405,11 +1413,11 @@ class AnthropicServing:
         )
 
     async def _kimi_k3_tool_schema_error(
-        self, chat_request: ChatCompletionRequest
+        self, chat_request: ChatCompletionRequest, raw_request: Request
     ) -> Optional[JSONResponse]:
         try:
             error_msg = await self.openai_serving_chat._resolve_kimi_k3_tool_schemas(
-                chat_request
+                chat_request, raw_request
             )
         except asyncio.CancelledError:
             raise
@@ -1490,6 +1498,12 @@ class AnthropicServing:
             chat_request = self._convert_to_chat_completion_request(messages_request)
         except asyncio.CancelledError:
             raise
+        except ValidationError as e:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message=validation_error_message(e.errors()),
+            )
         except Exception as e:
             logger.exception("Error converting count_tokens request: %s", e)
             return self._error_response(

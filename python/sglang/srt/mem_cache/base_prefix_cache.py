@@ -682,6 +682,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Pop L3-loaded tokens and their absolute prefix start, if known."""
         return self.pop_prefetch_loaded_tokens(handle), None
 
+    def pop_prefetch_storage_kv_end(self, handle: CacheRequestHandle) -> Optional[int]:
+        """Pop the L3 KV prefix end from a completed prefetch, if known."""
+        return None
+
     def get_prefetch_prefix_hint(self, handle: CacheRequestHandle) -> Optional[int]:
         """L3 prefix end for early preparation, never for admission.
 

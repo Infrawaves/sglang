@@ -652,6 +652,9 @@ class Req(ReqDllmMixin):
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
         self.mamba_branching_seqlen: Optional[int] = None
+        # L3 KV extent from a completed prefetch, used to place a branching
+        # snapshot when L3 fell back to an earlier Mamba state.
+        self.storage_kv_end_hint: Optional[int] = None
         # Total cached prefix length (on-device prefix_len + host_hit_length),
         # capped at the max allowed prefix. Set during prefix matching at schedule
         # time and used to estimate uncached tokens / sort by longest prefix for
@@ -1222,6 +1225,20 @@ class Req(ReqDllmMixin):
                 max_prefix_len=key_limit,
             )
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
+            if (
+                self.storage_kv_end_hint is not None
+                and self.positional_embed_overrides is None
+                and tree_cache.supports_mamba()
+            ):
+                max_pos = (
+                    key_limit if key_limit is not None else len(token_ids_to_match) - 1
+                )
+                if max_pos > 0:
+                    grid = mamba_checkpoint_grid(tree_cache.page_size)
+                    aligned = min(self.storage_kv_end_hint, max_pos) // grid * grid
+                    boundary = self.prefix_len + self.host_hit_length
+                    if aligned > max(boundary, self.mamba_branching_seqlen or 0):
+                        self.mamba_branching_seqlen = aligned
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
@@ -1680,6 +1697,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
+        self.storage_kv_end_hint = None
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
@@ -3539,6 +3557,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.has_grammar = any(req.grammar for req in self.reqs)
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
+
+        # Temporary: free the dense logit_bias with the last biased request;
+        # removed with upstream's per-slot logit_bias (sgl-project/sglang#53695).
+        if self.sampling_info.logit_bias is not None and not any(
+            req.sampling_params.logit_bias is not None for req in self.reqs
+        ):
+            logger.info(
+                "Dense logit_bias released: no biased request left (bs=%d)",
+                len(self.reqs),
+            )
+            self.sampling_info.logit_bias = None
 
         self.sampling_info.filter_batch(keep_indices, keep_indices_device)
         if self.spec_info:

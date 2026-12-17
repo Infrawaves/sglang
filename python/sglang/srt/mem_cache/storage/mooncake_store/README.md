@@ -372,6 +372,22 @@ python -m sglang.launch_server \
     --hicache-storage-backend-extra-config '{"master_server_address": "127.0.0.1:50051", "enable_group_semantics": true}'
 ```
 
+**Refresh Disk on Write Exists (`refresh_disk_on_put_exists`):**
+
+When `refresh_disk_on_put_exists` is set to `true`, write-side existence checks call Mooncake `batch_probe_key(keys, "RefreshDisk")` instead of `batch_is_exist(keys)` so already-stored SSD-backed keys have their disk LRU metadata refreshed before SGLang skips writing them. Read-side existence checks continue to use plain `batch_is_exist`.
+
+This option is disabled by default. It requires both a Mooncake Python binding that supports `batch_probe_key(..., "RefreshDisk")` and a Mooncake master that supports the `RefreshDisk` probe policy (with SSD/disk LRU enabled where disk refresh is desired). If the installed Mooncake binding does not expose `batch_probe_key` or rejects `"RefreshDisk"`, SGLang logs a warning once per adapter and falls back to plain `batch_is_exist`.
+
+Example:
+
+```bash
+python -m sglang.launch_server \
+    --enable-hierarchical-cache \
+    --hicache-storage-backend mooncake \
+    --model-path [model_path] \
+    --hicache-storage-backend-extra-config '{"master_server_address": "127.0.0.1:50051", "refresh_disk_on_put_exists": true}'
+```
+
 **HiCache Related Parameters for SGLang Server**
 
 For a comprehensive overview of HiCache-related parameters, please refer to [this document](https://docs.sglang.io/advanced_features/hicache_design.html#related-parameters).

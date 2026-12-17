@@ -115,7 +115,7 @@ class OpenAIServingBase(ABC):
             # Validate request
             error_msg = self._validate_request(request)
             if not error_msg:
-                error_msg = await self._validate_request_async(request)
+                error_msg = await self._validate_request_async(request, raw_request)
             if error_msg:
                 return self.create_error_response(error_msg)
 
@@ -267,7 +267,7 @@ class OpenAIServingBase(ABC):
         pass
 
     async def _validate_request_async(
-        self, request: OpenAIServingRequest
+        self, request: OpenAIServingRequest, raw_request: Optional[Request] = None
     ) -> Optional[str]:
         return None
 

@@ -30,6 +30,7 @@ class _Batch:
 
 def _req(**sampling_params):
     return SimpleNamespace(
+        rid="req",
         sampling_params=SamplingParams(**sampling_params),
         eos_token_ids=None,
         tokenizer=SimpleNamespace(eos_token_id=None, additional_stop_token_ids=None),

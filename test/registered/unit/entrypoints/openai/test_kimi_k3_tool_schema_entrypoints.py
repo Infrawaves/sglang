@@ -9,10 +9,11 @@ import os
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from utils import engine_chunk, make_serving
+from utils import collect_stream_events, engine_chunk, event_payloads, make_serving
 from xgrammar import GrammarCompiler, GrammarMatcher, TokenizerInfo
 
 from sglang.srt.entrypoints.anthropic.protocol import (
@@ -20,6 +21,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicMessagesRequest,
 )
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+from sglang.srt.entrypoints.openai import serving_chat
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     Function,
@@ -28,6 +30,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     TokenizeResponse,
     Tool,
 )
+from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingResponses
 from sglang.srt.entrypoints.openai.serving_tokenize import OpenAIServingTokenize
 from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call import kimi_k3_tool_schema
@@ -44,11 +47,17 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
 from sglang.srt.function_call.kimik3_format import (
     ARGUMENT_CLOSE,
     CALL_CLOSE,
+    MESSAGE_CLOSE,
     RESPONSE_CLOSE,
+    RESPONSE_OPEN,
+    THINK_CLOSE,
+    THINK_OPEN,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.sampling.sampling_params import get_request_reasoning_in_grammar
+from sglang.srt.utils import request_logger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kimi_k3_tool_schema_utils import (
     run_on_tool_schema_loop,
@@ -194,17 +203,18 @@ class _ToolSchemaServingTest(CustomTestCase):
             )
 
     # Also the gRPC bridge's path.
-    def _chat(self, *tools):
+    def _chat(self, *tools, raw_request=None, **fields):
         request = ChatCompletionRequest(
             model="x",
             messages=[{"role": "user", "content": "Call f."}],
             tools=list(tools),
             tool_choice="required",
+            **fields,
         )
-        raw_request = Mock(headers={})
+        raw_request = raw_request or Mock(headers={})
         return _run(self.serving.handle_request(request, raw_request))
 
-    def _responses(self, parameters):
+    def _responses(self, parameters, raw_request=None, **fields):
         request = ResponsesRequest(
             model="x",
             input="Call f.",
@@ -218,8 +228,9 @@ class _ToolSchemaServingTest(CustomTestCase):
                 }
             ],
             tool_choice="required",
+            **fields,
         )
-        return _run(self.serving.create_responses(request))
+        return _run(self.serving.create_responses(request, raw_request))
 
     def _anthropic_body(self, parameters, **fields):
         return {
@@ -231,13 +242,16 @@ class _ToolSchemaServingTest(CustomTestCase):
             **fields,
         }
 
-    def _tokenize(self, parameters=None, *, response_format=None, strict=True):
+    def _tokenize(
+        self, parameters=None, *, response_format=None, strict=True, **fields
+    ):
         tokenize = OpenAIServingTokenize(self.serving.tokenizer_manager)
         tokenize.chat_serving = self.serving
         self.serving.tokenizer_manager.tokenizer.model_max_length = 4096
         body = {
             "model": "x",
             "messages": [{"role": "user", "content": "Call f."}],
+            **fields,
         }
         if parameters is not None:
             body["tools"] = [
@@ -255,7 +269,7 @@ class _ToolSchemaServingTest(CustomTestCase):
         request = TokenizeRequest.model_validate(body)
         return _run(tokenize._handle_non_streaming_request(request, request, None))
 
-    def _chat_response_format(self, schema, *, strict=True):
+    def _chat_response_format(self, schema, *, strict=True, raw_request=None, **fields):
         js = {"name": "answer", "schema": schema}
         if strict is not None:
             js["strict"] = strict
@@ -263,11 +277,20 @@ class _ToolSchemaServingTest(CustomTestCase):
             model="x",
             messages=[{"role": "user", "content": "Return JSON."}],
             response_format={"type": "json_schema", "json_schema": js},
+            **fields,
         )
-        return _run(self.serving.handle_request(request, Mock(headers={})))
+        raw_request = raw_request or Mock(headers={})
+        return _run(self.serving.handle_request(request, raw_request))
 
-    def _responses_text_format(self, schema, *, strict=True):
-        fmt = {"type": "json_schema", "name": "answer", "schema": schema}
+    def _responses_text_format(
+        self, schema, *, strict=True, raw_request=None, **fields
+    ):
+        fmt = {
+            "type": "json_schema",
+            "name": "answer",
+            "description": "Structured answer",
+            "schema": schema,
+        }
         if strict is not None:
             fmt["strict"] = strict
         request = ResponsesRequest(
@@ -275,10 +298,13 @@ class _ToolSchemaServingTest(CustomTestCase):
             input="Return JSON.",
             store=False,
             text={"format": fmt},
+            **fields,
         )
-        return _run(self.serving.create_responses(request))
+        return _run(self.serving.create_responses(request, raw_request))
 
-    def _anthropic_output_config(self, schema, *, stream=False):
+    def _anthropic_output_config(
+        self, schema, *, stream=False, raw_request=None, **fields
+    ):
         anthropic = AnthropicServing(self.serving)
         request = AnthropicMessagesRequest.model_validate(
             {
@@ -287,9 +313,11 @@ class _ToolSchemaServingTest(CustomTestCase):
                 "messages": [{"role": "user", "content": "Return JSON."}],
                 "output_config": {"format": {"type": "json_schema", "schema": schema}},
                 "stream": stream,
+                **fields,
             }
         )
-        return _run(anthropic.handle_messages(request, Mock(headers={})))
+        raw_request = raw_request or Mock(headers={})
+        return _run(anthropic.handle_messages(request, raw_request))
 
 
 @unittest.skipUnless(walle_installed(), "walle is not installed")
@@ -322,6 +350,760 @@ class TestKimiK3ToolSchemaEntryPoints(_ToolSchemaServingTest):
 
         self._responses(_SERVED)
         self._assert_grammar()
+
+    def test_nullable_containers_in_json_answers(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "record": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "values": {
+                            "type": ["null", "array"],
+                            "items": {"type": ["string", "null"]},
+                        }
+                    },
+                    "required": ["values"],
+                    "additionalProperties": False,
+                }
+            },
+            "required": ["record"],
+            "additionalProperties": False,
+        }
+        for call in (
+            self._responses_text_format,
+            self._chat_response_format,
+            self._anthropic_output_config,
+        ):
+            for level in ("lite", "loose"):
+                with self.subTest(route=call.__name__, level=level):
+                    self.internal_request = None
+                    call(schema, schema_validation_level=level)
+                    self.assertIsNotNone(self.internal_request)
+                    self._assert_grammar(
+                        accepts=(
+                            '{"record":null}' + RESPONSE_CLOSE,
+                            '{"record":{"values":null}}' + RESPONSE_CLOSE,
+                            '{"record":{"values":["a",null]}}' + RESPONSE_CLOSE,
+                        ),
+                        rejects=(
+                            '{"record":"wrong"}' + RESPONSE_CLOSE,
+                            '{"record":{}}' + RESPONSE_CLOSE,
+                            '{"record":{"values":null,"extra":0}}' + RESPONSE_CLOSE,
+                            '{"record":{"values":"wrong"}}' + RESPONSE_CLOSE,
+                            '{"record":{"values":[1]}}' + RESPONSE_CLOSE,
+                        ),
+                    )
+            for level in ("strict", "ultra"):
+                with self.subTest(route=call.__name__, level=level):
+                    self.internal_request = None
+                    response = call(schema, schema_validation_level=level)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("multiple types", response.body.decode())
+                    self.assertIsNone(self.internal_request)
+
+    def test_nullable_numeric_enum_in_answers(self):
+        for call, kind, null_first, nullable in product(
+            (self._chat_response_format, self._responses_text_format),
+            ("integer", "number"),
+            (False, True),
+            (False, True),
+        ):
+            types = ["null", kind] if null_first else [kind, "null"]
+            values = [1, 2] if kind == "integer" else [1.5, 2]
+            enum = values + [None] if nullable else values
+            schema = {
+                "type": "object",
+                "properties": {
+                    "v": {
+                        "type": ["array", "null"],
+                        "items": {"type": types, "enum": enum},
+                    }
+                },
+                "required": ["v"],
+            }
+            with self.subTest(route=call.__name__, types=types, enum=enum):
+                self.internal_request = None
+                call(schema)
+                self.assertIsNotNone(self.internal_request)
+                good = ['{"v":null}', '{"v":[2]}']
+                bad = ['{"v":[9]}', '{"v":["x"]}']
+                (good if nullable else bad).append('{"v":[null]}')
+                self._assert_grammar(
+                    accepts=[x + RESPONSE_CLOSE for x in good],
+                    rejects=[x + RESPONSE_CLOSE for x in bad],
+                )
+                kwargs = self.serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.kwargs
+                self.assertEqual(
+                    kwargs["response_format"]["json_schema"]["schema"],
+                    schema,
+                )
+
+    def test_nullable_scalar_constraints_survive_canonicalization(self):
+        fields = {
+            "active": {"type": ["boolean", "null"], "default": None},
+            "score": {"type": ["null", "integer"], "minimum": 0},
+            "tags": {
+                "type": ["array", "null"],
+                "uniqueItems": False,
+                "items": {"type": ["string", "null"], "minLength": 1, "default": None},
+            },
+        }
+        schema = {
+            "type": ["object", "null"],
+            "properties": fields,
+            "required": list(fields),
+            "additionalProperties": False,
+            "minProperties": 1,
+            "maxProperties": 3,
+        }
+        valid = {"active": True, "score": 0, "tags": ["ok", None]}
+        invalid = (
+            {"active": 1},
+            {"score": -1},
+            {"tags": [""]},
+            {"tags": [1]},
+            {"tags": "x"},
+            {"other": 1},
+        )
+        for level in ("lite", "loose"):
+            with self.subTest(level=level):
+                self.internal_request = None
+                self._responses_text_format(schema, schema_validation_level=level)
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=(
+                        "null" + RESPONSE_CLOSE,
+                        json.dumps(valid) + RESPONSE_CLOSE,
+                        json.dumps(dict.fromkeys(fields)) + RESPONSE_CLOSE,
+                    ),
+                    rejects=["{}" + RESPONSE_CLOSE]
+                    + [
+                        json.dumps({**valid, **bad}) + RESPONSE_CLOSE for bad in invalid
+                    ],
+                )
+
+    def test_nullable_record_metadata_stays_out_of_the_grammar(self):
+        for metadata in (
+            {"$id": "record"},
+            {"$schema": "https://json-schema.org/draft/2020-12/schema"},
+            {"x-display": "record"},
+            {"nullable": True},
+        ):
+            with self.subTest(metadata=metadata):
+                record = {
+                    **metadata,
+                    "type": ["object", "null"],
+                    "properties": {"n": {"type": "integer"}},
+                    "required": ["n"],
+                }
+                schema = {
+                    "type": "object",
+                    "properties": {"v": record},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                self._responses_text_format(schema)
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=(
+                        '{"v":null}' + RESPONSE_CLOSE,
+                        '{"v":{"n":1}}' + RESPONSE_CLOSE,
+                    ),
+                    rejects=(
+                        '{"v":"bad"}' + RESPONSE_CLOSE,
+                        '{"v":{}}' + RESPONSE_CLOSE,
+                    ),
+                )
+
+    def test_nullable_patterns_preserve_compatible_length_bounds(self):
+        cases = (
+            ({"minLength": 2}, "^[A-Z]+$", "AB", ("A", "ab")),
+            ({"maxLength": 2}, "^[A-Z]+$", "AB", ("ABC", "ab")),
+            (
+                {"minLength": 6, "maxLength": 7},
+                "^ABC-[0-9]+$",
+                "ABC-12",
+                ("ABC-1", "ABC-1234", "abc-12"),
+            ),
+            ({"minLength": 3}, "^(ab|c)+$", "abc", ("xyz",)),
+        )
+        for (bounds, pattern, good, bad), types, call in product(
+            cases,
+            (["string", "null"], ["null", "string"]),
+            (
+                self._responses_text_format,
+                self._chat_response_format,
+                self._anthropic_output_config,
+            ),
+        ):
+            with self.subTest(
+                route=call.__name__, pattern=pattern, bounds=bounds, types=types
+            ):
+                schema = {
+                    "type": "object",
+                    "properties": {"v": {"type": types, "pattern": pattern, **bounds}},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                call(schema)
+                self.assertIsNotNone(self.internal_request)
+                template = self.serving.tokenizer_manager.tokenizer.apply_chat_template
+                self.assertEqual(
+                    template.call_args.kwargs["response_format"]["json_schema"][
+                        "schema"
+                    ],
+                    schema,
+                )
+                self._assert_grammar(
+                    accepts=[
+                        json.dumps({"v": v}) + RESPONSE_CLOSE for v in (None, good)
+                    ],
+                    rejects=[json.dumps({"v": v}) + RESPONSE_CLOSE for v in (1, *bad)],
+                )
+
+    def test_nullable_string_invalid_length_is_a_request_error(self):
+        for level, bounds in product(
+            ("lite", "loose"),
+            (
+                {"minLength": "2"},
+                {"minLength": 2**32, "maxLength": "2"},
+                {"minLength": 2**32, "maxLength": -1},
+            ),
+        ):
+            with self.subTest(level=level, bounds=bounds):
+                self.internal_request = None
+                response = self._responses_text_format(
+                    {"type": ["string", "null"], "pattern": "^[A-Z]+$", **bounds},
+                    schema_validation_level=level,
+                )
+                self.assertIsNone(self.internal_request)
+                self.assertEqual(response.status_code, 400)
+
+    def test_nullable_pattern_with_contradictory_bounds_only_accepts_null(self):
+        for pattern, minimum in (("^(AB|XY)$", 3), ("^[A-Z]+$", 2**32)):
+            with self.subTest(pattern=pattern, minimum=minimum):
+                field = {
+                    "type": ["string", "null"],
+                    "pattern": pattern,
+                    "minLength": minimum,
+                    "maxLength": 2,
+                }
+                self.internal_request = None
+                self._responses_text_format(
+                    {"type": "object", "properties": {"v": field}, "required": ["v"]}
+                )
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=('{"v":null}' + RESPONSE_CLOSE,),
+                    rejects=('{"v":"AB"}' + RESPONSE_CLOSE,),
+                )
+
+    def test_non_nullable_string_rejects_incompatible_constraints(self):
+        response = self._responses_text_format(
+            {"type": "string", "pattern": "^[A-Z]+$", "minLength": 2}
+        )
+        self.assertIsNone(self.internal_request)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("cannot be enforced together", response.body.decode())
+
+    def test_nullable_object_requires_dynamic_keys(self):
+        for policy, call in product(
+            (
+                {},
+                {"additionalProperties": True},
+                {"additionalProperties": {"type": "integer"}},
+                {"additionalProperties": False},
+            ),
+            (
+                self._responses_text_format,
+                self._chat_response_format,
+                self._anthropic_output_config,
+            ),
+        ):
+            with self.subTest(route=call.__name__, policy=policy):
+                field = {
+                    "type": ["object", "null"],
+                    "properties": {},
+                    "required": ["n"],
+                    **policy,
+                }
+                schema = {
+                    "type": "object",
+                    "properties": {"v": field},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                call(schema)
+                self.assertIsNotNone(self.internal_request)
+                valid, invalid = [None], [{}, {"m": 1}, 1]
+                if policy.get("additionalProperties") is False:
+                    invalid.append({"n": 1})
+                else:
+                    valid.extend([{"n": 1}, {"n": 1, "m": 2}])
+                    if isinstance(policy.get("additionalProperties"), dict):
+                        invalid.extend([{"n": "x"}, {"n": 1, "m": "x"}])
+                    else:
+                        valid.append({"n": "x", "m": []})
+                self._assert_grammar(
+                    accepts=[json.dumps({"v": v}) + RESPONSE_CLOSE for v in valid],
+                    rejects=[json.dumps({"v": v}) + RESPONSE_CLOSE for v in invalid],
+                )
+
+    def test_nullable_containers_preserve_item_and_property_policies(self):
+        empty_object = {"type": ["object", "null"], "properties": {}}
+        cases = (
+            (empty_object, ({}, {"n": 1}, {"key": "x"}), ([],)),
+            ({**empty_object, "additionalProperties": True}, ({"n": [0]},), (1,)),
+            ({**empty_object, "additionalProperties": False}, ({},), ({"n": 1},)),
+            (
+                {**empty_object, "additionalProperties": {"type": "string"}},
+                ({"key": "x"},),
+                ({"n": 1},),
+            ),
+            ({"type": ["array", "null"], "minItems": 1}, ([1], ["x"]), ([],)),
+            ({"type": ["null", "array"], "maxItems": 2}, ([], [1, "x"]), ([1, 2, 3],)),
+            (
+                {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "items": {"type": "integer"},
+                },
+                ([1],),
+                ([], ["x"]),
+            ),
+        )
+        for (field, valid, invalid), call in product(
+            cases,
+            (
+                self._responses_text_format,
+                self._chat_response_format,
+                self._anthropic_output_config,
+            ),
+        ):
+            with self.subTest(route=call.__name__, field=field):
+                schema = {
+                    "type": "object",
+                    "properties": {"v": field},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                call(schema)
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=[
+                        json.dumps({"v": value}) + RESPONSE_CLOSE
+                        for value in (None, *valid)
+                    ],
+                    rejects=[
+                        json.dumps({"v": value}) + RESPONSE_CLOSE
+                        for value in ("x", *invalid)
+                    ],
+                )
+
+    def test_nullable_containers_keep_shape_with_unsupported_keywords(self):
+        cases = (
+            (
+                {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                    "uniqueItems": True,
+                },
+                ["a", "b"],
+                [1],
+            ),
+            (
+                {"type": ["object", "null"], "properties": {}, "minProperties": 1},
+                {"x": 1},
+                [],
+            ),
+            (
+                {"type": ["null", "object"], "properties": {}, "maxProperties": 0},
+                {},
+                {"x": 1},
+            ),
+            (
+                {
+                    "type": ["null", "object"],
+                    "properties": {"n": {"type": "integer"}},
+                    "required": ["n"],
+                    "maxProperties": 1,
+                },
+                {"n": 1},
+                {},
+            ),
+        )
+        for (field, valid, invalid), (call, kwargs) in product(
+            cases,
+            (
+                (self._responses_text_format, {}),
+                (self._responses_text_format, {"strict": False}),
+                (self._chat_response_format, {}),
+                (self._chat_response_format, {"strict": None}),
+                (self._chat_response_format, {"strict": False}),
+                (self._anthropic_output_config, {}),
+            ),
+        ):
+            with self.subTest(route=call.__name__, field=field, **kwargs):
+                schema = {
+                    "type": "object",
+                    "properties": {"v": field},
+                    "required": ["v"],
+                }
+                self.internal_request = None
+                call(schema, **kwargs)
+                self.assertIsNotNone(self.internal_request)
+                if call == self._chat_response_format and kwargs.get("strict") is False:
+                    self.assertIsNone(
+                        self.internal_request.sampling_params.get("structural_tag")
+                    )
+                    continue
+                self._assert_grammar(
+                    accepts=(
+                        '{"v":null}' + RESPONSE_CLOSE,
+                        json.dumps({"v": valid}) + RESPONSE_CLOSE,
+                    ),
+                    rejects=(
+                        '{"v":"x"}' + RESPONSE_CLOSE,
+                        json.dumps({"v": invalid}) + RESPONSE_CLOSE,
+                    ),
+                )
+                template = self.serving.tokenizer_manager.tokenizer.apply_chat_template
+                self.assertEqual(
+                    template.call_args.kwargs["response_format"]["json_schema"][
+                        "schema"
+                    ],
+                    schema,
+                )
+
+    def test_answer_schema_expansion_at_the_walle_size_limit(self):
+        # The nullable array adds 19 bytes. Walle measures compact JSON.
+        schema = {
+            "type": "object",
+            "properties": {
+                "v": {"type": ["array", "null"], "items": {"type": "integer"}}
+            },
+            "required": ["v"],
+            "additionalProperties": False,
+            "description": "",
+        }
+        size = len(json.dumps(schema, separators=(",", ":")))
+        for original_size in (119980, 119981, 119982):
+            schema["description"] = "x" * (original_size - size)
+            with self.subTest(original_size=original_size):
+                self.internal_request = None
+                self._responses_text_format(schema)
+                self.assertIsNotNone(self.internal_request)
+                self._assert_grammar(
+                    accepts=(
+                        '{"v":null}' + RESPONSE_CLOSE,
+                        '{"v":[1]}' + RESPONSE_CLOSE,
+                    ),
+                    rejects=("{}" + RESPONSE_CLOSE, '{"v":["x"]}' + RESPONSE_CLOSE),
+                )
+                kwargs = self.serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.kwargs
+                self.assertEqual(
+                    kwargs["response_format"]["json_schema"]["schema"], schema
+                )
+
+    def test_expansion_over_size_limit_preserves_both_fields(self):
+        # No annotations to strip. Reverting to the original would erase v.
+        values = ["a" * 60000, "", "ok"]
+        numbers = [1, 10**16, 2 * 10**16, 3 * 10**16, 4 * 10**16]
+        schema = {
+            "type": "object",
+            "properties": {
+                "v": {
+                    "type": ["array", "null"],
+                    "items": {"type": "number", "enum": numbers},
+                },
+                "s": {"type": "string", "enum": values},
+            },
+            "required": ["v", "s"],
+        }
+        # Go marshals each of these characters as a six-byte escape.
+        escaped = "<>&\u2028\u2029" * 4
+        remaining = 119990 - len(json.dumps(schema, separators=(",", ":")))
+        values[1] = escaped + "b" * (remaining - 6 * len(escaped))
+        # Python uses exponents here. Go still counts the full decimal digits.
+        numbers[1:] = [float(n) for n in numbers[1:]]
+        for call, strict in (
+            (self._chat_response_format, True),
+            (self._responses_text_format, True),
+            (self._responses_text_format, False),
+        ):
+            for stream in (False, True):
+                with self.subTest(route=call.__name__, strict=strict, stream=stream):
+                    self.internal_request = None
+                    call(schema, strict=strict, stream=stream)
+                    self.assertIsNotNone(self.internal_request)
+                    self._assert_grammar(
+                        accepts=(
+                            '{"v":null,"s":"ok"}' + RESPONSE_CLOSE,
+                            '{"v":[1],"s":"ok"}' + RESPONSE_CLOSE,
+                        ),
+                        rejects=(
+                            '{"v":"x","s":"ok"}' + RESPONSE_CLOSE,
+                            '{"v":[2],"s":"ok"}' + RESPONSE_CLOSE,
+                            '{"v":["x"],"s":"ok"}' + RESPONSE_CLOSE,
+                            '{"v":null,"s":"wrong"}' + RESPONSE_CLOSE,
+                        ),
+                    )
+        self._chat_response_format(schema, strict=False)
+        self.assertIsNone(self.internal_request.sampling_params.get("structural_tag"))
+
+        # The original input must still fit Walle's normal size limit.
+        values[1] += "b" * 11
+        for level in ("lite", "loose"):
+            with self.subTest(level=level):
+                self.internal_request = None
+                response = self._responses_text_format(
+                    schema, schema_validation_level=level
+                )
+                self.assertIsNone(self.internal_request)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("size", response.body.decode())
+
+    def test_annotated_nullable_containers_keep_their_constraints(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "record": {
+                    "type": ["null", "object"],
+                    "readOnly": True,
+                    "$comment": "optional record",
+                    "properties": {
+                        "values": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "deprecated": True,
+                            "writeOnly": False,
+                        }
+                    },
+                    "required": ["values"],
+                    "additionalProperties": False,
+                }
+            },
+            "required": ["record"],
+        }
+        self._responses_text_format(schema)
+        self._assert_grammar(
+            accepts=(
+                '{"record":null}' + RESPONSE_CLOSE,
+                '{"record":{"values":["x"]}}' + RESPONSE_CLOSE,
+            ),
+            rejects=(
+                '{"record":"wrong"}' + RESPONSE_CLOSE,
+                '{"record":{}}' + RESPONSE_CLOSE,
+                '{"record":{"values":[1]}}' + RESPONSE_CLOSE,
+            ),
+        )
+        kwargs = self.serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.kwargs
+        self.assertEqual(kwargs["response_format"]["json_schema"]["schema"], schema)
+
+    def test_json_answer_grammar_covers_thinking_and_streamed_content(self):
+        manager = self.serving.tokenizer_manager
+        manager.server_args.reasoning_parser = "kimi_k3"
+        self.serving = OpenAIServingResponses(manager, self.serving.template_manager)
+        answer = '{"n":1}'
+        output = "plan" + THINK_CLOSE + RESPONSE_OPEN + answer + RESPONSE_CLOSE
+
+        async def generate(request, raw_request=None):
+            self.internal_request = request
+            for i in range(1, len(output) + 1):
+                chunk = engine_chunk(
+                    output[:i], completion_tokens=i, finish=i == len(output)
+                )
+                chunk["meta_info"]["weight_version"] = "default"
+                yield chunk
+
+        manager.generate_request = generate
+        schema = {
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "required": ["n"],
+        }
+        response = self._responses_text_format(schema, stream=True)
+        events = event_payloads(_run(collect_stream_events(response.body_iterator)))
+        self.assertEqual(events[-1]["type"], "response.completed")
+        message = next(
+            item
+            for item in events[-1]["response"]["output"]
+            if item["type"] == "message"
+        )
+        self.assertEqual(message["content"][0]["text"], answer)
+        self.assertEqual(
+            "".join(
+                e["delta"] for e in events if e["type"] == "response.output_text.delta"
+            ),
+            answer,
+        )
+        self.assertEqual(
+            [e["text"] for e in events if e["type"] == "response.output_text.done"],
+            [answer],
+        )
+        self.assertTrue(self.internal_request.require_reasoning)
+        params = self.internal_request.sampling_params
+        self.assertTrue(get_request_reasoning_in_grammar(params.get("custom_params")))
+        compiled = _COMPILER.compile_structural_tag(params["structural_tag"])
+        self.assertTrue(_token_accepts(compiled, output))
+        self.assertFalse(
+            _token_accepts(
+                compiled, THINK_CLOSE + RESPONSE_OPEN + '{"n":false}' + RESPONSE_CLOSE
+            )
+        )
+        self.assertFalse(
+            GrammarMatcher(compiled).accept_string('{"n":"bad"}' + RESPONSE_CLOSE)
+        )
+
+    def test_json_message_stop_inside_string_is_incomplete(self):
+        manager = self.serving.tokenizer_manager
+        manager.server_args.reasoning_parser = "kimi_k3"
+        self.serving = OpenAIServingResponses(manager, self.serving.template_manager)
+        schema = {
+            "type": "object",
+            "properties": {"v": {"type": "string"}},
+            "required": ["v"],
+        }
+        # The scheduler removes a matched stop sequence before parsing. The
+        # same marker spelled with ordinary tokens survives as literal text.
+        partial = '{"v":"A' + RESPONSE_CLOSE
+        answer = partial + MESSAGE_CLOSE + 'B"}'
+        stop = {"type": "stop", "matched": MESSAGE_CLOSE, "stop_excluded": True}
+        length_details = {"reason": "max_output_tokens"}
+
+        async def generate(request, raw_request=None):
+            output = "plan" + THINK_CLOSE + RESPONSE_OPEN + body
+            for end in (len(output) - 1, len(output)):
+                final = end == len(output)
+                chunk = engine_chunk(output[:end], completion_tokens=end, finish=final)
+                chunk["meta_info"]["weight_version"] = "default"
+                if final:
+                    chunk["meta_info"]["finish_reason"] = finish_reason
+                yield chunk
+
+        manager.generate_request = generate
+        for stream, (body, finish_reason, expected, status, details) in product(
+            (True, False),
+            (
+                (partial, stop, partial, "incomplete", None),
+                (partial, {"type": "length"}, partial, "incomplete", length_details),
+                (answer + RESPONSE_CLOSE, stop, answer, "completed", None),
+            ),
+        ):
+            with self.subTest(stream=stream, status=status, reason=finish_reason):
+                result = self._responses_text_format(schema, stream=stream)
+                if stream:
+                    events = event_payloads(
+                        _run(collect_stream_events(result.body_iterator))
+                    )
+                    self.assertEqual(events[-1]["type"], f"response.{status}")
+                    final = events[-1]["response"]
+                    self.assertEqual(
+                        [
+                            e["item"]["status"]
+                            for e in events
+                            if e["type"] == "response.output_item.done"
+                            and e["item"]["type"] == "message"
+                        ],
+                        [status],
+                    )
+                else:
+                    final = result.model_dump()
+                self.assertEqual(final["status"], status)
+                self.assertEqual(final.get("incomplete_details"), details)
+                message = next(i for i in final["output"] if i["type"] == "message")
+                self.assertEqual(message["status"], status)
+                self.assertEqual(message["content"][0]["text"], expected)
+
+    def test_channel_markers_in_json_strings_are_data(self):
+        manager = self.serving.tokenizer_manager
+        manager.server_args.reasoning_parser = "kimi_k3"
+        self.serving = OpenAIServingResponses(manager, self.serving.template_manager)
+        schema = {
+            "type": "object",
+            "properties": {"s": {"type": "string"}},
+            "required": ["s"],
+        }
+        literal = (
+            'a"\\'
+            + RESPONSE_CLOSE
+            + RESPONSE_OPEN
+            + THINK_OPEN
+            + THINK_CLOSE
+            + TOOLS_OPEN
+            + RESPONSE_CLOSE
+            + MESSAGE_CLOSE
+            + "b"
+        )
+        answer = json.dumps({"s": literal})
+        output = "plan" + THINK_CLOSE + RESPONSE_OPEN + answer + RESPONSE_CLOSE
+
+        async def generate(request, raw_request=None):
+            self.internal_request = request
+            for end in ends:
+                chunk = engine_chunk(
+                    output[:end], completion_tokens=end, finish=end == len(output)
+                )
+                chunk["meta_info"]["weight_version"] = "default"
+                yield chunk
+
+        manager.generate_request = generate
+        for stream, ends in (
+            (False, [len(output)]),
+            (True, [len(output)]),
+            (True, range(1, len(output) + 1)),
+        ):
+            with self.subTest(stream=stream, chunks=len(ends)):
+                response = self._responses_text_format(schema, stream=stream)
+                if stream:
+                    events = event_payloads(
+                        _run(collect_stream_events(response.body_iterator))
+                    )
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    self.assertEqual(
+                        "".join(
+                            e["delta"]
+                            for e in events
+                            if e["type"] == "response.output_text.delta"
+                        ),
+                        answer,
+                    )
+                    self.assertEqual(
+                        [
+                            e["text"]
+                            for e in events
+                            if e["type"] == "response.output_text.done"
+                        ],
+                        [answer],
+                    )
+                    final = events[-1]["response"]
+                else:
+                    final = response.model_dump()
+                msg = next(
+                    item for item in final["output"] if item["type"] == "message"
+                )
+                self.assertEqual(msg["content"][0]["text"], answer)
+                params = self.internal_request.sampling_params
+                self.assertNotIn(TOOLS_OPEN, params.get("stop") or [])
+                compiled = _COMPILER.compile_structural_tag(params["structural_tag"])
+                self.assertTrue(_token_accepts(compiled, output))
+
+    def test_reference_into_a_nullable_container_keeps_its_target(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "a/b": {"type": ["null", "array"], "items": {"type": "integer"}},
+                "n": {"$ref": "#/properties/a~1b/items"},
+            },
+            "required": ["a/b", "n"],
+            "additionalProperties": False,
+        }
+        self._responses_text_format(schema)
+        self._assert_grammar(
+            accepts=('{"a/b":null,"n":1}' + RESPONSE_CLOSE,),
+            rejects=('{"a/b":null,"n":"wrong"}' + RESPONSE_CLOSE,),
+        )
 
     def test_anthropic_messages(self):
         anthropic = AnthropicServing(self.serving)
@@ -817,7 +1599,7 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
 
     def _mock_walle_canonical(self, canonical):
         pool = self._mock_worker_pool()
-        pool.canonical.side_effect = lambda text: (
+        pool.canonical.side_effect = lambda text, level, for_response: (
             WalleReply(error="infinite recursion")
             if "#/$defs/N" in text
             else WalleReply(canonical=json.dumps(canonical))
@@ -855,11 +1637,8 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
                 )
 
     def test_response_format_validated_for_chat_and_responses_across_strict_modes(self):
-        """Chat response_format validates all strict modes, forwards the raw
-        schema to the prompt, and installs the canonical K3 grammar only when
-        strict is not False. Responses text.format validates all strict modes,
-        does not forward response_format into the prompt, and always installs
-        the canonical K3 grammar."""
+        """Both routes render the raw schema and validate all strict modes.
+        Only Chat permits strict=False to disable the answer grammar."""
         self._mock_walle_canonical(self._CANONICAL_RF)
         routes = (
             ("chat", self._chat_response_format, "response_format.json_schema"),
@@ -885,13 +1664,15 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
                     params = self.internal_request.sampling_params
                     self.assertIsNone(params.get("json_schema"))
                     template_kwargs = self.serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.kwargs
+                    expected = {"name": "answer", "schema": self._RAW_RF}
                     if route == "responses":
-                        self.assertNotIn("response_format", template_kwargs)
-                    else:
-                        self.assertEqual(
-                            template_kwargs["response_format"]["json_schema"]["schema"],
-                            self._RAW_RF,
-                        )
+                        expected["description"] = "Structured answer"
+                    if strict is not None:
+                        expected["strict"] = strict
+                    self.assertEqual(
+                        template_kwargs.get("response_format"),
+                        {"type": "json_schema", "json_schema": expected},
+                    )
                     if route == "chat" and strict is False:
                         self.assertIsNone(params.get("structural_tag"))
                     else:
@@ -1036,6 +1817,135 @@ class TestKimiK3NonStrictAndResponseFormatValidation(_ToolSchemaServingTest):
         self.assertEqual(unpickled._kimi_k3_canonical_response_schema, canonical)
 
 
+class TestKimiK3SchemaValidationLevel(_ToolSchemaServingTest):
+    def setUp(self):
+        with patch("sglang.srt.entrypoints.openai.serving_chat.check_walle_installed"):
+            super().setUp()
+
+    def test_every_entry_point_validates_at_the_requested_level(self):
+        """schema_validation_level reaches walle from every route, for tools and
+        response formats alike; a request without it gets the server default."""
+        pool = self._mock_worker_pool()
+        pool.canonical.side_effect = lambda text, level, for_response: (
+            WalleReply(canonical=text)
+            if level == "loose"
+            else WalleReply(error=f"rejected at {level}")
+        )
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        anthropic = AnthropicServing(self.serving)
+        routes = {
+            "chat_tools": lambda **fields: self._chat(_tool(schema), **fields),
+            "chat_response_format": lambda **fields: self._chat_response_format(
+                schema, **fields
+            ),
+            "responses_tools": lambda **fields: self._responses(schema, **fields),
+            "responses_text_format": lambda **fields: self._responses_text_format(
+                schema, **fields
+            ),
+            "messages_tools": lambda **fields: _run(
+                anthropic.handle_messages(
+                    AnthropicMessagesRequest.model_validate(
+                        self._anthropic_body(schema, **fields)
+                    ),
+                    Mock(headers={}),
+                )
+            ),
+            "messages_output_config": lambda **fields: self._anthropic_output_config(
+                schema, **fields
+            ),
+            "tokenize": lambda **fields: self._tokenize(schema, **fields),
+        }
+        with envs.SGLANG_KIMI_K3_WALLE_LEVEL.override("ultra"):
+            for route, call in routes.items():
+                for level, rejection in (
+                    (None, "rejected at ultra"),
+                    ("strict", "rejected at strict"),
+                    ("loose", None),
+                ):
+                    with self.subTest(route=route, level=level):
+                        self.internal_request = None
+                        fields = {"schema_validation_level": level} if level else {}
+                        response = call(**fields)
+                        if rejection is not None:
+                            self.assertEqual(response.status_code, 400)
+                            self.assertIn(rejection, response.body.decode())
+                            self.assertIsNone(self.internal_request)
+                        elif route == "tokenize":
+                            self.assertIsInstance(response, TokenizeResponse)
+                        else:
+                            self.assertIsNotNone(self.internal_request)
+
+    def test_each_rejection_logs_its_level_source_and_request_headers(self):
+        """A rejected request logs one line with the walle level, whether the
+        request or the server default chose it, and the whitelisted request
+        headers, so a 400 can be traced to its caller; an accepted one logs none."""
+        pool = self._mock_worker_pool()
+        pool.canonical.side_effect = lambda text, level, for_response: (
+            WalleReply(canonical=text)
+            if level == "loose"
+            else WalleReply(error=f"rejected at {level}")
+        )
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        anthropic = AnthropicServing(self.serving)
+        raw_request = Mock(headers={"x-request-id": "req-1", "x-other": "unlogged"})
+        routes = {
+            "chat_tools": lambda **fields: self._chat(
+                _tool(schema), raw_request=raw_request, **fields
+            ),
+            "chat_response_format": lambda **fields: self._chat_response_format(
+                schema, raw_request=raw_request, **fields
+            ),
+            "responses_tools": lambda **fields: self._responses(
+                schema, raw_request=raw_request, **fields
+            ),
+            "responses_text_format": lambda **fields: self._responses_text_format(
+                schema, raw_request=raw_request, **fields
+            ),
+            "messages_tools": lambda **fields: _run(
+                anthropic.handle_messages(
+                    AnthropicMessagesRequest.model_validate(
+                        self._anthropic_body(schema, **fields)
+                    ),
+                    raw_request,
+                )
+            ),
+            "messages_output_config": lambda **fields: self._anthropic_output_config(
+                schema, raw_request=raw_request, **fields
+            ),
+        }
+        # Unset and unknown fall back to the default; loose is accepted.
+        expected = [("ultra", "default"), ("ultra", "default"), ("strict", "requested")]
+        with (
+            envs.SGLANG_KIMI_K3_WALLE_LEVEL.override("ultra"),
+            patch.object(request_logger, "WHITELISTED_HEADERS", ["x-request-id"]),
+        ):
+            for route, call in routes.items():
+                with self.subTest(route=route):
+                    with self.assertLogs(serving_chat.logger, level="INFO") as logs:
+                        for requested in (None, "unknown", "strict", "loose"):
+                            fields = (
+                                {"schema_validation_level": requested}
+                                if requested
+                                else {}
+                            )
+                            call(**fields)
+                    rejections = [
+                        record.getMessage()
+                        for record in logs.records
+                        if record.getMessage().startswith("Rejected schema")
+                    ]
+                    self.assertEqual(len(rejections), len(expected), rejections)
+                    for line, (level, source) in zip(rejections, expected):
+                        self.assertTrue(
+                            line.startswith(
+                                f"Rejected schema at walle level {level} ({source}), "
+                                "headers={'x-request-id': 'req-1'}: Invalid request: "
+                            ),
+                            line,
+                        )
+                        self.assertIn(f"rejected at {level}", line)
+
+
 class TestKimiK3WalleStartup(CustomTestCase):
     def test_only_k3_requires_the_pinned_walle_and_native_library(self):
         """Other Walle releases can silently loosen strict tool constraints."""
@@ -1085,6 +1995,25 @@ class TestKimiK3WalleStartup(CustomTestCase):
         ):
             make_serving(tool_call_parser="kimi_k3")
             check_mock.assert_not_called()
+
+    def test_unknown_default_level_stops_k3_from_starting(self):
+        """A typo in SGLANG_KIMI_K3_WALLE_LEVEL must fail startup, not validate
+        every request at a level nobody chose."""
+        reset_context()
+        self.addCleanup(reset_context)
+        with (
+            envs.SGLANG_KIMI_K3_WALLE_LEVEL.override("medium"),
+            patch("sglang.srt.entrypoints.openai.serving_chat.check_walle_installed"),
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                "SGLANG_KIMI_K3_WALLE_LEVEL must be one of loose, lite, strict, "
+                "ultra, got 'medium'",
+            ):
+                make_serving(tool_call_parser="kimi_k3")
+            make_serving()
+            with envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False):
+                make_serving(tool_call_parser="kimi_k3")
 
 
 class TestKimiK3WalleDisabledFallback(_ToolSchemaServingTest):
