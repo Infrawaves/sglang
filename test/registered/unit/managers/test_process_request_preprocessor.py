@@ -354,7 +354,12 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         from sglang.srt.parser.template_manager import TemplateManager
-        from sglang.srt.runtime_context import get_model, get_serving, publish
+        from sglang.srt.runtime_context import (
+            get_model,
+            get_serving,
+            publish,
+            reset_context,
+        )
         from sglang.srt.server_args import ServerArgs
 
         cls.model_dir = tempfile.mkdtemp(prefix="sglang-tiny-")
@@ -374,6 +379,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
             default_chat_template_kwargs={"server_default": "from_child"},
         )
         publish(server_args, role="tokenizer")
+        cls.addClassCleanup(reset_context)
         cls.tokenizer_manager = TokenizerManager.create_for_request_preprocessing(
             server_args
         )
@@ -647,7 +653,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         )
 
     def test_responses_preprocessing_counts_toward_ttft_and_gt_arrival(self):
-        """Queued conversion used to shift both timing origins to generation."""
+        """TTFT and cache GT use request arrival before preprocessing is queued."""
         from sglang.srt.cache_accounting import gt
         from sglang.srt.disaggregation.mode import DisaggregationMode
         from sglang.srt.entrypoints.openai import serving_responses
@@ -845,10 +851,14 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
     def test_process_messages_packs_large_prompts(self):
         request = _chat_request(content="long prompt " * 250)
         expected = self._handler()._process_messages(
-            request.model_copy(deep=True), False
+            request.model_copy(deep=True), is_multimodal=False
         )
         status, processed, packed, kwargs = self.preprocessor._pool.submit(
-            prp._child_process_messages, OpenAIServingChat, request, False, False
+            prp._child_process_messages,
+            OpenAIServingChat,
+            request,
+            is_multimodal=False,
+            output_constrained=False,
         ).result(timeout=10)
         self.assertEqual(status, "ok")
         self.assertFalse(processed.prompt_ids)
@@ -857,7 +867,9 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         self.assertEqual(kwargs, {"server_default": "from_child"})
 
         actual, merged = asyncio.run(
-            self.preprocessor.process_messages(request, False, request_id="resp_long")
+            self.preprocessor.process_messages(
+                request, is_multimodal=False, request_id="resp_long"
+            )
         )
         self.assertEqual(actual, expected)
         self.assertEqual(merged, kwargs)
@@ -871,7 +883,9 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         self.addCleanup(pool.shutdown)
         self.assertTrue(_wait(lambda: pool.ready))
         result = asyncio.run(
-            pool.process_messages(_chat_request(), False, request_id="resp_unsupported")
+            pool.process_messages(
+                _chat_request(), is_multimodal=False, request_id="resp_unsupported"
+            )
         )
         self.assertIsNone(result)
 
@@ -886,7 +900,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         ):
             asyncio.run(
                 self.preprocessor.process_messages(
-                    request, False, request_id="resp_error"
+                    request, is_multimodal=False, request_id="resp_error"
                 )
             )
 
@@ -907,6 +921,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         self.assertIsNotNone(msg.message_start_tool_call_constraint())
 
     def test_responses_process_mode_error_does_not_leak_remote_traceback(self):
+        """HTTP 400 includes the explicit cause but omits the child traceback."""
         handler = self._handler(OpenAIServingResponses)
         for arguments, cause in (("[]", "None"), ("{", "unexpected end of data")):
             call = {
@@ -1055,6 +1070,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         )
 
     def test_responses_restart_failure_falls_back_once_per_request(self):
+        """A failed pool restart leads to one thread conversion per request."""
         manager = self.tokenizer_manager
         handler = self._handler(OpenAIServingResponses)
         preprocessor = self._start(manager, self.template_manager)

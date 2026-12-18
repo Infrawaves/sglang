@@ -21,18 +21,18 @@ still holds the GIL for most of its runtime, so a 300k-token prompt stalls the
 loop -- and with it the next token of every other request this worker streams
 -- by hundreds of milliseconds.
 
-``SGLANG_REQUEST_PREPROCESSOR_MODE=process`` runs the same conversion in
-dedicated child processes. Each child rebuilds the tokenizer, chat template and
-serving handler from the worker's config, so the loop only pays for handing the
-request over and taking the result back.
+With ``SGLANG_REQUEST_PREPROCESSOR_MODE=process``, each child rebuilds the tokenizer,
+chat template and serving handlers from the worker's config.
+Children replay the config overrides recorded when the pool started;
+later overrides stay in the parent.
 
-Fallbacks keep requests working rather than failing them: handlers that do not
-opt in (``supports_process_preprocessing``), a conversion that reads more of the
-HTTP request than its headers, a pool that fails to start or breaks, and a child
-whose tokenizer/template fingerprint differs from the parent's all use the
-in-process thread path. Children replay the config overrides the parent had
-recorded when the pool started (e.g. parsers resolved from the chat template);
-later overrides are not propagated.
+Handlers that opt in via ``supports_process_preprocessing`` offload request conversion.
+Non-Harmony Responses requests use the child's ``OpenAIServingChat`` handler
+for ``_process_messages`` only. Beam's lazy tool constraint cannot cross IPC,
+so the parent repeats that step on the in-process thread.
+
+Conversions also fall back to the thread if they need more than HTTP headers,
+if the pool or handler is unavailable, or if tokenizer or template fingerprints differ.
 """
 
 from __future__ import annotations
@@ -575,9 +575,9 @@ class ProcessRequestPreprocessor:
             "Request preprocessor disabled, falling back to the in-process thread: %s",
             reason,
         )
-        # CPython marks the pool broken before invoking callbacks under its
-        # shutdown lock. The manager already owns teardown in that case. A
-        # warmup task can itself raise BrokenProcessPool on a healthy executor.
+        # When CPython marks a pool broken, its manager owns teardown.
+        # It runs callbacks under the shutdown lock, so shutdown would deadlock.
+        # A warmup task can raise BrokenProcessPool on a healthy executor.
         if warmup_pool is not None and warmup_pool._broken:
             return
         if pool is not None:

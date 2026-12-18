@@ -401,10 +401,9 @@ class Envs:
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
     SGLANG_LOG_REQUEST_EXCEEDED_MS = EnvInt(-1)
-    # WARNING when chat tool schema validation (on the tokenizer worker's event
-    # loop) or request conversion on the in-process preprocessing thread
-    # (queueing excluded) takes at least this many ms; either delays the next
-    # token of every stream on that worker. <= 0 disables.
+    # Warn when tool schema validation or conversion takes at least this many ms.
+    # Set to 0 or less to disable warnings.
+    # Thread timing excludes queueing; process timing includes queueing and IPC.
     SGLANG_LOG_SLOW_PREPROCESSING_MS = EnvInt(200)
     # WARNING (with the blocking call's stack) when a tokenizer worker's event
     # loop stops running callbacks for at least this many ms. <= 0 disables.

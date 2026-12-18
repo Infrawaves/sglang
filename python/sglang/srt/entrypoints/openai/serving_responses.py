@@ -208,8 +208,8 @@ _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotati
 class OpenAIServingResponses(OpenAIServingChat):
     """Handler for /v1/responses requests"""
 
-    # Not instantiated in preprocessor children; _make_request delegates
-    # _process_messages to the child's OpenAIServingChat instance.
+    # Children instantiate OpenAIServingChat instead of OpenAIServingResponses.
+    # Only _process_messages runs there for Responses requests.
     supports_process_preprocessing = False
 
     def __init__(
