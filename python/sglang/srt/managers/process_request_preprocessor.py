@@ -594,6 +594,9 @@ class ProcessRequestPreprocessor:
                 return
             self._restarts += 1
             restarts = self._restarts
+            self._pool = None
+            self._ready = False
+        pool.shutdown(wait=False, cancel_futures=True)
         if restarts > _MAX_POOL_RESTARTS:
             self._disable(
                 f"the process pool broke {restarts} times; last error: {exc!r}"
@@ -606,8 +609,10 @@ class ProcessRequestPreprocessor:
             restarts,
             _MAX_POOL_RESTARTS,
         )
-        pool.shutdown(wait=False, cancel_futures=True)
-        self._start_pool()
+        try:
+            self._start_pool()
+        except Exception as e:  # noqa: BLE001 - restart is best effort
+            self._disable(f"failed to restart the process pool: {e!r}")
 
     def shutdown(self) -> None:
         with self._lock:

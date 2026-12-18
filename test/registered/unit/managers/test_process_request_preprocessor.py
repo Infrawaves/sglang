@@ -1,6 +1,7 @@
 """Tests for the process-mode request preprocessor (SGLANG_REQUEST_PREPROCESSOR_MODE=process)."""
 
 import asyncio
+import errno
 import functools
 import json
 import os
@@ -1148,6 +1149,39 @@ class TestProcessRequestPreprocessorDisables(TestProcessRequestPreprocessorEndTo
             handler_classes=(OpenAIServingChat,),
             num_processes=1,
         )
+
+    def test_responses_restart_failure_falls_back_once_per_request(self):
+        manager = self.tokenizer_manager
+        handler = self._handler(OpenAIServingResponses)
+        preprocessor = self._start(manager, self.template_manager)
+        self.addCleanup(preprocessor.shutdown)
+        self.assertTrue(_wait(lambda: preprocessor.ready))
+        for pid in list(preprocessor._pool._processes):
+            os.kill(pid, signal.SIGKILL)
+
+        with (
+            mock.patch.object(manager, "process_request_preprocessor", preprocessor),
+            mock.patch.object(
+                prp,
+                "ProcessPoolExecutor",
+                side_effect=OSError(errno.EMFILE, "Too many open files"),
+            ) as restart,
+            mock.patch.object(
+                manager,
+                "run_in_request_preprocessor",
+                wraps=manager.run_in_request_preprocessor,
+            ) as thread,
+        ):
+            for _ in range(2):
+                _, _, _, msg = asyncio.run(
+                    self._make_responses_request(handler, self._responses_request())
+                )
+                self.assertTrue(msg.prompt_ids)
+                thread.assert_awaited_once()
+                thread.reset_mock()
+            restart.assert_called_once()
+            self.assertFalse(preprocessor.ready)
+            self.assertIsNone(preprocessor._pool)
 
     def test_fingerprint_mismatch_disables(self):
         template_manager = SimpleNamespace(
