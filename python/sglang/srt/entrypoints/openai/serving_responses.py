@@ -1096,6 +1096,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         preprocessor = self.tokenizer_manager.process_request_preprocessor
         if preprocessor is not None:
             offloaded = await preprocessor.process_messages(
+                request_id=request.request_id,
                 chat_request=chat_request,
                 is_multimodal=is_multimodal,
                 output_constrained=output_constrained,

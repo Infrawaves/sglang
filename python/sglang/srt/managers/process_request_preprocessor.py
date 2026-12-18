@@ -64,6 +64,8 @@ from typing import (
     Union,
 )
 
+from sglang.srt.environ import envs
+
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
@@ -402,6 +404,13 @@ def _child_error(exc: Exception) -> Tuple[Any, ...]:
     return ("error", _portable_exception(exc), traceback.format_exc(), original_cause)
 
 
+def _timed_child_call(fn, *args):
+    # Local workers share the parent's monotonic clock. Include packing in execution.
+    started = time.monotonic_ns()
+    result = fn(*args)
+    return result, started, time.monotonic_ns()
+
+
 def _child_convert(handler_cls: type, request: Any, raw_headers):
     handler = _CHILD_STATE.handler(handler_cls)
     raw_request = None if raw_headers is None else _HeadersOnlyRequest(raw_headers)
@@ -620,6 +629,8 @@ class ProcessRequestPreprocessor:
         *,
         fn: Any,
         args: Union[Tuple[Any, ...], Callable[[], Tuple[Any, ...]]],
+        api: str,
+        rid: Optional[Union[str, List[str]]],
         error_key: str,
         error_label: str,
     ) -> Optional[Tuple[Any, ...]]:
@@ -634,9 +645,12 @@ class ProcessRequestPreprocessor:
             return None
         try:
             call_args = args() if callable(args) else args
-            result = await asyncio.get_running_loop().run_in_executor(
-                pool, fn, *call_args
+            loop = asyncio.get_running_loop()
+            submitted = time.monotonic_ns()
+            result, started, finished = await loop.run_in_executor(
+                pool, _timed_child_call, fn, *call_args
             )
+            received = time.monotonic_ns()
         except BrokenProcessPool as e:
             self._handle_broken_pool(pool, e)
             return None
@@ -665,6 +679,21 @@ class ProcessRequestPreprocessor:
             raise _local_exception(exc) from _RemoteTraceback(
                 remote_tb, original_cause=original_cause
             )
+
+        threshold_ms = envs.SGLANG_LOG_SLOW_PREPROCESSING_MS.get()
+        total_ms = (received - submitted) / 1_000_000
+        if threshold_ms > 0 and total_ms >= threshold_ms:
+            logger.warning(
+                "Slow request conversion in process pool: "
+                "api=%s, rid=%s, total_ms=%.3f, queue_ms=%.3f, "
+                "execution_ms=%.3f, return_ms=%.3f",
+                api,
+                rid,
+                total_ms,
+                (started - submitted) / 1_000_000,
+                (finished - started) / 1_000_000,
+                (received - finished) / 1_000_000,
+            )
         return result
 
     async def convert(
@@ -680,6 +709,8 @@ class ProcessRequestPreprocessor:
             return None
         result = await self._run_in_pool(
             fn=_child_convert,
+            api="chat",
+            rid=getattr(request, "rid", None),
             args=lambda: (type(handler), request, snapshot_headers(raw_request)),
             error_key="convert-error",
             error_label="request conversion",
@@ -703,6 +734,7 @@ class ProcessRequestPreprocessor:
         chat_request: Any,
         is_multimodal: bool,
         *,
+        request_id: str,
         output_constrained: bool = False,
     ) -> Optional[Tuple[Any, Any]]:
         """Run ``OpenAIServingChat._process_messages`` in a child process.
@@ -715,6 +747,8 @@ class ProcessRequestPreprocessor:
             return None
         result = await self._run_in_pool(
             fn=_child_process_messages,
+            api="responses",
+            rid=request_id,
             args=(handler_cls, chat_request, is_multimodal, output_constrained),
             error_key="process-messages-error",
             error_label="message processing",

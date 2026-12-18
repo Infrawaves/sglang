@@ -520,6 +520,54 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
     def _handler(self, cls=OpenAIServingChat):
         return cls(self.tokenizer_manager, self.template_manager)
 
+    def test_process_slow_log(self):
+        chat = self._handler()
+        responses = self._handler(OpenAIServingResponses)
+
+        async def run():
+            for api in ("chat", "responses"):
+                rid = f"{api}_slow_123"
+                for threshold in (200, 0, -1, 10**9):
+                    with (
+                        self.subTest(api=api, threshold=threshold),
+                        self._forbid_thread_fallback(),
+                        envs.SGLANG_LOG_SLOW_PREPROCESSING_MS.override(threshold),
+                        mock.patch.object(prp, "time", wraps=time) as clock,
+                        mock.patch.object(prp.logger, "warning") as warning,
+                    ):
+                        # Backdate submission only; keep the real spawn/IPC path.
+                        offsets = iter((1_000_000_000, 0))
+                        clock.monotonic_ns.side_effect = (
+                            lambda: time.monotonic_ns() - next(offsets)
+                        )
+                        if api == "chat":
+                            await chat._run_request_conversion(
+                                _chat_request(rid=rid), _RawRequest({})
+                            )
+                        else:
+                            await self._make_responses_request(
+                                responses, self._responses_request(request_id=rid)
+                            )
+                        if threshold != 200:
+                            warning.assert_not_called()
+                            continue
+                        warning.assert_called_once()
+                        fmt, *args = warning.call_args.args
+                        message = fmt % tuple(args)
+                        self.assertTrue(message.startswith("Slow request conversion"))
+                        self.assertIn(f"api={api}", message)
+                        self.assertIn(f"rid={rid}", message)
+                        total, queue, execution, returned = [
+                            float(re.search(rf"{key}_ms=([0-9.]+)", message)[1])
+                            for key in ("total", "queue", "execution", "return")
+                        ]
+                        self.assertGreaterEqual(queue, 1000)
+                        self.assertAlmostEqual(
+                            total, queue + execution + returned, delta=0.01
+                        )
+
+        asyncio.run(run())
+
     def test_matches_in_process_conversion(self):
         handler = self._handler()
         raw_request = _RawRequest(
@@ -568,7 +616,12 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         handler = self._handler()
 
         async def run():
-            with self.assertRaises(HTTPException) as ctx:
+            with (
+                mock.patch.object(prp, "time") as clock,
+                self.assertNoLogs(prp.logger, level="WARNING"),
+                self.assertRaises(HTTPException) as ctx,
+            ):
+                clock.monotonic_ns.side_effect = (0, time.monotonic_ns() + 10**9)
                 await handler._run_request_conversion(
                     _chat_request(), _RawRequest({"x-data-parallel-rank": "abc"})
                 )
@@ -612,11 +665,16 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         raw_request = _RawRequest({})
 
         async def run():
-            with self.assertLogs(prp.logger, level="WARNING") as logs:
+            with (
+                mock.patch.object(prp, "time") as clock,
+                self.assertLogs(prp.logger, level="WARNING") as logs,
+            ):
+                clock.monotonic_ns.side_effect = (0, time.monotonic_ns() + 10**9)
                 adapted, _ = await handler._run_request_conversion(
                     _chat_request(), raw_request
                 )
-            self.assertTrue(any("raw_request.client" in m for m in logs.output))
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("raw_request.client", logs.output[0])
             return adapted
 
         adapted = asyncio.run(run())
