@@ -492,6 +492,17 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
             )
         self.engine.register_memory.assert_not_called()
 
+    def test_fabric_weight_pool_skips_staging(self):
+        # The staging region is temporary; allocating it inside the fabric weight
+        # mem pool would consume cuMemCreate memory for the life of the process.
+        self.engine.scatter_transfer_sync_read_with_ticket.return_value = (
+            SimpleNamespace(drained=True, status=SimpleNamespace(name="COMPLETED"))
+        )
+        with envs.SGLANG_REMOTE_INSTANCE_WEIGHT_MEM_POOL.override("NVLINK"):
+            self.assertIs(self._load(), self.model)
+        self.direct.assert_called_once()
+        self.engine.register_memory.assert_not_called()
+
     def test_invalid_seed_address_skips_entire_read(self):
         self.seed.weights_info_dict["tail"] = (0, 11, 2)
         self.assertIs(self._load(), self.disk.return_value)

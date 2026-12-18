@@ -45,6 +45,7 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
+from sglang.srt.model_loader.weight_mem_pool import weight_mem_pool_requested
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     UndrainedWeightRead,
@@ -3341,6 +3342,12 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     elif not release_reader:
                         logger.info(
                             "Skipping RDMA staging for persistent registration."
+                        )
+                    elif weight_mem_pool_requested():
+                        # The fabric weight mem pool backs persistent weights;
+                        # a temporary staging region must not come from it.
+                        logger.info(
+                            "Skipping RDMA staging for the fabric weight memory pool."
                         )
                     else:
                         staging = try_register_rdma_staging_buffer(model, engine)
