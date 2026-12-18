@@ -630,7 +630,7 @@ class ProcessRequestPreprocessor:
         fn: Any,
         args: Union[Tuple[Any, ...], Callable[[], Tuple[Any, ...]]],
         api: str,
-        rid: Optional[Union[str, List[str]]],
+        rid: str | list[str] | None,
         error_key: str,
         error_label: str,
     ) -> Optional[Tuple[Any, ...]]:
@@ -648,7 +648,10 @@ class ProcessRequestPreprocessor:
             loop = asyncio.get_running_loop()
             submitted = time.monotonic_ns()
             result, started, finished = await loop.run_in_executor(
-                pool, _timed_child_call, fn, *call_args
+                pool,
+                _timed_child_call,
+                fn,
+                *call_args,
             )
             received = time.monotonic_ns()
         except BrokenProcessPool as e:

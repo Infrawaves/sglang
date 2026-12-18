@@ -536,17 +536,17 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                         mock.patch.object(prp.logger, "warning") as warning,
                     ):
                         # Backdate submission only; keep the real spawn/IPC path.
-                        offsets = iter((1_000_000_000, 0))
-                        clock.monotonic_ns.side_effect = (
-                            lambda: time.monotonic_ns() - next(offsets)
-                        )
+                        times = (time.monotonic_ns() - d for d in (10**9, 0))
+                        clock.monotonic_ns.side_effect = times
                         if api == "chat":
                             await chat._run_request_conversion(
-                                _chat_request(rid=rid), _RawRequest({})
+                                _chat_request(rid=rid),
+                                _RawRequest({}),
                             )
                         else:
                             await self._make_responses_request(
-                                responses, self._responses_request(request_id=rid)
+                                responses,
+                                self._responses_request(request_id=rid),
                             )
                         if threshold != 200:
                             warning.assert_not_called()
@@ -564,7 +564,9 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                         ]
                         self.assertGreaterEqual(queue, 1000)
                         self.assertAlmostEqual(
-                            total, queue + execution + returned, delta=0.01
+                            total,
+                            queue + execution + returned,
+                            delta=0.01,
                         )
 
         asyncio.run(run())
