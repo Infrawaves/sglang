@@ -31,6 +31,254 @@ _DEREGISTER_BACKOFF_S = 0.5
 # a retry with this -- they are done, not stuck.
 _MOONCAKE_ERR_ADDRESS_NOT_REGISTERED = -3
 
+# A sync timeout can leave DMA queued. Retain the destination storage and the
+# native operation for the lifetime of the failed worker if it cannot drain.
+# Dropping the last ticket can itself block in the native destructor.
+_undrained_weight_reads = []
+_RDMA_DRAIN_TIMEOUT_MS = 30_000
+_RDMA_BATCH_BYTES = 256 << 20
+
+
+class WeightRegistrationRollbackError(RuntimeError):
+    """A partial registration could not be released before any read began."""
+
+
+class UndrainedWeightRead(RuntimeError):
+    """The worker must exit without unregistering or reusing the destination."""
+
+
+def retain_reader_buffers(model, engine):
+    """Keep a failed reader's registered storage alive until the worker exits."""
+    _undrained_weight_reads.append((model, engine, None))
+
+
+def read_rdma_weight_batch(
+    model, engine, session, destinations, sources, sizes
+) -> bool:
+    """Only return when this batch can no longer touch the receive buffers."""
+    read = getattr(engine, "scatter_transfer_sync_read_with_ticket", None)
+    ticket = None
+    try:
+        if read is None:
+            # Older engines have no completion handle after a sync failure.
+            if (
+                engine.batch_transfer_sync_read(session, destinations, sources, sizes)
+                < 0
+            ):
+                raise RuntimeError("Legacy Mooncake read failed without a drain ticket")
+            return True
+
+        # One contiguous fragment per range. The pointers already include any
+        # offset into a tensor split across consecutive batches.
+        offsets = [[0] for _ in sizes]
+        ticket = read(
+            session,
+            destinations,
+            sizes,
+            sources,
+            sizes,
+            offsets,
+            offsets,
+            [[size] for size in sizes],
+        )
+        if not ticket.drained:
+            logger.warning(
+                "RDMA weight read from %s still in flight (%d bytes). "
+                "Waiting up to %d ms for DMA to drain.",
+                session,
+                sum(sizes),
+                _RDMA_DRAIN_TIMEOUT_MS,
+            )
+            ticket.drain(_RDMA_DRAIN_TIMEOUT_MS)
+        if not ticket.drained:
+            raise RuntimeError("Mooncake still reports outstanding DMA after drain")
+        return ticket.status.name == "COMPLETED"
+    except Exception as exc:
+        _undrained_weight_reads.append((model, engine, ticket))
+        raise UndrainedWeightRead(
+            f"Cannot confirm RDMA completion for {session}. Keeping weight buffers pinned."
+        ) from exc
+
+
+def try_register_rdma_staging_buffer(model, engine):
+    """Allocate a single receive region on the parameter device."""
+    import torch
+
+    device = None
+    total = 0
+    for name, param in model.named_parameters():
+        if not param.numel():
+            continue
+        if device is None:
+            device = param.device
+        if param.device != device:
+            logger.warning(
+                "Skipping RDMA staging for mixed devices (%s on %s, expected %s).",
+                name,
+                param.device,
+                device,
+            )
+            return None
+        if not param.is_cuda:
+            logger.warning("Skipping RDMA staging for %s on %s.", name, param.device)
+            return None
+        weight_transfer_layout(name, param)
+        if not param.data_ptr():
+            raise UnsupportedWeightLayout(f"Weight {name} has a null address")
+        total += param.numel() * param.element_size()
+    if not total:
+        logger.info("Skipping RDMA staging because all parameters are empty.")
+        return None
+
+    size = min(total, _RDMA_BATCH_BYTES)
+    try:
+        buffer = torch.empty(size, dtype=torch.uint8, device=device)
+        # A cached allocation can still have work queued on its owning stream.
+        if buffer.is_cuda:
+            torch.cuda.current_stream(device).synchronize()
+        ret = engine.register_memory(buffer.data_ptr(), size)
+        if ret != 0:
+            raise RuntimeError(f"register_memory returned {ret}")
+    except (RuntimeError, MemoryError) as exc:
+        logger.warning(
+            "RDMA staging unavailable (%s). Registering weight storage directly.",
+            exc,
+        )
+        return None
+    return buffer
+
+
+def read_staged_rdma_weight_batch(buffer, engine, session, targets, sources, sizes):
+    """Pack one RDMA read into the registered buffer, then scatter locally."""
+    import torch
+
+    ptr = buffer.data_ptr()
+    packed = []
+    for size in sizes:
+        packed.append(ptr)
+        ptr += size
+    if ptr - buffer.data_ptr() > buffer.numel():
+        raise ValueError("RDMA batch exceeds the registered staging buffer")
+    # The receive buffer owns the in-flight bytes. Keep it alive on timeout.
+    if not read_rdma_weight_batch(buffer, engine, session, packed, sources, sizes):
+        return False
+    offset = 0
+    for target, size in zip(targets, sizes, strict=True):
+        target.copy_(buffer[offset : offset + size], non_blocking=True)
+        offset += size
+    # The next RDMA write runs outside PyTorch's stream ordering.
+    if buffer.is_cuda:
+        torch.cuda.current_stream(buffer.device).synchronize()
+    return True
+
+
+def release_rdma_staging_buffer(buffer, engine):
+    """Keep the allocation out of the caching allocator if its MR stays live."""
+    blocks = [(buffer.data_ptr(), buffer.numel())]
+    if deregister_memory_region(engine, blocks, protocol="rdma"):
+        return True
+    retain_reader_buffers(buffer, engine)
+    return False
+
+
+def iter_weight_read_batches(
+    client_ptrs, seed_ptrs, lengths, protocol, *, staged=False
+):
+    """Bound the number of outstanding RDMA slices when a rail fails.
+
+    Mooncake can log a redispatch failure per queued 64 KiB slice. Read the
+    first slice of actual weights before queuing bulk data, then keep at most
+    256 MiB in each synchronous submission. A tensor can span submissions.
+    """
+    bulk_bytes = _RDMA_BATCH_BYTES
+    if protocol != "rdma":
+        if lengths:
+            yield client_ptrs, seed_ptrs, lengths
+        return
+
+    remaining = 64 << 10 if sum(lengths) > bulk_bytes else bulk_bytes
+    destinations, sources, sizes = [], [], []
+    for dst, src, length in zip(client_ptrs, seed_ptrs, lengths, strict=True):
+        offset = 0
+        while length > 0:
+            size = min(length, remaining)
+            # Staged destinations are byte views. Direct reads use addresses.
+            destinations.append(dst[offset : offset + size] if staged else dst + offset)
+            sources.append(src + offset)
+            sizes.append(size)
+            remaining -= size
+            if remaining == 0:
+                yield destinations, sources, sizes
+                destinations, sources, sizes = [], [], []
+                remaining = bulk_bytes
+            offset += size
+            length -= size
+    if sizes:
+        yield destinations, sources, sizes
+
+
+class UnsupportedWeightLayout(ValueError):
+    """A parameter cannot be read or written as a single byte range."""
+
+
+def weight_transfer_layout(name, weight):
+    """Describe the physical order only when the usual contiguous order differs."""
+    import torch
+
+    if not weight.numel():
+        return None
+    if weight.layout != torch.strided:
+        raise UnsupportedWeightLayout(
+            f"Weight {name} has unsupported layout {weight.layout}"
+        )
+    if weight.is_contiguous():
+        return None
+    if not torch.ops.aten.is_non_overlapping_and_dense(weight):
+        raise UnsupportedWeightLayout(
+            f"Weight {name} has gaps or overlapping elements "
+            f"(shape={tuple(weight.shape)}, stride={weight.stride()})"
+        )
+    # Use lists on both sides of the JSON round trip. Offsets are already
+    # included in data_ptr() and need not be identical on different hosts.
+    return [list(weight.shape), list(weight.stride())]
+
+
+def weight_layouts_match(seed, local) -> bool:
+    """A size-one dimension never contributes to a tensor's address."""
+    if seed is None or local is None:
+        return seed is local
+    shape, strides = local
+    return (
+        isinstance(seed, (tuple, list))
+        and len(seed) == 2
+        and isinstance(seed[0], (tuple, list))
+        and tuple(seed[0]) == tuple(shape)
+        and isinstance(seed[1], (tuple, list))
+        and len(seed[1]) == len(strides)
+        and all(
+            size == 1 or src == dst
+            for size, src, dst in zip(shape, seed[1], strides, strict=True)
+        )
+    )
+
+
+WeightInfo = tuple[int, int, int] | tuple[int, int, int, list[list[int]]]
+
+
+def _weight_info(name, weight, *, cuda_only=False) -> WeightInfo:
+    layout = weight_transfer_layout(name, weight)
+    if weight.numel():
+        if weight.device.type != "cuda" and (cuda_only or weight.device.type != "cpu"):
+            raise UnsupportedWeightLayout(
+                f"Weight {name} is on unsupported device {weight.device}"
+            )
+        if not weight.data_ptr():
+            raise UnsupportedWeightLayout(f"Weight {name} has a null address")
+    info = (weight.data_ptr(), weight.numel(), weight.element_size())
+    # Keep the three-field wire format for contiguous weights. A dense
+    # transpose needs the fourth field to rule out a different byte order.
+    return info if layout is None else (*info, layout)
+
 
 def _iter_manifest_parameters(model):
     """Every name a parameter answers to, not just the canonical one.
@@ -172,9 +420,8 @@ def get_remote_instance_transfer_engine_info_per_rank(
     try:
         response = requests.get(
             f"{seed_url}/get_remote_instance_transfer_engine_info",
-            params={
-                "rank": rank,
-            },
+            params={"rank": rank},
+            timeout=(5, 10),
         )
 
         if response.status_code != 200:
@@ -192,7 +439,9 @@ def get_remote_instance_transfer_engine_info_per_rank(
             data["remote_instance_transfer_engine_info"]
         )
     except Exception as e:
-        logger.error(f"Exception: {e}")
+        logger.error(
+            "Cannot fetch weight info from %s for rank=%d: %s", seed_url, rank, e
+        )
         return None
 
 
@@ -256,6 +505,15 @@ def _registration_failure_hint() -> str:
     )
 
 
+def _rollback_registration(engine, blocks, protocol=None):
+    # No DMA was submitted. A reader must stop before disk fallback, whereas
+    # a seed can withdraw this endpoint and let the engine tear down its MRs.
+    if not deregister_memory_region(engine, blocks, protocol=protocol):
+        raise WeightRegistrationRollbackError(
+            f"Could not roll back {len(blocks)} weight region(s) on protocol={protocol}"
+        )
+
+
 def register_memory_region(model, transfer_engine, protocol: Optional[str] = None):
     if importlib.util.find_spec("torch") is None:
         return register_memory_region_v1(model, transfer_engine)
@@ -264,7 +522,7 @@ def register_memory_region(model, transfer_engine, protocol: Optional[str] = Non
     vmm = register_memory_region_vmm(model, transfer_engine, protocol=protocol)
     if vmm is not None:
         return vmm
-    return register_memory_region_v2(model, transfer_engine)
+    return register_memory_region_v2(model, transfer_engine, protocol=protocol)
 
 
 def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] = None):
@@ -294,11 +552,7 @@ def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] =
     weight_mr_dict = {}
     spans = []
     for name, weight in _iter_manifest_parameters(model):
-        weight_mr_dict[name] = (
-            weight.data_ptr(),
-            weight.numel(),
-            weight.element_size(),
-        )
+        weight_mr_dict[name] = _weight_info(name, weight, cuda_only=True)
         nbytes = weight.numel() * weight.element_size()
         if nbytes:
             spans.append((weight.data_ptr(), nbytes))
@@ -345,9 +599,7 @@ def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] =
                 )
             registered_blocks.append((base, size))
     except BaseException:
-        # The caller only learns about blocks we return, so a partial registration
-        # would stay pinned with nobody holding a handle.
-        deregister_memory_region(transfer_engine, registered_blocks, protocol=protocol)
+        _rollback_registration(transfer_engine, registered_blocks, protocol)
         raise
 
     logger.debug(
@@ -397,11 +649,10 @@ def _unique_allocation_bases(spans):
 def deregister_memory_region(
     transfer_engine, registered_blocks, protocol: Optional[str] = None
 ) -> bool:
-    """Release the reader's registration of the given blocks.
+    """Return whether the reader can safely free the given blocks.
 
-    Reader side only: the seed keeps its registration, that is what it serves
-    handles from. ``protocol`` is the transport the engine was built with; it
-    decides whether releasing reclaims anything at all.
+    NVLink may retain descriptors even when freeing the storage is safe.
+    A secondary seed uses a fresh NVLink session for this reason.
     """
     if not registered_blocks:
         return True
@@ -479,7 +730,15 @@ def register_memory_region_v1(model, transfer_engine):
     seen_blocks = set()
     try:
         for name, weight in _iter_manifest_parameters(model):
+            # This legacy path is used when torch is unavailable.
+            weight_mr_dict[name] = (
+                weight.data_ptr(),
+                weight.numel(),
+                weight.element_size(),
+            )
             size = weight.numel() * weight.element_size()
+            if not size:
+                continue
             block = (weight.data_ptr(), size)
             # One registration per byte range; aliases would otherwise register
             # twice, and the second unregister_memory would fail.
@@ -492,15 +751,8 @@ def register_memory_region_v1(model, transfer_engine):
                     )
                 seen_blocks.add(block)
                 registered_blocks.append(block)
-            weight_mr_dict[name] = (
-                weight.data_ptr(),
-                weight.numel(),
-                weight.element_size(),
-            )
     except BaseException:
-        # The caller only learns about blocks we return, so a partial
-        # registration would stay pinned with nobody holding a handle.
-        deregister_memory_region(transfer_engine, registered_blocks)
+        _rollback_registration(transfer_engine, registered_blocks)
         raise
 
     end_tic = time.time()
@@ -508,51 +760,80 @@ def register_memory_region_v1(model, transfer_engine):
     return weight_mr_dict, registered_blocks
 
 
-def register_memory_region_v2(model, transfer_engine):
+def _disjoint_weight_blocks(blocks):
+    """A DLPack view may have its own storage inside a larger allocation."""
+    result = []
+    end = 0
+    for base, size in sorted(blocks, key=lambda block: (block[0], -block[1])):
+        if base < end:
+            if base + size <= end:
+                continue
+            raise UnsupportedWeightLayout(
+                f"Partially overlapping weight storage at {base:#x} crosses {end:#x}"
+            )
+        result.append((base, size))
+        end = base + size
+    return result
+
+
+def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = None):
     start_tic = time.time()
 
     weight_mr_dict = {}
-    weight_addr_set = set()
+    # Keep the view pointers for reads, but register their backing storage once.
+    # A fused weight may have no parameter at the start of its allocation.
+    storages = {}
     for name, weight in _iter_manifest_parameters(model):
-        weight_mr_dict[name] = (
-            weight.data_ptr(),
-            weight.numel(),
-            weight.element_size(),
+        weight_mr_dict[name] = _weight_info(
+            name, weight, cuda_only=protocol in NVLINK_PROTOCOLS
         )
-        weight_addr_set.add(weight.data_ptr())
+        if weight.numel():
+            storage = weight.untyped_storage()
+            base = storage.data_ptr()
+            size = storage.nbytes()
+            if not base or not (
+                base <= weight.data_ptr()
+                and weight.data_ptr() + weight.nbytes <= base + size
+            ):
+                raise UnsupportedWeightLayout(f"Weight {name} is outside its storage")
+            storages[base] = max(storages.get(base, 0), size)
 
     import torch
 
     memory_snapshot = torch.cuda.memory.memory_snapshot()
     weight_blocks_for_reg_mr = []
-    # Blocks in each segment have continuous physical addresses,
-    # so they can be merged for memory registration.
+    # Merge adjacent weight blocks only within the same allocator segment.
     for segment in memory_snapshot:
-        current_weight_block = None
-        blocks = segment.get("blocks", [])
-        for block in blocks:
-            address = block.get("address", -1)
-            size = block.get("size", -1)
-            state = block.get("state", "")
-            if address < 0 or size < 0 or state == "":
+        previous_end = None
+        for block in segment.get("blocks", []):
+            address = block.get("address")
+            if block.get("state") != "active_allocated" or address not in storages:
                 continue
-            # Only register active allocated memory blocks that hold weights.
-            if state == "active_allocated":
-                if address in weight_addr_set:
-                    if current_weight_block is None:
-                        current_weight_block = (address, size)
-                    elif current_weight_block[0] + current_weight_block[1] == address:
-                        current_weight_block = (
-                            current_weight_block[0],
-                            current_weight_block[1] + size,
-                        )
-                    else:
-                        weight_blocks_for_reg_mr.append(current_weight_block)
-                        current_weight_block = (address, size)
-        if current_weight_block is not None:
-            weight_blocks_for_reg_mr.append(current_weight_block)
+            size = block["size"]
+            if size < storages.pop(address):
+                raise RuntimeError(
+                    f"CUDA block at {address:#x} is smaller than its weight storage"
+                )
+            if address == previous_end:
+                start, length = weight_blocks_for_reg_mr[-1]
+                weight_blocks_for_reg_mr[-1] = (start, length + size)
+            else:
+                weight_blocks_for_reg_mr.append((address, size))
+            previous_end = address + size
 
-    # Register merged memory blocks that hold weights.
+    # K3 shared experts use a raw cudaMalloc IPC pool, invisible to PyTorch.
+    # Register each external storage separately in the same rollback scope.
+    if storages:
+        logger.info(
+            "Registering %d weight storage(s) outside the PyTorch allocator "
+            "snapshot (%.2f GiB).",
+            len(storages),
+            sum(storages.values()) / (1 << 30),
+        )
+        weight_blocks_for_reg_mr.extend(storages.items())
+
+    # Check both snapshot and external ranges before the first registration.
+    weight_blocks_for_reg_mr = _disjoint_weight_blocks(weight_blocks_for_reg_mr)
     registered_blocks = []
     try:
         for weight_block in weight_blocks_for_reg_mr:
@@ -566,9 +847,7 @@ def register_memory_region_v2(model, transfer_engine):
                 )
             registered_blocks.append(weight_block)
     except BaseException:
-        # The caller only learns about blocks we return, so a partial
-        # registration would stay pinned with nobody holding a handle.
-        deregister_memory_region(transfer_engine, registered_blocks)
+        _rollback_registration(transfer_engine, registered_blocks, protocol)
         raise
 
     end_tic = time.time()

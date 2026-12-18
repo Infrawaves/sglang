@@ -240,6 +240,7 @@ def build_load_config(
         remote_instance_weight_loader_transfer_engine=remote_instance_weight_transporter_engine,
         remote_instance_weight_loader_transfer_engine_session_id=remote_instance_weight_transporter_session_id,
         remote_instance_weight_loader_transfer_engine_protocol=remote_instance_weight_transporter_protocol,
+        remote_instance_weight_loader_start_seed_via_transfer_engine=get_model().remote_instance_weight_loader_start_seed_via_transfer_engine,
         modelexpress_url=modelexpress_url_of(server_args),
         modelexpress_transport=modelexpress_transport_of(server_args),
         modelopt_config=modelopt_config,

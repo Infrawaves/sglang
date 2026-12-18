@@ -45,11 +45,23 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
+from sglang.srt.model_loader.weight_mem_pool import weight_mem_pool_requested
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
+    UndrainedWeightRead,
+    UnsupportedWeightLayout,
+    WeightRegistrationRollbackError,
     deregister_memory_region,
     get_remote_instance_transfer_engine_info_per_rank,
+    iter_weight_read_batches,
+    read_rdma_weight_batch,
+    read_staged_rdma_weight_batch,
     register_memory_region,
+    release_rdma_staging_buffer,
+    retain_reader_buffers,
+    try_register_rdma_staging_buffer,
+    weight_layouts_match,
+    weight_transfer_layout,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -144,6 +156,7 @@ from sglang.srt.utils import (
     rank0_log,
     set_weight_attrs,
 )
+from sglang.srt.weight_cache.protocol import compute_global_rank
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -3161,7 +3174,15 @@ def _should_release_reader_registration(protocol: Optional[str]) -> bool:
     return protocol not in NVLINK_PROTOCOLS
 
 
-def _seed_endpoint_for_local_engine(seed_info, protocol: Optional[str]):
+def _reader_protocol(load_config: LoadConfig) -> str:
+    return (
+        load_config.remote_instance_weight_loader_transfer_engine_protocol
+        or envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get()
+        or envs.MOONCAKE_PROTOCOL.get()
+    )
+
+
+def _seed_endpoint_for_local_engine(seed_info, protocol: str):
     # ``protocol`` is what the engine was actually initialized with, carried from
     # the transporter that resolved it against the seed's offer.
     from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
@@ -3170,10 +3191,6 @@ def _seed_endpoint_for_local_engine(seed_info, protocol: Optional[str]):
     from sglang.srt.utils.network import get_local_ip_auto
     from sglang.srt.utils.nvlink_fabric_utils import get_nvlink_fabric_identity
 
-    if protocol is None:
-        protocol = (
-            envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get() or envs.MOONCAKE_PROTOCOL.get()
-        )
     on_nvlink = protocol in NVLINK_PROTOCOLS
     endpoint = seed_info.endpoint_for(
         protocol=protocol,
@@ -3299,69 +3316,104 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             load_config.remote_instance_weight_loader_backend
             == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE
         ):
-            if load_config.remote_instance_weight_loader_transfer_engine is None:
-                raise RuntimeError(
-                    "Transfer engine is not initialized for remote instance "
-                    "model loader with `transfer_engine` backend. "
-                )
-            logger.info(
-                "TransferEngine registering memory regions (this may take a few seconds)..."
-            )
-            # register memory region
-            register_tic = time.time()
-            (
-                self.remote_instance_transfer_engine_weight_info,
-                registered_blocks,
-            ) = register_memory_region(
-                model,
-                load_config.remote_instance_weight_loader_transfer_engine,
-                protocol=load_config.remote_instance_weight_loader_transfer_engine_protocol,
-            )
-            logger.info(
-                "TransferEngine memory regions have been successfully registered "
-                "in %.2fs.",
-                time.time() - register_tic,
-            )
-
-            # transfer weights
+            engine = load_config.remote_instance_weight_loader_transfer_engine
+            engine_protocol = _reader_protocol(load_config)
+            self.remote_instance_transfer_engine_weight_info = None
+            staging = None
+            registered_blocks = None
+            release_reader = _should_release_reader_registration(engine_protocol)
             success = False
             try:
+                if engine is None:
+                    # A failed local initialization must join the same vote as
+                    # peers that have already read their weights.
+                    raise RuntimeError("No usable remote-instance TransferEngine")
+                logger.info(
+                    "TransferEngine registering memory regions (this may take a few seconds)..."
+                )
+                register_tic = time.monotonic()
+                if envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.get():
+                    if engine_protocol != "rdma" or device_config.device.type != "cuda":
+                        logger.info(
+                            "Skipping RDMA staging for protocol=%s, device=%s.",
+                            engine_protocol,
+                            device_config.device,
+                        )
+                    elif not release_reader:
+                        logger.info(
+                            "Skipping RDMA staging for persistent registration."
+                        )
+                    elif weight_mem_pool_requested():
+                        # The fabric weight mem pool backs persistent weights;
+                        # a temporary staging region must not come from it.
+                        logger.info(
+                            "Skipping RDMA staging for the fabric weight memory pool."
+                        )
+                    else:
+                        staging = try_register_rdma_staging_buffer(model, engine)
+                if staging is None:
+                    reader_info, registered_blocks = register_memory_region(
+                        model, engine, protocol=engine_protocol
+                    )
+                    regions = len(registered_blocks)
+                    registered_bytes = sum(size for _, size in registered_blocks)
+                else:
+                    regions = 1
+                    registered_bytes = staging.numel()
+                logger.info(
+                    "TransferEngine memory regions have been successfully registered "
+                    "in %.2fs. mode=%s regions=%d registered=%.2f MiB",
+                    time.monotonic() - register_tic,
+                    "staged" if staging is not None else "direct",
+                    regions,
+                    registered_bytes / (1 << 20),
+                )
                 success = self.load_model_from_remote_instance_by_transfer_engine(
                     model,
-                    load_config.remote_instance_weight_loader_transfer_engine,
+                    engine,
                     f"http://{load_config.remote_instance_weight_loader_seed_instance_ip}:{load_config.remote_instance_weight_loader_seed_instance_service_port}",
                     load_config.tp_rank,
+                    staging=staging,
+                    protocol=engine_protocol,
                 )
+            except UnsupportedWeightLayout as exc:
+                logger.warning("Cannot transfer weights from the seed. %s", exc)
+            except WeightRegistrationRollbackError:
+                logger.exception(
+                    "Could not roll back the reader's weight registration."
+                )
+                retain_reader_buffers(model, engine)
+                success = None
+            except UndrainedWeightRead:
+                logger.exception("Cannot safely release the RDMA weight buffers.")
+                success = None
             except Exception:
                 logger.exception("Transfer from the seed instance raised.")
                 success = False
-            # Runs before the release below: a rank that succeeded alone still
-            # needs its registration freed to have room for the checkpoint.
-            success = self._all_ranks_succeeded(success is True)
-            # Unconditional on failure, so the disk fallback has room to load
-            # into; otherwise it depends on what the registration cost.
-            engine_protocol = (
-                load_config.remote_instance_weight_loader_transfer_engine_protocol
-            )
+            if staging is not None and success is not None:
+                # This temporary allocation is never used by post_load_weights.
+                # Release before any collective, including a peer's abort vote.
+                if not release_rdma_staging_buffer(staging, engine):
+                    logger.error("Could not release the RDMA staging buffer.")
+                    success = None
+                staging = None
+            # A peer's failure also requires releasing persistent registrations
+            # before the checkpoint can be loaded.
+            success = self._all_ranks_succeeded(success)
+            # K3 can replace parameter storage during post-load. Finish cleanup
+            # while the original allocations are still owned by the skeleton.
             released = True
-            if not success or _should_release_reader_registration(engine_protocol):
-                deregister_tic = time.time()
-                released = deregister_memory_region(
-                    load_config.remote_instance_weight_loader_transfer_engine,
-                    registered_blocks,
-                    protocol=engine_protocol,
+            if registered_blocks is not None and (
+                not success
+                or release_reader
+                or load_config.remote_instance_weight_loader_start_seed_via_transfer_engine
+            ):
+                released = self._release_reader(
+                    model, engine, registered_blocks, engine_protocol
                 )
-                logger.info(
-                    "TransferEngine memory regions have been deregistered in %.2fs.",
-                    time.time() - deregister_tic,
-                )
+                registered_blocks = None
+            self._all_ranks_succeeded(True if released else None)
             if not success:
-                if not released:
-                    raise RuntimeError(
-                        "Failed to load weights from the seed instance, and its "
-                        "RDMA registration could not be released. Disk loading "
-                        "would OOM against the pinned memory."
-                    )
                 # The skeleton holds a full copy of the weights, which will
                 # not fit alongside the one the fallback builds.
                 del model
@@ -3369,6 +3421,12 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     model_config=model_config,
                     device_config=device_config,
                 )
+            # K3 exchanges IPC handles in a subgroup here. Propagate errors
+            # to the worker supervisor: a world vote could deadlock against
+            # peers still inside that subgroup.
+            post_load_weights(model)
+            if registered_blocks is not None:
+                self.remote_instance_transfer_engine_weight_info = reader_info
         elif (
             load_config.remote_instance_weight_loader_backend
             == RemoteInstanceWeightLoaderBackend.MODELEXPRESS
@@ -3392,20 +3450,43 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         return model.eval()
 
     @staticmethod
-    def _all_ranks_succeeded(local_success: bool) -> bool:
+    def _release_reader(model, engine, blocks, protocol: str) -> bool:
+        start = time.monotonic()
+        if not deregister_memory_region(engine, blocks, protocol=protocol):
+            retain_reader_buffers(model, engine)
+            logger.error("Could not release the reader's weight registration.")
+            return False
+        logger.info(
+            "TransferEngine memory regions have been deregistered in %.2fs.",
+            time.monotonic() - start,
+        )
+        return True
+
+    @staticmethod
+    def _all_ranks_succeeded(local_success: bool | None) -> bool:
         """True only if every rank loaded from the seed.
 
         SGLang is SPMD, so a rank falling back alone leaves the group serving a
         mix of seed and checkpoint weights, which the barrier after loading does
         not catch.
         """
+        # None means a worker still owns live RDMA buffers. No rank may enter
+        # post-load collectives or start a disk load in that case.
         try:
             group = get_parallel().world_group
-            if group.world_size <= 1:
-                return local_success
-            all_success = group.all_gather_object(local_success)
         except (AssertionError, AttributeError, RuntimeError):
-            return local_success
+            group = None
+        all_success = (
+            group.all_gather_object(local_success)
+            if group is not None and group.world_size > 1
+            else [local_success]
+        )
+        undrained = [rank for rank, ok in enumerate(all_success) if ok is None]
+        if undrained:
+            raise RuntimeError(
+                f"RDMA weight reads may still be in flight or memory may remain "
+                f"registered on ranks {undrained}. Stopping startup before disk fallback."
+            )
 
         if not all(all_success):
             failed = [rank for rank, ok in enumerate(all_success) if not ok]
@@ -3447,6 +3528,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             load_format=fallback_format,
             download_dir=self.load_config.download_dir,
             tp_rank=self.load_config.tp_rank,
+            load_group=self.load_config.load_group,
         )
         return get_model_loader(fallback_config, model_config).load_model(
             model_config=model_config, device_config=device_config
@@ -3503,19 +3585,18 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         current_platform.empty_cache()
 
     def load_model_from_remote_instance_by_transfer_engine(
-        self, model, transfer_engine, seed_url, tp_rank
+        self, model, transfer_engine, seed_url, tp_rank, *, staging=None, protocol=None
     ) -> bool:
-        # get remote weights metadata from source instance
-        seed_info = get_remote_instance_transfer_engine_info_per_rank(seed_url, tp_rank)
+        parallel = get_parallel()
+        rank = compute_global_rank(parallel.tp_size, parallel.pp_rank, tp_rank)
+        seed_info = get_remote_instance_transfer_engine_info_per_rank(seed_url, rank)
         if seed_info is None:
             logger.error("Cannot get transfer engine session or weight info.")
             return False
         # Pointers and session id are per-endpoint, so read the one matching
         # the engine this rank built.
-        endpoint = _seed_endpoint_for_local_engine(
-            seed_info,
-            self.load_config.remote_instance_weight_loader_transfer_engine_protocol,
-        )
+        protocol = protocol or _reader_protocol(self.load_config)
+        endpoint = _seed_endpoint_for_local_engine(seed_info, protocol)
         if endpoint is None:
             return False
         seed_transfer_engine_session_id = endpoint.session_id
@@ -3531,7 +3612,21 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 logger.error(f"Cannot find weight info for {name}.")
                 return False
 
-            seed_ptr, seed_numel, seed_element_size = weight_info
+            if len(weight_info) not in (3, 4):
+                logger.error("Invalid weight metadata for %s.", name)
+                return False
+            seed_ptr, seed_numel, seed_element_size = weight_info[:3]
+            seed_layout = weight_info[3] if len(weight_info) == 4 else None
+            try:
+                local_layout = weight_transfer_layout(name, tensor)
+            except UnsupportedWeightLayout as exc:
+                logger.warning("Cannot transfer weights from the seed. %s", exc)
+                return False
+            if not weight_layouts_match(seed_layout, local_layout):
+                logger.error(
+                    "Weight storage layout does not match the seed for %s.", name
+                )
+                return False
             if (
                 seed_numel != tensor.numel()
                 or seed_element_size != tensor.element_size()
@@ -3542,26 +3637,102 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     f"got ({tensor.numel()}, {tensor.element_size()})"
                 )
                 return False
-            client_ptr = tensor.data_ptr()
             client_len = tensor.numel() * tensor.element_size()
+            if not client_len:
+                continue
+            if not isinstance(seed_ptr, int) or seed_ptr <= 0:
+                logger.error("Invalid seed address for nonempty weight %s.", name)
+                return False
             seed_ptr_list.append(seed_ptr)
-            client_ptr_list.append(client_ptr)
+            if staging is not None:
+                # Match the physical bytes used by the direct path, including
+                # nonzero storage offsets and packed quantized weight layouts.
+                flat = tensor.detach().as_strided((tensor.numel(),), (1,))
+                client_ptr_list.append(flat.view(torch.uint8))
+            else:
+                client_ptr_list.append(tensor.data_ptr())
             client_len_list.append(client_len)
 
         # load weights from source instance through TransferEngine
         total_bytes = sum(client_len_list)
-        transfer_tic = time.time()
-        ret = transfer_engine.batch_transfer_sync_read(
-            seed_transfer_engine_session_id,
+        transfer_tic = time.monotonic()
+        completed_bytes = 0
+        last_progress = transfer_tic
+        read = (
+            read_staged_rdma_weight_batch
+            if staging is not None
+            else read_rdma_weight_batch
+        )
+        for destinations, sources, sizes in iter_weight_read_batches(
             client_ptr_list,
             seed_ptr_list,
             client_len_list,
-        )
-        if ret < 0:
-            logger.error(f"batch transfer failed, error: {ret}")
-            return False
+            protocol,
+            staged=staging is not None,
+        ):
+            batch_tic = time.monotonic()
+            batch_bytes = sum(sizes)
+            if protocol == "rdma":
+                try:
+                    ok = read(
+                        staging if staging is not None else model,
+                        transfer_engine,
+                        seed_transfer_engine_session_id,
+                        destinations,
+                        sources,
+                        sizes,
+                    )
+                except UndrainedWeightRead:
+                    logger.error(
+                        "Unconfirmed RDMA weight read rank=%d seed=%s "
+                        "completed=%d/%d bytes batch=%d bytes after %.3fs",
+                        rank,
+                        seed_transfer_engine_session_id,
+                        completed_bytes,
+                        total_bytes,
+                        batch_bytes,
+                        time.monotonic() - batch_tic,
+                    )
+                    raise
+            else:
+                ok = (
+                    transfer_engine.batch_transfer_sync_read(
+                        seed_transfer_engine_session_id, destinations, sources, sizes
+                    )
+                    >= 0
+                )
+            now = time.monotonic()
+            if not ok:
+                logger.error(
+                    "batch transfer failed (rank=%d, seed=%s, protocol=%s, "
+                    "completed=%d/%d bytes, batch=%d bytes, elapsed=%.3fs)",
+                    rank,
+                    seed_transfer_engine_session_id,
+                    protocol,
+                    completed_bytes,
+                    total_bytes,
+                    batch_bytes,
+                    now - batch_tic,
+                )
+                return False
+            if protocol == "rdma":
+                report = completed_bytes == 0 or now - last_progress >= 10
+                logger.log(
+                    logging.INFO if report else logging.DEBUG,
+                    "RDMA weight read rank=%d seed=%s completed=%d/%d bytes "
+                    "batch=%d bytes in %.3fs",
+                    rank,
+                    seed_transfer_engine_session_id,
+                    completed_bytes + batch_bytes,
+                    total_bytes,
+                    batch_bytes,
+                    now - batch_tic,
+                )
+                if report:
+                    last_progress = now
+            completed_bytes += batch_bytes
 
-        transfer_elapsed = time.time() - transfer_tic
+        transfer_elapsed = time.monotonic() - transfer_tic
         logger.info(
             "Weight transfer over %s done: %.2f GiB in %.2fs (%.2f GiB/s) over "
             "%d tensors.",
@@ -3571,8 +3742,6 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             total_bytes / (1 << 30) / max(transfer_elapsed, 1e-9),
             len(client_len_list),
         )
-
-        post_load_weights(model)
 
         return True
 
