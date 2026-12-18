@@ -4938,6 +4938,8 @@ class OpenAIServingChat(OpenAIServingBase):
         history_tool_calls_cnt: int | tuple[int, set[str]],
     ) -> str:
         """Process for generating a new and unique `tool_call_id`"""
+        # Kimi-K2 requires `functions.{name}:{idx}` in its chat template.
+        # Kimi-K3 uses `{name}_{idx}`. Other models can use a random UUID.
         if self.tool_call_parser == "kimi_k3":
             if isinstance(history_tool_calls_cnt, int):
                 return (
