@@ -8635,6 +8635,7 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
         return messages
 
     def test_k3_tool_ids_continue_across_functions_and_parallel_calls(self):
+        """Renaming a tool must not discard the sequence in its old call IDs."""
         self.chat.tool_call_parser = "kimi_k3"
         req = self._req(
             stream=False,
@@ -8645,6 +8646,7 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                 "get_time_3",
                 "get_time_5",
                 "call_abcdef",
+                "opaque:id_99",
             ),
             tools=[{"type": "function", "function": {"name": "get_time"}}],
         )
@@ -8659,11 +8661,11 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
         )
         (choice,) = self.chat._build_chat_response(req, [result], created=0).choices
         self.assertEqual(
-            [c.id for c in choice.message.tool_calls], ["get_time_4", "get_time_6"]
+            [c.id for c in choice.message.tool_calls], ["get_time_6", "get_time_7"]
         )
 
-    def test_k3_parallel_ids_skip_only_collisions_in_the_same_choice(self):
-        """A lower occupied search ID must not displace a later search call."""
+    def test_k3_parallel_ids_continue_independently_in_each_choice(self):
+        """Choices share the highest historical suffix even after a tool rename."""
         self.chat.tool_call_parser = "kimi_k3"
         req = self._req(
             n=2,
@@ -8679,7 +8681,7 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
             '<|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|>'
             + TOOLS_CLOSE,
         ]
-        expected = ["time_0", "search_1"]
+        expected = ["time_1", "search_2"]
         results = [
             self._event(
                 index=i,
@@ -9174,6 +9176,8 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
             ([], [1, 2, 3, 7]),
             ([THINK_OPEN], [8]),
             ([THINK_OPEN], list(range(1, 9))),
+            (["\n", THINK_OPEN], [9]),
+            (["\n", THINK_OPEN], list(range(1, 10))),
         ):
             with self.subTest(prefix=prefix, ends=ends):
                 pieces = prefix + tail
@@ -9192,7 +9196,7 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                 ]
                 self.assertEqual(len(boundaries), 1)
                 entry = boundaries[0]["internal_content"][0]
-                close = [1, 2, 3] if prefix else [0, 1, 2]
+                close = list(range(len(prefix), len(prefix) + 3))
                 self.assertEqual(entry["token_ids"], close)
                 self.assertEqual(entry["logprobs"], [-0.1 * (i + 1) for i in close])
                 ids = [
@@ -9202,7 +9206,9 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                     for tid in part["token_ids"]
                 ]
                 expected = close + [len(prefix) + 4]
-                if prefix == ["Planning"]:
+                if prefix == ["Planning"] or (
+                    prefix == ["\n", THINK_OPEN] and ends[0] == 1
+                ):
                     expected.insert(0, 0)
                 self.assertEqual(ids[: len(expected)], expected)
                 self.assertTrue(set(close).isdisjoint(ids[len(expected) :]))

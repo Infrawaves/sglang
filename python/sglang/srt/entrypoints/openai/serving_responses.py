@@ -1384,23 +1384,23 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _response_call_ids(self, request: ResponsesRequest, custom_names: set[str]):
         history = None
 
-        def calls():
+        def history_ids():
             for item in self._response_input_history(request):
                 if not isinstance(item, dict):
                     item = item.model_dump(exclude_none=True)
                 role = item.get("role")
                 if item.get("type") in ("function_call", "custom_tool_call"):
-                    yield item["name"], item.get("call_id") or item.get("id")
+                    yield item.get("call_id") or item.get("id")
                 elif isinstance(role, str) and role.lower() == "assistant":
                     for call in item.get("tool_calls") or []:
-                        yield call["function"]["name"], call.get("id")
+                        yield call.get("id")
 
         def call_id(call: ToolCallItem) -> str:
             nonlocal history
             if self.tool_call_parser != "kimi_k3" or call.name in custom_names:
                 return f"call_{random_uuid()[:24]}"
             if history is None:
-                history = self._k3_tool_history(calls())
+                history = self._k3_tool_history(history_ids())
             return self._process_tool_call_id(call, history)
 
         return call_id
