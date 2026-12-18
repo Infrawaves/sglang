@@ -350,6 +350,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         request: ResponsesRequest,
         raw_request: Optional[Request] = None,
     ) -> Union[ResponsesResponse, ORJSONResponse, StreamingResponse]:
+        received_time = monotonic_time()
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
@@ -740,6 +741,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         ),
                         sampling_params=sampling_params,
                         stream=request.stream,
+                        received_time=received_time,
                         rid=request.request_id,
                         session_id=request.session_id,
                         extra_key=request.extra_key,

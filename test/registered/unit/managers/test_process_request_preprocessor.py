@@ -714,6 +714,87 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         ):
             yield
 
+    def test_responses_preprocessing_counts_toward_ttft_and_gt_arrival(self):
+        """Queued conversion used to shift both timing origins to generation."""
+        from sglang.srt.cache_accounting import gt
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.entrypoints.openai import serving_responses
+        from sglang.srt.observability import req_time_stats
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        manager = self.tokenizer_manager
+        handler = self._handler(OpenAIServingResponses)
+        convert = handler._run_process_messages
+
+        async def run(stream):
+            clock = mock.Mock(return_value=100.0)
+            observed = []
+
+            async def queued_conversion(**kwargs):
+                # Advance the handler clock only when conversion leaves the queue.
+                ready = asyncio.Event()
+                asyncio.get_running_loop().call_soon(ready.set)
+                await ready.wait()
+                clock.return_value = 107.0
+                return await convert(**kwargs)
+
+            async def generate(obj, request):
+                obj.normalize_batch_and_arguments()
+                with (
+                    mock.patch.object(req_time_stats, "time", perf_counter=clock),
+                    mock.patch.object(gt, "_clock", clock),
+                ):
+                    manager._init_req_state(obj, request)
+                    manager._track_cache_gt(obj)
+                state = manager.rid_to_state[obj.rid]
+                state.time_stats.set_first_token_time(108.0)
+                observed.append(
+                    (
+                        obj.received_time,
+                        state.time_stats.get_first_token_latency(),
+                        state.cache_gt.arrival,
+                    )
+                )
+                yield {
+                    "text": "ok",
+                    "meta_info": {
+                        "id": obj.rid,
+                        "prompt_tokens": 2,
+                        "completion_tokens": 1,
+                        "finish_reason": {"type": "stop"},
+                    },
+                }
+
+            with (
+                mock.patch.object(serving_responses, "monotonic_time", clock),
+                mock.patch.object(handler, "_run_process_messages", queued_conversion),
+                mock.patch.multiple(
+                    manager,
+                    create=True,
+                    generate_request=generate,
+                    rid_to_state={},
+                    enable_trace=False,
+                    disaggregation_mode=DisaggregationMode.NULL,
+                    preferred_sampling_params=None,
+                    sampling_params_class=SamplingParams,
+                    _cache_gt=gt.CacheGtAccountant(mock.AsyncMock(), wait_seconds=0),
+                ),
+            ):
+                result = await handler.create_responses(
+                    self._responses_request(stream=stream, store=False)
+                )
+                if stream:
+                    events = [event async for event in result.body_iterator]
+                    self.assertIn("response.completed", "".join(events))
+                else:
+                    self.assertEqual(result.status, "completed")
+                self.assertEqual(observed, [(100.0, 8.0, 100.0)])
+
+        for mode in (self._thread_mode_only, self._forbid_thread_fallback):
+            for stream in (False, True):
+                with self.subTest(mode=mode.__name__, stream=stream), mode():
+                    asyncio.run(run(stream))
+
     def test_responses_make_request_matches_in_process(self):
         handler = self._handler(OpenAIServingResponses)
         tools = [
@@ -1039,6 +1120,7 @@ class TestProcessRequestPreprocessorDisables(TestProcessRequestPreprocessorEndTo
     test_child_grammar_uses_canonical_tool_parameters = None
     test_event_loop_stays_responsive = None
     test_broken_pool_restarts = None
+    test_responses_preprocessing_counts_toward_ttft_and_gt_arrival = None
     test_responses_make_request_matches_in_process = None
     test_responses_process_mode_k3_tools_and_canonical_schema = None
     test_responses_process_mode_error_does_not_leak_remote_traceback = None
