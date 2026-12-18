@@ -8639,8 +8639,12 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
         req = self._req(
             stream=False,
             messages=self._call_history(
-                "get_weather", "get_weather_2", "get_weather_1", "get_time_3",
-                "get_time_5", "call_abcdef",
+                "get_weather",
+                "get_weather_2",
+                "get_weather_1",
+                "get_time_3",
+                "get_time_5",
+                "call_abcdef",
             ),
             tools=[{"type": "function", "function": {"name": "get_time"}}],
         )
@@ -8650,7 +8654,9 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
             + '<|open|>call tool="get_time" index="2"<|sep|><|close|>call<|sep|>'
             + TOOLS_CLOSE
         )
-        result = self._event(text=text, finish={"type": "stop"}, weight_version="default")
+        result = self._event(
+            text=text, finish={"type": "stop"}, weight_version="default"
+        )
         (choice,) = self.chat._build_chat_response(req, [result], created=0).choices
         self.assertEqual(
             [c.id for c in choice.message.tool_calls], ["get_time_4", "get_time_6"]
@@ -8668,14 +8674,18 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
             ],
         )
         pieces = [
-            TOOLS_OPEN + '<|open|>call tool="time" index="1"<|sep|><|close|>call<|sep|>',
+            TOOLS_OPEN
+            + '<|open|>call tool="time" index="1"<|sep|><|close|>call<|sep|>',
             '<|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|>'
             + TOOLS_CLOSE,
         ]
         expected = ["time_0", "search_1"]
         results = [
             self._event(
-                index=i, text="".join(pieces), finish={"type": "stop"}, weight_version="default"
+                index=i,
+                text="".join(pieces),
+                finish={"type": "stop"},
+                weight_version="default",
             )
             for i in range(req.n)
         ]
@@ -9217,10 +9227,14 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                 events = self._step_events(pieces, [ids], finish={"type": "stop"})
                 frames = self._frames(self._stream(events, req))
                 choices = [c for f in frames for c in f["choices"]]
-                self.assertFalse(any("reasoning_content" in c["delta"] for c in choices))
+                self.assertFalse(
+                    any("reasoning_content" in c["delta"] for c in choices)
+                )
                 self.assertEqual(choices[-1]["finish_reason"], "stop")
                 content = [c for c in choices if c["delta"].get("content")]
-                self.assertEqual([c["delta"]["content"] for c in content], [THINK_CLOSE])
+                self.assertEqual(
+                    [c["delta"]["content"] for c in content], [THINK_CLOSE]
+                )
                 entry = content[0]["internal_content"][0]
                 expected = ids[len(prefix) :]
                 self.assertEqual(entry["token_ids"], expected)

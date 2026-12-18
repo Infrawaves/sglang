@@ -1474,7 +1474,12 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
         history = [{"role": "user", "content": "Hi"}]
         for call_id in ids:
             history.append(
-                {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": call_id}
+                {
+                    "type": "function_call",
+                    "name": "lookup",
+                    "arguments": "{}",
+                    "call_id": call_id,
+                }
             )
             history.append(
                 {"type": "function_call_output", "call_id": call_id, "output": "ok"}
@@ -1506,7 +1511,9 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                             if e["type"] == f"response.output_item.{kind}"
                             and e["item"]["type"] == "function_call"
                         ]
-                        self.assertEqual((item["id"], item["call_id"]), (call.id, call.call_id))
+                        self.assertEqual(
+                            (item["id"], item["call_id"]), (call.id, call.call_id)
+                        )
                 result = {
                     "type": "function_call_output",
                     "call_id": call.call_id,
@@ -1539,7 +1546,9 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                     ResponsesRequest(
                         model="x",
                         input=history,
-                        tools=[dict(self.TOOL, name=name) for name in ("time", "search")],
+                        tools=[
+                            dict(self.TOOL, name=name) for name in ("time", "search")
+                        ],
                         stream=stream,
                     ),
                     text,
@@ -1550,7 +1559,12 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
 
     def test_k3_stored_replay_reserves_legacy_and_renamed_ids(self):
         self.serving.msg_store["resp_prev"] = [
-            {"type": "function_call", "name": "lookup", "id": "lookup_7", "arguments": "{}"},
+            {
+                "type": "function_call",
+                "name": "lookup",
+                "id": "lookup_7",
+                "arguments": "{}",
+            },
             {
                 "role": "Assistant",
                 "tool_calls": [
@@ -1565,7 +1579,9 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             for i in range(2)
         ]
         items = self.serving._output_items(req, None, None, calls, set(), None)
-        self.assertEqual([i.call_id for i in items], ["get_weather_9", "get_weather_11"])
+        self.assertEqual(
+            [i.call_id for i in items], ["get_weather_9", "get_weather_11"]
+        )
 
     def test_previous_response_keeps_declared_tools_callable(self):
         """Tools declared in a stored response stay callable in a follow-up."""

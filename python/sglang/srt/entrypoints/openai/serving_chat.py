@@ -3788,7 +3788,8 @@ class OpenAIServingChat(OpenAIServingBase):
         token_provenances: Dict[int, KimiTokenProvenance | None] = {}
         history_tool_calls_cnt = (
             self._get_history_tool_calls_cnt(request)
-            if self.tool_call_parser == "kimi_k3" and self._tool_call_parsing_active(request)
+            if self.tool_call_parser == "kimi_k3"
+            and self._tool_call_parsing_active(request)
             else None
         )
         tool_history_by_choice: dict[int, tuple[int, set[str]]] = {}
@@ -4939,7 +4940,9 @@ class OpenAIServingChat(OpenAIServingBase):
         """Process for generating a new and unique `tool_call_id`"""
         if self.tool_call_parser == "kimi_k3":
             if isinstance(history_tool_calls_cnt, int):
-                return f"{call_item.name}_{history_tool_calls_cnt + call_item.tool_index}"
+                return (
+                    f"{call_item.name}_{history_tool_calls_cnt + call_item.tool_index}"
+                )
             start, occupied = history_tool_calls_cnt
             index = start + call_item.tool_index
             while (tool_id := f"{call_item.name}_{index}") in occupied:
