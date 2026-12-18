@@ -9982,6 +9982,40 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
         self.assertEqual([e["token"] for e in end[-1]["logprobs"]["content"]], ["t4"])
         self._assert_k3_logprobs_frames(frames, [f"t{i}" for i in range(5)])
 
+    def test_literal_think_close_logprobs_stay_with_content(self):
+        """A literal close after reasoning must not defer its scores to the next frame."""
+        self.chat.reasoning_parser = "kimi_k3"
+        self.template_manager.force_reasoning = True
+        for thought in (["plan"], []):
+            with self.subTest(thought=thought):
+                req = self._req(logprobs=True)
+                pieces = thought + [THINK_CLOSE, RESPONSE_OPEN, THINK_CLOSE, " done"]
+                literal = len(pieces) - 2
+                steps = [list(range(literal)), [literal], [literal + 1]]
+                events = self._step_events(pieces, steps, finish={"type": "stop"})
+                frames = self._frames(self._stream(events, req))
+                choices = [c for f in frames for c in f["choices"]]
+                self.assertTrue(all("internal_content" not in c for c in choices))
+                self.assertEqual(
+                    sum(c["delta"].get("reasoning_content") == "" for c in choices),
+                    int(bool(thought)),
+                )
+                content = [c for c in choices if c["delta"].get("content")]
+                self.assertEqual(
+                    [c["delta"]["content"] for c in content], [THINK_CLOSE, " done"]
+                )
+                self.assertEqual(
+                    [e["token"] for e in content[0]["logprobs"]["content"]],
+                    [f"t{i}" for i in range(len(thought), literal + 1)],
+                )
+                self.assertEqual(
+                    [e["token"] for e in content[1]["logprobs"]["content"]],
+                    [f"t{literal + 1}"],
+                )
+                self._assert_k3_logprobs_frames(
+                    frames, [f"t{i}" for i in range(len(pieces))]
+                )
+
     def test_every_tool_frame_carries_a_logprobs_object_under_each_switch(self):
         """A tool slot and its arguments from one step, and two calls, through
         the Pydantic tool frames: with logprobs every tool frame carries an

@@ -1677,7 +1677,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # reasoning_content="" frame as the end-of-thinking boundary, after
             # the last non-empty reasoning delta and before the first content
             # delta. Per-index state lives on the parser wrapper:
-            # _k3_reasoning_seen / _k3_boundary_sent. Fires once the detector
+            # _k3_reasoning_seen / _k3_boundary_handled. Fires once the detector
             # has left the think channel (or the stream is finishing).
             if self.chat_encoding_spec == "kimi_k3":
                 parser = reasoning_parser_dict.get(index)
@@ -1690,28 +1690,31 @@ class OpenAIServingChat(OpenAIServingBase):
                         finish_reason_type is not None and finish_reason_type != "abort"
                     )
                     boundary_due = reasoning_over and not getattr(
-                        parser, "_k3_boundary_sent", False
+                        parser, "_k3_boundary_handled", False
                     )
                     close = None
                     if (
                         boundary_due
-                        and internal_on
                         and token_provenance is not None
                         and self.reasoning_parser == "kimi_k3"
                         and parser.detector.think_close_seen
                     ):
+                        # Standard logprobs also need the cursor past the real close
+                        # before matching a literal close in the answer.
                         close = token_provenance.take_think_close()
-                    if boundary_due and (
-                        close or getattr(parser, "_k3_reasoning_seen", False)
-                    ):
-                        parser._k3_boundary_sent = True
+                    emit_boundary = boundary_due and getattr(
+                        parser, "_k3_reasoning_seen", False
+                    )
+                    if emit_boundary or close:
+                        parser._k3_boundary_handled = True
+                    if emit_boundary or (internal_on and close):
                         yield self._build_sse(
                             chunk_id=self._wire_id(request, content["meta_info"]["id"]),
                             created=created,
                             model=request.model,
                             index=index,
                             reasoning_content="",
-                            internal_content=close,
+                            internal_content=close if internal_on else None,
                         )
 
         # Handle tool calls
