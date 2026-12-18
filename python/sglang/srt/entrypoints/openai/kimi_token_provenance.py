@@ -190,9 +190,12 @@ class KimiTokenProvenance:
         self.cursor = ranges[-1][1]
         return ranges
 
-    def take_think_close(self, start: int):
+    def take_think_close(self):
         # Match the parser-confirmed close in place, never a later literal.
-        if start >= self.cursor and self.raw.startswith(THINK_CLOSE.encode(), start):
+        start = self.cursor
+        if start == 0 and self.raw.startswith(THINK_OPEN.encode()):
+            start += len(THINK_OPEN.encode())
+        if self.raw.startswith(THINK_CLOSE.encode(), start):
             self.cursor = start
             return self.take(THINK_CLOSE)
         return None

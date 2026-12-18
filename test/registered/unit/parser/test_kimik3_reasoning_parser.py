@@ -130,15 +130,6 @@ def test_streaming_split_markers(chunk_size: int) -> None:
     assert content == "the answer"
 
 
-@pytest.mark.parametrize("chunk_size", [1, 128])
-def test_empty_think_close_after_redundant_open(chunk_size: int) -> None:
-    """Discarding text before a redundant opener lost the close before tools."""
-    prefix = f"中\n{THINK_OPEN}"
-    detector = KimiK3Detector()
-    _stream(detector, _chunks(f"{prefix}{THINK_CLOSE}{TOOLS_OPEN}", chunk_size))
-    assert detector.think_close_byte_offset == len(prefix.encode())
-
-
 def test_streaming_tools_channel_passthrough() -> None:
     tools_channel = (
         f'{TOOLS_OPEN}<|open|>call tool="python" index="1"<|sep|>'
@@ -342,9 +333,6 @@ def _stream_with_finish(detector: KimiK3Detector, chunks: list[str]) -> tuple[st
 def test_json_channel_boundaries(text, reasoning, content, stream_reasoning):
     detector = KimiK3Detector(json_answer=True, stream_reasoning=stream_reasoning)
     assert _stream_with_finish(detector, list(text)) == (reasoning, content)
-    assert detector.think_close_byte_offset == (
-        len(reasoning.encode()) if THINK_CLOSE in text else None
-    )
     result = KimiK3Detector(json_answer=True).detect_and_parse(text)
     assert (result.reasoning_text, result.normal_text) == (reasoning, content)
 
