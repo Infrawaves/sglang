@@ -52,6 +52,7 @@ __all__ = [
     "BreakableCUDAGraph",
     "BreakableCUDAGraphCapture",
     "break_graph",
+    "get_current_capture",
 ]
 
 
@@ -77,6 +78,10 @@ _current_stream_var: ContextVar[torch.Stream | None] = ContextVar(
 _forked_streams_var: ContextVar[set[torch.Stream] | None] = ContextVar(
     "forked_streams", default=None
 )
+
+
+def get_current_capture() -> Optional["BreakableCUDAGraphCapture"]:
+    return _current_capture_var.get()
 
 
 def get_current_stream(device: torch.device | None = None) -> torch.Stream:
@@ -404,6 +409,10 @@ class BreakableCUDAGraphCapture:
         self._forked_token = None
         self._current_graph = None
         self._current_graph_needs_instantiate = False
+
+    @property
+    def current_segment_idx(self) -> int:
+        return len(self.cuda_graph._segments)
 
     def __enter__(self):
         _install_wait_stream_hook()
