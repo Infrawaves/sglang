@@ -1328,7 +1328,7 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             "<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>"
         )
 
-    def _respond(self, request, text):
+    def _respond(self, request, text, *, stream_events=None):
         async def generate(internal_request, raw_request):
             for end in ([len(text) // 2] if request.stream else []) + [len(text)]:
                 chunk = engine_chunk(text[:end])
@@ -1345,6 +1345,8 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                     await collect_stream_events(response.body_iterator)
                 )
                 self.assertEqual(events[-1]["type"], "response.completed")
+                if stream_events is not None:
+                    stream_events.extend(events)
                 return ResponsesResponse.model_validate(events[-1]["response"])
             return response
 
@@ -1467,6 +1469,104 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                         [t["name"] for t in tools],
                     )
 
+    @staticmethod
+    def _lookup_history(*ids):
+        history = [{"role": "user", "content": "Hi"}]
+        for call_id in ids:
+            history.append(
+                {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": call_id}
+            )
+            history.append(
+                {"type": "function_call_output", "call_id": call_id, "output": "ok"}
+            )
+        return history
+
+    def test_k3_function_call_ids_across_replay_and_stored_responses(self):
+        history = self._lookup_history("lookup_2", "lookup_1", "call_abc")
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                events = []
+                first = self._respond(
+                    ResponsesRequest(
+                        model="x", input=history, tools=[self.TOOL], stream=stream
+                    ),
+                    self._call("Paris"),
+                    stream_events=events,
+                )
+                (call,) = first.output
+                self.assertEqual(call.call_id, "get_weather_3")
+                self.assertTrue(call.id.startswith("fc_"))
+                messages = self.render.call_args.args[0]
+                self.assertEqual(messages[-1]["tool_call_id"], "call_abc")
+                if stream:
+                    for kind in ("added", "done"):
+                        (item,) = [
+                            e["item"]
+                            for e in events
+                            if e["type"] == f"response.output_item.{kind}"
+                            and e["item"]["type"] == "function_call"
+                        ]
+                        self.assertEqual((item["id"], item["call_id"]), (call.id, call.call_id))
+                result = {
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": "Sunny",
+                }
+                followup = self._respond(
+                    ResponsesRequest(
+                        model="x",
+                        previous_response_id=first.id,
+                        input=[result],
+                        tools=[self.TOOL],
+                        stream=stream,
+                    ),
+                    self._call("Lyon"),
+                )
+                self.assertEqual(followup.output[0].call_id, "get_weather_4")
+
+    def test_k3_parallel_ids_ignore_lower_occupied_ids_for_other_calls(self):
+        """The first call to a different function leaves search_4 available."""
+        history = self._lookup_history("lookup_2", "search_3")
+        text = (
+            TOOLS_OPEN
+            + '<|open|>call tool="time" index="1"<|sep|><|close|>call<|sep|>'
+            + '<|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|>'
+            + TOOLS_CLOSE
+        )
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                response = self._respond(
+                    ResponsesRequest(
+                        model="x",
+                        input=history,
+                        tools=[dict(self.TOOL, name=name) for name in ("time", "search")],
+                        stream=stream,
+                    ),
+                    text,
+                )
+                self.assertEqual(
+                    [call.call_id for call in response.output], ["time_3", "search_4"]
+                )
+
+    def test_k3_stored_replay_reserves_legacy_and_renamed_ids(self):
+        self.serving.msg_store["resp_prev"] = [
+            {"type": "function_call", "name": "lookup", "id": "lookup_7", "arguments": "{}"},
+            {
+                "role": "Assistant",
+                "tool_calls": [
+                    {"id": "get_weather_8", "function": {"name": "lookup"}},
+                    {"id": "get_weather_10", "function": {"name": "lookup"}},
+                ],
+            },
+        ]
+        req = ResponsesRequest(model="x", previous_response_id="resp_prev", input="Hi")
+        calls = [
+            ToolCallItem(name="get_weather", tool_index=i, parameters="{}")
+            for i in range(2)
+        ]
+        items = self.serving._output_items(req, None, None, calls, set(), None)
+        self.assertEqual([i.call_id for i in items], ["get_weather_9", "get_weather_11"])
+
     def test_previous_response_keeps_declared_tools_callable(self):
         """Tools declared in a stored response stay callable in a follow-up."""
         first = self._respond(
@@ -1488,6 +1588,8 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
         )
 
         (call,) = followup.output
+        self.assertEqual(first.output[0].call_id, "get_weather_0")
+        self.assertEqual(call.call_id, "get_weather_1")
         self.assertEqual(
             (call.name, orjson.loads(call.arguments)), ("get_weather", {"city": "Lyon"})
         )
