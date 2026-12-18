@@ -1381,17 +1381,41 @@ class OpenAIServingResponses(OpenAIServingChat):
             status=status,
         )
 
+    def _response_call_ids(self, request: ResponsesRequest, custom_names: set[str]):
+        history = None
+
+        def history_ids():
+            for item in self._response_input_history(request):
+                if not isinstance(item, dict):
+                    item = item.model_dump(exclude_none=True)
+                role = item.get("role")
+                if item.get("type") in ("function_call", "custom_tool_call"):
+                    yield item.get("call_id") or item.get("id")
+                elif isinstance(role, str) and role.lower() == "assistant":
+                    for call in item.get("tool_calls") or []:
+                        yield call.get("id")
+
+        def call_id(call: ToolCallItem) -> str:
+            nonlocal history
+            if self.tool_call_parser != "kimi_k3" or call.name in custom_names:
+                return f"call_{random_uuid()[:24]}"
+            if history is None:
+                history = self._k3_tool_history(history_ids())
+            return self._process_tool_call_id(call, history)
+
+        return call_id
+
     @staticmethod
     def _make_tool_call_item(
         name: str,
         arguments: str,
         custom_names: set[str],
         tool_names: dict[str, dict[str, str]],
+        call_id: str,
     ) -> Union[ResponseFunctionToolCall, ResponseCustomToolCall]:
         """A call against a ``custom`` tool reports its freeform payload rather
         than the JSON arguments of the shim function tool. A call against a
         namespace member reports ``namespace`` and the bare function ``name``."""
-        call_id = f"call_{random_uuid()[:24]}"
         if name in custom_names:
             return ResponseCustomToolCall(
                 type="custom_tool_call",
@@ -1642,9 +1666,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request.tools
                 ).items()
             }
+        call_id = self._response_call_ids(request, custom_names)
         for call in calls:
             item = self._make_tool_call_item(
-                call.name, call.parameters, custom_names, tool_names
+                call.name, call.parameters, custom_names, tool_names, call_id(call)
             )
             if (
                 isinstance(item, ResponseFunctionToolCall)
@@ -2832,6 +2857,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             "output_index": -1,
             "text": "",
         }
+        call_id = self._response_call_ids(request, custom_names)
         tool_call_states: dict[int, dict[str, Any]] = {}
         # Items closed during the stream, in wire order. Feeds the final
         # ``response.completed`` snapshot and the stored response.
@@ -3303,7 +3329,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                     if is_custom
                                     else f"fc_{random_uuid()[:8]}"
                                 ),
-                                "call_id": f"call_{random_uuid()[:24]}",
+                                "call_id": call_id(call),
                                 "output_index": current_output_index,
                                 "name": name,
                                 "namespace": namespace,
