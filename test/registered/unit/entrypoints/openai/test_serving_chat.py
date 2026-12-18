@@ -9296,6 +9296,26 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                     frames, [f"t{i}" for i in range(len(pieces))]
                 )
 
+    def test_k3_stream_skips_tool_history_without_calls(self):
+        """Declaring tools must not trigger ID allocation for a text-only response."""
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(
+            messages=self._call_history("python", "python_7")
+            + [{"role": "user", "content": "Say hello"}],
+            tools=[{"type": "function", "function": {"name": "python"}}],
+        )
+        events = [self._event(text="Hello", finish={"type": "stop"})]
+        with patch.object(
+            self.chat, "_k3_tool_history", wraps=self.chat._k3_tool_history
+        ) as scan_history:
+            frames = self._frames(self._stream(events, req))
+        choices = [choice for frame in frames for choice in frame["choices"]]
+        self.assertEqual(
+            "".join(c["delta"].get("content") or "" for c in choices), "Hello"
+        )
+        self.assertEqual(choices[-1]["finish_reason"], "stop")
+        scan_history.assert_not_called()
+
     def test_k3_stream_scans_tool_history_once(self):
         """Streaming argument fragments must not repeatedly parse the same history."""
         self.chat.tool_call_parser = "kimi_k3"
