@@ -23,6 +23,7 @@ use crate::state::{
 use super::{
     admission::AdmissionLimits,
     cache_aware::{CacheAwarePolicy, CacheSource},
+    load_based::LoadBasedPolicy,
     power_of_two::PowerOfTwoPolicy,
     session_aware::SessionAwarePolicy,
     Policy, Stage,
@@ -146,9 +147,12 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
     ensure!(
         matches!(
             model.policy,
-            PolicyKind::PowerOfTwo | PolicyKind::CacheAware | PolicyKind::SessionAware
+            PolicyKind::PowerOfTwo
+                | PolicyKind::LoadBased
+                | PolicyKind::CacheAware
+                | PolicyKind::SessionAware
         ),
-        "reorg routing supports power_of_two, cache_aware, and session_aware"
+        "reorg routing supports power_of_two, load_based, cache_aware, and session_aware"
     );
     ensure!(
         model.bucket_config.is_none(),
@@ -307,8 +311,9 @@ impl Groups<'_> {
         admission.validate()?;
         let admission = Arc::new(admission);
         ensure!(
-            spec.affinity.is_none() || kind != PolicyKind::PowerOfTwo,
-            "bucket {bucket:?} {stage:?} sets affinity on a power_of_two group"
+            spec.affinity.is_none()
+                || !matches!(kind, PolicyKind::PowerOfTwo | PolicyKind::LoadBased),
+            "bucket {bucket:?} {stage:?} sets affinity on a {kind:?} group"
         );
         let affinity = match &spec.affinity {
             Some(spec) => spec.or(&self.affinity)?,
@@ -318,6 +323,15 @@ impl Groups<'_> {
         let policy: Arc<dyn Policy> = match kind {
             PolicyKind::PowerOfTwo => {
                 let mut policy = PowerOfTwoPolicy::new(load);
+                policy.admission = admission;
+                Arc::new(policy)
+            }
+            PolicyKind::LoadBased => {
+                let scores = crate::policies::load_based::LoadBasedPolicy::with_metric(
+                    self.model.load_based_metric,
+                )
+                .with_token_gate(self.model.load_based_token_gate);
+                let mut policy = LoadBasedPolicy::new(load, scores);
                 policy.admission = admission;
                 Arc::new(policy)
             }
