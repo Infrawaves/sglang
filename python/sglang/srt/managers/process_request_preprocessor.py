@@ -525,7 +525,9 @@ class ProcessRequestPreprocessor:
             try:
                 fingerprint, pid = future.result()
             except BaseException as e:
-                self._disable(f"a preprocessor process failed to start: {e!r}")
+                self._disable(
+                    f"a preprocessor process failed to start: {e!r}", warmup_pool=pool
+                )
                 return
             if fingerprint != self._expected_fingerprint:
                 mismatched = sorted(
@@ -535,7 +537,8 @@ class ProcessRequestPreprocessor:
                 )
                 self._disable(
                     f"process {pid} built a different tokenizer/template than the "
-                    f"tokenizer worker (mismatched: {mismatched})"
+                    f"tokenizer worker (mismatched: {mismatched})",
+                    warmup_pool=pool,
                 )
                 return
             with self._lock:
@@ -557,8 +560,12 @@ class ProcessRequestPreprocessor:
                 on_warmup_done
             )
 
-    def _disable(self, reason: str) -> None:
+    def _disable(
+        self, reason: str, *, warmup_pool: ProcessPoolExecutor | None = None
+    ) -> None:
         with self._lock:
+            if warmup_pool is not None and warmup_pool is not self._pool:
+                return
             if self._disabled_reason is not None:
                 return
             self._disabled_reason = reason
@@ -568,6 +575,11 @@ class ProcessRequestPreprocessor:
             "Request preprocessor disabled, falling back to the in-process thread: %s",
             reason,
         )
+        # CPython marks the pool broken before invoking callbacks under its
+        # shutdown lock. The manager already owns teardown in that case. A
+        # warmup task can itself raise BrokenProcessPool on a healthy executor.
+        if warmup_pool is not None and warmup_pool._broken:
+            return
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
 

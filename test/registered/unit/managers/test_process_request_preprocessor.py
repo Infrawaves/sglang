@@ -9,6 +9,8 @@ import os
 import re
 import shutil
 import signal
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -1100,6 +1102,18 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
             preprocessor.shutdown()
 
     def test_child_init_failure_disables(self):
+        """Initializer failure must allow thread fallback and normal interpreter exit."""
+        case = f"{type(self).__name__}._check_child_init_failure"
+        with subprocess.Popen(
+            [sys.executable, __file__, case], start_new_session=True
+        ) as proc:
+            try:
+                self.assertEqual(proc.wait(timeout=_READY_TIMEOUT_S), 0)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                self.fail("preprocessor did not exit after child initialization failed")
+
+    def _check_child_init_failure(self):
         manager = FailingTokenizerManager.__new__(FailingTokenizerManager)
         manager.server_args = self.tokenizer_manager.server_args
         manager.tokenizer = self.tokenizer_manager.tokenizer
@@ -1107,6 +1121,16 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         try:
             self.assertTrue(_wait(lambda: preprocessor._disabled_reason is not None))
             self.assertIn("failed to start", preprocessor._disabled_reason)
+            self.assertIn("BrokenProcessPool", preprocessor._disabled_reason)
+            handler = self._handler()
+            self.assertFalse(preprocessor.accepts(handler))
+            with mock.patch.object(
+                self.tokenizer_manager, "process_request_preprocessor", preprocessor
+            ):
+                adapted, _ = asyncio.run(
+                    handler._run_request_conversion(_chat_request(), None)
+                )
+            self.assertGreater(len(adapted.input_ids), 0)
         finally:
             preprocessor.shutdown()
 
