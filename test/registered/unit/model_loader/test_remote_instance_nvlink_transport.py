@@ -1029,12 +1029,7 @@ class TestSecondarySeedTransports(CustomTestCase):
         self.assertEqual(self.built, ["nvlink_intra"])
         self.probe.assert_not_called()
 
-    def _load_and_publish(self, upstream):
-        self.probe.return_value = (upstream,)
-        self.sender.init_engine()
-        self.assertEqual(self.sender.protocol, upstream)
-        self.assertEqual(self.built, [upstream])
-        reader_engine = self.sender.engine
+    def _publish(self):
         from sglang.srt.model_executor.model_runner_components import (
             remote_instance_weight_transporter as transport,
         )
@@ -1042,10 +1037,6 @@ class TestSecondarySeedTransports(CustomTestCase):
         with mock.patch.object(transport.threading, "Thread") as thread:
             self.sender.maybe_register_and_publish_weight_info()
             thread.return_value.start.assert_called_once()
-        if upstream == "nvlink_intra":
-            self.assertIsNot(self.sender.endpoints[upstream].engine, reader_engine)
-        else:
-            self.assertIs(self.sender.endpoints[upstream].engine, reader_engine)
         with (
             mock.patch("torch.cuda.set_device"),
             mock.patch.object(
@@ -1055,6 +1046,57 @@ class TestSecondarySeedTransports(CustomTestCase):
         ):
             thread.call_args.kwargs["target"]()
         return put.call_args.kwargs["json"]["transfer_engine_info"]
+
+    def _load_and_publish(self, upstream):
+        self.probe.return_value = (upstream,)
+        self.sender.init_engine()
+        self.assertEqual(self.sender.protocol, upstream)
+        self.assertEqual(self.built, [upstream])
+        reader_engine = self.sender.engine
+        info = self._publish()
+        if upstream == "nvlink_intra":
+            self.assertIsNot(self.sender.endpoints[upstream].engine, reader_engine)
+        else:
+            self.assertIs(self.sender.endpoints[upstream].engine, reader_engine)
+        return info
+
+    def test_disk_fallback_publishes_without_a_reader_engine(self):
+        """An unreachable upstream used to prevent serving disk-loaded weights."""
+        self.probe.return_value = ()
+        self.sender.init_engine()
+        self.assertIsNone(self.sender.engine)
+        info = self._publish()
+        self.probe.assert_called_once()
+        self.assertEqual(info["protocol"], "rdma")
+        self.assertEqual(info["weights_info_dict"], _WEIGHTS)
+        self.assertEqual([e["protocol"] for e in info["alternates"]], ["nvlink_intra"])
+
+    def test_disk_fallback_reports_no_local_transport(self):
+        """When every transport fails, identify the missing shard in the log."""
+        self.probe.return_value = ("rdma",)
+        self.refuse.update(("rdma", "nvlink_intra"))
+        self.sender.init_engine()
+        self.assertIsNone(self.sender.engine)
+        with (
+            mock.patch("threading.Thread") as thread,
+            self.assertLogs(level="ERROR") as logs,
+        ):
+            self.sender.maybe_register_and_publish_weight_info()
+        self.assertIn(f"rank={self.sender.rank}", "\n".join(logs.output))
+        self.assertEqual(self.sender.endpoints, {})
+        thread.assert_not_called()
+
+    def test_disk_fallback_keeps_explicit_protocol_when_retrying_locally(self):
+        with envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.override("rdma"):
+            self.refuse.add("rdma")
+            self.sender.init_engine()
+            self.assertIsNone(self.sender.engine)
+            self.refuse.clear()
+            info = self._publish()
+        self.probe.assert_not_called()
+        self.assertEqual(self.built, ["rdma", "rdma"])
+        self.assertEqual(info["protocol"], "rdma")
+        self.assertEqual(info["alternates"], [])
 
     def test_local_reader_can_serve_remote_peers(self):
         info = self._load_and_publish("nvlink_intra")
@@ -1094,7 +1136,7 @@ class TestSeedWithdrawsUnservableMnnvl(CustomTestCase):
         with mock.patch(
             "sglang.srt.utils.cuda_vmm_utils.is_vmm_pointer", side_effect=is_vmm
         ):
-            transporter._drop_endpoints_that_registered_nothing()
+            transporter._drop_endpoints_that_registered_nothing(transporter.endpoints)
         return tuple(transporter.endpoints)
 
     def test_cudamalloc_weights_withdraw_mnnvl_and_keep_the_rest(self):
@@ -1145,6 +1187,32 @@ class TestPerEndpointRegistrationIsolation(CustomTestCase):
         with mock.patch.object(t, "register_memory_region", side_effect=register):
             transporter._register_each_endpoint()
         return tuple(transporter.endpoints)
+
+    def test_readers_see_one_complete_snapshot_during_registration(self):
+        protocols = ("rdma", "nvlink_intra", "nvlink")
+        transporter = _transporter(_FakeModel([]), protocols)
+        original = transporter.endpoints
+        observed = []
+
+        def register(model, engine, protocol=None):
+            if protocol == "nvlink_intra":
+                raise RuntimeError("CUDA IPC refused")
+            if protocol == "nvlink":
+                # RDMA succeeded and CUDA IPC failed. Neither change should
+                # be visible yet to readers of the previous endpoints.
+                observed.append((tuple(transporter.endpoints), transporter.weight_info))
+            return (_WEIGHTS, [(0x1000, 0x1000)])
+
+        with mock.patch.object(
+            type(transporter), "_weights_are_vmm_backed", return_value=False
+        ):
+            active = self._register_with(transporter, register)
+        self.assertEqual(observed, [(protocols, None)])
+        self.assertEqual(tuple(original), protocols)
+        self.assertIsNone(original["rdma"].weight_info)
+        self.assertEqual(active, ("rdma",))
+        self.assertIs(transporter.engine, original["rdma"].engine)
+        self.assertEqual(transporter.weight_info, _WEIGHTS)
 
     def test_rollback_failure_withdraws_only_the_failed_endpoint(self):
         from sglang.srt.model_loader import remote_instance_weight_loader_utils as u

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 import msgspec
@@ -108,12 +108,12 @@ class RemoteInstanceWeightTransporter:
     def _primary_endpoint(self) -> Optional[_TransportEndpoint]:
         # A seed with several endpoints reports the NIC one, the endpoint every
         # peer can reach; a client has built exactly one.
-        if not self.endpoints:
-            return None
-        for protocol, endpoint in self.endpoints.items():
+        # Registration can replace the entire mapping in the background.
+        endpoints = self.endpoints
+        for protocol, endpoint in endpoints.items():
             if protocol not in NVLINK_PROTOCOLS:
                 return endpoint
-        return next(iter(self.endpoints.values()))
+        return next(iter(endpoints.values()), None)
 
     @property
     def model(self) -> torch.nn.Module:
@@ -121,8 +121,6 @@ class RemoteInstanceWeightTransporter:
 
     def init_engine(self):
         try:
-            from mooncake.engine import TransferEngine
-
             # Assigned by the driver at boot, so it is fixed for the process.
             self.fabric_identity = get_nvlink_fabric_identity(self.gpu_id)
             is_reader = (
@@ -143,20 +141,26 @@ class RemoteInstanceWeightTransporter:
                 exc_info=True,
             )
             return
-        self._add_endpoints(TransferEngine, protocols, first_only=is_reader)
+        self._add_endpoints(protocols, first_only=is_reader)
 
-    def _add_endpoints(
-        self, engine_cls, protocols: tuple[str, ...], *, first_only=False
-    ) -> None:
+    def _add_endpoints(self, protocols: tuple[str, ...], *, first_only=False) -> None:
+        # A reader has at most one endpoint. Reuse its NIC for serving,
+        # but start a fresh NVLink session as unregister is best effort.
+        endpoints = {
+            protocol: endpoint
+            for protocol, endpoint in self.endpoints.items()
+            if protocol not in NVLINK_PROTOCOLS
+        }
         for protocol in protocols:
-            if protocol not in self.endpoints:
-                endpoint = self._build_endpoint(engine_cls, protocol)
+            if protocol not in endpoints:
+                endpoint = self._build_endpoint(protocol)
                 if endpoint is None:
                     continue
-                self.endpoints[protocol] = endpoint
+                endpoints[protocol] = endpoint
             # A reader uses the fastest reachable transport its build supports.
             if first_only:
-                return
+                break
+        self.endpoints = endpoints
 
     def _protocols_to_serve(self) -> tuple[str, ...]:
         configured = envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get()
@@ -201,9 +205,7 @@ class RemoteInstanceWeightTransporter:
             for env, was_set, value in saved:
                 env.set(value) if was_set else env.clear()
 
-    def _build_endpoint(
-        self, transfer_engine_cls, protocol: str
-    ) -> Optional[_TransportEndpoint]:
+    def _build_endpoint(self, protocol: str) -> Optional[_TransportEndpoint]:
         # Resolved per rank: these accept a {gpu_id: devices} mapping mooncake
         # cannot parse, and it would take every NIC on every rank instead.
         configured_device = (
@@ -219,8 +221,10 @@ class RemoteInstanceWeightTransporter:
             )
             ib_device = None
         try:
+            from mooncake.engine import TransferEngine
+
             local_ip = get_local_ip_auto()
-            engine = transfer_engine_cls()
+            engine = TransferEngine()
             with self._mooncake_transport_env(protocol):
                 result = engine.initialize(
                     local_ip, "P2PHANDSHAKE", protocol, ib_device or ""
@@ -293,33 +297,35 @@ class RemoteInstanceWeightTransporter:
         return candidates
 
     def maybe_register_and_publish_weight_info(self) -> None:
+        config = get_model()
         if (
             # A reader also initializes an engine, but only explicit seeds
             # have a bootstrap server and need permanent registrations.
-            get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+            config.remote_instance_weight_loader_start_seed_via_transfer_engine
             # The draft shares the target's rank, the bootstrap server's
             # key, so publishing here would replace the target's manifest.
             and not self.is_draft_worker
             # ModelExpress owns TransferEngine memory registration and metadata
             # publishing for backend=modelexpress. Re-registering here would
             # overlap the same weight buffers.
-            and get_model().remote_instance_weight_loader_backend
+            and config.remote_instance_weight_loader_backend
             != RemoteInstanceWeightLoaderBackend.MODELEXPRESS
-            and self.engine is not None
             and self.weight_info is None
         ):
-            # Build missing transports on the runner thread. Mooncake reads
-            # process-wide environment variables while installing a transport.
-            if get_model().remote_instance_weight_loader_seed_instance_ip is not None:
-                engine_cls = type(self.engine)
-                # NVLink unregister is best effort, including on a partial
-                # registration rollback. Keep the reader's private descriptors
-                # out of the seed's published session.
-                reader_protocol = self.protocol
-                if reader_protocol in NVLINK_PROTOCOLS:
-                    del self.endpoints[reader_protocol]
-                self._add_endpoints(engine_cls, self._protocols_to_serve())
+            # Disk fallback can leave a complete model without a reader
+            # engine. Build local seed transports on the runner thread since
+            # Mooncake reads process-wide environment variables at init.
+            if (
+                not self.endpoints
+                or config.remote_instance_weight_loader_seed_instance_ip is not None
+            ):
+                self._add_endpoints(self._protocols_to_serve())
                 if not self.endpoints:
+                    logger.error(
+                        "No local transport could initialize for rank=%s. "
+                        "This rank cannot publish seed weights.",
+                        self.rank,
+                    )
                     return
             # Off the startup path: ibv_reg_mr runs once per NIC per block,
             # ~90s over 16 NICs, and none of it is needed for this rank to
@@ -337,7 +343,6 @@ class RemoteInstanceWeightTransporter:
             # with CUDA_ERROR_INVALID_CONTEXT (201).
             torch.cuda.set_device(self.gpu_id)
             self._register_each_endpoint()
-            self._drop_endpoints_that_registered_nothing()
             if not self.endpoints:
                 logger.error(
                     "No transport could register the weights for rank=%s; "
@@ -361,17 +366,19 @@ class RemoteInstanceWeightTransporter:
         the same buffers MNNVL and the NIC accept. Letting that out would leave
         the instance serving nothing over the transports that work.
         """
-        for protocol, endpoint in list(self.endpoints.items()):
+        # Keep the old endpoints and their manifests intact until all
+        # transports have finished, without holding a lock during registration.
+        registered = {}
+        for protocol, endpoint in self.endpoints.items():
             try:
                 # Never deregistered: the seed serves handles out of this for the
                 # life of the process.
-                endpoint.weight_info, blocks = register_memory_region(
+                weight_info, blocks = register_memory_region(
                     self.model, endpoint.engine, protocol=endpoint.protocol
                 )
             except WeightRegistrationRollbackError:
                 # Nothing has been published on this endpoint. Dropping it
                 # permits native teardown while the runner still owns the model.
-                del self.endpoints[protocol]
                 logger.exception(
                     "Weight registration rollback failed for rank=%s, protocol=%s. "
                     "Withdrawing this endpoint. Some regions may remain registered.",
@@ -380,7 +387,6 @@ class RemoteInstanceWeightTransporter:
                 )
                 continue
             except Exception:
-                del self.endpoints[protocol]
                 logger.warning(
                     "Not offering %s for rank=%s: registering the weights "
                     "with it failed.",
@@ -392,7 +398,6 @@ class RemoteInstanceWeightTransporter:
             if not blocks:
                 # A model always has parameters, so registering none of them means
                 # the walk could not see where they live.
-                del self.endpoints[protocol]
                 logger.error(
                     "Not offering %s for rank=%s: the weights registered as "
                     "zero regions, so nothing was published for a client to "
@@ -400,8 +405,15 @@ class RemoteInstanceWeightTransporter:
                     protocol,
                     self.rank,
                 )
+                continue
+            registered[protocol] = replace(endpoint, weight_info=weight_info)
 
-    def _drop_endpoints_that_registered_nothing(self) -> None:
+        self._drop_endpoints_that_registered_nothing(registered)
+        self.endpoints = registered
+
+    def _drop_endpoints_that_registered_nothing(
+        self, registered: dict[str, _TransportEndpoint]
+    ) -> None:
         """Stop offering MNNVL when its registration cannot have taken.
 
         See weight_mem_pool.py for why mooncake reports success there without
@@ -409,11 +421,11 @@ class RemoteInstanceWeightTransporter:
         full handshake, registration and transfer before it reads `Requested
         address ... not found!` and disk-loads.
         """
-        if MNNVL_PROTOCOL not in self.endpoints:
+        if MNNVL_PROTOCOL not in registered:
             return
         if self._weights_are_vmm_backed() is not False:
             return
-        del self.endpoints[MNNVL_PROTOCOL]
+        del registered[MNNVL_PROTOCOL]
         logger.error(
             "Not offering %s for rank=%s: the weights are not "
             "cuMemCreate-backed, so mooncake registered no fabric handle for "
@@ -422,7 +434,7 @@ class RemoteInstanceWeightTransporter:
             "allocate the weights from a fabric-capable pool.",
             MNNVL_PROTOCOL,
             self.rank,
-            tuple(self.endpoints) or "nothing",
+            tuple(registered) or "nothing",
         )
 
     def _weights_are_vmm_backed(self) -> Optional[bool]:
