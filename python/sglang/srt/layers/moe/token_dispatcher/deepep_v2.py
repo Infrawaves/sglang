@@ -165,11 +165,16 @@ class DeepEPv2Buffer:
         num_max_dispatch_tokens_per_rank: int,
         use_fp8_dispatch: bool,
         allow_hybrid_mode: Optional[bool] = None,
+        prefer_overlap_with_compute: Optional[bool] = None,
     ) -> ElasticBuffer:
         _ensure_deepep_v2_available()
 
         if allow_hybrid_mode is None:
             allow_hybrid_mode = _get_allow_hybrid_mode()
+        if prefer_overlap_with_compute is None:
+            prefer_overlap_with_compute = (
+                envs.SGLANG_DEEPEP_V2_PREFER_OVERLAP_WITH_COMPUTE.get()
+            )
         state = cls._state()
         # A key change rebuilds ElasticBuffer collectively on every rank.
         key = (
@@ -179,6 +184,7 @@ class DeepEPv2Buffer:
             num_max_dispatch_tokens_per_rank,
             use_fp8_dispatch,
             allow_hybrid_mode,
+            prefer_overlap_with_compute,
             dist.get_world_size(group),
         )
         if state.buffer is not None and state.key == key:
@@ -197,7 +203,7 @@ class DeepEPv2Buffer:
             use_fp8_dispatch=use_fp8_dispatch,
             allow_hybrid_mode=allow_hybrid_mode,
             sl_idx=0,
-            prefer_overlap_with_compute=False,
+            prefer_overlap_with_compute=prefer_overlap_with_compute,
         )
         # Publish only after collective construction succeeds.
         state.buffer = buffer
@@ -205,13 +211,14 @@ class DeepEPv2Buffer:
         logger.info(
             "Initialized DeepEP v2 ElasticBuffer: world_size=%s hidden_size=%s "
             "num_topk=%s max_dispatch_tokens_per_rank=%s use_fp8_dispatch=%s "
-            "allow_hybrid_mode=%s num_bytes=%s",
+            "allow_hybrid_mode=%s prefer_overlap_with_compute=%s num_bytes=%s",
             dist.get_world_size(group),
             hidden_size,
             router_topk,
             num_max_dispatch_tokens_per_rank,
             use_fp8_dispatch,
             allow_hybrid_mode,
+            prefer_overlap_with_compute,
             buffer.num_bytes,
         )
         return buffer
