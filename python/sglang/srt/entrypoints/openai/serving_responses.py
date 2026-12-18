@@ -1063,20 +1063,15 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
-        processed_messages = await self._run_process_messages(
-            request=request,
-            chat_request=chat_request,
-            is_multimodal=is_multimodal,
-            output_constrained=request.has_json_schema_constraint(),
+        processed_messages, template_kwargs = await self._run_process_messages(
+            request=request, chat_request=chat_request, is_multimodal=is_multimodal
         )
         # ``_process_messages`` merges server defaults into the temporary Chat
         # request before rendering. Response parsing happens later from the
         # original request, so carry over the exact template kwargs that selected
         # the wire-format delimiters.
         request.chat_template_kwargs = (
-            dict(chat_request.chat_template_kwargs)
-            if chat_request.chat_template_kwargs is not None
-            else None
+            dict(template_kwargs) if template_kwargs is not None else None
         )
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
@@ -1091,8 +1086,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         request: ResponsesRequest,
         chat_request: ChatCompletionRequest,
         is_multimodal: bool,
-        output_constrained: bool,
-    ) -> MessageProcessingResult:
+    ) -> tuple[MessageProcessingResult, dict[str, Any] | None]:
+        output_constrained = request.has_json_schema_constraint()
         preprocessor = self.tokenizer_manager.process_request_preprocessor
         if preprocessor is not None:
             offloaded = await preprocessor.process_messages(
@@ -1102,9 +1097,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 output_constrained=output_constrained,
             )
             if offloaded is not None:
-                processed_messages, chat_template_kwargs = offloaded
-                chat_request.chat_template_kwargs = chat_template_kwargs
-                return processed_messages
+                return offloaded
 
         def process_timed():
             started = monotonic_time()
@@ -1124,7 +1117,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             elapsed_s=elapsed_s,
             request=request,
         )
-        return processed_messages
+        return processed_messages, chat_request.chat_template_kwargs
 
     def _make_request_with_harmony(
         self,

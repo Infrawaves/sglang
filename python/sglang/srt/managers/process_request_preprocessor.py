@@ -52,17 +52,7 @@ import traceback
 from array import array
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    Dict,
-    List,
-    Optional,
-    Sequence,
-    Tuple,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sglang.srt.environ import envs
 
@@ -411,7 +401,7 @@ def _timed_child_call(fn, *args):
     return result, started, time.monotonic_ns()
 
 
-def _child_convert(handler_cls: type, request: Any, raw_headers):
+def _child_convert(handler_cls: type, request: Any, raw_headers=None):
     handler = _CHILD_STATE.handler(handler_cls)
     raw_request = None if raw_headers is None else _HeadersOnlyRequest(raw_headers)
     snapshot = _snapshot_request_state(request, _replayed_private_attrs(handler_cls))
@@ -456,10 +446,8 @@ def _child_process_messages(
             "response_template message_start_tool_call_constraint is not picklable",
         )
 
-    packed_ids = None
-    if isinstance(result.prompt_ids, list):
-        packed_ids = pack_token_ids(result.prompt_ids)
-        result.prompt_ids = []
+    packed_ids = pack_token_ids(result.prompt_ids)
+    result.prompt_ids = []
     return ("ok", result, packed_ids, chat_request.chat_template_kwargs)
 
 
@@ -479,7 +467,6 @@ class ProcessRequestPreprocessor:
         handler_classes: Sequence[type],
         num_processes: int,
     ):
-        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
         from sglang.srt.runtime_context import get_context
 
         self._num_processes = max(1, int(num_processes))
@@ -487,9 +474,6 @@ class ProcessRequestPreprocessor:
             cls
             for cls in handler_classes
             if getattr(cls, "supports_process_preprocessing", False)
-        )
-        self._chat_handler_cls = (
-            OpenAIServingChat if OpenAIServingChat in self._handler_classes else None
         )
         self._expected_fingerprint = compute_preprocessing_fingerprint(
             tokenizer_manager.tokenizer, template_manager
@@ -631,32 +615,30 @@ class ProcessRequestPreprocessor:
 
     async def _run_in_pool(
         self,
-        *,
-        fn: Any,
-        args: Union[Tuple[Any, ...], Callable[[], Tuple[Any, ...]]],
+        fn: Callable,
+        handler_cls: type,
+        *args: Any,
         api: str,
         rid: str | list[str] | None,
-        error_key: str,
-        error_label: str,
+        raw_request: Any = None,
     ) -> Optional[Tuple[Any, ...]]:
         pool = self._pool
-        if pool is None or not self.ready:
-            if pool is not None:
-                self._warn_once(
-                    "not-ready",
-                    "Request preprocessor processes are not ready yet; converting "
-                    "on the in-process thread until they are.",
-                )
+        if pool is None or handler_cls not in self._handler_classes:
+            return None
+        if not self.ready:
+            self._warn_once(
+                "not-ready",
+                "Request preprocessor processes are not ready yet; converting "
+                "on the in-process thread until they are.",
+            )
             return None
         try:
-            call_args = args() if callable(args) else args
+            if raw_request is not None:
+                args += (snapshot_headers(raw_request),)
             loop = asyncio.get_running_loop()
             submitted = time.monotonic_ns()
             result, started, finished = await loop.run_in_executor(
-                pool,
-                _timed_child_call,
-                fn,
-                *call_args,
+                pool, _timed_child_call, fn, handler_cls, *args
             )
             received = time.monotonic_ns()
         except BrokenProcessPool as e:
@@ -666,10 +648,10 @@ class ProcessRequestPreprocessor:
             raise
         except Exception as e:
             self._warn_once(
-                (error_key, type(e)),
+                (api, type(e)),
                 "Out-of-process %s failed (%r); using the "
                 "in-process thread for this request.",
-                error_label,
+                "request conversion" if api == "chat" else "message processing",
                 e,
             )
             return None
@@ -713,15 +695,13 @@ class ProcessRequestPreprocessor:
         Conversion errors are re-raised here with the same type the in-process
         path would raise (ValueError, HTTPException, ...).
         """
-        if type(handler) not in self._handler_classes:
-            return None
         result = await self._run_in_pool(
-            fn=_child_convert,
+            _child_convert,
+            type(handler),
+            request,
+            raw_request=raw_request,
             api="chat",
             rid=getattr(request, "rid", None),
-            args=lambda: (type(handler), request, snapshot_headers(raw_request)),
-            error_key="convert-error",
-            error_label="request conversion",
         )
         if result is None:
             return None
@@ -750,21 +730,20 @@ class ProcessRequestPreprocessor:
         Returns ``(processed_messages, chat_template_kwargs)`` or ``None`` when
         the caller should run the step on the in-process thread instead.
         """
-        handler_cls = self._chat_handler_cls
-        if handler_cls is None:
-            return None
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+
         result = await self._run_in_pool(
-            fn=_child_process_messages,
+            _child_process_messages,
+            OpenAIServingChat,
+            chat_request,
+            is_multimodal,
+            output_constrained,
             api="responses",
             rid=request_id,
-            args=(handler_cls, chat_request, is_multimodal, output_constrained),
-            error_key="process-messages-error",
-            error_label="message processing",
         )
         if result is None:
             return None
 
         _, processed, packed_ids, chat_template_kwargs = result
-        if packed_ids is not None:
-            processed.prompt_ids = unpack_token_ids(packed_ids)
+        processed.prompt_ids = unpack_token_ids(packed_ids)
         return processed, chat_template_kwargs
