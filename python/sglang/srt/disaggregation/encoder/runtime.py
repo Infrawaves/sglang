@@ -10,13 +10,14 @@ import asyncio
 import atexit
 import contextlib
 import logging
+import math
 import multiprocessing as mp
 import os
 import sys
 import time
 import traceback
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Dict, List, Optional, Set, Tuple
@@ -25,16 +26,19 @@ import zmq
 import zmq.asyncio
 
 import sglang.srt.disaggregation.encoder.server as server_module
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.server import (
     ENCODER_MAX_BATCH_SIZE,
     ENCODER_MAX_BATCH_SIZE_EXPLICIT,
+    EncoderCancelledError,
     EncoderProfiler,
     MMEncoder,
     MMError,
     await_task_completion_on_cancel,
     launch_encoder,
 )
+from sglang.srt.disaggregation.encoder.wire import extract_expected_grid_thws
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     ProfileReq,
@@ -67,19 +71,170 @@ logger = logging.getLogger(__name__)
 
 
 class PendingRequest:
-    __slots__ = ("request", "future", "submit_time")
+    __slots__ = ("request", "future", "submit_time", "patch_count", "released")
 
-    def __init__(self, request: dict, loop: asyncio.AbstractEventLoop):
+    def __init__(
+        self, request: dict, loop: asyncio.AbstractEventLoop, patch_count: int = 0
+    ):
         self.request = request
         self.future: asyncio.Future = loop.create_future()
         self.submit_time = time.time()
+        self.patch_count = max(0, int(patch_count))
+        self.released = False
 
 
-# VIDEO excluded: per-video preprocess kwargs (do_sample_frames, video_metadata)
-# vary per request and can't merge into one HF processor call.
+_DEFAULT_ITEM_PATCHES = 1024
+
+
+def estimate_request_patch_count(request: dict) -> int:
+    """Estimate total ViT input patches P = sum(T * H * W) for an encode request."""
+    explicit = request.get("patch_count")
+    if (
+        isinstance(explicit, (int, float))
+        and not isinstance(explicit, bool)
+        and math.isfinite(explicit)
+        and explicit > 0
+    ):
+        return int(explicit)
+
+    _, patch_sum = extract_expected_grid_thws(request)
+    if patch_sum > 0:
+        return patch_sum
+
+    mm_items = request.get("mm_items")
+    if isinstance(mm_items, list) and mm_items:
+        return _DEFAULT_ITEM_PATCHES * len(mm_items)
+    return _DEFAULT_ITEM_PATCHES
+
+
+def compute_encoder_timeout(
+    *,
+    max_timeout: Optional[float] = None,
+    client_timeout_s: Optional[float] = None,
+) -> float:
+    """Fixed per-item encode timeout bounded by server and client caps."""
+    timeout = float(envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.get())
+    if max_timeout is not None:
+        timeout = min(timeout, float(max_timeout))
+    if (
+        isinstance(client_timeout_s, (int, float))
+        and not isinstance(client_timeout_s, bool)
+        and math.isfinite(client_timeout_s)
+        and client_timeout_s > 0
+    ):
+        timeout = min(timeout, float(client_timeout_s) + 1.0)
+    return max(0.05, timeout)
+
+
+def _encoder_lock_hang_budget_s() -> float:
+    """Maximum time ``encode_dispatch_lock`` may be held before health marks it wedged."""
+    return max(30.0, float(envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.get()))
+
+
+@contextlib.asynccontextmanager
+async def _hold_encode_dispatch_lock(enc: MMEncoder):
+    """Acquire ``enc.encode_dispatch_lock`` while recording monotonic hold start."""
+    await enc.encode_dispatch_lock.acquire()
+    enc._encode_lock_acquired_monotonic = time.monotonic()
+    enc._encode_lock_first_seen_locked_monotonic = None
+    try:
+        yield
+    finally:
+        enc._encode_lock_acquired_monotonic = None
+        enc._encode_lock_first_seen_locked_monotonic = None
+        enc.encode_dispatch_lock.release()
+
+
+def check_encoder_busy_or_wedged(
+    enc: MMEncoder,
+    sched: Optional["EncoderScheduler"] = None,
+) -> bool:
+    """Non-blocking busy/hang probe for ``/health`` and ``_dp_worker_health_encode``.
+
+    Returns ``True`` when the encoder is actively serving traffic within its
+    normal encode budget (caller should report healthy immediately without
+    blocking on ``encode_dispatch_lock`` or touching the GPU), ``False`` when
+    idle (caller should run a tiny dummy encode), or raises :class:`MMError`
+    when ``encode_dispatch_lock`` has been held past the hang budget (wedged
+    GPU / deadlock) or the scheduler worker task has exited.
+    """
+    now = time.monotonic()
+    budget_s = _encoder_lock_hang_budget_s()
+    if enc.encode_dispatch_lock.locked():
+        acquired_at = getattr(enc, "_encode_lock_acquired_monotonic", None)
+        if acquired_at is not None:
+            held_s = now - acquired_at
+        else:
+            first_seen = getattr(enc, "_encode_lock_first_seen_locked_monotonic", None)
+            if first_seen is None:
+                enc._encode_lock_first_seen_locked_monotonic = now
+                held_s = 0.0
+            else:
+                held_s = now - first_seen
+        if held_s >= budget_s:
+            raise MMError(
+                f"encoder dispatch lock wedged for {held_s:.1f}s "
+                f"(budget={budget_s:.1f}s)",
+                code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+        return True
+
+    if getattr(enc, "_encode_lock_first_seen_locked_monotonic", None) is not None:
+        enc._encode_lock_first_seen_locked_monotonic = None
+
+    if sched is not None:
+        worker_task = getattr(sched, "_worker_task", None)
+        if worker_task is not None and worker_task.done():
+            raise MMError(
+                "encoder scheduler worker exited",
+                code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+
+    if enc.has_pending_embeddings():
+        return True
+
+    if sched is not None and (
+        sched.inflight_patches > 0 or not sched.pending_queue.empty()
+    ):
+        return True
+
+    return False
+
+
+# VIDEO is scheduled through EncoderScheduler too (for GPU lock serialization,
+# fixed per-item timeout, and early queued cancellation), but never
+# fused across requests because per-video preprocess kwargs vary.
 _BATCHABLE_MODALITIES = {Modality.IMAGE, Modality.AUDIO}
+_SCHEDULABLE_MODALITIES = {Modality.IMAGE, Modality.AUDIO, Modality.VIDEO}
 _KIMI_K3_DEFAULT_ENCODER_MAX_BATCH_SIZE = 2
 _DP_RELEASE_AFTER_ENCODE = "release_after_encode"
+_DP_RELEASE_ACK = "release_ack"
+_DP_WORKER_RECENT_REQ_CAP = 4096
+
+
+def _has_mm_leaf(items) -> bool:
+    if items is None:
+        return False
+    if isinstance(items, (list, tuple)):
+        return any(_has_mm_leaf(item) for item in items)
+    if isinstance(items, (bytes, bytearray, memoryview)):
+        return len(items) > 0
+    if isinstance(items, str):
+        return len(items) > 0
+    if isinstance(items, dict):
+        if not items:
+            return False
+        if "bytes" in items:
+            raw = items["bytes"]
+            return isinstance(raw, (bytes, bytearray, memoryview)) and len(raw) > 0
+        if "url" in items:
+            url = items["url"]
+            return url is not None and (
+                not isinstance(url, (str, bytes, bytearray, memoryview))
+                or len(url) > 0
+            )
+        return True
+    return True
 
 
 def validate_encode_request(request: dict) -> Optional[str]:
@@ -100,7 +255,7 @@ def validate_encode_request(request: dict) -> Optional[str]:
         return f"unsupported modality: {modality}"
 
     mm_items = request.get("mm_items")
-    if mm_items is None or (isinstance(mm_items, (list, tuple)) and len(mm_items) == 0):
+    if mm_items is None or not _has_mm_leaf(mm_items):
         return "missing or empty mm_items"
 
     num_parts = request.get("num_parts")
@@ -118,6 +273,32 @@ def validate_encode_request(request: dict) -> Optional[str]:
     hashes = request.get("hashes")
     if hashes is not None and not isinstance(hashes, (list, tuple, str, int, bytes)):
         return f"hashes must be list/scalar, got {type(hashes).__name__}"
+
+    if "patch_count" in request and request["patch_count"] is not None:
+        patch_count = request["patch_count"]
+        if (
+            isinstance(patch_count, bool)
+            or not isinstance(patch_count, (int, float))
+            or not math.isfinite(patch_count)
+            or patch_count <= 0
+        ):
+            return f"patch_count must be a positive finite number, got {patch_count!r}"
+
+    if "timeout_s" in request and request["timeout_s"] is not None:
+        timeout_s = request["timeout_s"]
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            return f"timeout_s must be a positive finite number, got {timeout_s!r}"
+
+    try:
+        extract_expected_grid_thws(request, strict=True)
+    except ValueError as exc:
+        return str(exc)
+
     return None
 
 
@@ -128,7 +309,7 @@ def _resolve_encoder_batch_policy(
 ) -> Tuple[int, bool]:
     """Return effective batch size and same-turn coalescing policy."""
     max_batch_size = max(1, int(configured_max_batch_size))
-    coalesce_same_turn = model_type == "kimi_k3"
+    coalesce_same_turn = model_type in ("kimi_k3", "kimi_k31")
     if coalesce_same_turn and not max_batch_size_is_explicit:
         max_batch_size = min(max_batch_size, _KIMI_K3_DEFAULT_ENCODER_MAX_BATCH_SIZE)
     return max_batch_size, coalesce_same_turn
@@ -142,7 +323,7 @@ MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZG
 
 
 class EncoderScheduler:
-    """Aggregate concurrent /encode requests into bounded image/audio batches."""
+    """Aggregate concurrent /encode requests into bounded batches and serialize GPU work."""
 
     def __init__(
         self,
@@ -158,6 +339,8 @@ class EncoderScheduler:
         self.coalesce_same_turn = bool(coalesce_same_turn)
         self.request_timeout = max(1.0, float(request_timeout))
         self.pending_queue: asyncio.Queue[PendingRequest] = asyncio.Queue()
+        self._pending_by_req_id: Dict[str, PendingRequest] = {}
+        self.inflight_patches: int = 0
         self._worker_task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -168,6 +351,32 @@ class EncoderScheduler:
                 f"max_batch_size={self.max_batch_size}, "
                 f"coalesce_same_turn={self.coalesce_same_turn}"
             )
+
+    def _release_pending(self, pending: PendingRequest) -> None:
+        req_id = pending.request.get("req_id")
+        if req_id and self._pending_by_req_id.get(req_id) is pending:
+            self._pending_by_req_id.pop(req_id, None)
+        if not pending.released:
+            pending.released = True
+            if pending.patch_count:
+                self.inflight_patches = max(
+                    0, self.inflight_patches - pending.patch_count
+                )
+
+    def _mark_dispatched(self, pending: PendingRequest) -> None:
+        """Remove a request from the queued map once committed to GPU execution."""
+        req_id = pending.request.get("req_id")
+        if req_id and self._pending_by_req_id.get(req_id) is pending:
+            self._pending_by_req_id.pop(req_id, None)
+
+    def cancel_queued(self, req_id: str) -> bool:
+        """Cancel a request still waiting in pending_queue so it skips ViT work."""
+        pending = self._pending_by_req_id.get(req_id)
+        if pending is None or pending.future.done():
+            return False
+        self._release_pending(pending)
+        pending.future.set_exception(EncoderCancelledError(req_id=req_id))
+        return True
 
     async def stop(self) -> None:
         if self._worker_task is not None:
@@ -181,34 +390,49 @@ class EncoderScheduler:
                 pending = self.pending_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            self._release_pending(pending)
             if not pending.future.done():
                 pending.future.set_exception(RuntimeError("EncoderScheduler stopped"))
+        self._pending_by_req_id.clear()
+        self.inflight_patches = 0
 
     async def submit(self, request: dict) -> Tuple:
-        pending = PendingRequest(request, asyncio.get_running_loop())
+        req_id = request.get("req_id")
+        req_patches = estimate_request_patch_count(request)
+        eff_timeout = compute_encoder_timeout(
+            max_timeout=self.request_timeout,
+            client_timeout_s=request.get("timeout_s"),
+        )
+        pending = PendingRequest(
+            request, asyncio.get_running_loop(), patch_count=req_patches
+        )
+        if req_id:
+            self._pending_by_req_id[req_id] = pending
+        self.inflight_patches += pending.patch_count
         await self.pending_queue.put(pending)
         try:
-            return await asyncio.wait_for(pending.future, timeout=self.request_timeout)
+            return await asyncio.wait_for(pending.future, timeout=eff_timeout)
         except asyncio.TimeoutError:
             if not pending.future.done():
                 pending.future.cancel()
-            req_id = request.get("req_id")
             # Free anything the abandoned batch may still stage for this rid.
             await self.encoder.release_request(req_id)
             logger.error(
-                f"EncoderScheduler.submit timed out after {self.request_timeout}s "
-                f"for req_id={req_id}"
+                f"EncoderScheduler.submit timed out after {eff_timeout:.2f}s "
+                f"for req_id={req_id} (patches={req_patches})"
             )
             raise
+        finally:
+            self._release_pending(pending)
 
-    async def _collect_batch(self) -> List[PendingRequest]:
-        batch = [await self.pending_queue.get()]
+    async def _collect_batch(
+        self, first: Optional[PendingRequest] = None
+    ) -> List[PendingRequest]:
+        batch = [first if first is not None else await self.pending_queue.get()]
         first_modality = Modality.from_str(batch[0].request.get("modality", "image"))
-        should_yield = (
-            self.coalesce_same_turn
-            and self.max_batch_size > 1
-            and first_modality in _BATCHABLE_MODALITIES
-        )
+        if first_modality not in _BATCHABLE_MODALITIES:
+            return batch
+        should_yield = self.coalesce_same_turn and self.max_batch_size > 1
         if should_yield:
             # Let HTTP handlers that arrived in the same event-loop turn enqueue
             # before dispatch. Unlike a fixed sleep, this adds no millisecond-scale
@@ -225,7 +449,9 @@ class EncoderScheduler:
         while True:
             batch: List[PendingRequest] = []
             try:
-                batch = await self._collect_batch()
+                # Own the dequeued request before coalescing can yield or fail.
+                batch = [await self.pending_queue.get()]
+                batch = await self._collect_batch(batch[0])
                 groups: Dict[Modality, List[PendingRequest]] = defaultdict(list)
                 for p in batch:
                     groups[
@@ -235,6 +461,7 @@ class EncoderScheduler:
                     await self._dispatch_group(group, modality)
             except asyncio.CancelledError:
                 for p in batch:
+                    self._release_pending(p)
                     if not p.future.done():
                         p.future.set_exception(RuntimeError("EncoderScheduler stopped"))
                 raise
@@ -243,6 +470,7 @@ class EncoderScheduler:
                     f"Error in EncoderScheduler batch worker: {e}", exc_info=True
                 )
                 for p in batch:
+                    self._release_pending(p)
                     if not p.future.done():
                         p.future.set_exception(e)
 
@@ -253,8 +481,8 @@ class EncoderScheduler:
         *,
         observe_queue_wait: bool = True,
     ) -> None:
-        # A request may time out while queued. Never start work that no caller
-        # can observe, or its eventual staged embedding would have no owner.
+        # A request may time out or be cancelled while queued. Never start work
+        # that no caller can observe, or its eventual staged embedding would have no owner.
         group = [pending for pending in group if not pending.future.done()]
         if not group:
             return
@@ -274,6 +502,7 @@ class EncoderScheduler:
                 valid.append(p)
                 continue
             logger.error(f"Dropping req_id={p.request.get('req_id')} from batch: {err}")
+            self._mark_dispatched(p)
             if not p.future.done():
                 p.future.set_exception(server_module.BadRequestError(err))
         if not valid:
@@ -293,7 +522,23 @@ class EncoderScheduler:
             # the collective broadcast and rank-0 execution under the same
             # lock, while allowing concurrent HTTP handlers to enqueue before
             # waiting on their individual futures.
-            async with self.encoder.encode_dispatch_lock:
+            async with _hold_encode_dispatch_lock(self.encoder):
+                # Re-check after awaiting the lock in case a queued request was
+                # cancelled/timed out while waiting for the lock.
+                live_group = [p for p in group if not p.future.done()]
+                if not live_group:
+                    return
+                group = live_group
+                requests = [p.request for p in group]
+                # Commit every request in this batch before starting execution so
+                # cancel_queued() returns False for actively executing requests
+                # (causing _retire_abandoned_encode to call abandon_request).
+                for p in group:
+                    self._mark_dispatched(p)
+                    stage = p.request.get(stage_metrics.STAGE_KEY)
+                    if stage is not None:
+                        stage["e_queue_ms"] = stage_metrics.ms(start - p.submit_time)
+                        stage["e_batch_size"] = len(group)
                 for sock in self.send_sockets:
                     sock_send(
                         sock,
@@ -369,22 +614,26 @@ class EncoderScheduler:
             req = p.request
             try:
                 if err := validate_encode_request(req):
+                    self._mark_dispatched(p)
                     raise server_module.BadRequestError(err)
                 start = time.time()
                 if server_module.encoder_metrics_collector is not None:
                     server_module.encoder_metrics_collector.observe_queue_wait(
                         max(0.0, start - p.submit_time), modality=modality_str
                     )
-                for sock in self.send_sockets:
-                    sock_send(sock, wrap_as_pickle(req))
-                result = await self.encoder.encode(
-                    mm_items=req["mm_items"],
-                    modality=modality,
-                    req_id=req["req_id"],
-                    num_parts=req["num_parts"],
-                    part_idx=req["part_idx"],
-                    hashes=req.get("hashes"),
-                )
+                async with _hold_encode_dispatch_lock(self.encoder):
+                    if p.future.done():
+                        continue
+                    self._mark_dispatched(p)
+                    stage = req.get(stage_metrics.STAGE_KEY)
+                    if stage is not None:
+                        stage["e_queue_ms"] = stage_metrics.ms(
+                            time.time() - p.submit_time
+                        )
+                        stage["e_batch_size"] = 1
+                    for sock in self.send_sockets:
+                        sock_send(sock, wrap_as_pickle(req))
+                    result = await _run_dispatched_encode(self.encoder, req, modality)
                 if not p.future.done():
                     p.future.set_result(result)
             except Exception as e:
@@ -420,7 +669,7 @@ class EncoderRuntime:
 
 
 class DPDispatcher:
-    """Routes encode requests across DP ranks by least-pending count."""
+    """Routes encode requests across DP ranks by least-inflight patches."""
 
     def __init__(
         self,
@@ -443,10 +692,37 @@ class DPDispatcher:
             {} for _ in range(dp_size)
         ]
         self.req_id_to_rank: Dict[str, int] = {}
+        self.inflight_patches: List[int] = [0] * dp_size
+        self.req_id_to_patches: Dict[str, Tuple[int, int]] = {}
         self._mapping_condition = asyncio.Condition()
-        self._rr_counter = 0
+        self._rr_offset = 0
         self._broadcast_counter = 0
         self._metadata_counter = 0
+        # Internal control broadcasts (health_encode, start/stop_profile) share
+        # pending_futures for reply routing, but must not inflate user-request
+        # pending_counts or sglang:encoder_dp_pending_requests.
+        self._broadcast_req_ids: Set[str] = set()
+        # Encodes whose req_id is already mapped (so /release can find the
+        # rank) but whose push to the worker has not completed. Metadata waits
+        # and destination registrations share the worker's PUSH socket and
+        # must not be routed until the encode itself is on it.
+        self._encode_pushing: Set[str] = set()
+        # Per-rank forward-progress tracking for non-blocking /health checks:
+        # _rank_busy_since[r] holds the monotonic timestamp since rank r has
+        # been continuously busy without completing a request (refreshed on every
+        # completed request, cleared when idle).
+        self._rank_busy_since: List[Optional[float]] = [None] * dp_size
+        # Ranks that suffered a request timeout must pass a real health_encode
+        # (or complete a subsequent encode) before busy-skipping resumes.
+        self._rank_needs_health_probe: Set[int] = set()
+        # Requests whose caller future was retired (via /release, timeout, or
+        # cancellation) while the worker may still be running synchronous GPU
+        # ViT work. Load and busy accounting stay live until the worker either
+        # confirms queued cancellation (_DP_RELEASE_ACK) or finishes the encode.
+        self._abandoned_inflight_by_rank: List[Set[str]] = [
+            set() for _ in range(dp_size)
+        ]
+        self._abandoned_req_to_rank: Dict[str, Tuple[int, float]] = {}
         self._dead_ranks: Set[int] = set()
         # req_id -> monotonic ts a mooncake mapping has waited for its /send.
         self._pending_send_at: Dict[str, float] = {}
@@ -456,10 +732,10 @@ class DPDispatcher:
         # loops and fire-and-forget notifications need a strong reference.
         self.background_tasks: Set[asyncio.Task] = set()
 
-        # Prometheus gauge: pending requests per DP rank. Lives in the main
-        # process (the dispatcher), unlike the per-worker EncoderMetricsCollector.
+        # Prometheus gauges in the main process (the dispatcher).
         self.labels = dict(labels or {})
         self.pending_gauge = None
+        self.inflight_patches_gauge = None
         if enable_metrics:
             from prometheus_client import Gauge
 
@@ -469,16 +745,79 @@ class DPDispatcher:
                 labelnames=list(self.labels.keys()) + ["dp_rank"],
                 multiprocess_mode="mostrecent",
             )
+            self.inflight_patches_gauge = Gauge(
+                name="sglang:encoder_dp_inflight_patches",
+                documentation="Total inflight ViT input patches per encoder DP rank.",
+                labelnames=list(self.labels.keys()) + ["dp_rank"],
+                multiprocess_mode="mostrecent",
+            )
+
+    def _rank_user_pending_count(self, rank: int) -> int:
+        return sum(
+            1 for k in self.pending_futures[rank] if k not in self._broadcast_req_ids
+        )
+
+    def _rank_has_active_work(self, rank: int) -> bool:
+        return (
+            self._rank_user_pending_count(rank) > 0
+            or bool(self._abandoned_inflight_by_rank[rank])
+        )
 
     @property
     def pending_counts(self) -> List[int]:
-        return [len(d) for d in self.pending_futures]
+        return [self._rank_user_pending_count(r) for r in range(self.dp_size)]
+
+    def select_health_probe_ranks(self) -> Tuple[List[int], List[int]]:
+        """Partition alive ranks into ``(ranks_to_probe, wedged_ranks)``.
+
+        Because DP workers run synchronous GPU ViT forwards / D2H copies on
+        their asyncio thread, sending ``health_encode`` to a rank actively
+        executing a 2–5s video encode queues behind the forward pass and stalls
+        ``/health``. Skip busy ranks that are making progress within the encode
+        hang budget; actively probe idle or timeout-flagged ranks; and report
+        ranks stalled past the hang budget without completions as wedged.
+        """
+        now = time.monotonic()
+        budget_s = _encoder_lock_hang_budget_s()
+        probe_ranks: List[int] = []
+        wedged_ranks: List[int] = []
+        for rank in self.alive_ranks:
+            if rank in self._rank_needs_health_probe:
+                probe_ranks.append(rank)
+                continue
+            if self._rank_has_active_work(rank):
+                busy_since = self._rank_busy_since[rank]
+                if busy_since is not None and (now - busy_since) >= budget_s:
+                    wedged_ranks.append(rank)
+                continue
+            probe_ranks.append(rank)
+        return probe_ranks, wedged_ranks
 
     def _update_pending_gauge(self) -> None:
-        """Push current pending counts to the Prometheus gauge (absolute set)."""
+        """Push current pending counts and inflight patches to Prometheus gauges."""
         if self.pending_gauge is not None:
             for i, c in enumerate(self.pending_counts):
                 self.pending_gauge.labels(**self.labels, dp_rank=str(i)).set(c)
+        if self.inflight_patches_gauge is not None:
+            for i, p in enumerate(self.inflight_patches):
+                self.inflight_patches_gauge.labels(**self.labels, dp_rank=str(i)).set(p)
+
+    def _record_inflight_patches(self, rank: int, req_id: str, patches: int) -> None:
+        if req_id in self.req_id_to_patches:
+            self._release_inflight_patches(req_id)
+        patches = max(0, int(patches))
+        self.req_id_to_patches[req_id] = (rank, patches)
+        self.inflight_patches[rank] += patches
+        self._update_pending_gauge()
+
+    def _release_inflight_patches(self, req_id: str) -> None:
+        """Idempotently release a request's patch accounting on any exit path."""
+        entry = self.req_id_to_patches.pop(req_id, None)
+        if entry is None:
+            return
+        rank, patches = entry
+        self.inflight_patches[rank] = max(0, self.inflight_patches[rank] - patches)
+        self._update_pending_gauge()
 
     @property
     def alive_ranks(self) -> List[int]:
@@ -504,16 +843,106 @@ class DPDispatcher:
             task.add_done_callback(self.background_tasks.discard)
 
     def _drop_pending_and_mapping(self, rank: int, req_id: str) -> None:
-        # dispatch / broadcast failure: no follow-up /send expected.
+        # dispatch / broadcast failure (before reaching worker): no follow-up expected.
         self.pending_futures[rank].pop(req_id, None)
+        self._encode_pushing.discard(req_id)
+        self._broadcast_req_ids.discard(req_id)
         self.req_id_to_rank.pop(req_id, None)
+        self._abandoned_inflight_by_rank[rank].discard(req_id)
+        self._abandoned_req_to_rank.pop(req_id, None)
+        self._release_inflight_patches(req_id)
+        if not self._rank_has_active_work(rank):
+            self._rank_busy_since[rank] = None
         self._update_pending_gauge()
+
+    def _abandon_dispatched_encode(
+        self, rank: int, req_id: str, *, notify: bool = True
+    ) -> None:
+        """Retire caller state while keeping rank load/busy live until worker ack."""
+        self.pending_futures[rank].pop(req_id, None)
+        self._broadcast_req_ids.discard(req_id)
+        self.req_id_to_rank.pop(req_id, None)
+        self._pending_send_at.pop(req_id, None)
+        if rank not in self._dead_ranks and req_id in self.req_id_to_patches:
+            self._abandoned_inflight_by_rank[rank].add(req_id)
+            self._abandoned_req_to_rank[req_id] = (rank, time.monotonic())
+            if self._rank_busy_since[rank] is None:
+                self._rank_busy_since[rank] = time.monotonic()
+            self._update_pending_gauge()
+            if notify:
+                self._release_abandoned_encode(rank, req_id)
+            return
+        self._release_inflight_patches(req_id)
+        if not self._rank_has_active_work(rank):
+            self._rank_busy_since[rank] = None
+        self._update_pending_gauge()
+        if notify and rank not in self._dead_ranks:
+            self._release_abandoned_encode(rank, req_id)
+
+    def _retire_abandoned_accounting(
+        self, req_id: str, *, clear_probe: bool = False
+    ) -> Optional[int]:
+        """Release load & busy state once the worker confirms cancel or completion."""
+        entry = self._abandoned_req_to_rank.pop(req_id, None)
+        if entry is None:
+            return None
+        rank, _ = entry
+        self._abandoned_inflight_by_rank[rank].discard(req_id)
+        self._release_inflight_patches(req_id)
+        if clear_probe:
+            self._rank_needs_health_probe.discard(rank)
+        self._rank_busy_since[rank] = (
+            time.monotonic() if self._rank_has_active_work(rank) else None
+        )
+        self._update_pending_gauge()
+        return rank
+
+    def release(self, req_id: str) -> bool:
+        """Explicitly retire an active encode request via ``POST /release``.
+
+        Resolves the caller's pending future immediately, while keeping rank
+        ``inflight_patches`` and ``_rank_busy_since`` live until the worker
+        acknowledges queued cancellation (``_DP_RELEASE_ACK``) or finishes an
+        already-running GPU ViT forward.
+        """
+        rank = self.req_id_to_rank.get(req_id)
+        if rank is None:
+            # Never clear accounting for an already-abandoned GPU-running req.
+            if req_id not in self._abandoned_req_to_rank:
+                self._release_inflight_patches(req_id)
+            return False
+        future = self.pending_futures[rank].pop(req_id, None)
+        if future is not None and not future.done():
+            future.set_result(
+                {
+                    "req_id": req_id,
+                    "_dp_type": "encode",
+                    "content": None,
+                    "_error": "encoder request released by caller",
+                    "_error_type": "RequestReleased",
+                    "_error_code": int(HTTPStatus.GATEWAY_TIMEOUT),
+                }
+            )
+        self._abandon_dispatched_encode(rank, req_id, notify=True)
+        return True
 
     def _release_abandoned_encode(self, rank: int, req_id: str) -> None:
         """Tell the owning worker to release an encode that lost its caller."""
 
         async def notify_worker() -> None:
             try:
+                # Wait until _dispatch_single finishes pushing the encode onto
+                # dispatch_sockets[rank] so release does not needlessly outrun it.
+                if req_id in self._encode_pushing:
+                    async with self._mapping_condition:
+                        while req_id in self._encode_pushing:
+                            await self._mapping_condition.wait()
+                    # If the push failed, _drop_pending_and_mapping already cleared it.
+                    if (
+                        req_id not in self._abandoned_req_to_rank
+                        and req_id not in self.req_id_to_rank
+                    ):
+                        return
                 await async_sock_send(
                     self.release_sockets[rank],
                     wrap_as_pickle(
@@ -580,12 +1009,27 @@ class DPDispatcher:
                     }
                 )
             pending.pop(key, None)
+            self._broadcast_req_ids.discard(key)
+        for req_id, (mapped_rank, _) in list(self.req_id_to_patches.items()):
+            if mapped_rank == rank:
+                self.req_id_to_patches.pop(req_id, None)
+        for req_id in list(self._abandoned_inflight_by_rank[rank]):
+            self._abandoned_req_to_rank.pop(req_id, None)
+        self._abandoned_inflight_by_rank[rank].clear()
+        self.inflight_patches[rank] = 0
+        self._rank_busy_since[rank] = None
+        self._rank_needs_health_probe.discard(rank)
         self._update_pending_gauge()
 
     def _fail_all_pending(self, reason: str, error_type: str) -> None:
         for rank in range(self.dp_size):
             self._fail_pending_for_rank(rank, reason, error_type)
         self.req_id_to_rank.clear()
+        self.req_id_to_patches.clear()
+        self._broadcast_req_ids.clear()
+        self._rank_busy_since = [None] * self.dp_size
+        self._rank_needs_health_probe.clear()
+        self.inflight_patches = [0] * self.dp_size
         self._pending_send_at.clear()
 
     @staticmethod
@@ -599,28 +1043,51 @@ class DPDispatcher:
             "_error_code": int(HTTPStatus.GATEWAY_TIMEOUT),
         }
 
-    async def dispatch(self, request: dict) -> dict:
-        counts = self.pending_counts
-        # Skip ranks whose worker process has died.
+    def _select_rank(self) -> int:
         alive_ranks = self.alive_ranks
         if not alive_ranks:
             raise server_module.MMError(
                 "All encoder DP workers are dead.",
                 code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
-        min_p = min(counts[r] for r in alive_ranks)
-        candidates = [r for r in alive_ranks if counts[r] == min_p]
-        rank = candidates[self._rr_counter % len(candidates)]
-        self._rr_counter += 1
+        rank = min(
+            alive_ranks,
+            key=lambda r: (
+                r in self._rank_needs_health_probe,
+                self.inflight_patches[r],
+                (r - self._rr_offset) % self.dp_size,
+            ),
+        )
+        self._rr_offset = (rank + 1) % self.dp_size
+        return rank
+
+    async def _dispatch_single(self, request: dict) -> dict:
         req_id = request["req_id"]
+        req_patches = estimate_request_patch_count(request)
+        rank = self._select_rank()
+
+        # If a duplicate active req_id arrives, release any stale accounting entry
+        # before registering the new one so inflight_patches stays exact.
+        if req_id in self.req_id_to_patches:
+            self._release_inflight_patches(req_id)
+
         future = asyncio.get_running_loop().create_future()
         self.pending_futures[rank][req_id] = future
-        self._update_pending_gauge()
+        self._encode_pushing.add(req_id)
+        self.req_id_to_rank[req_id] = rank
+        if self._rank_busy_since[rank] is None:
+            self._rank_busy_since[rank] = time.monotonic()
+        self._record_inflight_patches(rank, req_id, req_patches)
+        eff_timeout = compute_encoder_timeout(
+            max_timeout=server_module.ENCODER_REQ_TIMEOUT,
+            client_timeout_s=request.get("timeout_s"),
+        )
         dispatched = False
         logger.info(
             f"MM-Encoder DP dispatch: req_id={req_id}, "
             f"modality={request.get('modality', 'image')}, "
-            f"dp_rank={rank}, pending={self.pending_counts}"
+            f"dp_rank={rank}, patches={req_patches}, "
+            f"inflight_patches={self.inflight_patches}, pending={self.pending_counts}"
         )
 
         try:
@@ -639,33 +1106,117 @@ class DPDispatcher:
                     self._drop_pending_and_mapping(rank, req_id)
                     self._mapping_condition.notify_all()
                     raise
+                self._encode_pushing.discard(req_id)
                 self._mapping_condition.notify_all()
             # An alive-but-stuck worker (NCCL deadlock etc.) wouldn't trip
             # the watchdog, so bound the wait explicitly.
-            return await asyncio.wait_for(
-                future, timeout=server_module.ENCODER_REQ_TIMEOUT
-            )
+            return await asyncio.wait_for(future, timeout=eff_timeout)
         except asyncio.TimeoutError:
+            self._rank_needs_health_probe.add(rank)
             if dispatched:
-                self._release_abandoned_encode(rank, req_id)
-            self._drop_pending_and_mapping(rank, req_id)
+                self._abandon_dispatched_encode(rank, req_id, notify=True)
+            else:
+                self._drop_pending_and_mapping(rank, req_id)
             return self._timeout_envelope(
                 req_id,
                 "encode",
-                f"Encoder DP rank={rank} timed out after {server_module.ENCODER_REQ_TIMEOUT}s",
+                f"Encoder DP rank={rank} timed out after {eff_timeout:.2f}s",
             )
         except BaseException:
             if dispatched:
-                self._release_abandoned_encode(rank, req_id)
-            self._drop_pending_and_mapping(rank, req_id)
+                self._abandon_dispatched_encode(rank, req_id, notify=True)
+            else:
+                self._drop_pending_and_mapping(rank, req_id)
             raise
+
+    async def dispatch(self, request: dict) -> dict:
+        mm_items = request.get("mm_items")
+        modality = request.get("modality", "image")
+        # Multi-image compatibility fan-out: if a direct client sends N>1
+        # independent images in one /encode or /encode_bin request over
+        # zmq_to_tokenizer (num_parts==1), split across DP ranks by patch load.
+        can_split_multi_image = (
+            self.dp_size > 1
+            and isinstance(modality, str)
+            and modality.upper() == "IMAGE"
+            and isinstance(mm_items, list)
+            and len(mm_items) > 1
+            and request.get("num_parts", 1) == 1
+            and request.get("split_multi_image", False)
+        )
+        if not can_split_multi_image:
+            return await self._dispatch_single(request)
+
+        sub_requests: List[dict] = []
+        base_req_id = request["req_id"]
+        total_parts = len(mm_items)
+        for idx, item in enumerate(mm_items):
+            sub_req = dict(request)
+            sub_req.pop("patch_count", None)
+            sub_req.pop("split_multi_image", None)
+            sub_req["mm_items"] = [item]
+            sub_req["req_id"] = f"{base_req_id}_dpitem_{idx}"
+            sub_req["num_parts"] = total_parts
+            sub_req["part_idx"] = idx
+            sub_requests.append(sub_req)
+
+        if not self.alive_ranks:
+            raise server_module.MMError(
+                "All encoder DP workers are dead.",
+                code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+
+        tasks = [
+            asyncio.create_task(self._dispatch_single(sr)) for sr in sub_requests
+        ]
+        try:
+            pending = set(tasks)
+            error_res: Optional[dict] = None
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+                    res = task.result()
+                    if isinstance(res, dict) and res.get("_error"):
+                        error_res = res
+                        break
+                if error_res is not None:
+                    break
+            if error_res is not None:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                for sr in sub_requests:
+                    self.release(sr["req_id"])
+                return error_res
+            results = [task.result() for task in tasks]
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for sr in sub_requests:
+                self.release(sr["req_id"])
+            raise
+        return {
+            "req_id": base_req_id,
+            "_dp_type": "encode",
+            "content": [res.get("content") for res in results],
+        }
 
     async def dispatch_register_destinations(self, request: dict) -> dict:
         """Route a scheduler receive URL to the DP worker owning ``req_id``."""
         req_id = request["req_id"]
         deadline = time.monotonic() + min(5.0, server_module.ENCODER_REQ_TIMEOUT)
         async with self._mapping_condition:
-            while req_id not in self.req_id_to_rank:
+            while (
+                req_id not in self.req_id_to_rank or req_id in self._encode_pushing
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {
@@ -732,7 +1283,9 @@ class DPDispatcher:
         req_id = request["req_id"]
         deadline = time.monotonic() + min(5.0, server_module.ENCODER_REQ_TIMEOUT)
         async with self._mapping_condition:
-            while req_id not in self.req_id_to_rank:
+            while (
+                req_id not in self.req_id_to_rank or req_id in self._encode_pushing
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {
@@ -846,7 +1399,10 @@ class DPDispatcher:
             raise
 
     async def broadcast(
-        self, request: dict, timeout: Optional[float] = None
+        self,
+        request: dict,
+        timeout: Optional[float] = None,
+        ranks: Optional[List[int]] = None,
     ) -> List[dict]:
         # Skip dead ranks: a PUSH to a gone worker would just buffer and then
         # surface as a spurious per-rank timeout. All dead → 503 (same as
@@ -860,15 +1416,32 @@ class DPDispatcher:
                 "All encoder DP workers are dead.",
                 code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
+        if ranks is not None:
+            alive_set = set(alive_ranks)
+            target_ranks = [r for r in ranks if r in alive_set]
+            if not target_ranks:
+                return []
+        else:
+            target_ranks = alive_ranks
         batch_id = self._broadcast_counter
         self._broadcast_counter += 1
         rank_keys: List[Tuple[int, str]] = []
         futures: List[asyncio.Future] = []
         dp_type = request.get("_dp_type", "unknown")
         try:
-            for rank in alive_ranks:
+            for rank in target_ranks:
+                # Re-check right before pushing: if a real user encode arrived
+                # on this rank during an earlier await in the loop, skip sending
+                # health_encode behind a potentially multi-second video forward.
+                if (
+                    dp_type == "health_encode"
+                    and rank not in self._rank_needs_health_probe
+                    and self._rank_has_active_work(rank)
+                ):
+                    continue
                 req_id = f"_broadcast_{batch_id}_{rank}"
                 future = asyncio.get_running_loop().create_future()
+                self._broadcast_req_ids.add(req_id)
                 self.pending_futures[rank][req_id] = future
                 self.req_id_to_rank[req_id] = rank
                 rank_keys.append((rank, req_id))
@@ -877,6 +1450,8 @@ class DPDispatcher:
                     self.dispatch_sockets[rank], wrap_as_pickle(request_copy)
                 )
                 futures.append(future)
+            if not futures:
+                return []
             # Concurrent wait → total bounded by eff_timeout, not
             # dp_size × eff_timeout.
             outcomes = await asyncio.gather(
@@ -980,99 +1555,123 @@ class DPDispatcher:
                     type(msg).__name__,
                 )
                 continue
-            req_id = msg.get("req_id", "")
-            dp_type = msg.get("_dp_type", "encode")
-            if dp_type == "send":
-                key = msg.get("_dp_send_key")
-                if key is None:
-                    # Workers always echo the key; never fall back to req_id,
-                    # which would wrongly resolve the encode future.
-                    logger.warning(
-                        f"_result_listener: send envelope without _dp_send_key "
-                        f"for req_id={req_id}, dropping"
-                    )
-                    continue
-            elif dp_type == "register_destinations":
-                key = msg.get("_dp_register_key")
-                if key is None:
-                    logger.warning(
-                        f"_result_listener: URL registration envelope without "
-                        f"_dp_register_key for req_id={req_id}, dropping"
-                    )
-                    continue
-            elif dp_type == "wait_metadata":
-                key = msg.get("_dp_metadata_key")
-                if key is None:
-                    logger.warning(
-                        f"_result_listener: metadata envelope without "
-                        f"_dp_metadata_key for req_id={req_id}, dropping"
-                    )
-                    continue
-            else:
-                key = req_id
-            rank = self.req_id_to_rank.get(req_id)
-            if rank is None or key not in self.pending_futures[rank]:
+            self._handle_result_msg(msg)
+
+    def _handle_result_msg(self, msg: dict) -> None:
+        req_id = msg.get("req_id", "")
+        dp_type = msg.get("_dp_type", "encode")
+        if dp_type == _DP_RELEASE_ACK:
+            self._retire_abandoned_accounting(req_id, clear_probe=False)
+            return
+        if dp_type == "send":
+            key = msg.get("_dp_send_key")
+            if key is None:
+                # Workers always echo the key; never fall back to req_id,
+                # which would wrongly resolve the encode future.
                 logger.warning(
-                    f"_result_listener: no pending future for "
-                    f"req_id={req_id}, dp_type={dp_type}, key={key}, dropping"
+                    f"_result_listener: send envelope without _dp_send_key "
+                    f"for req_id={req_id}, dropping"
                 )
-                continue
-            future = self.pending_futures[rank].pop(key)
-            self._update_pending_gauge()
-            # Each decoder TP rank sends against the same req_id, so dropping the
-            # mapping on the first /send leaves the siblings unroutable. Refresh
-            # the timestamp instead and let the stale-mapping sweep evict it.
-            register_prefix = f"{req_id}_register_"
-            has_pending_registration = any(
+                return
+        elif dp_type == "register_destinations":
+            key = msg.get("_dp_register_key")
+            if key is None:
+                logger.warning(
+                    f"_result_listener: URL registration envelope without "
+                    f"_dp_register_key for req_id={req_id}, dropping"
+                )
+                return
+        elif dp_type == "wait_metadata":
+            key = msg.get("_dp_metadata_key")
+            if key is None:
+                logger.warning(
+                    f"_result_listener: metadata envelope without "
+                    f"_dp_metadata_key for req_id={req_id}, dropping"
+                )
+                return
+        else:
+            key = req_id
+        rank = self.req_id_to_rank.get(req_id)
+        if rank is None or key not in self.pending_futures[rank]:
+            if dp_type == "encode" and req_id in self._abandoned_req_to_rank:
+                # Abandoned encode finally finished on the worker GPU: retire
+                # its patch and busy accounting now that the rank is actually free.
+                self._retire_abandoned_accounting(req_id, clear_probe=True)
+                return
+            logger.warning(
+                f"_result_listener: no pending future for "
+                f"req_id={req_id}, dp_type={dp_type}, key={key}, dropping"
+            )
+            return
+        future = self.pending_futures[rank].pop(key)
+        self._broadcast_req_ids.discard(key)
+        if dp_type == "encode":
+            self._release_inflight_patches(req_id)
+            self._rank_needs_health_probe.discard(rank)
+            self._rank_busy_since[rank] = (
+                time.monotonic() if self._rank_has_active_work(rank) else None
+            )
+        elif dp_type == "health_encode":
+            if not msg.get("_error"):
+                self._rank_needs_health_probe.discard(rank)
+        elif dp_type in ("send", "register_destinations", "wait_metadata"):
+            if not self._rank_has_active_work(rank):
+                self._rank_busy_since[rank] = None
+        self._update_pending_gauge()
+        # Each decoder TP rank sends against the same req_id, so dropping the
+        # mapping on the first /send leaves the siblings unroutable. Refresh
+        # the timestamp instead and let the stale-mapping sweep evict it.
+        register_prefix = f"{req_id}_register_"
+        has_pending_registration = any(
+            pending_key.startswith(register_prefix)
+            for pending_key in self.pending_futures[rank]
+        )
+        metadata_prefix = f"{req_id}_metadata_"
+        has_pending_metadata = any(
+            pending_key.startswith(metadata_prefix)
+            for pending_key in self.pending_futures[rank]
+        )
+        keep_mapping = (
+            dp_type in ("send", "register_destinations", "wait_metadata")
+            or (dp_type == "encode" and msg.get("content") is not None)
+            or has_pending_registration
+            or has_pending_metadata
+        )
+        if dp_type == "send" or (
+            dp_type == "encode" and msg.get("content") is not None
+        ):
+            self._pending_send_at[req_id] = time.monotonic()
+        if not keep_mapping:
+            self.req_id_to_rank.pop(req_id, None)
+        try:
+            future.set_result(msg)
+
+        except asyncio.InvalidStateError:
+            logger.warning(
+                f"_result_listener: future already done for "
+                f"req_id={req_id}, dp_type={dp_type}, key={key}"
+            )
+
+        if dp_type == "register_destinations":
+            encode_still_pending = req_id in self.pending_futures[rank]
+            other_registration_pending = any(
                 pending_key.startswith(register_prefix)
                 for pending_key in self.pending_futures[rank]
             )
-            metadata_prefix = f"{req_id}_metadata_"
-            has_pending_metadata = any(
+            if not encode_still_pending and not other_registration_pending:
+                self.req_id_to_rank.pop(req_id, None)
+        elif dp_type == "wait_metadata":
+            encode_still_pending = req_id in self.pending_futures[rank]
+            other_metadata_pending = any(
                 pending_key.startswith(metadata_prefix)
                 for pending_key in self.pending_futures[rank]
             )
-            keep_mapping = (
-                dp_type in ("send", "register_destinations", "wait_metadata")
-                or (dp_type == "encode" and msg.get("content") is not None)
-                or has_pending_registration
-                or has_pending_metadata
-            )
-            if dp_type == "send" or (
-                dp_type == "encode" and msg.get("content") is not None
+            if (
+                not encode_still_pending
+                and not other_metadata_pending
+                and req_id not in self._pending_send_at
             ):
-                self._pending_send_at[req_id] = time.monotonic()
-            if not keep_mapping:
                 self.req_id_to_rank.pop(req_id, None)
-            try:
-                future.set_result(msg)
-
-            except asyncio.InvalidStateError:
-                logger.warning(
-                    f"_result_listener: future already done for "
-                    f"req_id={req_id}, dp_type={dp_type}, key={key}"
-                )
-
-            if dp_type == "register_destinations":
-                encode_still_pending = req_id in self.pending_futures[rank]
-                other_registration_pending = any(
-                    pending_key.startswith(register_prefix)
-                    for pending_key in self.pending_futures[rank]
-                )
-                if not encode_still_pending and not other_registration_pending:
-                    self.req_id_to_rank.pop(req_id, None)
-            elif dp_type == "wait_metadata":
-                encode_still_pending = req_id in self.pending_futures[rank]
-                other_metadata_pending = any(
-                    pending_key.startswith(metadata_prefix)
-                    for pending_key in self.pending_futures[rank]
-                )
-                if (
-                    not encode_still_pending
-                    and not other_metadata_pending
-                    and req_id not in self._pending_send_at
-                ):
-                    self.req_id_to_rank.pop(req_id, None)
 
     async def _cleanup_stale_mappings(self) -> None:
         # Evict req_id->rank mappings whose /send never came. The worker frees
@@ -1091,6 +1690,19 @@ class DPDispatcher:
                 logger.warning(
                     f"Evicted {len(stale)} stale encoder DP /send mapping(s) "
                     f"with no /send within {ttl}s"
+                )
+            abandoned_ttl = max(2.0 * float(server_module.ENCODER_REQ_TIMEOUT), ttl)
+            stale_abandoned = [
+                rid
+                for rid, (_rk, ts) in list(self._abandoned_req_to_rank.items())
+                if now - ts > abandoned_ttl
+            ]
+            for rid in stale_abandoned:
+                self._retire_abandoned_accounting(rid, clear_probe=False)
+            if stale_abandoned:
+                logger.warning(
+                    f"Reclaimed {len(stale_abandoned)} abandoned encoder DP "
+                    f"accounting entry(ies) with no worker ack within {abandoned_ttl:.1f}s"
                 )
 
 
@@ -1117,11 +1729,16 @@ async def _push_embedding_to_prefill(
 
     if backend == "zmq_to_tokenizer":
         try:
-            await enc.send(
+            sent = await enc.send(
                 req_id=req_id,
                 prefill_host=request["prefill_host"],
                 embedding_port=request["embedding_port"],
             )
+            if sent is False:
+                raise server_module.MMError(
+                    f"no staged embedding for req_id={req_id} (already released)",
+                    code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
         finally:
             await enc.release_request(req_id)
         return
@@ -1130,7 +1747,7 @@ async def _push_embedding_to_prefill(
         ports = request["embedding_port"]
         assert isinstance(ports, list)
         try:
-            await asyncio.gather(
+            results = await asyncio.gather(
                 *(
                     enc.send(
                         req_id=req_id,
@@ -1140,6 +1757,11 @@ async def _push_embedding_to_prefill(
                     for p in ports
                 )
             )
+            if any(sent is False for sent in results):
+                raise server_module.MMError(
+                    f"no staged embedding for req_id={req_id} (already released)",
+                    code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
         finally:
             await enc.release_request(req_id)
 
@@ -1257,6 +1879,12 @@ async def execute_encode_pipeline(
     if time_stats_json:
         time_stats.decode_json(time_stats_json)
     request["enter_time"] = time.time()
+    stage = request.get(stage_metrics.STAGE_KEY)
+    if stage is not None and "e_t_handler" in stage:
+        stage["e_dispatch_ms"] = stage_metrics.ms(
+            request["enter_time"] - stage.pop("e_t_handler")
+        )
+    encode_start = time.perf_counter()
     modality = Modality.from_str(request["modality"])
     modality_str = modality.name.lower()
     time_stats.modality = modality_str
@@ -1270,26 +1898,27 @@ async def execute_encode_pipeline(
 
     time_stats.set_mm_encode_start_time()
     try:
-        if sched is not None and modality in _BATCHABLE_MODALITIES:
+        if sched is not None and modality in _SCHEDULABLE_MODALITIES:
             result = await sched.submit(request)
         elif send_sockets is not None:
-            # Non-batched requests still own their collective dispatch order
-            # directly; batched requests take this lock in _dispatch_group.
+            # Non-scheduled requests still own their collective dispatch order
+            # directly; scheduled requests take this lock inside EncoderScheduler.
             # Locking direct dispatch together with the rank0 await keeps its
             # NCCL launch order matching the ZMQ dispatch order rank>0 sees.
-            async with enc.encode_dispatch_lock:
+            async with _hold_encode_dispatch_lock(enc):
                 for socket in send_sockets:
                     sock_send(socket, wrap_as_pickle(request))
                 result = await _run_dispatched_encode(enc, request, modality)
         else:
-            result = await enc.encode(
-                mm_items=request["mm_items"],
-                modality=modality,
-                req_id=request["req_id"],
-                num_parts=request["num_parts"],
-                part_idx=request["part_idx"],
-                hashes=request.get("hashes"),
-            )
+            async with _hold_encode_dispatch_lock(enc):
+                result = await enc.encode(
+                    mm_items=request["mm_items"],
+                    modality=modality,
+                    req_id=request["req_id"],
+                    num_parts=request["num_parts"],
+                    part_idx=request["part_idx"],
+                    hashes=request.get("hashes"),
+                )
     except asyncio.CancelledError:
         error_msg = "encoder request cancelled"
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
@@ -1349,6 +1978,10 @@ async def execute_encode_pipeline(
         raise MMError(error_msg, code=error_code or HTTPStatus.INTERNAL_SERVER_ERROR)
 
     time_stats.set_mm_encode_end_time()
+    if stage is not None:
+        stage["e_encode_ms"] = stage_metrics.ms(time.perf_counter() - encode_start)
+        stage["e_tokens"] = int(embedding_len)
+        stage["e_out_bytes"] = int(nbytes)
     try:
         # Publish the actual result for every backend. ZMQ does not consume this
         # early and removes it when its synchronous send releases the request.
@@ -1365,7 +1998,10 @@ async def execute_encode_pipeline(
             )
             content = request
         else:
+            send_start = time.perf_counter()
             await _push_embedding_to_prefill(enc, request)
+            if stage is not None:
+                stage["e_send_ms"] = stage_metrics.ms(time.perf_counter() - send_start)
             content = None
     except Exception as e:
         time_stats.trace_ctx.abort(abort_info={"reason": str(e)})
@@ -1377,16 +2013,25 @@ async def execute_encode_pipeline(
     return content
 
 
-async def _dp_worker_health_encode(enc: MMEncoder) -> None:
+async def _dp_worker_health_encode(
+    enc: MMEncoder,
+    sched: Optional[EncoderScheduler] = None,
+) -> None:
     """Functional health probe run on a DP worker.
 
     Process-liveness (proc.sentinel) can't see a worker that's alive but
     wedged — hung GPU, NCCL deadlock, stalled ZMQ, or a blocked event loop.
-    When idle, run a tiny dummy encode to exercise the VIT forward and surface
-    those stalls. No prefill destination: the embedding is discarded, mirroring
-    the non-DP /health path. Raises on encode failure so the worker envelope
-    carries ``_error`` back to the dispatcher.
+    When actively serving traffic within the encode hang budget, return
+    healthy immediately without blocking on ``encode_dispatch_lock`` (so a
+    2.5s video forward never stalls ``/health``). If the lock has been held
+    past the hang budget, fail health immediately so the orchestrator can
+    restart the wedged worker. When idle, run a tiny dummy encode to exercise
+    the ViT forward. Raises on failure so the worker envelope carries
+    ``_error`` back to the dispatcher.
     """
+    if check_encoder_busy_or_wedged(enc, sched=sched):
+        return None
+
     if enc.supports_modality(Modality.IMAGE):
         mm_items = [f"data:image/png;base64,{MINIMUM_PNG_PICTURE_BASE64}"]
         modality = Modality.IMAGE
@@ -1400,8 +2045,8 @@ async def _dp_worker_health_encode(enc: MMEncoder) -> None:
     # uuid keeps rids unique across workers; a bare time.time() can collide.
     req_id = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
     try:
-        async with enc.encode_dispatch_lock:
-            # Traffic may have started while the probe waited for the lock.
+        async with _hold_encode_dispatch_lock(enc):
+            # Traffic may have started before the lock was acquired.
             if enc.has_pending_embeddings():
                 return None
             _, _, _, error_msg, error_code = await enc.encode(
@@ -1454,7 +2099,7 @@ async def _dp_worker_handle_request(
         if dp_type in ("start_profile", "stop_profile"):
             content = await _dp_worker_handle_profile(enc, dp_rank, dp_type, request)
         elif dp_type == "health_encode":
-            content = await _dp_worker_health_encode(enc)
+            content = await _dp_worker_health_encode(enc, sched=sched)
         elif dp_type == "register_destinations":
             await enc.register_embedding_destinations(
                 request["req_id"],
@@ -1497,6 +2142,8 @@ async def _dp_worker_handle_request(
             "_dp_type": dp_type,
             "content": content,
         }
+        if dp_type == "encode" and request.get(stage_metrics.STAGE_KEY) is not None:
+            envelope["_epd_stage"] = request[stage_metrics.STAGE_KEY]
         if dp_type == "send" and request.get("_dp_send_key") is not None:
             envelope["_dp_send_key"] = request["_dp_send_key"]
         if (
@@ -1552,15 +2199,115 @@ async def _retire_abandoned_encode(
     enc: MMEncoder,
     encode_task: Optional[asyncio.Task],
     req_id: str,
-) -> None:
-    """Retire an abandoned request without interrupting its encode work."""
+    sched: Optional[EncoderScheduler] = None,
+) -> bool:
+    """Retire an abandoned request, skipping queued ViT work when still pending.
+
+    Returns ``True`` if the request was cancelled while still queued (before
+    GPU ViT execution started), ``False`` otherwise.
+    """
     try:
+        if sched is not None and sched.cancel_queued(req_id):
+            await enc.release_request(req_id)
+            return True
         if encode_task is None or not encode_task.done():
             await enc.abandon_request(req_id)
         else:
             await enc.release_request(req_id)
     except Exception:
         logger.exception("Failed to release abandoned encoder DP request %s", req_id)
+    return False
+
+
+class _DPWorkerReleaseTracker:
+    """Track in-flight, completed, and overtaken DP worker encode releases.
+
+    Keeps ``enc.abandoned_req_ids`` leak-free when ``/release`` arrives after
+    ``encode_task`` has already finished (hit in ``completed_req_ids``) or
+    overtakes the encode envelope across independent ZMQ sockets
+    (``pre_released_req_ids``).
+    """
+
+    def __init__(
+        self,
+        enc: MMEncoder,
+        sched: Optional[EncoderScheduler],
+        send_release_ack,
+        *,
+        max_recent: int = _DP_WORKER_RECENT_REQ_CAP,
+    ) -> None:
+        self.enc = enc
+        self.sched = sched
+        self._send_release_ack = send_release_ack
+        self._max_recent = max_recent
+        self.encode_tasks: Dict[str, asyncio.Task] = {}
+        self.pre_released_req_ids: OrderedDict[str, None] = OrderedDict()
+        self.completed_req_ids: OrderedDict[str, None] = OrderedDict()
+
+    def _remember_bounded(self, store: OrderedDict, req_id: str) -> None:
+        store[req_id] = None
+        store.move_to_end(req_id)
+        while len(store) > self._max_recent:
+            store.popitem(last=False)
+
+    def consume_pre_released(self, req_id: str) -> bool:
+        if req_id and self.pre_released_req_ids.pop(req_id, None) is not None:
+            self.enc.clear_abandoned_request(req_id)
+            return True
+        return False
+
+    def register_encode_task(self, req_id: str, task: asyncio.Task) -> None:
+        self.encode_tasks[req_id] = task
+
+        def _forget_encode_task(
+            completed_task: asyncio.Task, request_id: str = req_id
+        ) -> None:
+            if self.encode_tasks.get(request_id) is completed_task:
+                self.encode_tasks.pop(request_id, None)
+            self._remember_bounded(self.completed_req_ids, request_id)
+            self.enc.clear_abandoned_request(request_id)
+
+        task.add_done_callback(_forget_encode_task)
+
+    async def handle_release(self, req_id: str) -> None:
+        encode_task = self.encode_tasks.get(req_id)
+        if encode_task is None:
+            if req_id in self.completed_req_ids:
+                # Encode already finished and was popped from encode_tasks:
+                # release any staged state without leaking into abandoned_req_ids.
+                try:
+                    await self.enc.release_request(req_id)
+                except Exception:
+                    logger.exception(
+                        "Failed to release completed encoder DP request %s", req_id
+                    )
+                await self._send_release_ack(req_id, cancelled=False)
+                return
+            # /release overtook the encode across independent ZMQ sockets:
+            # record synchronously before any await so recv_sock drops it
+            # before ViT runs, without leaking into enc.abandoned_req_ids.
+            self._remember_bounded(self.pre_released_req_ids, req_id)
+            try:
+                await self.enc.release_request(req_id)
+            except Exception:
+                logger.exception(
+                    "Failed to release pre-released encoder DP request %s", req_id
+                )
+            return
+
+        cancelled_queued = await _retire_abandoned_encode(
+            self.enc, encode_task, req_id, sched=self.sched
+        )
+        if cancelled_queued:
+            self.enc.clear_abandoned_request(req_id)
+            await self._send_release_ack(req_id, cancelled=True)
+            return
+        if not encode_task.done():
+            # GPU forward is already running; its completion envelope will clear
+            # dispatcher inflight_patches and _rank_busy_since when GPU finishes.
+            return
+        self.enc.clear_abandoned_request(req_id)
+        await self._send_release_ack(req_id, cancelled=False)
 
 
 async def run_dp_worker(
@@ -1614,8 +2361,24 @@ async def run_dp_worker(
     send_sock = get_zmq_socket(ctx, zmq.PUSH, result_path, False)
     send_lock = asyncio.Lock()
     inflight: Set[asyncio.Task] = set()
-    encode_tasks: Dict[str, asyncio.Task] = {}
     release_tasks: Set[asyncio.Task] = set()
+
+    async def _send_release_ack(req_id: str, *, cancelled: bool) -> None:
+        envelope = {
+            "req_id": req_id,
+            "_dp_type": _DP_RELEASE_ACK,
+            "cancelled": cancelled,
+        }
+        try:
+            async with send_lock:
+                await async_sock_send(send_sock, wrap_as_pickle(envelope))
+        except Exception:
+            logger.error(
+                f"DP worker {dp_rank} failed to send release ack for req_id={req_id}",
+                exc_info=True,
+            )
+
+    release_tracker = _DPWorkerReleaseTracker(enc, sched, _send_release_ack)
 
     async def listen_for_releases() -> None:
         # Cleanup must not wait behind the bounded encode queue: under a
@@ -1632,9 +2395,7 @@ async def run_dp_worker(
                 logger.error(f"DP worker {dp_rank} received malformed release request")
                 continue
             req_id = request["req_id"]
-            task = asyncio.create_task(
-                _retire_abandoned_encode(enc, encode_tasks.get(req_id), req_id)
-            )
+            task = asyncio.create_task(release_tracker.handle_release(req_id))
             release_tasks.add(task)
             task.add_done_callback(release_tasks.discard)
 
@@ -1671,6 +2432,15 @@ async def run_dp_worker(
                     )
                     continue
                 dp_type = request.pop("_dp_type", "encode")
+                if dp_type == "encode":
+                    req_id = request.get("req_id")
+                    if req_id and release_tracker.consume_pre_released(req_id):
+                        ack_task = asyncio.create_task(
+                            _send_release_ack(req_id, cancelled=True)
+                        )
+                        release_tasks.add(ack_task)
+                        ack_task.add_done_callback(release_tasks.discard)
+                        continue
 
                 async def _run(req=request, t=dp_type):
                     try:
@@ -1686,16 +2456,7 @@ async def run_dp_worker(
                 task.add_done_callback(inflight.discard)
                 if dp_type == "encode":
                     req_id = request["req_id"]
-                    encode_tasks[req_id] = task
-
-                    def forget_encode_task(
-                        completed_task: asyncio.Task, request_id: str = req_id
-                    ) -> None:
-                        if encode_tasks.get(request_id) is completed_task:
-                            encode_tasks.pop(request_id, None)
-                        enc.clear_abandoned_request(request_id)
-
-                    task.add_done_callback(forget_encode_task)
+                    release_tracker.register_encode_task(req_id, task)
             finally:
                 if not spawned:
                     inflight_sem.release()

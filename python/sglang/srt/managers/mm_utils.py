@@ -3,6 +3,7 @@ Multi-modality utils
 """
 
 import copy
+import dataclasses
 import hashlib
 import mmap
 import os
@@ -14,6 +15,7 @@ from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import msgspec
 import numpy as np
 import torch
 from torch import nn
@@ -608,8 +610,27 @@ def _embed_mm_inputs_with_split(
     non_precomputed_req_indices = []
     for idx, mm_input in enumerate(mm_inputs_list):
         items = [item for item in mm_input.mm_items if item is not None]
-        if items and all(
-            getattr(item, "precomputed_embeddings", None) is not None for item in items
+        prefix_len = extend_prefix_lens[idx] if idx < len(extend_prefix_lens) else 0
+        seq_len = extend_seq_lens[idx] if idx < len(extend_seq_lens) else 0
+        chunk_end = prefix_len + seq_len
+        active_items = (
+            [
+                item
+                for item in items
+                if item.offsets
+                and any(
+                    end >= prefix_len and start < chunk_end
+                    for start, end in item.offsets
+                )
+            ]
+            if seq_len > 0
+            else []
+        )
+        if not active_items:
+            continue
+        if all(
+            getattr(item, "precomputed_embeddings", None) is not None
+            for item in active_items
         ):
             precomputed_req_indices.append(idx)
         else:
@@ -1699,6 +1720,53 @@ def _is_droppable_mm_payload(value) -> bool:
     if isinstance(value, (list, tuple)):
         return all(isinstance(v, (torch.Tensor, np.ndarray)) for v in value)
     return False
+
+
+def strip_mm_features_for_pp_relay(mm_inputs):
+    """Return a shallow copy of ``mm_inputs`` with plain feature/embedding tensors dropped.
+
+    Non-first pipeline ranks consume hidden-state proxy tensors from the
+    previous stage and never run multimodal embedding injection
+    (``prepare_mm_inputs`` runs on ``pp_group.is_first_rank`` only). They only
+    read item metadata (offsets, hash/identity/pad_value, model_specific_data).
+    Returning a copy ensures PP rank 0's live ``Req.multimodal_inputs`` retains
+    its tensors intact while avoiding cross-node Gloo pickling of multi-MB
+    precomputed embeddings or pixel features.
+    """
+    if not isinstance(mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
+        return mm_inputs
+    if not mm_inputs.mm_items:
+        return mm_inputs
+    new_items = []
+    changed = False
+    for item in mm_inputs.mm_items:
+        if not isinstance(item, MultimodalDataItem):
+            new_items.append(item)
+            continue
+        if item.feature is None and item.precomputed_embeddings is None:
+            new_items.append(item)
+            continue
+        if not (
+            _is_droppable_mm_payload(item.feature)
+            and _is_droppable_mm_payload(item.precomputed_embeddings)
+        ):
+            new_items.append(item)
+            continue
+        # Ensure hash/identity/pad_value are frozen while the payload is present.
+        item.set_pad_value()
+        new_items.append(
+            msgspec.structs.replace(
+                item,
+                feature=None,
+                precomputed_embeddings=None,
+            )
+        )
+        changed = True
+    if not changed:
+        return mm_inputs
+    if isinstance(mm_inputs, MultimodalProcessorOutput):
+        return msgspec.structs.replace(mm_inputs, mm_items=new_items)
+    return dataclasses.replace(mm_inputs, mm_items=new_items)
 
 
 def drop_mm_features_for_decode(mm_items) -> None:

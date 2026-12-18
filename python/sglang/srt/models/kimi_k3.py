@@ -4278,6 +4278,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     encoder_media_processor_config = EncoderMediaProcessorConfig(
         image_decode_mode="nvjpeg_fancy",
         preserve_media_metadata=True,
+        discard_alpha_channel=False,
     )
 
     # Raw HF checkpoint prefixes, before hf_to_sglang_mapper is applied.
@@ -4310,8 +4311,19 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self.vision_tower = KimiK3VisionTower(config.vision_config)
-        self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
+        # Port upstream #52502: omit vision_tower and mm_projector when
+        # skip_vision_modules / language_model_only is set (default under EPD
+        # --language-only without --epd-enable-local-fallback, saving ~0.9 GiB/rank).
+        skip_vision = bool(
+            getattr(config, "skip_vision_modules", False)
+            or getattr(config, "language_model_only", False)
+        )
+        if skip_vision:
+            self.vision_tower = None
+            self.mm_projector = None
+        else:
+            self.vision_tower = KimiK3VisionTower(config.vision_config)
+            self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
 
         self.language_model = None
         if not config.encoder_only:
@@ -4346,7 +4358,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def precompile_kernels_after_loading(self) -> None:
-        if self.config.language_only:
+        if self.vision_tower is None:
             return
         if self.vision_tower.precompile_fused_rope():
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
@@ -4414,29 +4426,52 @@ class KimiK3ForConditionalGeneration(nn.Module):
         image_processor=None,
         use_gpu_preprocessing=False,
     ):
-        """Prepare per-image raw inputs for owner-side EPD preprocessing."""
-        if modality != Modality.IMAGE:
-            raise ValueError("Kimi-K3 encoder mode supports image input only")
+        """Prepare per-image or per-video-chunk raw inputs for owner-side EPD preprocessing."""
         if image_processor is None:
             raise ValueError("Kimi-K3 encoder preprocessing needs an image processor")
 
-        from sglang.srt.multimodal.kimi_k3_image_processing import (
-            prepare_kimi_k3_encoder_inputs,
-        )
-
         self._encoder_image_processor = image_processor
-        return prepare_kimi_k3_encoder_inputs(
-            mm_data,
-            image_processor,
-            use_gpu_preprocessing=use_gpu_preprocessing,
-        )
+        if modality == Modality.IMAGE:
+            from sglang.srt.multimodal.kimi_k3_image_processing import (
+                prepare_kimi_k3_encoder_inputs,
+            )
+
+            return prepare_kimi_k3_encoder_inputs(
+                mm_data,
+                image_processor,
+                use_gpu_preprocessing=use_gpu_preprocessing,
+            )
+        if modality == Modality.VIDEO:
+            from sglang.srt.multimodal.kimi_k3_image_processing import (
+                prepare_kimi_k3_encoder_video_inputs,
+            )
+
+            return prepare_kimi_k3_encoder_video_inputs(
+                mm_data,
+                image_processor,
+                use_gpu_preprocessing=True,
+            )
+        raise ValueError(f"Kimi-K3 encoder mode does not support modality {modality}")
+
+    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        """Encode Kimi-K3 video chunks through the shared MoonViT3d tower."""
+        return self.get_image_feature(items)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        if self.vision_tower is None or self.mm_projector is None:
+            raise RuntimeError(
+                "Kimi-K3 vision_tower/mm_projector were omitted (--language-only "
+                "without --epd-enable-local-fallback); cannot compute local vision "
+                "features. Ensure multimodal embeddings come from the encoder or "
+                "launch with --epd-enable-local-fallback."
+            )
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
         for item in items:
             grid_thw = item.model_specific_data.get("image_grid_thw")
+            if grid_thw is None:
+                grid_thw = item.model_specific_data.get("video_grid_thw")
             if grid_thw is None:
                 grid_thw = item.model_specific_data["grid_thws"]
             if grid_thw.shape[0] != 1:
@@ -4518,18 +4553,65 @@ class KimiK3ForConditionalGeneration(nn.Module):
                             first_config.image_std,
                             device,
                         )
-                        pixel_values, produced_grids = _gpu_preprocess_images(
-                            [item.feature for item in group_items],
-                            [config.resize_config for config in group_configs],
-                            image_scale,
-                            image_bias,
-                            self.vision_tower.patch_size,
-                            to_chw=lambda image: to_chw_uint8(image, device=device),
-                            post_resize=lambda x: fill_transparent_bg(
-                                x, first_config.transparent_bg_config
-                            ),
-                            output_dtype=target_dtype,
+                        has_video_chunk = any(
+                            getattr(cfg, "is_video_chunk", False)
+                            or (
+                                isinstance(it.feature, torch.Tensor)
+                                and it.feature.ndim == 4
+                            )
+                            for it, cfg in zip(group_items, group_configs)
                         )
+                        if has_video_chunk:
+                            flat_frames = []
+                            flat_resize_configs = []
+                            frame_counts = []
+                            for it, cfg in zip(group_items, group_configs):
+                                feat = it.feature
+                                if isinstance(feat, torch.Tensor) and feat.ndim == 4:
+                                    frames = [feat[t] for t in range(feat.shape[0])]
+                                else:
+                                    frames = [feat]
+                                frame_counts.append(len(frames))
+                                flat_frames.extend(frames)
+                                flat_resize_configs.extend(
+                                    [cfg.resize_config] * len(frames)
+                                )
+                            pixel_values, flat_grids = _gpu_preprocess_images(
+                                flat_frames,
+                                flat_resize_configs,
+                                image_scale,
+                                image_bias,
+                                self.vision_tower.patch_size,
+                                to_chw=lambda image: to_chw_uint8(image, device=device),
+                                post_resize=lambda x: fill_transparent_bg(
+                                    x, first_config.transparent_bg_config
+                                ),
+                                output_dtype=target_dtype,
+                            )
+                            produced_list = []
+                            offset = 0
+                            for fc in frame_counts:
+                                sub = flat_grids[offset : offset + fc]
+                                produced_list.append(
+                                    [fc, int(sub[0, 1].item()), int(sub[0, 2].item())]
+                                )
+                                offset += fc
+                            produced_grids = torch.tensor(
+                                produced_list, dtype=torch.int64
+                            )
+                        else:
+                            pixel_values, produced_grids = _gpu_preprocess_images(
+                                [item.feature for item in group_items],
+                                [config.resize_config for config in group_configs],
+                                image_scale,
+                                image_bias,
+                                self.vision_tower.patch_size,
+                                to_chw=lambda image: to_chw_uint8(image, device=device),
+                                post_resize=lambda x: fill_transparent_bg(
+                                    x, first_config.transparent_bg_config
+                                ),
+                                output_dtype=target_dtype,
+                            )
                         expected_grids = grid_thws_host[global_indices]
                         if not torch.equal(produced_grids.cpu(), expected_grids):
                             raise ValueError(
@@ -4721,7 +4803,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         vision_params = (
             None
-            if self.config.language_only
+            if self.vision_tower is None
             else dict(self.named_parameters(remove_duplicate=False))
         )
 

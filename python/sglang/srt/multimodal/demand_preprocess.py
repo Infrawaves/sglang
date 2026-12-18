@@ -49,9 +49,9 @@ def needed_image_indices(
 class ImageDemandState:
     """Scheduler-side readiness of one request's images.
 
-    Every TP rank keeps an identical copy: it is created from the broadcast
-    request, advanced only by the scheduling loop (which makes the same
-    decisions on every rank) and by broadcast ImagesReadyReq messages.
+    Every TP/PP rank keeps an identical readiness state: created from the
+    broadcast/relayed request, advanced by the lockstep scheduling loop and by
+    broadcast (or PP0-relayed ACK) ImagesReadyReq messages.
     """
 
     ticket: int
@@ -133,6 +133,45 @@ class ImageDemandState:
         del self.pending[materialization_id]
         return True
 
+    def apply_pp_ack(
+        self,
+        ticket: int,
+        materialization_id: int,
+        indices: Sequence[int],
+        *,
+        error_msg: Optional[str] = None,
+        status_code: Optional[int] = None,
+    ) -> bool:
+        """Apply an authoritative ready/failed ACK relayed from PP rank 0.
+
+        Clears any matching local pending entry (and advances
+        ``next_materialization_id`` past ``materialization_id``) so PP>0 stays
+        in lockstep with PP0 even if early preparation had not yet opened the
+        same pending round locally.
+        """
+        if ticket != self.ticket:
+            return False
+        if any(index < 0 or index >= len(self.status) for index in indices):
+            return False
+        expected = self.pending.get(materialization_id)
+        if expected is not None and expected == tuple(indices):
+            del self.pending[materialization_id]
+        else:
+            settled = set(indices)
+            for mid, pending_indices in list(self.pending.items()):
+                remaining = tuple(idx for idx in pending_indices if idx not in settled)
+                if not remaining:
+                    del self.pending[mid]
+                elif len(remaining) != len(pending_indices):
+                    self.pending[mid] = remaining
+        if materialization_id >= self.next_materialization_id:
+            self.next_materialization_id = materialization_id + 1
+        if error_msg is not None:
+            self.mark_failed(indices, error_msg, status_code or 500)
+        else:
+            self.mark_ready(indices)
+        return True
+
     def mark_ready(self, indices: Sequence[int]) -> None:
         for index in indices:
             self.status[index] = ImageDemandStatus.READY
@@ -145,6 +184,19 @@ class ImageDemandState:
         if self.error_msg is None:
             self.error_msg = error_msg
             self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class DemandVideoChunkMeta:
+    """Per-chunk video metadata retained in DemandImageSources for EPD video dispatch."""
+
+    video_id: int
+    chunk_idx: int
+    frame_indices: Tuple[int, ...]
+    in_patch_limit: int
+    timestamp_text: str
+    expected_grid_thw: Tuple[int, int, int]
+    num_tokens: int
 
 
 @dataclass
@@ -162,3 +214,37 @@ class DemandImageSources:
     content_digests: List[str]
     artifacts: List[Any]
     offsets: List[Tuple[int, int]]
+    raw_payloads: Optional[List[bytes]] = None
+    preprocess_kwargs_list: Optional[List[Dict[str, Any]]] = None
+    # Optional per-item modality ("image" or "video") and video chunk descriptors
+    # for video and mixed image+video requests. None means all items are images.
+    item_modalities: Optional[List[str]] = None
+    video_chunk_metas: Optional[List[Optional[DemandVideoChunkMeta]]] = None
+
+    def item_modality_at(self, index: int) -> str:
+        if self.item_modalities is not None and index < len(self.item_modalities):
+            return self.item_modalities[index]
+        return "image"
+
+    def video_chunk_at(self, index: int) -> Optional[DemandVideoChunkMeta]:
+        if self.video_chunk_metas is not None and index < len(self.video_chunk_metas):
+            return self.video_chunk_metas[index]
+        return None
+
+    def raw_bytes_at(self, index: int) -> bytes:
+        """Return the raw encoded media bytes retained for ``index``."""
+        if self.raw_payloads is not None:
+            return self.raw_payloads[index]
+        source = self.sources[index]
+        if isinstance(source, (bytes, bytearray)):
+            return bytes(source)
+        if hasattr(source, "url") and isinstance(source.url, (bytes, bytearray)):
+            return bytes(source.url)
+        if isinstance(source, dict):
+            for key in ("url", "image", "video", "bytes"):
+                val = source.get(key)
+                if isinstance(val, (bytes, bytearray)):
+                    return bytes(val)
+        raise TypeError(
+            f"Demand source at index {index} does not hold raw bytes: {type(source)}"
+        )

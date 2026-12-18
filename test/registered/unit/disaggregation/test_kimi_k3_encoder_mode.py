@@ -415,5 +415,215 @@ def test_epd_encoder_pipelines_zero_copy_sends_per_peer():
     asyncio.run(run_test())
 
 
+def test_epd_encoder_reuses_persistent_socket_for_zmq_to_tokenizer():
+    async def send_twice():
+        context = zmq.asyncio.Context()
+        receiver = context.socket(zmq.PULL)
+        port = receiver.bind_to_random_port("tcp://127.0.0.1")
+        encoder = MMEncoder.__new__(MMEncoder)
+        config_override = get_context().override_server_args(
+            encoder_transfer_backend="zmq_to_tokenizer"
+        )
+        with config_override as server_args:
+            encoder.server_args = server_args
+            encoder.transfer_backend = "zmq_to_tokenizer"
+            encoder.use_mooncake = False
+            encoder.send_timeout = 3
+            encoder.context = context
+            encoder.scheduler_send_sockets = {}
+            encoder.scheduler_send_locks = {}
+            mm_data = EmbeddingData(
+                req_id="test-tok-rid_local_part_0",
+                num_parts=1,
+                part_idx=0,
+                grid_dim=None,
+                modality=Modality.IMAGE,
+                error_msg="probe",
+                error_code=599,
+            )
+            try:
+                for _ in range(2):
+                    await encoder._send(None, mm_data, url=f"127.0.0.1:{port}")
+                    parts = await asyncio.wait_for(receiver.recv_multipart(), timeout=1)
+                    assert pickle.loads(parts[0]).req_id == mm_data.req_id
+                assert len(encoder.scheduler_send_sockets) == 1
+            finally:
+                for socket in encoder.scheduler_send_sockets.values():
+                    socket.close(linger=0)
+                receiver.close(linger=0)
+                context.term()
+
+    asyncio.run(send_twice())
+
+
+def test_epd_encoder_socket_lru_eviction_and_deferred_close_on_timeout():
+    """Peer PUSH sockets evict idle/LRU entries, run tracker.wait on a dedicated
+    executor, and defer close() until concurrent trackers finish."""
+
+    async def run():
+        created_sockets = []
+
+        class FakeTracker:
+            def __init__(self, fail_event=None, release_event=None):
+                self.fail_event = fail_event
+                self.release_event = release_event
+
+            def wait(self, timeout):
+                if self.fail_event is not None:
+                    self.fail_event.wait(timeout)
+                    raise zmq.Again("simulated peer stall")
+                if self.release_event is not None:
+                    assert self.release_event.wait(timeout)
+
+        class FakeSocket:
+            def __init__(self, trackers):
+                self.trackers = list(trackers)
+                self.closed = False
+                self.send_count = 0
+
+            def setsockopt(self, *_args):
+                pass
+
+            def connect(self, _endpoint):
+                pass
+
+            async def send_multipart(self, _frames, copy=False, track=True):
+                assert copy is False and track is True
+                self.send_count += 1
+                return self.trackers.pop(0) if self.trackers else FakeTracker()
+
+            def close(self, linger=0):
+                self.closed = True
+
+        fail_a = threading.Event()
+        release_b = threading.Event()
+        shared_sock = FakeSocket(
+            [FakeTracker(fail_event=fail_a), FakeTracker(release_event=release_b)]
+        )
+
+        class FakeContext:
+            def socket(self, _sock_type):
+                sock = shared_sock if not created_sockets else FakeSocket([])
+                created_sockets.append(sock)
+                return sock
+
+        encoder = MMEncoder.__new__(MMEncoder)
+        config_override = get_context().override_server_args(
+            encoder_transfer_backend="zmq_to_tokenizer"
+        )
+        with config_override as server_args:
+            encoder.server_args = server_args
+            encoder.transfer_backend = "zmq_to_tokenizer"
+            encoder.use_mooncake = False
+            encoder.send_timeout = 2.0
+            encoder.context = FakeContext()
+            encoder.scheduler_send_sockets = {}
+            encoder.scheduler_send_locks = {}
+            encoder._peer_send_socket_max_entries = 2
+            encoder._peer_send_socket_idle_ttl_s = 300.0
+
+            def _mm(rid: str):
+                return EmbeddingData(
+                    req_id=rid,
+                    num_parts=1,
+                    part_idx=0,
+                    grid_dim=None,
+                    modality=Modality.IMAGE,
+                    error_msg="probe",
+                    error_code=599,
+                )
+
+            # Two concurrent sends share shared_sock; A times out while B is still waiting.
+            t_a = asyncio.create_task(
+                encoder._send(None, _mm("req-a"), url="127.0.0.1:41001")
+            )
+            t_b = asyncio.create_task(
+                encoder._send(None, _mm("req-b"), url="127.0.0.1:41001")
+            )
+            await asyncio.sleep(0.02)
+            assert shared_sock.send_count == 2
+            fail_a.set()
+            with pytest.raises(zmq.Again):
+                await t_a
+            # Retired from active map, but NOT closed yet while B is still inflight!
+            assert "tcp://127.0.0.1:41001" not in encoder.scheduler_send_sockets
+            assert shared_sock.closed is False
+            release_b.set()
+            await t_b
+            assert shared_sock.closed is True
+            assert encoder._zmq_wait_executor is not None
+
+            # Bounded LRU evicts oldest idle endpoint (max_entries=2).
+            for port in (41002, 41003, 41004):
+                await encoder._send(None, _mm(f"req-{port}"), url=f"127.0.0.1:{port}")
+            assert len(encoder.scheduler_send_sockets) <= 2
+            assert len(encoder.scheduler_send_locks) <= 2
+            assert created_sockets[1].closed is True
+            encoder._zmq_wait_executor.shutdown(wait=True)
+
+    asyncio.run(run())
+
+
+def test_non_dp_direct_embedding_offloads_blocking_forward_from_event_loop():
+    """Synchronous ViT forward + .cpu() runs on _gpu_forward_executor so the
+    FastAPI event loop stays responsive for /health during slow video encodes."""
+    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessResult
+    from sglang.srt.disaggregation.encoder.server import EncodeContext
+
+    async def run():
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.device = "cpu"
+        encoder.gpu_id = None
+        encoder.model_type = "kimi_k3"
+        encoder.cache_namespace = "test"
+        encoder.mm_cache = None
+        encoder.mm_cache_lock = asyncio.Lock()
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_vit(_items):
+            started.set()
+            assert release.wait(timeout=2.0)
+            return torch.ones((4, 8), dtype=torch.float32)
+
+        encoder._build_model_mm_items = lambda *_a, **_kw: [object()]
+        ctx = EncodeContext(
+            req_id="vid-slow",
+            modality=Modality.IMAGE,
+            preprocess_result=EncoderPreprocessResult(
+                mm_inputs={}, grid_thw=[[1, 2, 2]], token_counts=[4]
+            ),
+            get_feature_fn=slow_vit,
+            mm_feature=None,
+            num_items=1,
+            items_per_req=[1],
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+
+        with get_context().override_server_args(enable_prefix_mm_cache=False):
+            task = asyncio.create_task(
+                encoder._compute_direct_embedding(ctx, keep_on_gpu=False)
+            )
+            # Event loop must remain unblocked while slow_vit is running!
+            loop_ticks = 0
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            for _ in range(5):
+                await asyncio.sleep(0.005)
+                loop_ticks += 1
+            assert loop_ticks == 5
+            assert not task.done()
+            release.set()
+            emb = await task
+            assert emb.shape == (4, 8)
+            encoder._gpu_forward_executor.shutdown(wait=True)
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

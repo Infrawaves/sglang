@@ -440,8 +440,19 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: Optional[ModelConfig] = None
         """The model configuration (for checking architecture, etc)."""
 
+        required_safetensors_weight_prefixes: Optional[Tuple[str, ...]] = None
+        """Optional raw HF weight key prefixes used to prune safetensors shards
+        via ``model.safetensors.index.json`` (e.g. encoder-only vision loads)."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
+            required_prefixes: Optional[Tuple[str, ...]] = None
+            if getattr(model_config.hf_config, "encoder_only", False):
+                raw_prefixes = getattr(
+                    model, "encoder_only_safetensors_weight_prefixes", None
+                )
+                if raw_prefixes:
+                    required_prefixes = tuple(raw_prefixes)
             return cls(
                 model_config.model_path,
                 model_config.revision,
@@ -451,6 +462,7 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "allow_patterns_overrides", None
                 ),
                 model_config=model_config,
+                required_safetensors_weight_prefixes=required_prefixes,
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -504,6 +516,7 @@ class DefaultModelLoader(BaseModelLoader):
         revision: Optional[str],
         fall_back_to_pt: bool,
         allow_patterns_overrides: Optional[list[str]] = None,
+        required_weight_prefixes: Optional[Tuple[str, ...]] = None,
     ) -> Tuple[str, List[str], bool]:
         """Prepare weights for the model.
 
@@ -586,6 +599,7 @@ class DefaultModelLoader(BaseModelLoader):
                     self.load_config.download_dir,
                     revision,
                 )
+            all_shard_count = len(hf_weights_files)
             hf_weights_files = filter_duplicate_safetensors_files(
                 hf_weights_files,
                 hf_folder,
@@ -593,7 +607,15 @@ class DefaultModelLoader(BaseModelLoader):
                 allow_patterns=(
                     allow_patterns if allow_patterns_overrides is not None else None
                 ),
+                required_weight_prefixes=required_weight_prefixes,
             )
+            if required_weight_prefixes and len(hf_weights_files) < all_shard_count:
+                logger.info(
+                    "Filtered safetensors shards by prefixes %s: loading %d/%d shard(s).",
+                    required_weight_prefixes,
+                    len(hf_weights_files),
+                    all_shard_count,
+                )
         else:
             hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
 
@@ -634,11 +656,17 @@ class DefaultModelLoader(BaseModelLoader):
         use_multithread = extra_config.get("enable_multithread_load", True)
 
         if resolved_source is None:
+            prepare_kwargs = {}
+            if source.required_safetensors_weight_prefixes is not None:
+                prepare_kwargs["required_weight_prefixes"] = (
+                    source.required_safetensors_weight_prefixes
+                )
             hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
                 source.model_or_path,
                 source.revision,
                 source.fall_back_to_pt,
                 source.allow_patterns_overrides,
+                **prepare_kwargs,
             )
             if use_safetensors and source.model_config is not None:
                 hf_weights_files = maybe_add_mtp_safetensors(
@@ -808,11 +836,17 @@ class DefaultModelLoader(BaseModelLoader):
 
         resolved_sources = []
         for source in sources:
+            prepare_kwargs = {}
+            if source.required_safetensors_weight_prefixes is not None:
+                prepare_kwargs["required_weight_prefixes"] = (
+                    source.required_safetensors_weight_prefixes
+                )
             hf_folder, weight_files, use_safetensors = self._prepare_weights(
                 source.model_or_path,
                 source.revision,
                 source.fall_back_to_pt,
                 source.allow_patterns_overrides,
+                **prepare_kwargs,
             )
             if use_safetensors and source.model_config is not None:
                 weight_files = maybe_add_mtp_safetensors(

@@ -8,6 +8,7 @@ import pickle
 import time
 import traceback
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -22,6 +23,7 @@ from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
@@ -119,8 +121,8 @@ ENCODER_MAX_BATCH_SIZE_EXPLICIT = envs.SGLANG_ENCODER_MAX_BATCH_SIZE.is_set()
 ENCODER_REQ_TIMEOUT = envs.SGLANG_ENCODER_REQ_TIMEOUT.get()
 
 
-async def await_task_completion_on_cancel(task: asyncio.Task, operation: str):
-    """Keep task-owned resources live until cancellation reaches a safe point."""
+async def await_task_completion_on_cancel(task: asyncio.Future, operation: str):
+    """Keep resources live until the shielded operation reaches a safe point."""
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -140,11 +142,38 @@ async def await_task_completion_on_cancel(task: asyncio.Task, operation: str):
         raise
 
 
-async def _await_transfer_completion(awaitable, operation: str):
-    """Do not let cancellation outlive a zero-copy transfer using its buffer."""
-    return await await_task_completion_on_cancel(
-        asyncio.ensure_future(awaitable), operation
-    )
+# Persistent ZMQ PUSH socket cache bounds (evict idle/restarted P tokenizer ports)
+# and dedicated bounded executor for zero-copy MessageTracker.wait() calls.
+_PEER_SEND_SOCKET_IDLE_TTL_S = 300.0
+_PEER_SEND_SOCKET_MAX_ENTRIES = 256
+_ZMQ_WAIT_EXECUTOR_MAX_WORKERS = 16
+
+
+@dataclass
+class _SendSocketHandle:
+    """Reference-counted wrapper around a shared async ZMQ PUSH socket.
+
+    Retiring a socket on send/wait timeout removes it from the active endpoint
+    map immediately while deferring ``socket.close(linger=0)`` until all
+    concurrent in-flight ``MessageTracker.wait()`` calls on that socket finish.
+    """
+
+    socket: Any
+    inflight: int = 0
+    retired: bool = False
+    closed: bool = False
+
+    def retire(self) -> None:
+        self.retired = True
+        self.close_if_unused()
+
+    def close_if_unused(self) -> None:
+        if self.retired and self.inflight <= 0 and not self.closed:
+            self.closed = True
+            try:
+                self.socket.close(linger=0)
+            except Exception:
+                pass
 
 
 class EncoderMetaRegistry:
@@ -306,6 +335,19 @@ class BadRequestError(MMError):
 class InternalError(MMError):
     def __init__(self, message):
         super().__init__(message, code=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
+class EncoderCancelledError(MMError):
+    """Raised when a queued encode request is cancelled via ``/release`` before execution."""
+
+    def __init__(
+        self,
+        message: str = "encoder request cancelled while queued",
+        *,
+        req_id: Optional[str] = None,
+    ):
+        super().__init__(message, code=HTTPStatus.GATEWAY_TIMEOUT)
+        self.req_id = req_id
 
 
 class EncodeContext(msgspec.Struct):
@@ -528,7 +570,7 @@ def _build_mm_aux_data(mm_inputs, model_type=None):
         attr: _normalize_aux_value(mm_inputs.get(attr))
         for attr in video_meta_attrs_for(model_type)
     }
-    if model_type == "kimi_k3":
+    if model_type in ("kimi_k3", "kimi_k31"):
         aux["original_image_sizes"] = _normalize_aux_value(
             mm_inputs.get("original_image_sizes")
         )
@@ -629,12 +671,13 @@ class MMEncoder:
         )
         maybe_precompile_model_kernels_after_loading(self.model, self.device)
 
-        # CPU preprocessing pipeline (Rust-replaceable)
+        # CPU/GPU preprocessing pipeline (Rust-replaceable)
         self.preprocessor = EncoderPreprocessor(
             server_args=server_args,
             model_config=self.model_config,
             model_preprocessor=getattr(self.model, "preprocess_mm_for_encoder", None),
             encoder_media_processor_config=encoder_media_processor_config,
+            gpu_id=self.gpu_id,
         )
         self.cache_namespace = build_processor_fingerprint(
             self.preprocessor,
@@ -646,7 +689,15 @@ class MMEncoder:
         self.sync_context = zmq.Context()  # Reuse sync context for thread pool
         self.scheduler_send_sockets = {}
         self.scheduler_send_locks = {}
+        self._scheduler_send_handles: Dict[str, _SendSocketHandle] = {}
+        self._scheduler_send_last_used: OrderedDict[str, float] = OrderedDict()
+        self._peer_send_socket_idle_ttl_s: float = _PEER_SEND_SOCKET_IDLE_TTL_S
+        self._peer_send_socket_max_entries: int = _PEER_SEND_SOCKET_MAX_ENTRIES
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=10)
+        self._zmq_wait_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._gpu_forward_executor: Optional[concurrent.futures.ThreadPoolExecutor] = (
+            None
+        )
 
         embedding_cache_size = int(os.environ.get("SGLANG_VLM_CACHE_SIZE_MB", "4096"))
         self.mm_cache = MultiModalStaticCache(embedding_cache_size * 1024 * 1024)
@@ -1057,7 +1108,7 @@ class MMEncoder:
             return selected
 
         split_kimi_k3_images = (
-            self.model_type == "kimi_k3" and modality == Modality.IMAGE
+            self.model_type in ("kimi_k3", "kimi_k31") and modality == Modality.IMAGE
         )
 
         if modality == Modality.AUDIO:
@@ -1630,7 +1681,9 @@ class MMEncoder:
 
         new_slices = []
         if missing_indices:
-            new_slices = self._encode_missing(
+            new_slices = await asyncio.get_running_loop().run_in_executor(
+                self._get_gpu_forward_executor(),
+                self._encode_missing,
                 ctx.mm_feature,
                 ctx.preprocess_result,
                 missing_indices,
@@ -1658,7 +1711,9 @@ class MMEncoder:
                 f"Req {ctx.req_id}: All ranks running ViT fallback "
                 f"for {len(fallback_indices)} items."
             )
-            fallback_slices = self._encode_missing(
+            fallback_slices = await asyncio.get_running_loop().run_in_executor(
+                self._get_gpu_forward_executor(),
+                self._encode_missing,
                 ctx.mm_feature,
                 ctx.preprocess_result,
                 fallback_indices,
@@ -1752,10 +1807,39 @@ class MMEncoder:
 
             if mm_embedding is None:
                 forward_start = time.perf_counter()
-                with torch.inference_mode():
-                    mm_embedding: torch.Tensor = ctx.get_feature_fn(mm_items)
-                    if not keep_on_gpu:
-                        mm_embedding = mm_embedding.cpu()
+
+                def _run_forward_sync() -> Tuple[
+                    torch.Tensor, Optional[Tuple[float, float]]
+                ]:
+                    t0 = time.perf_counter()
+                    timing: Optional[Tuple[float, float]] = None
+                    with torch.inference_mode():
+                        emb: torch.Tensor = ctx.get_feature_fn(mm_items)
+                        if not keep_on_gpu:
+                            if stage_metrics.enabled() and emb.is_cuda:
+                                # .cpu() blocks on the stream anyway; syncing first
+                                # only splits that wait into ViT forward vs D2H.
+                                torch.cuda.current_stream(emb.device).synchronize()
+                                vit_end = time.perf_counter()
+                                emb = emb.cpu()
+                                timing = (
+                                    vit_end - t0,
+                                    time.perf_counter() - vit_end,
+                                )
+                            else:
+                                emb = emb.cpu()
+                    return emb, timing
+
+                # Offload synchronous GPU ViT forward + D2H off the asyncio
+                # event loop so non-DP FastAPI /health stays responsive during
+                # multi-second video encodes.
+                mm_embedding, forward_timing = (
+                    await asyncio.get_running_loop().run_in_executor(
+                        self._get_gpu_forward_executor(), _run_forward_sync
+                    )
+                )
+                if forward_timing is not None:
+                    self._epd_forward_timing = forward_timing
                 if len(mm_embedding.shape) != 2:
                     mm_embedding = mm_embedding.reshape(-1, mm_embedding.shape[-1])
                 if encoder_metrics_collector is not None and not ctx.is_health_check:
@@ -1817,8 +1901,12 @@ class MMEncoder:
                 encode_video_audio_fn = getattr(target, "encode_video_audio", None)
                 if encode_video_audio_fn is not None:
                     audio_forward_start = time.perf_counter()
-                    audio_embedding = encode_video_audio_fn(
-                        ctx.preprocess_result.mm_inputs
+                    audio_embedding = (
+                        await asyncio.get_running_loop().run_in_executor(
+                            self._get_gpu_forward_executor(),
+                            encode_video_audio_fn,
+                            ctx.preprocess_result.mm_inputs,
+                        )
                     )
                     if (
                         encoder_metrics_collector is not None
@@ -1995,49 +2083,89 @@ class MMEncoder:
                 buffer = embedding_tensor.__buffer__()
 
         transfer_start = time.perf_counter()
-        if self.transfer_backend == "zmq_to_scheduler" and url is not None:
+        # Reuse persistent async PUSH sockets for both zmq_to_scheduler and
+        # zmq_to_tokenizer so a single dead P peer cannot stall a shared sync
+        # thread pool via per-request socket linger.
+        if (
+            self.transfer_backend in ("zmq_to_scheduler", "zmq_to_tokenizer")
+            and url is not None
+        ):
+            peer_send_timeout = (
+                min(self.send_timeout, envs.SGLANG_ENCODER_TOKENIZER_SEND_TIMEOUT.get())
+                if self.transfer_backend == "zmq_to_tokenizer"
+                else self.send_timeout
+            )
+            now = time.monotonic()
+            handles, last_used = self._ensure_peer_send_state()
             lock = self.scheduler_send_locks.get(endpoint)
             if lock is None:
                 lock = asyncio.Lock()
                 self.scheduler_send_locks[endpoint] = lock
+            last_used[endpoint] = now
+            last_used.move_to_end(endpoint)
+            self._sweep_peer_send_sockets(now=now, exclude=endpoint)
 
             async with lock:
                 sock = self.scheduler_send_sockets.get(endpoint)
-                if sock is None:
+                handle = handles.get(endpoint)
+                if (
+                    sock is None
+                    or handle is None
+                    or handle.socket is not sock
+                    or handle.retired
+                ):
                     sock = self.context.socket(zmq.PUSH)
                     config_socket(sock, zmq.PUSH)
                     sock.setsockopt(zmq.IMMEDIATE, 1)
-                    sock.setsockopt(zmq.SNDTIMEO, int(self.send_timeout * 1000))
+                    sock.setsockopt(zmq.SNDTIMEO, int(peer_send_timeout * 1000))
                     sock.connect(endpoint)
+                    handle = _SendSocketHandle(socket=sock)
                     self.scheduler_send_sockets[endpoint] = sock
+                    handles[endpoint] = handle
                 try:
                     frames = (
                         [serialized_data, buffer]
                         if buffer is not None
                         else [serialized_data]
                     )
-                    tracker = await sock.send_multipart(frames, copy=False, track=True)
+                    tracker = await handle.socket.send_multipart(
+                        frames, copy=False, track=True
+                    )
+                    handle.inflight += 1
                 except Exception:
-                    if self.scheduler_send_sockets.get(endpoint) is sock:
-                        self.scheduler_send_sockets.pop(endpoint, None)
-                    sock.close(linger=0)
+                    self._retire_peer_send_handle(endpoint, handle)
                     raise
 
             # MessageTracker.wait() protects the zero-copy source buffer; it
             # is not a receiver acknowledgement. Waiting under the per-peer
             # lock serialized every large embedding on that TCP connection.
             # Queue sends in order under the lock, then wait for buffer
-            # ownership independently so libzmq can pipeline the connection.
+            # ownership on a dedicated bounded executor so libzmq pipelines the
+            # connection without starving the default thread pool, and defer
+            # socket close until all concurrent trackers on this handle finish.
             try:
-                await _await_transfer_completion(
-                    asyncio.to_thread(tracker.wait, self.send_timeout),
+                await await_task_completion_on_cancel(
+                    asyncio.get_running_loop().run_in_executor(
+                        self._get_zmq_wait_executor(),
+                        tracker.wait,
+                        peer_send_timeout,
+                    ),
                     f"ZMQ transfer for req_id={mm_data.req_id}",
                 )
             except Exception:
-                if self.scheduler_send_sockets.get(endpoint) is sock:
-                    self.scheduler_send_sockets.pop(endpoint, None)
-                    sock.close(linger=0)
+                self._retire_peer_send_handle(endpoint, handle)
                 raise
+            finally:
+                handle.inflight -= 1
+                if handles.get(endpoint) is handle:
+                    last_used[endpoint] = time.monotonic()
+                    last_used.move_to_end(endpoint)
+                elif endpoint not in handles:
+                    lock_obj = self.scheduler_send_locks.get(endpoint)
+                    if lock_obj is None or not lock_obj.locked():
+                        self.scheduler_send_locks.pop(endpoint, None)
+                        last_used.pop(endpoint, None)
+                handle.close_if_unused()
 
             if encoder_metrics_collector is not None:
                 encoder_metrics_collector.observe_transfer(
@@ -2046,13 +2174,14 @@ class MMEncoder:
                 )
             return
 
-        # Per-request sockets remain for zmq_to_tokenizer and legacy direct
-        # scheduler sends. Scheduler URL sends use persistent sockets above.
+        # Legacy direct scheduler sends without URL keep per-request sockets.
+        peer_send_timeout = self.send_timeout
+
         def send_with_socket():
             sock = self.sync_context.socket(zmq.PUSH)
             config_socket(sock, zmq.PUSH)
             sock.setsockopt(zmq.IMMEDIATE, 1)
-            sock.setsockopt(zmq.SNDTIMEO, int(self.send_timeout * 1000))
+            sock.setsockopt(zmq.SNDTIMEO, int(peer_send_timeout * 1000))
             try:
                 sock.connect(endpoint)
                 if buffer is not None:
@@ -2063,11 +2192,11 @@ class MMEncoder:
                     tracker = sock.send_multipart(
                         [serialized_data], copy=False, track=True
                     )
-                tracker.wait(timeout=self.send_timeout)
+                tracker.wait(timeout=peer_send_timeout)
             finally:
                 sock.close(linger=5000)
 
-        await _await_transfer_completion(
+        await await_task_completion_on_cancel(
             asyncio.get_running_loop().run_in_executor(self.executor, send_with_socket),
             f"ZMQ transfer for req_id={mm_data.req_id}",
         )
@@ -2080,6 +2209,116 @@ class MMEncoder:
                 backend=get_disagg().encoder_transfer_backend,
             )
 
+    def _get_zmq_wait_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        executor = getattr(self, "_zmq_wait_executor", None)
+        if executor is None:
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_ZMQ_WAIT_EXECUTOR_MAX_WORKERS,
+                thread_name_prefix="epd-zmq-wait",
+            )
+            self._zmq_wait_executor = executor
+        return executor
+
+    def _get_gpu_forward_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        executor = getattr(self, "_gpu_forward_executor", None)
+        if executor is None:
+            gpu_id = getattr(self, "gpu_id", None)
+            device = getattr(self, "device", "cuda")
+
+            def _init_gpu_thread() -> None:
+                if (
+                    gpu_id is not None
+                    and device == "cuda"
+                    and torch.cuda.is_available()
+                ):
+                    torch.cuda.set_device(gpu_id)
+
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="epd-gpu-forward",
+                initializer=_init_gpu_thread,
+            )
+            self._gpu_forward_executor = executor
+        return executor
+
+    def _ensure_peer_send_state(
+        self,
+    ) -> Tuple[Dict[str, _SendSocketHandle], OrderedDict]:
+        handles = getattr(self, "_scheduler_send_handles", None)
+        if handles is None:
+            handles = {}
+            self._scheduler_send_handles = handles
+        last_used = getattr(self, "_scheduler_send_last_used", None)
+        if last_used is None:
+            last_used = OrderedDict()
+            self._scheduler_send_last_used = last_used
+        return handles, last_used
+
+    def _evict_peer_send_endpoint(self, endpoint: str) -> bool:
+        handles, last_used = self._ensure_peer_send_state()
+        lock = self.scheduler_send_locks.get(endpoint)
+        if lock is not None and lock.locked():
+            return False
+        handle = handles.get(endpoint)
+        if handle is not None and handle.inflight > 0:
+            return False
+        self.scheduler_send_locks.pop(endpoint, None)
+        sock = self.scheduler_send_sockets.pop(endpoint, None)
+        handles.pop(endpoint, None)
+        last_used.pop(endpoint, None)
+        if handle is not None:
+            handle.retire()
+        elif sock is not None:
+            try:
+                sock.close(linger=0)
+            except Exception:
+                pass
+        return True
+
+    def _sweep_peer_send_sockets(
+        self, *, now: Optional[float] = None, exclude: Optional[str] = None
+    ) -> int:
+        """Evict idle or over-capacity cached peer PUSH sockets & locks."""
+        handles, last_used = self._ensure_peer_send_state()
+        now = time.monotonic() if now is None else float(now)
+        idle_ttl = float(
+            getattr(self, "_peer_send_socket_idle_ttl_s", _PEER_SEND_SOCKET_IDLE_TTL_S)
+        )
+        max_entries = int(
+            getattr(
+                self, "_peer_send_socket_max_entries", _PEER_SEND_SOCKET_MAX_ENTRIES
+            )
+        )
+        evicted = 0
+        if idle_ttl > 0:
+            for ep, ts in list(last_used.items()):
+                if ep == exclude:
+                    continue
+                if now - ts >= idle_ttl and self._evict_peer_send_endpoint(ep):
+                    evicted += 1
+        if max_entries > 0:
+            for ep in list(last_used.keys()):
+                if (
+                    len(self.scheduler_send_locks) <= max_entries
+                    and len(self.scheduler_send_sockets) <= max_entries
+                ):
+                    break
+                if ep == exclude:
+                    continue
+                if self._evict_peer_send_endpoint(ep):
+                    evicted += 1
+        return evicted
+
+    def _retire_peer_send_handle(
+        self, endpoint: str, handle: _SendSocketHandle
+    ) -> None:
+        handles, _ = self._ensure_peer_send_state()
+        if handles.get(endpoint) is handle:
+            handles.pop(endpoint, None)
+        if self.scheduler_send_sockets.get(endpoint) is handle.socket:
+            self.scheduler_send_sockets.pop(endpoint, None)
+        handle.retire()
+
     async def _run_mooncake_transfer(
         self,
         session_id,
@@ -2088,8 +2327,11 @@ class MMEncoder:
         size: int,
     ) -> int:
         """Keep the send active until its blocking transfer stops using the MR."""
-        return await _await_transfer_completion(
-            asyncio.to_thread(
+        # Event-loop shutdown cancels all Tasks, including shielded Tasks.
+        # Await the executor Future directly to keep the MR live until completion.
+        return await await_task_completion_on_cancel(
+            asyncio.get_running_loop().run_in_executor(
+                None,
                 self.engine.transfer_sync,
                 session_id,
                 source_address,
@@ -2233,17 +2475,33 @@ class MMEncoder:
         )
         keep_on_gpu = self.use_mooncake and not is_health_check
         use_global_cache = self.mm_global_cache is not None and not is_health_check
+        stages = [req.get(stage_metrics.STAGE_KEY) for req in requests]
+        track_stages = any(stage is not None for stage in stages)
         try:
             if self.rank == 0:
                 async with encode_state_condition:
                     encode_state_condition.notify_all()
+            prepare_start = time.perf_counter()
             ctx = await self._prepare_encode_context_on_all_ranks(
                 requests,
                 modality,
                 use_global_cache=use_global_cache,
                 is_health_check=is_health_check,
             )
+            compute_start = time.perf_counter()
+            self._epd_forward_timing = None
             mm_embedding = await self._compute_embedding(ctx, keep_on_gpu=keep_on_gpu)
+            if track_stages:
+                compute_end = time.perf_counter()
+                for stage in stages:
+                    if stage is None:
+                        continue
+                    # Batch-level stages: every request in a fused batch waits for all.
+                    stage["e_preprocess_ms"] = stage_metrics.ms(compute_start - prepare_start)
+                    stage["e_compute_ms"] = stage_metrics.ms(compute_end - compute_start)
+                    if self._epd_forward_timing is not None:
+                        stage["e_vit_ms"] = stage_metrics.ms(self._epd_forward_timing[0])
+                        stage["e_d2h_ms"] = stage_metrics.ms(self._epd_forward_timing[1])
 
             if self.profiler is not None:
                 for _ in requests:
