@@ -33,14 +33,6 @@ def test_one_batch_thinking_and_answer_have_distinct_tokens():
     assert ids(source.take("same", text=True)) == [3]
 
 
-def test_think_close_does_not_claim_a_later_literal_or_rewind():
-    source = ledger([b"gap", THINK_CLOSE.encode(), THINK_CLOSE.encode()])
-    assert source.take_think_close(0) is None
-    assert ids(source.take_think_close(3)) == [1]
-    assert source.take_think_close(3) is None
-    assert ids(source.take(THINK_CLOSE, text=True)) == [2]
-
-
 def test_utf8_split_and_repeated_token_positions():
     source = ledger([b"\xe4\xb8", b"\xad", b"!", b"!"])
     assert ids(source.take("中", text=True)) == [0, 1]

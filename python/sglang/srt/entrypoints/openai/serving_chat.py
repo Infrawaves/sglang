@@ -1697,13 +1697,11 @@ class OpenAIServingChat(OpenAIServingBase):
                         boundary_due
                         and token_provenance is not None
                         and self.reasoning_parser == "kimi_k3"
-                        and parser.detector.think_close_byte_offset is not None
+                        and parser.detector.think_close_seen
                     ):
                         # Standard logprobs also need the cursor past the real close
                         # before matching a literal close in the answer.
-                        close = token_provenance.take_think_close(
-                            parser.detector.think_close_byte_offset
-                        )
+                        close = token_provenance.take_think_close()
                     emit_boundary = boundary_due and getattr(
                         parser, "_k3_reasoning_seen", False
                     )
@@ -5261,21 +5259,17 @@ class OpenAIServingChat(OpenAIServingBase):
 
     @staticmethod
     def _k3_tool_history(
-        call_ids: Iterator[str | None],
+        calls: Iterator[tuple[str, str | None]],
     ) -> tuple[int, set[str]]:
-        # A tool can be renamed after its ID was issued. Opaque IDs still reserve slots.
+        # Only matching names advance the sequence. Opaque IDs still reserve slots.
         start = 0
         occupied = set()
-        for call_id in call_ids:
+        for name, call_id in calls:
             if not isinstance(call_id, str) or not call_id:
                 continue
             occupied.add(call_id)
             prefix, _, suffix = call_id.rpartition("_")
-            if (
-                suffix.isascii()
-                and suffix.isdigit()
-                and _KIMI_K3_TOOL_NAME_RE.fullmatch(prefix)
-            ):
+            if prefix == name and suffix.isascii() and suffix.isdigit():
                 try:
                     start = max(start, int(suffix) + 1)
                 except ValueError:
@@ -5288,7 +5282,7 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> int | tuple[int, set[str]]:
         if self.tool_call_parser == "kimi_k3":
             return self._k3_tool_history(
-                call.id
+                (call.function.name, call.id)
                 for msg in request.messages
                 if msg.role == "assistant"
                 for call in msg.tool_calls or []

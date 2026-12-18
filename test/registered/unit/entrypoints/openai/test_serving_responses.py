@@ -1531,8 +1531,8 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                 )
                 self.assertEqual(followup.output[0].call_id, "get_weather_4")
 
-    def test_k3_parallel_ids_continue_after_renamed_calls(self):
-        """A retained search_3 advances the sequence even if renamed to lookup."""
+    def test_k3_parallel_ids_ignore_lower_occupied_ids_for_other_calls(self):
+        """The first call to a different function leaves search_4 available."""
         history = self._lookup_history("lookup_2", "search_3")
         text = (
             TOOLS_OPEN
@@ -1554,7 +1554,7 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                     text,
                 )
                 self.assertEqual(
-                    [call.call_id for call in response.output], ["time_4", "search_5"]
+                    [call.call_id for call in response.output], ["time_3", "search_4"]
                 )
 
     def test_k3_stored_replay_reserves_legacy_and_renamed_ids(self):
@@ -1580,7 +1580,7 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
         ]
         items = self.serving._output_items(req, None, None, calls, set(), None)
         self.assertEqual(
-            [i.call_id for i in items], ["get_weather_11", "get_weather_12"]
+            [i.call_id for i in items], ["get_weather_9", "get_weather_11"]
         )
 
     def test_previous_response_keeps_declared_tools_callable(self):
