@@ -439,7 +439,8 @@ def _child_process_messages(
     except Exception as e:
         return _child_error(e)
 
-    # ResponseTemplateToolDetector attaches a lazy closure that cannot cross IPC.
+    # Beam's lazy constraint cannot cross IPC, so the thread renders again.
+    # KimiK3Detector is not a ResponseTemplateToolDetector and skips this closure.
     if result.message_start_tool_call_constraint is not None:
         return (
             "fallback",
