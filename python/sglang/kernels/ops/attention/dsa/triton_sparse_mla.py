@@ -236,9 +236,15 @@ def _sparse_mla_block_k(kv: torch.Tensor) -> int:
 def _scaled_kv_block_k(kv: torch.Tensor, kv_scaled: bool) -> int:
     # gfx950 with scaled-FP8 (fp8_ds_mla) KV: 64-key tiles spill scratch, 32-key tiles
     # do not (1.4-2.1x faster at 8-384 rows, measured on MI350X, K3.1).
+    # Devices with < 128 KiB shared memory (e.g. SM89 RTX 4090 at 99 KiB) also exceed
+    # the per-CTA shared-memory limit (~110 KiB) with 64-key scaled-FP8 tiles at 3 stages.
     block_k = _sparse_mla_block_k(kv)
-    if kv_scaled and is_gfx95_supported():
-        return min(block_k, 32)
+    if kv_scaled:
+        if is_gfx95_supported():
+            return min(block_k, 32)
+        max_smem = _max_shared_memory(_device_index(kv.device))
+        if max_smem is not None and max_smem < 128 * 1024:
+            return min(block_k, 32)
     return block_k
 
 
