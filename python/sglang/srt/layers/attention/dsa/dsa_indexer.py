@@ -32,6 +32,10 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     dcp_gather_request_rows,
     dcp_global_topk,
 )
+from sglang.srt.layers.attention.dsa.dcp_row_plan import (
+    DcpRowPlan,
+    dcp_gather_index_k_planned,
+)
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
 from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
@@ -167,6 +171,7 @@ if _use_aiter:
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.kv_shard_hooks import get_kv_shard_pool
 from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.interleave import owned_kv_write, writes_owned_kv_only
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k, get_dcp_lens
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -961,13 +966,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             rows=rows,
         )
 
-    def _should_skip_logits_computation(self, forward_batch: ForwardBatch) -> bool:
+    def _should_skip_logits_computation(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: Optional[BaseIndexerMetadata] = None,
+    ) -> bool:
         # topk_transform selects every valid page slot when kv_len <= index_topk;
         # logits are unnecessary in that case.
         fb = forward_batch
 
         # Prefill/extend.
         if fb.forward_mode.is_extend_without_speculative():
+            seq_lens_cpu_max = (
+                metadata.get_seq_lens_cpu_max() if metadata is not None else None
+            )
+            if seq_lens_cpu_max is not None:
+                return seq_lens_cpu_max <= self.index_topk
             if fb.seq_lens_cpu is None or fb.seq_lens_cpu.numel() == 0:
                 return False
             return int(fb.seq_lens_cpu.max().item()) <= self.index_topk
@@ -1072,7 +1086,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             with torch.cuda.stream(self.alt_stream):
                 key = self._maybe_rotate(key)
             current_stream.wait_stream(self.alt_stream)
-        elif self.alt_stream is not None and is_cp_active(forward_batch):
+        elif (
+            self.alt_stream is not None
+            and is_cp_active(forward_batch)
+            and not writes_owned_kv_only(forward_batch)
+        ):
             key = self._maybe_rotate(key)
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
@@ -1090,8 +1108,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             query = self._maybe_rotate(query)
             key = self._maybe_rotate(key)
 
-        # allgather+rerrange
-        if is_cp_active(forward_batch):
+        # allgather+rerrange. Scoring reads index-K back from the cache; a rank
+        # that writes only its own index-K keeps the local key for that write.
+        if is_cp_active(forward_batch) and not writes_owned_kv_only(forward_batch):
             key = get_cp_strategy().materialize_full_indexer_k_cache(key, forward_batch)
         return query, key, weights_raw
 
@@ -1708,13 +1727,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ks, ke = metadata.get_indexer_kvcache_range()
 
         indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
-        seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
-        max_seq_len = torch.max(indexer_seq_lens_cpu).item()
         if dsa_shards_index_k():
+            whole_batch = metadata.get_dcp_whole_batch()
+            if whole_batch is None:
+                whole_batch = (
+                    block_tables,
+                    metadata.get_indexer_seq_len(),
+                    indexer_seq_lens_cpu,
+                )
+            # Graph segments recompute from their own (static) inputs.
+            in_graph = _is_in_piecewise_or_breakable_cuda_graph()
             k_fp8, k_scale = self._dcp_gather_index_k(
-                layer_id, metadata, block_tables, indexer_seq_lens_cpu
+                layer_id,
+                *whole_batch,
+                local=None if in_graph else metadata.get_dcp_index_k_local(),
+                row_plan=None if in_graph else metadata.get_dcp_row_plan(),
             )
         else:
+            seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
+            max_seq_len = torch.max(indexer_seq_lens_cpu).item()
             k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
                 layer_id,
                 metadata.get_indexer_seq_len(),
@@ -1924,31 +1955,52 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     @staticmethod
     def _dcp_gather_index_k(
         layer_id: int,
-        metadata: BaseIndexerMetadata,
         block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
+        *,
+        local: Optional[Tuple[torch.Tensor, int, int]] = None,
+        row_plan: Optional[DcpRowPlan] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Prefill under DCP: every request's index-K from all ranks, in DCP1's
         # get_index_k_scale_buffer layout, so the ragged indexer runs unchanged.
-        parallel = get_parallel()
-        dcp_size, dcp_rank = parallel.attn_dcp_size, parallel.attn_dcp_rank
-        local_lens_cpu = get_dcp_lens(seq_lens_cpu, dcp_size, dcp_rank)
+        # The gather is collective: every rank passes the same request list.
+        if local is None:
+            parallel = get_parallel()
+            dcp_size, dcp_rank = parallel.attn_dcp_size, parallel.attn_dcp_rank
+            local_lens_cpu = get_dcp_lens(seq_lens_cpu, dcp_size, dcp_rank)
+            local = (
+                get_dcp_lens(seq_lens, dcp_size, dcp_rank),
+                int(local_lens_cpu.sum()),
+                max(int(local_lens_cpu.max()), 1),
+            )
+        local_lens, local_rows, local_max = local
         # block_tables holds this rank's page ids of each request
         k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
-            layer_id,
-            get_dcp_lens(metadata.get_indexer_seq_len(), dcp_size, dcp_rank),
-            block_tables,
-            int(local_lens_cpu.sum()),
-            max(int(local_lens_cpu.max()), 1),
+            layer_id, local_lens, block_tables, local_rows, local_max
         )
-        rows = k_fp8.shape[0]
-        k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
-        s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        # A rank owns no rows when the KV is shorter than dcp_size; flatten the
+        # trailing dims, since view(0, -1) cannot infer the width.
+        k_bytes = k_fp8.view(torch.uint8).flatten(1)
+        s_bytes = k_scale.view(torch.uint8).flatten(1)
+        if row_plan is not None:
+            # Same request domain as the KV gather: forward_batch.seq_lens_cpu.
+            return dcp_gather_index_k_planned(k_bytes, s_bytes, row_plan)
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )
         k_fp8, k_scale = gathered.split([k_bytes.shape[1], s_bytes.shape[1]], dim=-1)
-        return k_fp8.contiguous(), k_scale.contiguous()
+        # Dense copies, not contiguous(): a one-row split view already counts as
+        # contiguous yet keeps the 132-byte row stride, and DeepGEMM's TMA needs
+        # a 16-byte-aligned row stride (a one-token health check hits it).
+        return (
+            torch.empty(k_fp8.shape, dtype=k_fp8.dtype, device=k_fp8.device).copy_(
+                k_fp8
+            ),
+            torch.empty(
+                k_scale.shape, dtype=k_scale.dtype, device=k_scale.device
+            ).copy_(k_scale),
+        )
 
     def _indexer_tp_split(
         self, forward_batch: ForwardBatch, q_offset: int
@@ -2306,7 +2358,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         skip_logits_computation = False
         if not in_piecewise_or_breakable_cuda_graph:
             skip_logits_computation = self._should_skip_logits_computation(
-                forward_batch
+                forward_batch, metadata
             )
 
         # Optimization: fast path when skipping topk computation
@@ -2449,6 +2501,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 forward_batch=forward_batch,
             )
 
+            store_loc = None
+            store_key = key
+            if writes_owned_kv_only(forward_batch):
+                store_loc, store_key = owned_kv_write(forward_batch, key)
             if enable_dual_stream:
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
@@ -2458,8 +2514,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     self._store_index_k_cache(
                         forward_batch=forward_batch,
                         layer_id=layer_id,
-                        key=key,
+                        key=store_key,
                         act_quant=act_quant,
+                        out_cache_loc=store_loc,
                     )
                 current_stream.wait_stream(self.alt_stream)
             elif not in_piecewise_or_breakable_cuda_graph:
@@ -2467,8 +2524,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 self._store_index_k_cache(
                     forward_batch=forward_batch,
                     layer_id=layer_id,
-                    key=key,
+                    key=store_key,
                     act_quant=act_quant,
+                    out_cache_loc=store_loc,
                 )
             else:
                 # Graph paths not handled by the full DSA indexer split op
