@@ -122,4 +122,5 @@ class EngineInfoBootstrapServer:
 
     def get_transfer_engine_info(self, rank: int) -> Optional[Tuple]:
         """Direct in-process access for co-located HTTP server (no HTTP round-trip)."""
-        return self.transfer_engine_info.get(rank)
+        with self.lock:
+            return self.transfer_engine_info.get(rank)

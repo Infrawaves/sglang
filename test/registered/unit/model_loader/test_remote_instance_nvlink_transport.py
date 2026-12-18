@@ -537,6 +537,7 @@ class TestReaderRegistrationRelease(CustomTestCase):
 
 class _FakeWeight:
     layout = torch.strided
+    device = torch.device("cuda")
 
     def is_contiguous(self):
         return True
@@ -670,6 +671,43 @@ class TestSnapshotRegistration(CustomTestCase):
                 register_memory_region_v2(self.model, engine)
             self.assertEqual(engine.registered, [])
 
+    def test_contained_dlpack_storage_is_registered_once(self):
+        self.model.view = torch.nn.Parameter(torch.from_dlpack(self.cached[6:8]))
+        engine = _RecordingEngine()
+        with mock.patch.object(
+            torch.cuda.memory, "memory_snapshot", return_value=self.snapshot
+        ):
+            manifest, blocks = register_memory_region_v2(self.model, engine)
+        self.assertEqual(manifest["view"][0], self.cached[6:].data_ptr())
+        self.assertCountEqual(
+            blocks,
+            [
+                (self.cached.data_ptr(), self.cached.nbytes),
+                (self.pool.data_ptr(), self.pool.nbytes),
+            ],
+        )
+
+    def test_partially_overlapping_storages_fail_before_registration(self):
+        model = torch.nn.Module()
+        model.left = torch.nn.Parameter(torch.from_dlpack(self.cached[:8]))
+        model.right = torch.nn.Parameter(torch.from_dlpack(self.cached[4:16]))
+        engine = _RecordingEngine()
+        with (
+            mock.patch.object(torch.cuda.memory, "memory_snapshot", return_value=[]),
+            self.assertRaisesRegex(ValueError, "Partially overlapping"),
+        ):
+            register_memory_region_v2(model, engine)
+        self.assertEqual(engine.registered, [])
+
+    def test_invalid_device_fails_before_registration(self):
+        for device, protocol in (("meta", "rdma"), ("cpu", "nvlink_intra")):
+            with self.subTest(device=device, protocol=protocol):
+                model = torch.nn.Linear(2, 2, device=device)
+                engine = _RecordingEngine()
+                with self.assertRaisesRegex(ValueError, "unsupported device"):
+                    register_memory_region_v2(model, engine, protocol=protocol)
+                self.assertEqual(engine.registered, [])
+
     def test_failed_registration_rollback_blocks_disk_reload(self):
         from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
             WeightRegistrationRollbackError,
@@ -693,7 +731,7 @@ class TestSnapshotRegistration(CustomTestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "register memory failed"):
                 register_memory_region_v2(self.model, engine)
-        self.assertEqual(engine.deregistered, [self.cached.data_ptr()])
+        self.assertEqual(engine.deregistered, [engine.registered[0][0]])
 
 
 class TestVmmRegistration(CustomTestCase):
@@ -948,7 +986,7 @@ class TestSecondarySeedTransports(CustomTestCase):
         )
         self.probe = self.enterContext(
             mock.patch.object(
-                transport.RemoteInstanceWeightTransporter, "_probe_seed_protocol"
+                transport.RemoteInstanceWeightTransporter, "_probe_seed_protocols"
             )
         )
         self.sender = _transporter(_FakeModel([]), ())
@@ -970,8 +1008,29 @@ class TestSecondarySeedTransports(CustomTestCase):
             )
         )
 
+    def test_unavailable_optional_transport_tries_offered_nic(self):
+        self.probe.return_value = ("nvlink_intra", "tcp", "rdma")
+        self.refuse.add("nvlink_intra")
+        self.sender.init_engine()
+        self.assertEqual(self.sender.protocol, "tcp")
+        self.assertEqual(self.built, ["nvlink_intra", "tcp"])
+
+    def test_local_probe_failure_leaves_reader_ready_for_disk_fallback(self):
+        self.probe.side_effect = ValueError("no local address")
+        self.sender.init_engine()
+        self.assertIsNone(self.sender.engine)
+        self.assertEqual(self.built, [])
+
+    def test_unavailable_explicit_transport_stays_pinned(self):
+        self.refuse.add("nvlink_intra")
+        with envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.override("nvlink_intra"):
+            self.sender.init_engine()
+        self.assertIsNone(self.sender.engine)
+        self.assertEqual(self.built, ["nvlink_intra"])
+        self.probe.assert_not_called()
+
     def _load_and_publish(self, upstream):
-        self.probe.return_value = upstream
+        self.probe.return_value = (upstream,)
         self.sender.init_engine()
         self.assertEqual(self.sender.protocol, upstream)
         self.assertEqual(self.built, [upstream])
@@ -983,7 +1042,10 @@ class TestSecondarySeedTransports(CustomTestCase):
         with mock.patch.object(transport.threading, "Thread") as thread:
             self.sender.maybe_register_and_publish_weight_info()
             thread.return_value.start.assert_called_once()
-        self.assertIs(self.sender.endpoints[upstream].engine, reader_engine)
+        if upstream == "nvlink_intra":
+            self.assertIsNot(self.sender.endpoints[upstream].engine, reader_engine)
+        else:
+            self.assertIs(self.sender.endpoints[upstream].engine, reader_engine)
         with (
             mock.patch("torch.cuda.set_device"),
             mock.patch.object(
@@ -998,7 +1060,7 @@ class TestSecondarySeedTransports(CustomTestCase):
         info = self._load_and_publish("nvlink_intra")
         self.assertEqual(info["protocol"], "rdma")
         self.assertEqual([e["protocol"] for e in info["alternates"]], ["nvlink_intra"])
-        self.assertEqual(self.built, ["nvlink_intra", "rdma"])
+        self.assertEqual(self.built, ["nvlink_intra", "nvlink_intra", "rdma"])
 
     def test_rdma_reader_can_serve_local_peers(self):
         info = self._load_and_publish("rdma")
@@ -1012,7 +1074,7 @@ class TestSecondarySeedTransports(CustomTestCase):
         self.probe.assert_not_called()
         self.assertEqual(info["protocol"], "nvlink_intra")
         self.assertEqual(info["alternates"], [])
-        self.assertEqual(self.built, ["nvlink_intra"])
+        self.assertEqual(self.built, ["nvlink_intra", "nvlink_intra"])
 
     def test_optional_transport_refusal_keeps_working_endpoint(self):
         self.refuse.add("rdma")

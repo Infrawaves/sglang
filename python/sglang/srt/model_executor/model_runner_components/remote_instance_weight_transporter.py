@@ -122,32 +122,41 @@ class RemoteInstanceWeightTransporter:
     def init_engine(self):
         try:
             from mooncake.engine import TransferEngine
-        except ImportError:
+
+            # Assigned by the driver at boot, so it is fixed for the process.
+            self.fabric_identity = get_nvlink_fabric_identity(self.gpu_id)
+            is_reader = (
+                get_model().remote_instance_weight_loader_seed_instance_ip is not None
+            )
+            if is_reader:
+                configured = envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get()
+                protocols = (
+                    (configured,) if configured else self._probe_seed_protocols()
+                )
+            else:
+                protocols = self._protocols_to_serve()
+        except (ImportError, OSError, RuntimeError, ValueError):
+            # Leave the endpoint empty so the loader can vote for fallback.
             logger.warning(
-                "Please install mooncake for using remote instance transfer engine: pip install mooncake-transfer-engine"
+                "Cannot initialize remote-instance transports for GPU %s.",
+                self.gpu_id,
+                exc_info=True,
             )
             return
-        # Assigned by the driver at boot, so it is fixed for the process.
-        self.fabric_identity = get_nvlink_fabric_identity(self.gpu_id)
-        if get_model().remote_instance_weight_loader_seed_instance_ip is None:
-            protocols = self._protocols_to_serve()
-        else:
-            # The loader must see only the endpoint selected for its upstream.
-            # A secondary seed adds other transports after loading finishes.
-            protocols = (
-                envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get()
-                or self._probe_seed_protocol()
-                or envs.MOONCAKE_PROTOCOL.get(),
-            )
-        self._add_endpoints(TransferEngine, protocols)
+        self._add_endpoints(TransferEngine, protocols, first_only=is_reader)
 
-    def _add_endpoints(self, engine_cls, protocols: tuple[str, ...]) -> None:
+    def _add_endpoints(
+        self, engine_cls, protocols: tuple[str, ...], *, first_only=False
+    ) -> None:
         for protocol in protocols:
-            if protocol in self.endpoints:
-                continue
-            endpoint = self._build_endpoint(engine_cls, protocol)
-            if endpoint is not None:
+            if protocol not in self.endpoints:
+                endpoint = self._build_endpoint(engine_cls, protocol)
+                if endpoint is None:
+                    continue
                 self.endpoints[protocol] = endpoint
+            # A reader uses the fastest reachable transport its build supports.
+            if first_only:
+                return
 
     def _protocols_to_serve(self) -> tuple[str, ...]:
         configured = envs.SGLANG_REMOTE_INSTANCE_PROTOCOL.get()
@@ -195,7 +204,6 @@ class RemoteInstanceWeightTransporter:
     def _build_endpoint(
         self, transfer_engine_cls, protocol: str
     ) -> Optional[_TransportEndpoint]:
-        local_ip = get_local_ip_auto()
         # Resolved per rank: these accept a {gpu_id: devices} mapping mooncake
         # cannot parse, and it would take every NIC on every rank instead.
         configured_device = (
@@ -211,6 +219,7 @@ class RemoteInstanceWeightTransporter:
             )
             ib_device = None
         try:
+            local_ip = get_local_ip_auto()
             engine = transfer_engine_cls()
             with self._mooncake_transport_env(protocol):
                 result = engine.initialize(
@@ -218,6 +227,9 @@ class RemoteInstanceWeightTransporter:
                 )
                 if result not in (0, None):
                     raise RuntimeError(f"TransferEngine.initialize returned {result}")
+            session_id = NetworkAddress(
+                local_ip, engine.get_rpc_port()
+            ).to_host_port_str()
         except Exception:
             # A build without this transport compiled in refuses it here.
             logger.warning(
@@ -239,69 +251,46 @@ class RemoteInstanceWeightTransporter:
         return _TransportEndpoint(
             protocol=protocol,
             engine=engine,
-            session_id=NetworkAddress(
-                local_ip, engine.get_rpc_port()
-            ).to_host_port_str(),
+            session_id=session_id,
             fabric_identity=(
                 self.fabric_identity if protocol in NVLINK_PROTOCOLS else None
             ),
         )
 
-    def _probe_seed_protocol(self) -> Optional[str]:
+    def _probe_seed_protocols(self) -> tuple[str, ...]:
         # Runs before any engine exists, so it asks over HTTP, not the fabric.
         seed_ip = get_model().remote_instance_weight_loader_seed_instance_ip
         seed_port = get_model().remote_instance_weight_loader_seed_instance_service_port
         if seed_ip is None or seed_port is None:
-            return None
+            return (envs.MOONCAKE_PROTOCOL.get(),)
 
         seed_info = get_remote_instance_transfer_engine_info_per_rank(
             f"http://{seed_ip}:{seed_port}", self.rank
         )
         if seed_info is None or seed_info.protocol is None:
-            return None
+            return (envs.MOONCAKE_PROTOCOL.get(),)
 
         offered = seed_info.offered_protocols()
-        local_host = get_local_ip_auto()
-        # NVLINK_PROTOCOLS is fastest first, so the first reachable one wins.
-        for protocol in NVLINK_PROTOCOLS:
-            if protocol not in offered:
-                continue
-            if (
-                seed_info.endpoint_for(
-                    protocol=protocol,
-                    fabric=self.fabric_identity,
-                    local_host=local_host,
-                )
-                is not None
-            ):
-                logger.info(
-                    "GPU %s reaches its seed over %s; loading weights over "
-                    "NVLink instead of the NIC.",
-                    self.gpu_id,
-                    protocol,
-                )
-                return protocol
-
-        for protocol in offered:
-            if protocol not in NVLINK_PROTOCOLS:
-                logger.info(
-                    "GPU %s cannot reach its seed over NVLink (seed offers %s, "
-                    "this host is %s on fabric %s); loading weights over %s.",
-                    self.gpu_id,
-                    offered,
-                    local_host,
-                    self.fabric_identity or "none",
-                    protocol,
-                )
-                return protocol
-
-        logger.warning(
-            "The seed serves weights only over %s, which GPU %s cannot reach. "
-            "Expect a disk load.",
-            offered,
-            self.gpu_id,
+        local_host = get_local_ip_auto() if INTRA_NVLINK_PROTOCOL in offered else None
+        reachable = tuple(
+            protocol
+            for protocol in NVLINK_PROTOCOLS
+            if protocol in offered
+            and seed_info.endpoint_for(
+                protocol=protocol,
+                fabric=self.fabric_identity,
+                local_host=local_host,
+            )
+            is not None
         )
-        return None
+        candidates = reachable + tuple(p for p in offered if p not in NVLINK_PROTOCOLS)
+        if not candidates:
+            logger.warning(
+                "GPU %s cannot reach any transport offered by its seed (%s).",
+                self.gpu_id,
+                offered,
+            )
+        return candidates
 
     def maybe_register_and_publish_weight_info(self) -> None:
         if (
@@ -322,7 +311,16 @@ class RemoteInstanceWeightTransporter:
             # Build missing transports on the runner thread. Mooncake reads
             # process-wide environment variables while installing a transport.
             if get_model().remote_instance_weight_loader_seed_instance_ip is not None:
-                self._add_endpoints(type(self.engine), self._protocols_to_serve())
+                engine_cls = type(self.engine)
+                # NVLink unregister is best effort, including on a partial
+                # registration rollback. Keep the reader's private descriptors
+                # out of the seed's published session.
+                reader_protocol = self.protocol
+                if reader_protocol in NVLINK_PROTOCOLS:
+                    del self.endpoints[reader_protocol]
+                self._add_endpoints(engine_cls, self._protocols_to_serve())
+                if not self.endpoints:
+                    return
             # Off the startup path: ibv_reg_mr runs once per NIC per block,
             # ~90s over 16 NICs, and none of it is needed for this rank to
             # serve. A client arriving before it lands disk-loads.

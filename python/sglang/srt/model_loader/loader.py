@@ -3317,20 +3317,19 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         ):
             engine = load_config.remote_instance_weight_loader_transfer_engine
             engine_protocol = _reader_protocol(load_config)
-            if engine is None:
-                raise RuntimeError(
-                    "Transfer engine is not initialized for remote instance "
-                    "model loader with `transfer_engine` backend. "
-                )
-            logger.info(
-                "TransferEngine registering memory regions (this may take a few seconds)..."
-            )
             self.remote_instance_transfer_engine_weight_info = None
             staging = None
             registered_blocks = None
             release_reader = _should_release_reader_registration(engine_protocol)
             success = False
             try:
+                if engine is None:
+                    # A failed local initialization must join the same vote as
+                    # peers that have already read their weights.
+                    raise RuntimeError("No usable remote-instance TransferEngine")
+                logger.info(
+                    "TransferEngine registering memory regions (this may take a few seconds)..."
+                )
                 register_tic = time.monotonic()
                 if envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.get():
                     if engine_protocol != "rdma" or device_config.device.type != "cuda":
@@ -3391,36 +3390,23 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     logger.error("Could not release the RDMA staging buffer.")
                     success = None
                 staging = None
-            # Runs before the release below: a rank that succeeded alone still
-            # needs its registration freed to have room for the checkpoint.
+            # A peer's failure also requires releasing persistent registrations
+            # before the checkpoint can be loaded.
             success = self._all_ranks_succeeded(success)
-            # K3 post-load builds its shared-expert IPC pool collectively.
-            # A reader that failed cannot join that group, so vote first.
-            if success:
-                try:
-                    post_load_weights(model)
-                except Exception:
-                    logger.exception("Post-processing the transferred weights failed.")
-                    success = False
-                # A secondary seed registers the final model in the background.
-                # K3 may have moved parameters into an IPC pool during post-load.
-                if registered_blocks is not None and (
-                    release_reader
-                    or load_config.remote_instance_weight_loader_start_seed_via_transfer_engine
-                ):
-                    if not self._release_reader(
-                        model, engine, registered_blocks, engine_protocol
-                    ):
-                        success = None
-                    registered_blocks = None
-                success = self._all_ranks_succeeded(success)
-            if not success:
-                # A peer can fail after our own post-load succeeded. Release
-                # even persistent reader registrations before loading from disk.
-                released = registered_blocks is None or self._release_reader(
+            # K3 can replace parameter storage during post-load. Finish cleanup
+            # while the original allocations are still owned by the skeleton.
+            released = True
+            if registered_blocks is not None and (
+                not success
+                or release_reader
+                or load_config.remote_instance_weight_loader_start_seed_via_transfer_engine
+            ):
+                released = self._release_reader(
                     model, engine, registered_blocks, engine_protocol
                 )
-                self._all_ranks_succeeded(True if released else None)
+                registered_blocks = None
+            self._all_ranks_succeeded(True if released else None)
+            if not success:
                 # The skeleton holds a full copy of the weights, which will
                 # not fit alongside the one the fallback builds.
                 del model
@@ -3428,6 +3414,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     model_config=model_config,
                     device_config=device_config,
                 )
+            # K3 exchanges IPC handles in a subgroup here. Propagate errors
+            # to the worker supervisor: a world vote could deadlock against
+            # peers still inside that subgroup.
+            post_load_weights(model)
             if registered_blocks is not None:
                 self.remote_instance_transfer_engine_weight_info = reader_info
         elif (
@@ -3531,6 +3521,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             load_format=fallback_format,
             download_dir=self.load_config.download_dir,
             tp_rank=self.load_config.tp_rank,
+            load_group=self.load_config.load_group,
         )
         return get_model_loader(fallback_config, model_config).load_model(
             model_config=model_config, device_config=device_config
@@ -3640,8 +3631,13 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 )
                 return False
             client_len = tensor.numel() * tensor.element_size()
+            if not client_len:
+                continue
+            if not isinstance(seed_ptr, int) or seed_ptr <= 0:
+                logger.error("Invalid seed address for nonempty weight %s.", name)
+                return False
             seed_ptr_list.append(seed_ptr)
-            if staging is not None and client_len:
+            if staging is not None:
                 # Match the physical bytes used by the direct path, including
                 # nonzero storage offsets and packed quantized weight layouts.
                 flat = tensor.detach().as_strided((tensor.numel(),), (1,))

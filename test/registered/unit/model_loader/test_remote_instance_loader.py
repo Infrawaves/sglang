@@ -101,7 +101,8 @@ class TestRemoteInstancePipelineRanks(CustomTestCase):
             ]
             return Mock(status_code=200)
 
-        def fetch(url, *, params):
+        def fetch(url, *, params, timeout):
+            self.assertTrue(all(0 < seconds <= 10 for seconds in timeout))
             response = Mock(status_code=200)
             response.json.return_value = {
                 "remote_instance_transfer_engine_info": manifests[params["rank"]]
@@ -138,7 +139,7 @@ class TestRemoteInstancePipelineRanks(CustomTestCase):
                     client = RemoteInstanceWeightTransporter(
                         get_model=Mock(return_value=model), gpu_id=3
                     )
-                    self.assertEqual(client._probe_seed_protocol(), protocol)
+                    self.assertEqual(client._probe_seed_protocols(), (protocol,))
                     config = LoadConfig(
                         load_format=LoadFormat.REMOTE_INSTANCE,
                         remote_instance_weight_loader_backend="transfer_engine",
@@ -156,6 +157,30 @@ class TestRemoteInstancePipelineRanks(CustomTestCase):
 
 
 class TestRemoteInstanceFallback(CustomTestCase):
+    def test_seed_timeout_disables_transfer(self):
+        with patch("requests.get", side_effect=weight_utils.requests.Timeout) as get:
+            self.assertIsNone(
+                weight_utils.get_remote_instance_transfer_engine_info_per_rank(
+                    "http://seed:30000", 0
+                )
+            )
+        connect, read = get.call_args.kwargs["timeout"]
+        self.assertGreater(connect, 0)
+        self.assertGreater(read, 0)
+
+    def test_disk_fallback_preserves_load_group(self):
+        cfg = _load_config("transfer_engine")
+        cfg.load_group = Mock()
+        loader = loader_mod.RemoteInstanceModelLoader(cfg)
+        with (
+            patch.object(loader_mod, "get_model_loader") as get_loader,
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            loader._fallback_to_disk(
+                model_config=Mock(spec=ModelConfig), device_config=DeviceConfig("cpu")
+            )
+        self.assertIs(get_loader.call_args.args[0].load_group, cfg.load_group)
+
     def test_peer_failure_skips_collective_post_load(self):
         """K3 cannot exchange IPC handles with a peer already loading from disk."""
 
@@ -280,7 +305,7 @@ class TestRemoteInstanceFallback(CustomTestCase):
                 loader.load_model(**kwargs)
                 self.assertEqual(pending, [])
                 expected = (
-                    ["post", "release"]
+                    ["release", "post"]
                     if outcome == "COMPLETED"
                     else ["release", "disk"]
                 )
@@ -345,6 +370,8 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
             envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.override(True)
         )
         self.enterContext(envs.SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE.override(True))
+        # Exercise the CUDA staging selection with CPU-backed test parameters.
+        self.enterContext(patch.object(torch.nn.Parameter, "is_cuda", True))
         self.enterContext(patch.object(weight_utils, "_RDMA_BATCH_BYTES", 70001))
         self.enterContext(
             patch.object(loader_mod, "_get_quantization_config", return_value=None)
@@ -422,11 +449,53 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
                     envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.override(staged),
                 ):
                     self.assertIs(self._load(), self.disk.return_value)
+                    self.engine.register_memory.assert_not_called()
                     self.engine.scatter_transfer_sync_read_with_ticket.assert_not_called()
                     self.engine.batch_transfer_sync_read.assert_not_called()
                     self.assertIsNone(
                         self.loader.remote_instance_transfer_engine_weight_info
                     )
+
+    def test_missing_engine_votes_for_fallback(self):
+        group = Mock(world_size=2)
+        group.all_gather_object.side_effect = lambda result: [result, True]
+        self.cfg.remote_instance_weight_loader_transfer_engine = None
+        with get_parallel().override(world_group=group):
+            self.assertIs(self._load(), self.disk.return_value)
+        self.assertIs(group.all_gather_object.call_args_list[0].args[0], False)
+        self.direct.assert_not_called()
+
+    def test_post_load_error_does_not_enter_another_collective(self):
+        group = Mock(world_size=2)
+        group.all_gather_object.side_effect = lambda result: [result, True]
+        self.engine.scatter_transfer_sync_read_with_ticket.return_value = (
+            SimpleNamespace(drained=True, status=SimpleNamespace(name="COMPLETED"))
+        )
+
+        def fail_before_gather(model):
+            group.all_gather_object.reset_mock()
+            raise RuntimeError("failed before IPC gather")
+
+        with (
+            get_parallel().override(world_group=group),
+            patch.object(loader_mod, "post_load_weights", fail_before_gather),
+            self.assertRaisesRegex(RuntimeError, "failed before IPC gather"),
+        ):
+            self._load()
+        group.all_gather_object.assert_not_called()
+        self.disk.assert_not_called()
+
+    def test_only_cuda_parameters_can_use_staging(self):
+        with patch.object(torch.nn.Parameter, "is_cuda", False):
+            self.assertIsNone(
+                weight_utils.try_register_rdma_staging_buffer(self.model, self.engine)
+            )
+        self.engine.register_memory.assert_not_called()
+
+    def test_invalid_seed_address_skips_entire_read(self):
+        self.seed.weights_info_dict["tail"] = (0, 11, 2)
+        self.assertIs(self._load(), self.disk.return_value)
+        self.engine.scatter_transfer_sync_read_with_ticket.assert_not_called()
 
     def test_direct_registration_failure_joins_fallback(self):
         self.direct.side_effect = weight_utils.UnsupportedWeightLayout("padded weight")
@@ -467,7 +536,12 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
         storage = torch.full((16,), -1.0)
         model = torch.nn.Module()
         model.w = torch.nn.Parameter(storage.as_strided((4, 1, 3), (1, 0, 4), 2))
-        self.seed.weights_info_dict["w"] = weight_utils._weight_info("w", src)
+        self.seed.weights_info_dict["w"] = (
+            src.data_ptr(),
+            src.numel(),
+            src.element_size(),
+            (tuple(src.shape), src.stride()),
+        )
         staging = torch.empty(src.nbytes, dtype=torch.uint8)
 
         def scatter(session, dst, caps, remote, *args):
@@ -784,7 +858,7 @@ class TestRemoteInstanceReadBatching(CustomTestCase):
         sizes = [128, (540 << 20) + 7, 1024]
         weights = {}
         model = torch.nn.Module()
-        for i, size in enumerate(sizes):
+        for i, size in enumerate([*sizes, 0]):
             name = f"weight_{i}"
             tensor = torch.empty(size, dtype=torch.uint8, device="meta")
             model.register_parameter(

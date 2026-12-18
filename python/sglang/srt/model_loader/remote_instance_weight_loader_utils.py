@@ -119,11 +119,12 @@ def try_register_rdma_staging_buffer(model, engine):
                 device,
             )
             return None
-        if param.layout != torch.strided:
-            logger.warning(
-                "Skipping RDMA staging for %s with layout %s.", name, param.layout
-            )
+        if not param.is_cuda:
+            logger.warning("Skipping RDMA staging for %s on %s.", name, param.device)
             return None
+        weight_transfer_layout(name, param)
+        if not param.data_ptr():
+            raise UnsupportedWeightLayout(f"Weight {name} has a null address")
         total += param.numel() * param.element_size()
     if not total:
         logger.info("Skipping RDMA staging because all parameters are empty.")
@@ -191,7 +192,8 @@ def iter_weight_read_batches(
     """
     bulk_bytes = _RDMA_BATCH_BYTES
     if protocol != "rdma":
-        yield client_ptrs, seed_ptrs, lengths
+        if lengths:
+            yield client_ptrs, seed_ptrs, lengths
         return
 
     remaining = 64 << 10 if sum(lengths) > bulk_bytes else bulk_bytes
@@ -249,7 +251,8 @@ def weight_layouts_match(seed, local) -> bool:
     return (
         isinstance(seed, (tuple, list))
         and len(seed) == 2
-        and seed[0] == shape
+        and isinstance(seed[0], (tuple, list))
+        and tuple(seed[0]) == tuple(shape)
         and isinstance(seed[1], (tuple, list))
         and len(seed[1]) == len(strides)
         and all(
@@ -262,8 +265,15 @@ def weight_layouts_match(seed, local) -> bool:
 WeightInfo = tuple[int, int, int] | tuple[int, int, int, list[list[int]]]
 
 
-def _weight_info(name, weight) -> WeightInfo:
+def _weight_info(name, weight, *, cuda_only=False) -> WeightInfo:
     layout = weight_transfer_layout(name, weight)
+    if weight.numel():
+        if weight.device.type != "cuda" and (cuda_only or weight.device.type != "cpu"):
+            raise UnsupportedWeightLayout(
+                f"Weight {name} is on unsupported device {weight.device}"
+            )
+        if not weight.data_ptr():
+            raise UnsupportedWeightLayout(f"Weight {name} has a null address")
     info = (weight.data_ptr(), weight.numel(), weight.element_size())
     # Keep the three-field wire format for contiguous weights. A dense
     # transpose needs the fourth field to rule out a different byte order.
@@ -410,9 +420,8 @@ def get_remote_instance_transfer_engine_info_per_rank(
     try:
         response = requests.get(
             f"{seed_url}/get_remote_instance_transfer_engine_info",
-            params={
-                "rank": rank,
-            },
+            params={"rank": rank},
+            timeout=(5, 10),
         )
 
         if response.status_code != 200:
@@ -430,7 +439,9 @@ def get_remote_instance_transfer_engine_info_per_rank(
             data["remote_instance_transfer_engine_info"]
         )
     except Exception as e:
-        logger.error(f"Exception: {e}")
+        logger.error(
+            "Cannot fetch weight info from %s for rank=%d: %s", seed_url, rank, e
+        )
         return None
 
 
@@ -541,7 +552,7 @@ def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] =
     weight_mr_dict = {}
     spans = []
     for name, weight in _iter_manifest_parameters(model):
-        weight_mr_dict[name] = _weight_info(name, weight)
+        weight_mr_dict[name] = _weight_info(name, weight, cuda_only=True)
         nbytes = weight.numel() * weight.element_size()
         if nbytes:
             spans.append((weight.data_ptr(), nbytes))
@@ -638,11 +649,10 @@ def _unique_allocation_bases(spans):
 def deregister_memory_region(
     transfer_engine, registered_blocks, protocol: Optional[str] = None
 ) -> bool:
-    """Release the reader's registration of the given blocks.
+    """Return whether the reader can safely free the given blocks.
 
-    Reader side only: the seed keeps its registration, that is what it serves
-    handles from. ``protocol`` is the transport the engine was built with; it
-    decides whether releasing reclaims anything at all.
+    NVLink may retain descriptors even when freeing the storage is safe.
+    A secondary seed uses a fresh NVLink session for this reason.
     """
     if not registered_blocks:
         return True
@@ -727,6 +737,8 @@ def register_memory_region_v1(model, transfer_engine):
                 weight.element_size(),
             )
             size = weight.numel() * weight.element_size()
+            if not size:
+                continue
             block = (weight.data_ptr(), size)
             # One registration per byte range; aliases would otherwise register
             # twice, and the second unregister_memory would fail.
@@ -748,6 +760,22 @@ def register_memory_region_v1(model, transfer_engine):
     return weight_mr_dict, registered_blocks
 
 
+def _disjoint_weight_blocks(blocks):
+    """A DLPack view may have its own storage inside a larger allocation."""
+    result = []
+    end = 0
+    for base, size in sorted(blocks, key=lambda block: (block[0], -block[1])):
+        if base < end:
+            if base + size <= end:
+                continue
+            raise UnsupportedWeightLayout(
+                f"Partially overlapping weight storage at {base:#x} crosses {end:#x}"
+            )
+        result.append((base, size))
+        end = base + size
+    return result
+
+
 def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = None):
     start_tic = time.time()
 
@@ -756,11 +784,19 @@ def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = 
     # A fused weight may have no parameter at the start of its allocation.
     storages = {}
     for name, weight in _iter_manifest_parameters(model):
-        weight_mr_dict[name] = _weight_info(name, weight)
+        weight_mr_dict[name] = _weight_info(
+            name, weight, cuda_only=protocol in NVLINK_PROTOCOLS
+        )
         if weight.numel():
             storage = weight.untyped_storage()
             base = storage.data_ptr()
-            storages[base] = max(storages.get(base, 0), storage.nbytes())
+            size = storage.nbytes()
+            if not base or not (
+                base <= weight.data_ptr()
+                and weight.data_ptr() + weight.nbytes <= base + size
+            ):
+                raise UnsupportedWeightLayout(f"Weight {name} is outside its storage")
+            storages[base] = max(storages.get(base, 0), size)
 
     import torch
 
@@ -796,7 +832,8 @@ def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = 
         )
         weight_blocks_for_reg_mr.extend(storages.items())
 
-    # Register merged memory blocks that hold weights.
+    # Check both snapshot and external ranges before the first registration.
+    weight_blocks_for_reg_mr = _disjoint_weight_blocks(weight_blocks_for_reg_mr)
     registered_blocks = []
     try:
         for weight_block in weight_blocks_for_reg_mr:
