@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
 from enum import Enum
+from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
 from typing import (
@@ -3786,20 +3787,7 @@ class OpenAIServingChat(OpenAIServingBase):
             internal_content_on or bool(request.logprobs)
         )
         token_provenances: Dict[int, KimiTokenProvenance | None] = {}
-        history_tool_calls_cnt = None
-        tool_history_by_choice: dict[int, tuple[int, set[str]]] = {}
-
-        def get_tool_history(index: int) -> int | tuple[int, set[str]]:
-            nonlocal history_tool_calls_cnt
-            if history_tool_calls_cnt is None:
-                history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
-            if isinstance(history_tool_calls_cnt, int):
-                return history_tool_calls_cnt
-            # Choices share the prompt but reserve new IDs independently.
-            if index not in tool_history_by_choice:
-                start, occupied = history_tool_calls_cnt
-                tool_history_by_choice[index] = (start, occupied.copy())
-            return tool_history_by_choice[index]
+        get_tool_history = self._tool_history_for_request(request)
 
         # include_internal_content: per choice, an event whose ids are ahead of
         # their logprob entries, held and merged into the next event so no
@@ -4531,7 +4519,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
         encoding_output = self._encoding_output()
-        history_tool_calls_cnt = None
+        get_tool_history = self._tool_history_for_request(request)
         for idx, ret_item in enumerate(ret):
             # Process logprobs
             choice_logprobs = None
@@ -4593,19 +4581,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 and self._tool_call_parsing_active(request)
                 and not answer_started
             ):
-                if history_tool_calls_cnt is None:
-                    history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
                 tool_calls, text, finish_reason = self._process_tool_calls(
                     text,
                     effective_tools,
                     finish_reason,
                     request.tool_choice,
-                    history_tool_calls_cnt,
-                    request._response_parser_prefix,
-                    grammar_holds_calls(
+                    response_parser_prefix=request._response_parser_prefix,
+                    constrained=grammar_holds_calls(
                         request._response_parser_tool_grammar,
                         request._response_parser_grammar_start,
                     ),
+                    get_tool_history=partial(get_tool_history, idx),
                 )
 
             # Extract prompt_token_ids if requested
@@ -4937,6 +4923,24 @@ class OpenAIServingChat(OpenAIServingBase):
             content={"error": error.model_dump()}, status_code=status_code
         )
 
+    def _tool_history_for_request(self, request: ChatCompletionRequest):
+        history_tool_calls_cnt = None
+        tool_history_by_choice: dict[int, tuple[int, set[str]]] = {}
+
+        def get_tool_history(index: int) -> int | tuple[int, set[str]]:
+            nonlocal history_tool_calls_cnt
+            if history_tool_calls_cnt is None:
+                history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+            if isinstance(history_tool_calls_cnt, int):
+                return history_tool_calls_cnt
+            # Choices share the prompt but reserve new IDs independently.
+            if index not in tool_history_by_choice:
+                start, occupied = history_tool_calls_cnt
+                tool_history_by_choice[index] = (start, occupied.copy())
+            return tool_history_by_choice[index]
+
+        return get_tool_history
+
     def _process_tool_call_id(
         self,
         call_item: ToolCallItem,
@@ -4974,15 +4978,16 @@ class OpenAIServingChat(OpenAIServingBase):
         tools: list[Any],
         finish_reason: dict[str, Any],
         tool_choice: str | ToolChoice | AllowedToolChoice | None = None,
-        history_tool_calls_cnt: int | tuple[int, set[str]] = 0,
+        history_tool_calls_cnt: int = 0,
         response_parser_prefix: str = "",
         constrained: bool = False,
+        get_tool_history: Callable[[], int | tuple[int, set[str]]] | None = None,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
-        if isinstance(history_tool_calls_cnt, tuple):
-            start, occupied = history_tool_calls_cnt
-            history_tool_calls_cnt = (start, occupied.copy())
+        def tool_call_id(call: ToolCallItem) -> str:
+            history = get_tool_history() if get_tool_history else history_tool_calls_cnt
+            return self._process_tool_call_id(call, history)
 
         is_required = tool_choice == "required" or isinstance(tool_choice, ToolChoice)
 
@@ -5018,9 +5023,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
                     tool_calls = []
                     for index, call_info in enumerate(call_info_list):
-                        tool_id = self._process_tool_call_id(
-                            call_info, history_tool_calls_cnt
-                        )
+                        tool_id = tool_call_id(call_info)
                         # Call ordinal, as in the streaming deltas;
                         # tool_index is the tool's position in the request.
                         tool_calls.append(
@@ -5081,9 +5084,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         name=tool["name"],
                         parameters=parameters,
                     )
-                    tool_id = self._process_tool_call_id(
-                        call_info, history_tool_calls_cnt
-                    )
+                    tool_id = tool_call_id(call_info)
                     tool_calls.append(
                         ToolCall(
                             id=tool_id,

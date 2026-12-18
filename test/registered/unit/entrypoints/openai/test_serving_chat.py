@@ -8689,9 +8689,13 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
             )
             for i in range(req.n)
         ]
-        response = self.chat._build_chat_response(
-            req.model_copy(update={"stream": False}), results, created=0
-        )
+        with patch.object(
+            self.chat, "_k3_tool_history", wraps=self.chat._k3_tool_history
+        ) as scan_history:
+            response = self.chat._build_chat_response(
+                req.model_copy(update={"stream": False}), results, created=0
+            )
+        scan_history.assert_called_once()
         self.assertEqual(
             [[call.id for call in c.message.tool_calls] for c in response.choices],
             [expected, expected],
@@ -8709,7 +8713,12 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
             for index in range(req.n)
         ]
         ids = [[], []]
-        for frame in self._frames(self._stream(events, req)):
+        with patch.object(
+            self.chat, "_k3_tool_history", wraps=self.chat._k3_tool_history
+        ) as scan_history:
+            frames = self._frames(self._stream(events, req))
+        scan_history.assert_called_once()
+        for frame in frames:
             for choice in frame["choices"]:
                 for call in choice["delta"].get("tool_calls") or []:
                     if call.get("id"):
@@ -9143,48 +9152,39 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
         self.assertGreaterEqual(increments, 3)
 
     def test_think_close_precedes_tool_once_with_generated_logprobs(self):
+        """Even with empty reasoning, internal_content must include the generated
+        close IDs and logprobs exactly once before the first tool call."""
         self.chat.reasoning_parser = self.chat.tool_call_parser = "kimi_k3"
         self.chat._reasoning_detector = ReasoningParser(model_type="kimi_k3").detector
-        pieces = [
-            "Planning",
+        tail = [
             "<|close|>",
             "think",
             "<|sep|>",
             TOOLS_OPEN,
             '<|open|>call tool="python" index="1"<|sep|>',
-            "<|close|>call<|sep|>",
+            CALL_CLOSE,
             TOOLS_CLOSE,
         ]
-        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = lambda i: (
-            pieces[i].encode()
-        )
-        for first, ends, opener in (
-            (0, [8], "Planning"),
-            (0, [2, 8], "Planning"),
-            (0, [3, 8], "Planning"),
-            (0, list(range(1, 9)), "Planning"),
-            (1, [8], ""),
-            (1, [2, 3, 4, 8], ""),
-            (0, [8], THINK_OPEN),
-            (0, list(range(1, 9)), THINK_OPEN),
+        for prefix, ends in (
+            (["Planning"], [8]),
+            (["Planning"], [2, 8]),
+            (["Planning"], [3, 8]),
+            (["Planning"], list(range(1, 9))),
+            ([], [7]),
+            ([], [1, 2, 3, 7]),
+            ([THINK_OPEN], [8]),
+            ([THINK_OPEN], list(range(1, 9))),
         ):
-            with self.subTest(first=first, ends=ends, opener=opener):
-                pieces[0] = opener
+            with self.subTest(prefix=prefix, ends=ends):
+                pieces = prefix + tail
                 req = self._req(
                     thinking={"type": "enabled"},
                     tools=[{"type": "function", "function": {"name": "python"}}],
                     logprobs=True,
                     stream_options={"include_internal_content": True},
                 )
-                events = [
-                    self._logprob_event(
-                        "".join(pieces[start:end]),
-                        list(range(start, end)),
-                        completion_tokens=end - first,
-                        finish={"type": "stop"} if end == len(pieces) else None,
-                    )
-                    for start, end in zip([first] + ends, ends)
-                ]
+                steps = [list(range(a, b)) for a, b in zip([0] + ends, ends)]
+                events = self._step_events(pieces, steps, finish={"type": "stop"})
                 frames = self._frames(self._stream(events, req))
                 choices = [c for f in frames for c in f["choices"]]
                 boundaries = [
@@ -9192,19 +9192,22 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                 ]
                 self.assertEqual(len(boundaries), 1)
                 entry = boundaries[0]["internal_content"][0]
-                self.assertEqual(entry["token_ids"], [1, 2, 3])
-                self.assertEqual(entry["logprobs"], [-0.1 * i for i in (2, 3, 4)])
+                close = [1, 2, 3] if prefix else [0, 1, 2]
+                self.assertEqual(entry["token_ids"], close)
+                self.assertEqual(entry["logprobs"], [-0.1 * (i + 1) for i in close])
                 ids = [
                     tid
                     for c in choices
                     for part in c.get("internal_content") or []
                     for tid in part["token_ids"]
                 ]
-                expected = [0, 1, 2, 3, 5][int(opener != "Planning") :]
+                expected = close + [len(prefix) + 4]
+                if prefix == ["Planning"]:
+                    expected.insert(0, 0)
                 self.assertEqual(ids[: len(expected)], expected)
-                self.assertFalse(set(ids[len(expected) :]) & {1, 2, 3})
+                self.assertTrue(set(close).isdisjoint(ids[len(expected) :]))
                 self._assert_k3_logprobs_frames(
-                    frames, [f"t{i}" for i in range(first, len(pieces))]
+                    frames, [f"t{i}" for i in range(len(pieces))]
                 )
 
     def test_literal_think_close_at_response_start(self):
@@ -9304,11 +9307,18 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
             + [{"role": "user", "content": "Say hello"}],
             tools=[{"type": "function", "function": {"name": "python"}}],
         )
-        events = [self._event(text="Hello", finish={"type": "stop"})]
+        events = [
+            self._event(text="Hello", finish={"type": "stop"}, weight_version="default")
+        ]
         with patch.object(
             self.chat, "_k3_tool_history", wraps=self.chat._k3_tool_history
         ) as scan_history:
             frames = self._frames(self._stream(events, req))
+            (choice,) = self.chat._build_chat_response(
+                req.model_copy(update={"stream": False}), events, created=0
+            ).choices
+        self.assertEqual(choice.message.content, "Hello")
+        self.assertIsNone(choice.message.tool_calls)
         choices = [choice for frame in frames for choice in frame["choices"]]
         self.assertEqual(
             "".join(c["delta"].get("content") or "" for c in choices), "Hello"
