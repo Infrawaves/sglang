@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
 from enum import Enum
+from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
 from typing import (
@@ -1539,6 +1540,7 @@ class OpenAIServingChat(OpenAIServingBase):
         token_provenance: KimiTokenProvenance | None = None,
         held_logprobs: dict[int, KimiStandardLogprobs] | None = None,
         internal_token_start: int | None = None,
+        get_tool_history: Callable[[int], int | tuple[int, set[str]]] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate SSE chunks for streaming content.
 
@@ -1675,7 +1677,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # reasoning_content="" frame as the end-of-thinking boundary, after
             # the last non-empty reasoning delta and before the first content
             # delta. Per-index state lives on the parser wrapper:
-            # _k3_reasoning_seen / _k3_boundary_sent. Fires once the detector
+            # _k3_reasoning_seen / _k3_boundary_handled. Fires once the detector
             # has left the think channel (or the stream is finishing).
             if self.chat_encoding_spec == "kimi_k3":
                 parser = reasoning_parser_dict.get(index)
@@ -1687,18 +1689,34 @@ class OpenAIServingChat(OpenAIServingBase):
                     ) or (
                         finish_reason_type is not None and finish_reason_type != "abort"
                     )
+                    boundary_due = reasoning_over and not getattr(
+                        parser, "_k3_boundary_handled", False
+                    )
+                    close = None
                     if (
-                        getattr(parser, "_k3_reasoning_seen", False)
-                        and not getattr(parser, "_k3_boundary_sent", False)
-                        and reasoning_over
+                        boundary_due
+                        and token_provenance is not None
+                        and self.reasoning_parser == "kimi_k3"
+                        and parser.detector.think_close_byte_offset is not None
                     ):
-                        parser._k3_boundary_sent = True
+                        # Standard logprobs also need the cursor past the real close
+                        # before matching a literal close in the answer.
+                        close = token_provenance.take_think_close(
+                            parser.detector.think_close_byte_offset
+                        )
+                    emit_boundary = boundary_due and getattr(
+                        parser, "_k3_reasoning_seen", False
+                    )
+                    if emit_boundary or close:
+                        parser._k3_boundary_handled = True
+                    if emit_boundary or (internal_on and close):
                         yield self._build_sse(
                             chunk_id=self._wire_id(request, content["meta_info"]["id"]),
                             created=created,
                             model=request.model,
                             index=index,
                             reasoning_content="",
+                            internal_content=close if internal_on else None,
                         )
 
         # Handle tool calls
@@ -1722,6 +1740,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 logprobs_object_required=k3_logprobs,
                 standard_logprobs=standard,
                 internal_requested=internal_on,
+                get_tool_history=get_tool_history,
             ):
                 if chunk:
                     # The first frame it yields carries the logprobs.
@@ -3773,6 +3792,8 @@ class OpenAIServingChat(OpenAIServingBase):
             internal_content_on or bool(request.logprobs)
         )
         token_provenances: Dict[int, KimiTokenProvenance | None] = {}
+        get_tool_history = self._tool_history_for_request(request)
+
         # include_internal_content: per choice, an event whose ids are ahead of
         # their logprob entries, held and merged into the next event so no
         # internal_content frame goes out before its scores are known.
@@ -4149,6 +4170,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     token_provenance=token_provenance,
                     held_logprobs=held_logprobs,
                     internal_token_start=internal_token_start,
+                    get_tool_history=get_tool_history,
                 ):
                     yield chunk
 
@@ -4502,6 +4524,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
         encoding_output = self._encoding_output()
+        get_tool_history = self._tool_history_for_request(request)
         for idx, ret_item in enumerate(ret):
             # Process logprobs
             choice_logprobs = None
@@ -4563,18 +4586,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 and self._tool_call_parsing_active(request)
                 and not answer_started
             ):
-                history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
                 tool_calls, text, finish_reason = self._process_tool_calls(
                     text,
                     effective_tools,
                     finish_reason,
                     request.tool_choice,
-                    history_tool_calls_cnt,
-                    request._response_parser_prefix,
-                    grammar_holds_calls(
+                    response_parser_prefix=request._response_parser_prefix,
+                    constrained=grammar_holds_calls(
                         request._response_parser_tool_grammar,
                         request._response_parser_grammar_start,
                     ),
+                    get_tool_history=partial(get_tool_history, idx),
                 )
 
             # Extract prompt_token_ids if requested
@@ -4906,15 +4928,44 @@ class OpenAIServingChat(OpenAIServingBase):
             content={"error": error.model_dump()}, status_code=status_code
         )
 
+    def _tool_history_for_request(self, request: ChatCompletionRequest):
+        history_tool_calls_cnt = None
+        tool_history_by_choice: dict[int, tuple[int, set[str]]] = {}
+
+        def get_tool_history(index: int) -> int | tuple[int, set[str]]:
+            nonlocal history_tool_calls_cnt
+            if history_tool_calls_cnt is None:
+                history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+            if isinstance(history_tool_calls_cnt, int):
+                return history_tool_calls_cnt
+            # Choices share the prompt but reserve new IDs independently.
+            if index not in tool_history_by_choice:
+                start, occupied = history_tool_calls_cnt
+                tool_history_by_choice[index] = (start, occupied.copy())
+            return tool_history_by_choice[index]
+
+        return get_tool_history
+
     def _process_tool_call_id(
         self,
         call_item: ToolCallItem,
-        history_tool_calls_cnt: int,
+        history_tool_calls_cnt: int | tuple[int, set[str]],
     ) -> str:
         """Process for generating a new and unique `tool_call_id`"""
+        # Kimi-K2 requires `functions.{name}:{idx}` in its chat template.
+        # Kimi-K3 uses `{name}_{idx}`. Other models can use a random UUID.
+        if self.tool_call_parser == "kimi_k3":
+            if isinstance(history_tool_calls_cnt, int):
+                return (
+                    f"{call_item.name}_{history_tool_calls_cnt + call_item.tool_index}"
+                )
+            start, occupied = history_tool_calls_cnt
+            index = start + call_item.tool_index
+            while (tool_id := f"{call_item.name}_{index}") in occupied:
+                index += 1
+            occupied.add(tool_id)
+            return tool_id
         if self.tool_call_parser != "kimi_k2":
-            # A simple uuid is sufficient for all models except Kimi-K2, whose
-            # chat template requires `functions.{name}:{idx}`.
             tool_call_id = f"call_{uuid.uuid4().hex[:24]}"
             return tool_call_id
         tool_call_id = (
@@ -4935,8 +4986,13 @@ class OpenAIServingChat(OpenAIServingBase):
         history_tool_calls_cnt: int = 0,
         response_parser_prefix: str = "",
         constrained: bool = False,
+        get_tool_history: Callable[[], int | tuple[int, set[str]]] | None = None,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
+
+        def tool_call_id(call: ToolCallItem) -> str:
+            history = get_tool_history() if get_tool_history else history_tool_calls_cnt
+            return self._process_tool_call_id(call, history)
 
         is_required = tool_choice == "required" or isinstance(tool_choice, ToolChoice)
 
@@ -4972,9 +5028,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
                     tool_calls = []
                     for index, call_info in enumerate(call_info_list):
-                        tool_id = self._process_tool_call_id(
-                            call_info, history_tool_calls_cnt
-                        )
+                        tool_id = tool_call_id(call_info)
                         # Call ordinal, as in the streaming deltas;
                         # tool_index is the tool's position in the request.
                         tool_calls.append(
@@ -5035,9 +5089,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         name=tool["name"],
                         parameters=parameters,
                     )
-                    tool_id = self._process_tool_call_id(
-                        call_info, history_tool_calls_cnt
-                    )
+                    tool_id = tool_call_id(call_info)
                     tool_calls.append(
                         ToolCall(
                             id=tool_id,
@@ -5207,18 +5259,40 @@ class OpenAIServingChat(OpenAIServingBase):
                 normal_text = (normal_text or "") + end_normal_text
         return reasoning_text, normal_text
 
-    def _get_history_tool_calls_cnt(self, request: ChatCompletionRequest) -> int:
-        """Counts the number of tool calls in the request's message history.
+    @staticmethod
+    def _k3_tool_history(
+        call_ids: Iterator[str | None],
+    ) -> tuple[int, set[str]]:
+        # A tool can be renamed after its ID was issued. Opaque IDs still reserve slots.
+        start = 0
+        occupied = set()
+        for call_id in call_ids:
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            occupied.add(call_id)
+            prefix, _, suffix = call_id.rpartition("_")
+            if (
+                suffix.isascii()
+                and suffix.isdigit()
+                and _KIMI_K3_TOOL_NAME_RE.fullmatch(prefix)
+            ):
+                try:
+                    start = max(start, int(suffix) + 1)
+                except ValueError:
+                    # Treat unparseably long client-supplied IDs as opaque.
+                    pass
+        return start, occupied
 
-        NOTE: This method is only useful for models that include self-increasing
-        history tool call idx in tool calls id, such as kimi-k2
-
-        Args:
-            request: The chat completion request object.
-
-        Returns:
-            The total number of tool calls in the history, or 0 if not applicable.
-        """
+    def _get_history_tool_calls_cnt(
+        self, request: ChatCompletionRequest
+    ) -> int | tuple[int, set[str]]:
+        if self.tool_call_parser == "kimi_k3":
+            return self._k3_tool_history(
+                call.id
+                for msg in request.messages
+                if msg.role == "assistant"
+                for call in msg.tool_calls or []
+            )
         messages = getattr(request, "messages", [])
         idx = 0
         for msg in messages:
@@ -5509,6 +5583,7 @@ class OpenAIServingChat(OpenAIServingBase):
         logprobs_object_required: bool = False,
         standard_logprobs: KimiStandardLogprobs | None = None,
         internal_requested: bool = False,
+        get_tool_history: Callable[[int], int | tuple[int, set[str]]] | None = None,
     ):
         """Process tool calls in streaming response.
 
@@ -5649,7 +5724,6 @@ class OpenAIServingChat(OpenAIServingBase):
             yield f"data: {chunk.model_dump_json()}\n\n"
 
         # Yield tool calls
-        history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for call_item in calls:
             # Mark that this choice has tool calls
             has_tool_calls[index] = True
@@ -5682,9 +5756,12 @@ class OpenAIServingChat(OpenAIServingBase):
             # Tool call ID should be generated only once per tool call
             if call_item.name:
                 # First chunk: include ID and function name
-                tool_call_id = self._process_tool_call_id(
-                    call_item, history_tool_calls_cnt
+                history = (
+                    get_tool_history(index)
+                    if get_tool_history is not None
+                    else self._get_history_tool_calls_cnt(request)
                 )
+                tool_call_id = self._process_tool_call_id(call_item, history)
                 function_name = call_item.name
             else:
                 # Subsequent chunks: null ID and name for argument deltas
