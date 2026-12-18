@@ -685,11 +685,11 @@ class ProcessRequestPreprocessor:
         if threshold_ms > 0 and total_ms >= threshold_ms:
             logger.warning(
                 "Slow request conversion in process pool: "
-                "api=%s, rid=%s, total_ms=%.3f, queue_ms=%.3f, "
+                "total_ms=%.3f ms, api=%s, rid=%s, queue_ms=%.3f, "
                 "execution_ms=%.3f, return_ms=%.3f",
+                total_ms,
                 api,
                 rid,
-                total_ms,
                 (started - submitted) / 1_000_000,
                 (finished - started) / 1_000_000,
                 (received - finished) / 1_000_000,

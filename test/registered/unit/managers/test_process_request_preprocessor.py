@@ -555,6 +555,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                         fmt, *args = warning.call_args.args
                         message = fmt % tuple(args)
                         self.assertTrue(message.startswith("Slow request conversion"))
+                        self.assertRegex(message, r"total_ms=[0-9.]+ ms, api=")
                         self.assertIn(f"api={api}", message)
                         self.assertIn(f"rid={rid}", message)
                         total, queue, execution, returned = [
