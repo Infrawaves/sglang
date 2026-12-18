@@ -1330,3 +1330,68 @@ def test_dp_release_holds_load_and_health_skip_until_worker_ack_or_completion():
         assert wedged_ranks == []
 
     asyncio.run(run())
+
+
+def test_dp_worker_release_tracker_no_abandoned_req_ids_leak():
+    """Late /release after encode completion and pre-release overtaking recv_sock
+    must not leak req_ids into enc.abandoned_req_ids."""
+
+    async def run():
+        enc = SimpleNamespace(
+            abandoned_req_ids=set(),
+            released=[],
+        )
+
+        async def _abandon(req_id: str) -> None:
+            enc.abandoned_req_ids.add(req_id)
+
+        async def _release(req_id: str) -> None:
+            enc.released.append(req_id)
+
+        def _clear(req_id: str) -> None:
+            enc.abandoned_req_ids.discard(req_id)
+
+        enc.abandon_request = _abandon
+        enc.release_request = _release
+        enc.clear_abandoned_request = _clear
+
+        acks: list[tuple[str, bool]] = []
+
+        async def _send_ack(req_id: str, *, cancelled: bool) -> None:
+            acks.append((req_id, cancelled))
+
+        tracker = encoder_runtime._DPWorkerReleaseTracker(enc, None, _send_ack)
+
+        # 1. Late /release after encode_task finished and popped from encode_tasks.
+        done_task = asyncio.create_task(asyncio.sleep(0))
+        tracker.register_encode_task("done-req", done_task)
+        await done_task
+        await asyncio.sleep(0)
+        assert "done-req" not in tracker.encode_tasks
+        assert "done-req" in tracker.completed_req_ids
+
+        await tracker.handle_release("done-req")
+        assert "done-req" not in enc.abandoned_req_ids
+        assert "done-req" in enc.released
+        assert acks == [("done-req", False)]
+
+        # 2. /release overtakes encode envelope across independent ZMQ sockets.
+        await tracker.handle_release("overtaken-req")
+        assert "overtaken-req" not in enc.abandoned_req_ids
+        assert "overtaken-req" in tracker.pre_released_req_ids
+        assert tracker.consume_pre_released("overtaken-req") is True
+        assert "overtaken-req" not in tracker.pre_released_req_ids
+        assert "overtaken-req" not in enc.abandoned_req_ids
+
+        # 3. Active encode_task is marked abandoned and cleared when task exits.
+        gate = asyncio.Event()
+        active_task = asyncio.create_task(gate.wait())
+        tracker.register_encode_task("active-req", active_task)
+        await tracker.handle_release("active-req")
+        assert "active-req" in enc.abandoned_req_ids
+        gate.set()
+        await active_task
+        await asyncio.sleep(0)
+        assert "active-req" not in enc.abandoned_req_ids
+
+    asyncio.run(run())

@@ -2219,6 +2219,97 @@ async def _retire_abandoned_encode(
     return False
 
 
+class _DPWorkerReleaseTracker:
+    """Track in-flight, completed, and overtaken DP worker encode releases.
+
+    Keeps ``enc.abandoned_req_ids`` leak-free when ``/release`` arrives after
+    ``encode_task`` has already finished (hit in ``completed_req_ids``) or
+    overtakes the encode envelope across independent ZMQ sockets
+    (``pre_released_req_ids``).
+    """
+
+    def __init__(
+        self,
+        enc: MMEncoder,
+        sched: Optional[EncoderScheduler],
+        send_release_ack,
+        *,
+        max_recent: int = _DP_WORKER_RECENT_REQ_CAP,
+    ) -> None:
+        self.enc = enc
+        self.sched = sched
+        self._send_release_ack = send_release_ack
+        self._max_recent = max_recent
+        self.encode_tasks: Dict[str, asyncio.Task] = {}
+        self.pre_released_req_ids: OrderedDict[str, None] = OrderedDict()
+        self.completed_req_ids: OrderedDict[str, None] = OrderedDict()
+
+    def _remember_bounded(self, store: OrderedDict, req_id: str) -> None:
+        store[req_id] = None
+        store.move_to_end(req_id)
+        while len(store) > self._max_recent:
+            store.popitem(last=False)
+
+    def consume_pre_released(self, req_id: str) -> bool:
+        if req_id and self.pre_released_req_ids.pop(req_id, None) is not None:
+            self.enc.clear_abandoned_request(req_id)
+            return True
+        return False
+
+    def register_encode_task(self, req_id: str, task: asyncio.Task) -> None:
+        self.encode_tasks[req_id] = task
+
+        def _forget_encode_task(
+            completed_task: asyncio.Task, request_id: str = req_id
+        ) -> None:
+            if self.encode_tasks.get(request_id) is completed_task:
+                self.encode_tasks.pop(request_id, None)
+            self._remember_bounded(self.completed_req_ids, request_id)
+            self.enc.clear_abandoned_request(request_id)
+
+        task.add_done_callback(_forget_encode_task)
+
+    async def handle_release(self, req_id: str) -> None:
+        encode_task = self.encode_tasks.get(req_id)
+        if encode_task is None:
+            if req_id in self.completed_req_ids:
+                # Encode already finished and was popped from encode_tasks:
+                # release any staged state without leaking into abandoned_req_ids.
+                try:
+                    await self.enc.release_request(req_id)
+                except Exception:
+                    logger.exception(
+                        "Failed to release completed encoder DP request %s", req_id
+                    )
+                await self._send_release_ack(req_id, cancelled=False)
+                return
+            # /release overtook the encode across independent ZMQ sockets:
+            # record synchronously before any await so recv_sock drops it
+            # before ViT runs, without leaking into enc.abandoned_req_ids.
+            self._remember_bounded(self.pre_released_req_ids, req_id)
+            try:
+                await self.enc.release_request(req_id)
+            except Exception:
+                logger.exception(
+                    "Failed to release pre-released encoder DP request %s", req_id
+                )
+            return
+
+        cancelled_queued = await _retire_abandoned_encode(
+            self.enc, encode_task, req_id, sched=self.sched
+        )
+        if cancelled_queued:
+            self.enc.clear_abandoned_request(req_id)
+            await self._send_release_ack(req_id, cancelled=True)
+            return
+        if not encode_task.done():
+            # GPU forward is already running; its completion envelope will clear
+            # dispatcher inflight_patches and _rank_busy_since when GPU finishes.
+            return
+        self.enc.clear_abandoned_request(req_id)
+        await self._send_release_ack(req_id, cancelled=False)
+
+
 async def run_dp_worker(
     server_args: ServerArgs,
     dp_rank: int,
@@ -2270,21 +2361,7 @@ async def run_dp_worker(
     send_sock = get_zmq_socket(ctx, zmq.PUSH, result_path, False)
     send_lock = asyncio.Lock()
     inflight: Set[asyncio.Task] = set()
-    encode_tasks: Dict[str, asyncio.Task] = {}
     release_tasks: Set[asyncio.Task] = set()
-    # Cross-socket race guards:
-    # - pre_released_req_ids: /release arrived on release_sock ahead of its
-    #   encode envelope on recv_sock -> drop the encode before ViT runs.
-    # - completed_req_ids: recently finished encodes so a late /release still
-    #   replies with an idempotent _DP_RELEASE_ACK.
-    pre_released_req_ids: OrderedDict[str, None] = OrderedDict()
-    completed_req_ids: OrderedDict[str, None] = OrderedDict()
-
-    def _remember_bounded(store: OrderedDict, req_id: str) -> None:
-        store[req_id] = None
-        store.move_to_end(req_id)
-        while len(store) > _DP_WORKER_RECENT_REQ_CAP:
-            store.popitem(last=False)
 
     async def _send_release_ack(req_id: str, *, cancelled: bool) -> None:
         envelope = {
@@ -2301,24 +2378,7 @@ async def run_dp_worker(
                 exc_info=True,
             )
 
-    async def _handle_release_msg(req_id: str) -> None:
-        encode_task = encode_tasks.get(req_id)
-        cancelled_queued = await _retire_abandoned_encode(
-            enc, encode_task, req_id, sched=sched
-        )
-        if cancelled_queued:
-            await _send_release_ack(req_id, cancelled=True)
-            return
-        if encode_task is not None and not encode_task.done():
-            # GPU forward is already running; its completion envelope will clear
-            # dispatcher inflight_patches and _rank_busy_since when GPU finishes.
-            return
-        if req_id in completed_req_ids:
-            await _send_release_ack(req_id, cancelled=False)
-            return
-        # /release overtook the encode across independent ZMQ sockets: record it
-        # so the main recv loop drops the encode before running ViT.
-        _remember_bounded(pre_released_req_ids, req_id)
+    release_tracker = _DPWorkerReleaseTracker(enc, sched, _send_release_ack)
 
     async def listen_for_releases() -> None:
         # Cleanup must not wait behind the bounded encode queue: under a
@@ -2335,7 +2395,7 @@ async def run_dp_worker(
                 logger.error(f"DP worker {dp_rank} received malformed release request")
                 continue
             req_id = request["req_id"]
-            task = asyncio.create_task(_handle_release_msg(req_id))
+            task = asyncio.create_task(release_tracker.handle_release(req_id))
             release_tasks.add(task)
             task.add_done_callback(release_tasks.discard)
 
@@ -2374,7 +2434,7 @@ async def run_dp_worker(
                 dp_type = request.pop("_dp_type", "encode")
                 if dp_type == "encode":
                     req_id = request.get("req_id")
-                    if req_id and pre_released_req_ids.pop(req_id, None) is not None:
+                    if req_id and release_tracker.consume_pre_released(req_id):
                         ack_task = asyncio.create_task(
                             _send_release_ack(req_id, cancelled=True)
                         )
@@ -2396,17 +2456,7 @@ async def run_dp_worker(
                 task.add_done_callback(inflight.discard)
                 if dp_type == "encode":
                     req_id = request["req_id"]
-                    encode_tasks[req_id] = task
-
-                    def forget_encode_task(
-                        completed_task: asyncio.Task, request_id: str = req_id
-                    ) -> None:
-                        if encode_tasks.get(request_id) is completed_task:
-                            encode_tasks.pop(request_id, None)
-                        _remember_bounded(completed_req_ids, request_id)
-                        enc.clear_abandoned_request(request_id)
-
-                    task.add_done_callback(forget_encode_task)
+                    release_tracker.register_encode_task(req_id, task)
             finally:
                 if not spawned:
                     inflight_sem.release()
