@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "match": {
+    "device_name": "NVIDIA_B200",
+    "world_size": 8,
+    "k": 7168,
+    "n": 2112,
+    "dtype": "bfloat16"
+  },
+  "selection": {
+    "rule": "floor_m",
+    "fallback": "baseline"
+  },
+  "source": {
+    "device": "NVIDIA B200",
+    "gpus_per_node": 8,
+    "consumer": "MLA fused_qkv_a_proj_with_mqa",
+    "note": "B200 TP8 warp_pull, K=7168, N=2112, ms (nccl / warp_pull tile_m=128 / warp_pull tile_m=256): 2048 0.110/0.105/0.121; 4096 0.210/0.147/0.162; 8192 0.341/0.235/0.240; 12288 0.503/0.360/0.331; 16384 0.666/0.471/0.414. Native baseline below 2K, warp_pull from 2K, as on B300."
+  },
+  "validation": {
+    "shared_workspace_gpu_validated": false,
+    "note": "Measured tile_shape [128, 128] and [256, 128], both with cluster_hidden 2."
+  },
+  "configs": {
+    "512": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline"
+    },
+    "1024": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline"
+    },
+    "2048": {
+      "mode": "pull",
+      "enabled": true,
+      "status": "measured",
+      "tile_shape": [
+        128,
+        128
+      ],
+      "cluster_hidden": 2
+    },
+    "4096": {
+      "mode": "pull",
+      "enabled": true,
+      "status": "measured",
+      "tile_shape": [
+        128,
+        128
+      ],
+      "cluster_hidden": 2
+    },
+    "8192": {
+      "mode": "pull",
+      "enabled": true,
+      "status": "measured",
+      "tile_shape": [
+        128,
+        128
+      ],
+      "cluster_hidden": 2
+    },
+    "12288": {
+      "mode": "pull",
+      "enabled": true,
+      "status": "measured",
+      "tile_shape": [
+        256,
+        128
+      ],
+      "cluster_hidden": 2
+    },
+    "16384": {
+      "mode": "pull",
+      "enabled": true,
+      "status": "measured",
+      "tile_shape": [
+        256,
+        128
+      ],
+      "cluster_hidden": 2
+    }
+  }
+}
