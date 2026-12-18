@@ -976,6 +976,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         try:
             chat_request = ChatCompletionRequest(
                 model=request.model,
+                rid=request.request_id,
                 messages=messages,
                 stream=request.stream,
                 tools=chat_tools or None,
@@ -1063,15 +1064,19 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
-        processed_messages, template_kwargs = await self._run_process_messages(
-            request=request, chat_request=chat_request, is_multimodal=is_multimodal
+        processed_messages = await self._run_process_messages(
+            chat_request,
+            is_multimodal,
+            output_constrained=request.has_json_schema_constraint(),
         )
         # ``_process_messages`` merges server defaults into the temporary Chat
         # request before rendering. Response parsing happens later from the
         # original request, so carry over the exact template kwargs that selected
         # the wire-format delimiters.
         request.chat_template_kwargs = (
-            dict(template_kwargs) if template_kwargs is not None else None
+            dict(chat_request.chat_template_kwargs)
+            if chat_request.chat_template_kwargs is not None
+            else None
         )
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
@@ -1082,18 +1087,16 @@ class OpenAIServingResponses(OpenAIServingChat):
 
     async def _run_process_messages(
         self,
-        *,
-        request: ResponsesRequest,
         chat_request: ChatCompletionRequest,
         is_multimodal: bool,
-    ) -> tuple[MessageProcessingResult, dict[str, Any] | None]:
-        output_constrained = request.has_json_schema_constraint()
+        *,
+        output_constrained: bool,
+    ) -> MessageProcessingResult:
         preprocessor = self.tokenizer_manager.process_request_preprocessor
         if preprocessor is not None:
             offloaded = await preprocessor.process_messages(
-                request_id=request.request_id,
-                chat_request=chat_request,
-                is_multimodal=is_multimodal,
+                chat_request,
+                is_multimodal,
                 output_constrained=output_constrained,
             )
             if offloaded is not None:
@@ -1115,9 +1118,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         warn_if_slow_preprocessing(
             what="responses conversion on the in-process thread",
             elapsed_s=elapsed_s,
-            request=request,
+            request=chat_request,
         )
-        return processed_messages, chat_request.chat_template_kwargs
+        return processed_messages
 
     def _make_request_with_harmony(
         self,

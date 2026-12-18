@@ -4,7 +4,6 @@ import asyncio
 import errno
 import functools
 import json
-import multiprocessing
 import os
 import re
 import shutil
@@ -14,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -709,10 +709,10 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                     _cache_gt=gt.CacheGtAccountant(mock.AsyncMock(), wait_seconds=0),
                 ),
             ):
-                reader, writer = multiprocessing.Pipe(duplex=False)
-                with reader, writer:
+                with tempfile.TemporaryDirectory() as directory:
                     # Occupy the only worker until the request is queued behind it.
-                    blocker = executor.submit(reader.poll, 10)
+                    release = Path(directory) / "release"
+                    blocker = executor.submit(_wait, release.exists, 10)
                     task = asyncio.create_task(
                         handler.create_responses(
                             self._responses_request(stream=stream, store=False)
@@ -721,7 +721,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                     await asyncio.sleep(0)
                     self.assertEqual(submit.call_count, 2)
                     clock.return_value = 107.0
-                    writer.send(None)
+                    release.touch()
                     self.assertTrue(await asyncio.wrap_future(blocker))
                     result = await task
                 if stream:
@@ -866,13 +866,11 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         self.assertEqual(prp.unpack_token_ids(packed), expected.prompt_ids)
         self.assertEqual(kwargs, {"server_default": "from_child"})
 
-        actual, merged = asyncio.run(
-            self.preprocessor.process_messages(
-                request, is_multimodal=False, request_id="resp_long"
-            )
+        actual = asyncio.run(
+            self.preprocessor.process_messages(request, is_multimodal=False)
         )
         self.assertEqual(actual, expected)
-        self.assertEqual(merged, kwargs)
+        self.assertEqual(request.chat_template_kwargs, kwargs)
 
     def test_process_messages_requires_exact_chat_handler(self):
         pool = self._start(
@@ -883,9 +881,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
         self.addCleanup(pool.shutdown)
         self.assertTrue(_wait(lambda: pool.ready))
         result = asyncio.run(
-            pool.process_messages(
-                _chat_request(), is_multimodal=False, request_id="resp_unsupported"
-            )
+            pool.process_messages(_chat_request(), is_multimodal=False)
         )
         self.assertIsNone(result)
 
@@ -899,9 +895,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
             self.assertRaises(KimiK3ToolSchemaInternalError),
         ):
             asyncio.run(
-                self.preprocessor.process_messages(
-                    request, is_multimodal=False, request_id="resp_error"
-                )
+                self.preprocessor.process_messages(request, is_multimodal=False)
             )
 
     def test_responses_beam_closure_falls_back_to_thread(self):

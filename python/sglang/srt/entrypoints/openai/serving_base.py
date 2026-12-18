@@ -11,11 +11,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import ORJSONResponse, StreamingResponse
 
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
-from sglang.srt.entrypoints.openai.protocol import (
-    ErrorResponse,
-    OpenAIServingRequest,
-    ResponsesRequest,
-)
+from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
@@ -38,16 +34,11 @@ def warn_if_slow_preprocessing(
     elapsed_ms = elapsed_s * 1000
     if threshold_ms <= 0 or elapsed_ms < threshold_ms:
         return
-    rid = (
-        request.request_id
-        if isinstance(request, ResponsesRequest)
-        else getattr(request, "rid", None)
-    )
     logger.warning(
         "Slow request %s: %.0f ms (rid=%s%s)",
         what,
         elapsed_ms,
-        rid,
+        getattr(request, "rid", None),
         "".join(f", {name}={value}" for name, value in details.items()),
     )
 

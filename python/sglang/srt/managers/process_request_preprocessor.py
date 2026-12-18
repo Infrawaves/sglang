@@ -57,6 +57,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.protocol import (
+        ChatCompletionRequest,
+        MessageProcessingResult,
+    )
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
@@ -630,9 +634,9 @@ class ProcessRequestPreprocessor:
         self,
         fn: Callable,
         handler_cls: type,
+        request: Any,
         *args: Any,
         api: str,
-        rid: str | list[str] | None,
         raw_request: Any = None,
     ) -> Optional[Tuple[Any, ...]]:
         pool = self._pool
@@ -651,7 +655,7 @@ class ProcessRequestPreprocessor:
             loop = asyncio.get_running_loop()
             submitted = time.monotonic_ns()
             result, started, finished = await loop.run_in_executor(
-                pool, _timed_child_call, fn, handler_cls, *args
+                pool, _timed_child_call, fn, handler_cls, request, *args
             )
             received = time.monotonic_ns()
         except BrokenProcessPool as e:
@@ -692,7 +696,7 @@ class ProcessRequestPreprocessor:
                 "execution_ms=%.3f, return_ms=%.3f",
                 total_ms,
                 api,
-                rid,
+                getattr(request, "rid", None),
                 (started - submitted) / 1_000_000,
                 (finished - started) / 1_000_000,
                 (received - finished) / 1_000_000,
@@ -714,7 +718,6 @@ class ProcessRequestPreprocessor:
             request,
             raw_request=raw_request,
             api="chat",
-            rid=getattr(request, "rid", None),
         )
         if result is None:
             return None
@@ -732,17 +735,12 @@ class ProcessRequestPreprocessor:
 
     async def process_messages(
         self,
-        chat_request: Any,
+        chat_request: ChatCompletionRequest,
         is_multimodal: bool,
         *,
-        request_id: str,
         output_constrained: bool = False,
-    ) -> Optional[Tuple[Any, Any]]:
-        """Run ``OpenAIServingChat._process_messages`` in a child process.
-
-        Returns ``(processed_messages, chat_template_kwargs)`` or ``None`` when
-        the caller should run the step on the in-process thread instead.
-        """
+    ) -> Optional[MessageProcessingResult]:
+        """Replay template defaults on the request, or return None for thread fallback."""
         from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 
         result = await self._run_in_pool(
@@ -752,11 +750,11 @@ class ProcessRequestPreprocessor:
             is_multimodal,
             output_constrained,
             api="responses",
-            rid=request_id,
         )
         if result is None:
             return None
 
         _, processed, packed_ids, chat_template_kwargs = result
         processed.prompt_ids = unpack_token_ids(packed_ids)
-        return processed, chat_template_kwargs
+        chat_request.chat_template_kwargs = chat_template_kwargs
+        return processed
