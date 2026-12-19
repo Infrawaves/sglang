@@ -1253,7 +1253,15 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
             uniform_top_k_value=uniform_top_k_value,
             use_sparse_topk=use_sparse_topk,
         )
-        draft_probs = torch.zeros_like(target_probs)
+        padded_bs = dflash_verify_bs_bucket(bs)
+        if padded_bs == bs:
+            draft_probs = torch.zeros_like(target_probs)
+        else:
+            draft_probs = torch.zeros(
+                (padded_bs, *target_probs.shape[1:]),
+                dtype=target_probs.dtype,
+                device=target_probs.device,
+            )[:bs]
         candidates_i64 = (
             candidates
             if candidates.dtype == torch.int64
@@ -1304,6 +1312,41 @@ def _adjust_top_p_for_top_k(
     return torch.clamp(top_ps * (full_sum / topk_sum), max=1.0)
 
 
+# Full-vocabulary verify tensors are 3.125 MiB per request at vocab 163840 and
+# block 5. Rounding bs up to a few fixed geometric buckets keeps every step
+# allocating the same segment sizes, so the caching allocator reuses them
+# instead of accumulating one segment per distinct bs on forward_stream.
+_DFLASH_VERIFY_BS_BUCKETS: Tuple[int, ...] = (
+    4,
+    8,
+    12,
+    16,
+    24,
+    32,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256,
+    384,
+    512,
+    768,
+    1024,
+)
+
+
+def dflash_verify_bs_bucket(bs: int) -> int:
+    """Smallest fixed bucket >= bs; above the table, 1.5x geometric steps."""
+    for bucket in _DFLASH_VERIFY_BS_BUCKETS:
+        if bs <= bucket:
+            return bucket
+    bucket = _DFLASH_VERIFY_BS_BUCKETS[-1]
+    while bucket < bs:
+        bucket = (bucket * 3) // 2
+    return bucket
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1318,18 +1361,42 @@ def build_speculative_verify_target_probs(
 ) -> torch.Tensor:
     from sglang.srt.utils import is_cuda
 
-    def expand(values: torch.Tensor) -> torch.Tensor:
-        if row_to_request is not None:
-            return values.index_select(0, row_to_request)
-        return torch.repeat_interleave(values, draft_token_num, dim=0)
-
     device = next_token_logits.device
+    rows = bs * draft_token_num
+    padded_rows = dflash_verify_bs_bucket(bs) * draft_token_num
+    pad_rows = padded_rows - rows
+
+    def expand(values: torch.Tensor, pad_value: float | int) -> torch.Tensor:
+        if row_to_request is not None:
+            expanded = values.index_select(0, row_to_request)
+        else:
+            expanded = torch.repeat_interleave(values, draft_token_num, dim=0)
+        if pad_rows == 0:
+            return expanded
+        pad = expanded.new_full((pad_rows, *expanded.shape[1:]), pad_value)
+        return torch.cat((expanded, pad), dim=0)
+
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
-    temperatures = expand(sampling_info.temperatures)
+    temperatures = expand(sampling_info.temperatures, 1.0)
     if logit_rows is None:
-        scaled_logits = next_token_logits / temperatures
+        if pad_rows == 0:
+            scaled_logits = next_token_logits / temperatures
+        else:
+            scaled_logits = torch.empty(
+                (padded_rows, next_token_logits.shape[-1]),
+                dtype=torch.result_type(next_token_logits, temperatures),
+                device=device,
+            )
+            scaled_logits[:rows].copy_(next_token_logits)
+            # Pad rows are zero logits (uniform after softmax) and ignored.
+            scaled_logits[rows:].zero_()
+            scaled_logits.div_(temperatures)
     else:
+        if pad_rows > 0:
+            logit_rows = torch.cat(
+                (logit_rows, logit_rows.new_zeros((pad_rows,))), dim=0
+            )
         # The gather owns this storage. Reuse it when division preserves its
         # dtype, and drop it before softmax when division needs promotion.
         scaled_logits = next_token_logits.index_select(0, logit_rows)
@@ -1340,7 +1407,7 @@ def build_speculative_verify_target_probs(
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:
-        repeated_top_ks = expand(sampling_info.top_ks).to(dtype=torch.int64)
+        repeated_top_ks = expand(sampling_info.top_ks, 1).to(dtype=torch.int64)
         vocab_size = int(scaled_logits.shape[-1])
         repeated_top_ks.clamp_(min=1, max=vocab_size)
         if max_top_k is None:
@@ -1364,7 +1431,7 @@ def build_speculative_verify_target_probs(
 
             topk_probs = F.softmax(topk_logits, dim=-1)
             if need_top_p:
-                repeated_top_ps = expand(sampling_info.top_ps)
+                repeated_top_ps = expand(sampling_info.top_ps, 1.0)
                 if is_cuda() and getattr(sampling_info, "sampling_seed", None) is None:
                     adjusted_top_ps = _adjust_top_p_for_top_k(
                         topk_logits, scaled_logits, repeated_top_ps[:, None]
@@ -1378,23 +1445,29 @@ def build_speculative_verify_target_probs(
                     adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
                 topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
 
-            target_probs = torch.zeros_like(scaled_logits, dtype=topk_probs.dtype)
+            target_shape = scaled_logits.shape
+            target_dtype = topk_probs.dtype
+            del scaled_logits
+            target_probs = torch.zeros(target_shape, dtype=target_dtype, device=device)
             target_probs.scatter_(1, topk_indices, topk_probs)
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
         target_probs = F.softmax(scaled_logits, dim=-1)
+        # Release the scaled logits before top-p / top-k allocate their output so
+        # at most two full-vocabulary tensors are live at once.
+        del scaled_logits
         if need_top_p:
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,
-                expand(sampling_info.top_ps),
+                expand(sampling_info.top_ps, 1.0),
             )
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(
                 target_probs,
-                expand(sampling_info.top_ks),
+                expand(sampling_info.top_ks, 1),
             )
-    return target_probs.view(bs, draft_token_num, -1).contiguous()
+    return target_probs[:rows].view(bs, draft_token_num, -1).contiguous()
 
 
 def validate_dflash_request(req: Req, enable_overlap: bool) -> Optional[str]:

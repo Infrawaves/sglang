@@ -102,6 +102,7 @@ from sglang.srt.speculative.dflash_utils import (
     apply_dflash_verify_logits_adjustments,
     can_dflash_use_fused_qkv_proj,
     compute_dflash_sampling_correct_drafts_and_bonus,
+    dflash_verify_bs_bucket,
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
@@ -1973,6 +1974,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         buffer = self._draft_probs_buf
         if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
             cap = bs if buffer is None else max(bs, buffer.shape[0] * 2)
+            cap = dflash_verify_bs_bucket(cap)
             buffer = torch.zeros(
                 (cap, gamma, vocab), dtype=torch.float32, device=candidates.device
             )
