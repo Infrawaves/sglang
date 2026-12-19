@@ -40,8 +40,14 @@ with DCP.
 
 DCP keys separate TP/DCP/PP/CP sizes and logical page sizes. With TP=4/DCP=2,
 ranks 0 and 1 write two shards per page; ranks 2 and 3 read those same objects.
-Use matching model settings. KV format and host layout are not yet in the keys;
-use different `extra_backend_tag` values when these differ.
+With `--enable-mla-hicache-dcp-node-aggregate`, the node leader writes one
+object per page per node for the MLA KV pool (and any pools bundled into it via
+`--hicache-storage-bundle-pools`), encoding the resolved host layout and format
+version in that node object's suffix (`_dcpnode{i}of{n}_cp{cp}_{layout}_v1_...`).
+Use matching model settings. KV format is not encoded in the keys, and per-rank
+DCP keys as well as separate unbundled pools (for example, an unbundled MLA
+draft pool) do not encode the host layout; use different `extra_backend_tag`
+values when changing `--hicache-mem-layout` or KV format with those pools.
 
 ### GPU staging capacity
 
