@@ -2602,6 +2602,22 @@ class Envs:
     # the weight bytes are fixed per layer while the activation bytes scale
     # with rows, so re-tune from a prefill-length sweep.
     SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS = EnvInt(1024)
+    # Decoupled Dense DWDP for Kimi-K3 / K3.1 under pure DEP (attn_tp=1,
+    # attn_cp=1, attn_dp>1) prefill. Shards replicated TP1 dense weights along
+    # dim 0 into one FABRIC VMM pool per rank (1 handle/rank across MNNVL nodes,
+    # POSIX fd fallback on a single host) and streams them over a single copy
+    # stream with 1D cudaMemcpyAsync + Copy CUDA Graphs (no MIN_ROWS fallback).
+    # Distinct from SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM, which targets
+    # --shared-experts-tp-size > 1 over single-node CUDA IPC with MIN_ROWS
+    # activation-AG/RS fallback.
+    # Scopes: "off" (default), "attn", "shared", "all" (attn + shared).
+    SGLANG_K3_DENSE_DWDP = EnvStr("off")
+    # Overlap next-layer STAGE_ATTN weight prefetch with MegaMoE by issuing
+    # prefetch_attn(L+1) right after acquire_shared(L) (before KimiK3MoE runs)
+    # instead of waiting until MegaMoE returns. Copy-engine P2P uses 0 SMs and
+    # combines with MegaMoE A2A below NVLink 5's ceiling on GB300 NVL72; can be
+    # disabled (0) for A/B testing or lower-bandwidth fabrics (e.g. NVLink 4).
+    SGLANG_K3_DENSE_DWDP_PREFETCH_BEFORE_MOE = EnvBool(True)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)

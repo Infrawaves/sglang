@@ -42,6 +42,12 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStatePacker,
 )
 from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
+from sglang.srt.layers.communication.k3_dense_weight_stream import (
+    STAGE_ATTN,
+    STAGE_SHARED,
+    DenseWeightStream,
+    parse_dense_dwdp_scopes,
+)
 from sglang.srt.layers.communication.k3_shared_weight_stream import (
     WEIGHT_STREAM_OFF,
     WEIGHT_STREAM_ON,
@@ -159,6 +165,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_model,
     get_parallel,
     get_platform,
     get_spec,
@@ -809,6 +816,10 @@ class KimiK3MoE(nn.Module):
         self._shared_weight_stream_min_rows = (
             envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS.get()
         )
+        # Set after weight loading by _setup_dense_weight_stream(); used to
+        # trigger next-layer attention prefetch right after MegaMoE exits.
+        self._dense_weight_stream: Optional[DenseWeightStream] = None
+        self._next_dense_attn_layer_idx: Optional[int] = None
 
         if self.use_latent_moe:
             latent_quant_config = (
@@ -1423,6 +1434,7 @@ class KimiK3MoE(nn.Module):
         *,
         prefix_sum: Optional[torch.Tensor],
         valid_token_count: Optional[torch.Tensor] = None,
+        prefetch_next_attn: bool = False,
     ) -> torch.Tensor:
         """Front section with three separate GEMMs, each reading
         hidden_states: shared-expert MLP, router gate, latent down-proj."""
@@ -1643,6 +1655,12 @@ class KimiK3MoE(nn.Module):
         if not self.use_latent_moe:
             wait_shared_gather()
             expert_output = self.experts(hidden_states, topk_output)
+            if (
+                prefetch_next_attn
+                and self._dense_weight_stream is not None
+                and self._next_dense_attn_layer_idx is not None
+            ):
+                self._dense_weight_stream.prefetch_attn(self._next_dense_attn_layer_idx)
             issue_shared_reduce_scatter()
             wait_and_finalize_shared_experts()
             if shared_output is not None:
@@ -1666,6 +1684,15 @@ class KimiK3MoE(nn.Module):
             else:
                 routed_input, _ = self.routed_expert_down_proj(hidden_states)
         expert_output = run_experts(routed_input, topk_output)
+        if (
+            prefetch_next_attn
+            and self._dense_weight_stream is not None
+            and self._next_dense_attn_layer_idx is not None
+        ):
+            # MegaMoE All-to-All has exited; overlap next layer's attention
+            # weight pull with the MoE tail (latent_norm, routed_expert_up_proj,
+            # shared_experts on alt_stream, _add3, and next attn_boundary).
+            self._dense_weight_stream.prefetch_attn(self._next_dense_attn_layer_idx)
         if expert_output.shape[0] == 0:
             # The EP combine returns one row per source token.  Keep the
             # source-side empty result while avoiding empty RMSNorm/up-proj
@@ -2018,6 +2045,7 @@ class KimiK3MoE(nn.Module):
         prefix_sum: Optional[torch.Tensor] = None,
         cp_shard_rows: bool = False,
         valid_token_count: Optional[torch.Tensor] = None,
+        prefetch_next_attn: bool = False,
     ) -> torch.Tensor:
         """A latent MoE, which writes the next stream itself, takes the pending
         prefix_sum: folded into the 3-way JIT tail add when covered, plain adds
@@ -2037,6 +2065,7 @@ class KimiK3MoE(nn.Module):
                 hidden_states,
                 prefix_sum=prefix_sum,
                 valid_token_count=valid_token_count,
+                prefetch_next_attn=prefetch_next_attn,
             )
         return out.view(num_tokens, hidden_size)
 
@@ -3281,6 +3310,8 @@ class KimiK3DecoderLayer(nn.Module):
             )
 
         self._ffn_writes_stream = _latent_moe_writes_stream(config, layer_idx)
+        self._dense_weight_stream: Optional[DenseWeightStream] = None
+        self._next_dense_attn_layer_idx: Optional[int] = None
         self._declare_stages(config, layer_idx, attn_bank)
 
     def _declare_stages(self, config, layer_idx, attn_bank):
@@ -3356,6 +3387,12 @@ class KimiK3DecoderLayer(nn.Module):
         if forward_batch.forward_mode.is_idle():
             return hidden_states
         self._prefetch_shared_weights(num_rows=hidden_states.shape[0])
+        dense_stream = (
+            self._dense_weight_stream if hidden_states.shape[0] > 0 else None
+        )
+        if dense_stream is not None:
+            dense_stream.acquire_attn(self.layer_idx)
+            dense_stream.prefetch_shared(self.layer_idx)
 
         # MLA layers with q_lora_rank read their latent inputs from the
         # attention-TP context.
@@ -3393,6 +3430,9 @@ class KimiK3DecoderLayer(nn.Module):
         if qkv_latent_func is not None:
             get_attn_tp_context().clear_attn_inputs()
 
+        if dense_stream is not None:
+            dense_stream.release_attn(self.layer_idx)
+
         return result
 
     def forward(
@@ -3411,6 +3451,29 @@ class KimiK3DecoderLayer(nn.Module):
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        dense_stream = (
+            self._dense_weight_stream
+            if not forward_batch.forward_mode.is_idle() and hidden_states.shape[0] > 0
+            else None
+        )
+        prefetch_attn_in_moe = dense_stream is not None
+        if dense_stream is not None:
+            dense_stream.acquire_shared(self.layer_idx)
+            if self._next_dense_attn_layer_idx is not None and (
+                not isinstance(self.mlp, KimiK3MoE)
+                or (
+                    self.mlp._use_mega_moe
+                    and envs.SGLANG_K3_DENSE_DWDP_PREFETCH_BEFORE_MOE.get()
+                )
+            ):
+                # Dense FFN layer (no MoE A2A), or MegaMoE layer with
+                # SGLANG_K3_DENSE_DWDP_PREFETCH_BEFORE_MOE=1: overlap next
+                # layer's attention weight pull with the full FFN/MoE block
+                # (front + MegaMoE + tail + boundaries). WAR-safe because
+                # STAGE_ATTN ping-pong writes (L+1)%2 (last read by L-1), and
+                # acquire_shared(L) above has already joined _copy_stream.
+                dense_stream.prefetch_attn(self._next_dense_attn_layer_idx)
+                prefetch_attn_in_moe = False
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -3431,17 +3494,231 @@ class KimiK3DecoderLayer(nn.Module):
                     else None
                 ),
                 valid_token_count=valid_token_count,
+                prefetch_next_attn=prefetch_attn_in_moe,
             )
         elif self._ffn_writes_stream:
+            mlp_kwargs = (
+                {"prefetch_next_attn": prefetch_attn_in_moe}
+                if isinstance(self.mlp, KimiK3MoE)
+                else {}
+            )
             hidden_states = self.mlp(
                 hidden_states,
                 prefix_sum=residual_batch.written_residual(forward_batch),
+                **mlp_kwargs,
             )
         elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
-            hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
+            mlp_kwargs = (
+                {"prefetch_next_attn": prefetch_attn_in_moe}
+                if isinstance(self.mlp, KimiK3MoE)
+                else {}
+            )
+            hidden_states = self.mlp(hidden_states, cp_shard_rows=True, **mlp_kwargs)
+        elif isinstance(self.mlp, KimiK3MoE):
+            hidden_states = self.mlp(
+                hidden_states, prefetch_next_attn=prefetch_attn_in_moe
+            )
         else:
             hidden_states = self.mlp(hidden_states)
+        if dense_stream is not None:
+            dense_stream.release_shared(self.layer_idx)
+            if self._next_dense_attn_layer_idx is not None:
+                dense_stream.prefetch_attn(self._next_dense_attn_layer_idx)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
+
+
+_DENSE_DWDP_ALLOWED_LOAD_FORMATS = frozenset(
+    {
+        "auto",
+        "safetensors",
+        "fastsafetensors",
+        "pt",
+        "npcache",
+        "instanttensor",
+        "dummy",
+    }
+)
+
+
+def _dense_dwdp_load_format() -> str:
+    fmt = getattr(get_model(), "load_format", "auto")
+    return str(getattr(fmt, "value", fmt)).lower()
+
+
+def _resolve_dense_dwdp_config():
+    """Validate SGLANG_K3_DENSE_DWDP at model init time (before layer creation).
+
+    Returns ``(scopes, tp_group)`` when active, or ``(frozenset(), None)`` when
+    disabled / ignored on decode.
+    """
+    scopes = parse_dense_dwdp_scopes(envs.SGLANG_K3_DENSE_DWDP.get())
+    if not scopes:
+        return frozenset(), None
+    if get_disagg().disaggregation_mode == "decode":
+        rank0_log(
+            "SGLANG_K3_DENSE_DWDP is ignored on decode: decode keeps resident weights."
+        )
+        return frozenset(), None
+    if _is_npu or _is_hip or not torch.cuda.is_available():
+        raise ValueError("SGLANG_K3_DENSE_DWDP requires CUDA.")
+
+    parallel = get_parallel()
+    group = parallel.tp_group
+    if (
+        parallel.attn_tp_size != 1
+        or parallel.attn_cp_size != 1
+        or parallel.attn_dp_size <= 1
+        or group.world_size <= 1
+    ):
+        raise ValueError(
+            "SGLANG_K3_DENSE_DWDP requires pure DEP (attn_tp_size=1, "
+            f"attn_cp_size=1, attn_dp_size>1, tp_size>1); got "
+            f"attn_tp={parallel.attn_tp_size}, attn_cp={parallel.attn_cp_size}, "
+            f"attn_dp={parallel.attn_dp_size}, tp={group.world_size}."
+        )
+    if (
+        STAGE_SHARED in scopes
+        and envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM.is_set()
+        and envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM.get()
+    ):
+        raise ValueError(
+            "SGLANG_K3_DENSE_DWDP with 'shared' scope cannot be combined "
+            "with SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM=1; use "
+            "SGLANG_K3_DENSE_DWDP for pure DEP and "
+            "SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM for --shared-experts-tp-size > 1."
+        )
+    if STAGE_SHARED in scopes and get_moe_a2a_backend().is_none():
+        raise ValueError(
+            "SGLANG_K3_DENSE_DWDP with 'shared' scope requires "
+            "an EP a2a backend (incompatible with 3-way merged front)."
+        )
+    load_format = _dense_dwdp_load_format()
+    if load_format not in _DENSE_DWDP_ALLOWED_LOAD_FORMATS:
+        raise ValueError(
+            f"SGLANG_K3_DENSE_DWDP does not support --load-format {load_format!r}; "
+            "supported formats are "
+            f"{sorted(_DENSE_DWDP_ALLOWED_LOAD_FORMATS)}."
+        )
+    if getattr(get_model(), "is_startup_weight_load_overlap", False) or (
+        getattr(get_model(), "startup_weight_load_mode", "serial") == "overlap"
+    ):
+        raise ValueError(
+            "SGLANG_K3_DENSE_DWDP does not support --startup-weight-load-mode "
+            "overlap, which runs post_load_weights() before load_weights()."
+        )
+    weight_cache_mode = getattr(get_model(), "weight_cache_mode", "off")
+    if weight_cache_mode != "off":
+        raise ValueError(
+            "SGLANG_K3_DENSE_DWDP does not support --weight-cache-mode "
+            f"{weight_cache_mode!r}."
+        )
+    return scopes, group
+
+
+def _dense_dwdp_streamable_reason(mod, world_size: int) -> Optional[str]:
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    if mod is None:
+        return None
+    if not isinstance(getattr(mod, "quant_method", None), UnquantizedLinearMethod):
+        return "quantized"
+    if getattr(mod, "tp_size", 1) != 1:
+        return f"tp_size={getattr(mod, 'tp_size', 1)}"
+    w = getattr(mod, "weight", None)
+    if not (isinstance(w, torch.Tensor) and type(w.data) is torch.Tensor):
+        return "non-tensor-weight"
+    if not w.is_cuda or w.ndim != 2 or not w.is_contiguous():
+        return f"layout(cuda={w.is_cuda},ndim={w.ndim},contig={w.is_contiguous()})"
+    if w.dtype not in (torch.bfloat16, torch.float16):
+        return f"dtype={w.dtype}"
+    if w.shape[0] % world_size != 0:
+        return f"rows={w.shape[0]}%world_size={world_size}!=0"
+    return ""
+
+
+def _collect_and_release_dense_dwdp_layer(
+    *,
+    layer: KimiK3DecoderLayer,
+    layer_idx: int,
+    scopes: frozenset[str],
+    world_size: int,
+    entries: list,
+    attn_layer_indices: list[int],
+    skipped_counts: dict[tuple[str, str], int],
+) -> None:
+    """Register streamable dense weights of ``layer`` and immediately free their
+    unloaded full-size GPU storages so peak init HBM never holds all layers."""
+    if STAGE_ATTN in scopes:
+        attn = layer.self_attn
+        if isinstance(attn, KimiK3DeltaAttention):
+            attn_candidates = ("fused_qkvg_proj", "qkv_proj", "g_proj", "o_proj")
+        elif isinstance(attn, KimiK3MLAAttention):
+            # Note: post_load_weights() keeps separate resident w_kc / w_vc
+            # copies for MLA absorb paths; streaming kv_b_proj frees the
+            # MHA-path weight copy only.
+            attn_candidates = (
+                "fused_qkv_a_proj_with_mqa",
+                "q_b_proj",
+                "q_proj",
+                "kv_b_proj",
+                "g_proj",
+                "o_proj",
+            )
+        else:
+            attn_candidates = ()
+        layer_added_attn = False
+        for attr in attn_candidates:
+            mod = getattr(attn, attr, None)
+            reason = _dense_dwdp_streamable_reason(mod, world_size)
+            if reason == "":
+                w = mod.weight
+                entries.append(
+                    (
+                        layer_idx,
+                        STAGE_ATTN,
+                        attr,
+                        mod,
+                        (int(w.shape[0]), int(w.shape[1])),
+                        w.dtype,
+                    )
+                )
+                mod.weight.data = torch.empty(0, dtype=w.dtype, device=w.device)
+                layer_added_attn = True
+            elif reason is not None:
+                skipped_counts[(attr, reason)] = (
+                    skipped_counts.get((attr, reason), 0) + 1
+                )
+        if layer_added_attn:
+            attn_layer_indices.append(layer_idx)
+
+    if STAGE_SHARED in scopes:
+        if isinstance(layer.mlp, KimiK3MoE) and layer.mlp.shared_experts is not None:
+            if layer.mlp._shared_experts_tp_comm:
+                raise ValueError(
+                    "SGLANG_K3_DENSE_DWDP with 'shared' scope cannot be "
+                    "combined with --shared-experts-tp-size > 1."
+                )
+            shared = layer.mlp.shared_experts
+            for attr in ("gate_up_proj", "down_proj"):
+                mod = getattr(shared, attr, None)
+                reason = _dense_dwdp_streamable_reason(mod, world_size)
+                if reason == "":
+                    w = mod.weight
+                    entries.append(
+                        (
+                            layer_idx,
+                            STAGE_SHARED,
+                            f"shared_{attr}",
+                            mod,
+                            (int(w.shape[0]), int(w.shape[1])),
+                            w.dtype,
+                        )
+                    )
+                    mod.weight.data = torch.empty(0, dtype=w.dtype, device=w.device)
+                elif reason is not None:
+                    skipped_counts[(f"shared_{attr}", reason)] = (
+                        skipped_counts.get((f"shared_{attr}", reason), 0) + 1
+                    )
 
 
 class KimiK3LinearModel(nn.Module):
@@ -3529,22 +3806,86 @@ class KimiK3LinearModel(nn.Module):
             )
         else:
             self.norm = PPMissingLayer()
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: KimiK3DecoderLayer(
+        dwdp_scopes, dwdp_group = _resolve_dense_dwdp_config()
+        dwdp_entries: list = []
+        dwdp_attn_layers: list[int] = []
+        dwdp_skipped: dict[tuple[str, str], int] = {}
+
+        def _build_layer(idx: int, prefix: str) -> KimiK3DecoderLayer:
+            layer = KimiK3DecoderLayer(
                 layer_idx=idx,
                 config=config,
                 quant_config=quant_config,
                 prefix=prefix,
                 alt_streams=self.alt_streams,
                 attn_bank=self.attn_bank,
-            ),
+            )
+            if dwdp_scopes:
+                _collect_and_release_dense_dwdp_layer(
+                    layer=layer,
+                    layer_idx=idx,
+                    scopes=dwdp_scopes,
+                    world_size=dwdp_group.world_size,
+                    entries=dwdp_entries,
+                    attn_layer_indices=dwdp_attn_layers,
+                    skipped_counts=dwdp_skipped,
+                )
+            return layer
+
+        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+            config.num_hidden_layers,
+            _build_layer,
             prefix=f"{prefix}.layers",
             final_read=self._final_read if self.pp_group.is_last_rank else None,
             stage_facts=lambda idx: _stage_facts(
                 config, idx, sp_collective=sp_collective
             ),
         )
+        self._dense_weight_stream: Optional[DenseWeightStream] = None
+        self._first_dense_attn_layer_idx: Optional[int] = None
+        if dwdp_scopes:
+            if dwdp_skipped:
+                summary = ", ".join(
+                    f"{name} x{count} ({reason})"
+                    for (name, reason), count in sorted(dwdp_skipped.items())
+                )
+                rank0_log(
+                    f"K3 Dense DWDP skipped non-streamable candidate weights: {summary}"
+                )
+            if not dwdp_entries:
+                raise ValueError(
+                    f"SGLANG_K3_DENSE_DWDP={envs.SGLANG_K3_DENSE_DWDP.get()!r} "
+                    "found no eligible dense weights to stream."
+                )
+            torch.cuda.empty_cache()
+            stream = DenseWeightStream(
+                entries=dwdp_entries,
+                cpu_group=dwdp_group.cpu_group,
+                rank=dwdp_group.rank_in_group,
+                world_size=dwdp_group.world_size,
+                defer_load=True,
+            )
+            self._dense_weight_stream = stream
+            self._derived_weight_cache_error = (
+                "Online weight updates are not supported while SGLANG_K3_DENSE_DWDP "
+                "is active: dense weights are sharded into VMM pools and rebound to "
+                "shared ping-pong staging buffers. Restart with "
+                "SGLANG_K3_DENSE_DWDP=off to allow online weight updates."
+            )
+            self._first_dense_attn_layer_idx = (
+                dwdp_attn_layers[0] if dwdp_attn_layers else None
+            )
+            next_attn_map = dict(zip(dwdp_attn_layers, dwdp_attn_layers[1:]))
+            for layer_idx in range(self.start_layer, self.end_layer):
+                layer = self.layers[layer_idx]
+                if isinstance(layer, PPMissingLayer):
+                    continue
+                next_attn = next_attn_map.get(layer_idx)
+                layer._dense_weight_stream = stream
+                layer._next_dense_attn_layer_idx = next_attn
+                if isinstance(layer.mlp, KimiK3MoE):
+                    layer.mlp._dense_weight_stream = stream
+                    layer.mlp._next_dense_attn_layer_idx = next_attn
 
     def forward(
         self,
@@ -3615,6 +3956,13 @@ class KimiK3LinearModel(nn.Module):
                         self.start_layer - 1, hidden_states, forward_batch
                     )
                 )
+        if (
+            self._dense_weight_stream is not None
+            and self._first_dense_attn_layer_idx is not None
+            and not forward_batch.forward_mode.is_idle()
+            and hidden_states.shape[0] > 0
+        ):
+            self._dense_weight_stream.prefetch_attn(self._first_dense_attn_layer_idx)
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 hidden_states = self.layers[i](
@@ -3884,6 +4232,17 @@ class KimiK3LinearForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        if (
+            self.model._dense_weight_stream is not None
+            and self.model._dense_weight_stream.is_finalized
+        ):
+            raise RuntimeError(
+                "Online weight updates / reloads are not supported while "
+                "SGLANG_K3_DENSE_DWDP is active: dense weights have been "
+                "sharded into VMM pools and rebound to ping-pong staging "
+                "buffers. Restart with SGLANG_K3_DENSE_DWDP=off to allow "
+                "weight updates."
+            )
         use_full_rank_gate = bool(
             (self.config.linear_attn_config or {}).get("use_full_rank_gate", False)
         )
@@ -3982,11 +4341,15 @@ class KimiK3LinearForCausalLM(nn.Module):
                         param.data[offset : offset + loaded_weight.shape[0]].copy_(
                             loaded_weight
                         )
-                    elif is_q_a:
-                        param.data[: loaded_weight.shape[0]].copy_(loaded_weight)
                     else:
-                        q_lora_rank = self.config.q_lora_rank or 0
-                        param.data[q_lora_rank:].copy_(loaded_weight)
+                        row_offset = 0 if is_q_a else (self.config.q_lora_rank or 0)
+                        dwdp_load_rows = getattr(param, "_dense_dwdp_load_rows", None)
+                        if dwdp_load_rows is not None:
+                            dwdp_load_rows(loaded_weight, row_offset=row_offset)
+                        elif is_q_a:
+                            param.data[: loaded_weight.shape[0]].copy_(loaded_weight)
+                        else:
+                            param.data[row_offset:].copy_(loaded_weight)
                     loaded_params.add(fused_name)
                     continue
 
@@ -4106,6 +4469,16 @@ class KimiK3LinearForCausalLM(nn.Module):
         # Also invoked by loader post-load hooks (DummyModelLoader,
         # ShardedStateLoader, remote-instance flows -- none of which call
         # load_weights), so e.g. dummy-weight benchmarks get the fused buffers.
+        dense_stream = self.model._dense_weight_stream
+        if dense_stream is not None:
+            if dense_stream.is_finalized:
+                raise RuntimeError(
+                    "Cannot re-run post_load_weights() after SGLANG_K3_DENSE_DWDP "
+                    "has finalized its VMM pools and rebound dense weights to "
+                    "shared ping-pong staging buffers. Restart with "
+                    "SGLANG_K3_DENSE_DWDP=off to reload weights."
+                )
+            dense_stream.finish_load(dummy_load=_dense_dwdp_load_format() == "dummy")
         # Post-load: absorb kv_b_proj into w_kc and w_vc for MLA layers
         for layer_id in self.config.full_attention_layer_ids:
             if layer_id >= len(self.model.layers):
@@ -4121,29 +4494,39 @@ class KimiK3LinearForCausalLM(nn.Module):
                     raise ValueError("Kimi-K3 MLA V projection must remain GGUF Q2_K")
                 self_attn.use_deep_gemm_bmm = False
                 continue
-            kv_b_weight = _get_k3_dense_weight(self_attn.kv_b_proj)
-            scale_folded_into_weight = False
-            if _is_hip and kv_b_weight.dtype in (
-                torch.float8_e4m3fn,
-                torch.float8_e4m3fnuz,
-            ):
-                scale = getattr(self_attn.kv_b_proj, "weight_scale", None)
-                if isinstance(scale, torch.Tensor) and scale.numel() > 1:
-                    from sglang.srt.models.kimi_k3_rocm_quant import (
-                        _k3_channel_fp8_to_bf16,
-                    )
+            acquired_kv_b = (
+                dense_stream is not None
+                and dense_stream.has_weight(layer_id, STAGE_ATTN, "kv_b_proj")
+            )
+            if acquired_kv_b:
+                dense_stream.acquire_attn(layer_id)
+            try:
+                kv_b_weight = _get_k3_dense_weight(self_attn.kv_b_proj)
+                scale_folded_into_weight = False
+                if _is_hip and kv_b_weight.dtype in (
+                    torch.float8_e4m3fn,
+                    torch.float8_e4m3fnuz,
+                ):
+                    scale = getattr(self_attn.kv_b_proj, "weight_scale", None)
+                    if isinstance(scale, torch.Tensor) and scale.numel() > 1:
+                        from sglang.srt.models.kimi_k3_rocm_quant import (
+                            _k3_channel_fp8_to_bf16,
+                        )
 
-                    # Fold the per-channel scale while dim 0 is still the
-                    # channel axis it indexes, i.e. before the head split.
-                    kv_b_weight = _k3_channel_fp8_to_bf16(
-                        self_attn.kv_b_proj, kv_b_weight
-                    )
-                    scale_folded_into_weight = True
-            w_kc, w_vc = kv_b_weight.unflatten(
-                0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
-            ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
-            self_attn.w_kc = w_kc.transpose(1, 2).contiguous().transpose(1, 2)
-            self_attn.w_vc = w_vc.contiguous().transpose(1, 2)
+                        # Fold the per-channel scale while dim 0 is still the
+                        # channel axis it indexes, i.e. before the head split.
+                        kv_b_weight = _k3_channel_fp8_to_bf16(
+                            self_attn.kv_b_proj, kv_b_weight
+                        )
+                        scale_folded_into_weight = True
+                w_kc, w_vc = kv_b_weight.unflatten(
+                    0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
+                ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
+                self_attn.w_kc = w_kc.transpose(1, 2).contiguous().transpose(1, 2)
+                self_attn.w_vc = w_vc.contiguous().transpose(1, 2)
+            finally:
+                if acquired_kv_b:
+                    dense_stream.release_attn(layer_id)
             if getattr(self_attn, "_dcp_v_weights", None) is not None:
                 # Decode slices w_vc per CP rank under prefill CP with DCP;
                 # a reload here would gather the unsliced heads.
