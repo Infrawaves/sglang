@@ -3847,8 +3847,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if state.abort_sent:
                     return
                 state.abort_sent = True
-            elif get_serving().tokenizer_worker_num == 1:
-                return
+            else:
+                workers = get_serving().tokenizer_worker_num
+                logger.info(
+                    "abort_local_rid_miss rid=%r workers=%d action=%s",
+                    rid,
+                    workers,
+                    "ignore" if workers == 1 else "forward",
+                )
+                if workers == 1:
+                    return
         req = AbortReq(rid=rid, abort_all=abort_all)
         try:
             self._dispatch_to_scheduler(req)

@@ -1136,6 +1136,48 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=labels.keys(),
         )
+        self.estimated_flops_by_precision_per_gpu_total = Counter(
+            name="sglang:estimated_flops_by_precision_per_gpu_total",
+            documentation=(
+                "Estimated floating point operations per GPU broken down by "
+                "compute precision (bf16, fp8, mxfp4)."
+            ),
+            labelnames=list(labels.keys()) + ["precision"],
+        )
+        self.estimated_equiv_bf16_flops_per_gpu_total = Counter(
+            name="sglang:estimated_equiv_bf16_flops_per_gpu_total",
+            documentation=(
+                "Estimated BF16-equivalent floating point operations per GPU "
+                "(bf16 + 0.5*fp8 + 0.5*mxfp4)."
+            ),
+            labelnames=labels.keys(),
+        )
+        self.estimated_scheduled_flops_per_gpu_total = Counter(
+            name="sglang:estimated_scheduled_flops_per_gpu_total",
+            documentation=(
+                "Estimated scheduled floating point operations per GPU prior to "
+                "speculative decoding rejection filtering."
+            ),
+            labelnames=labels.keys(),
+        )
+        from sglang.srt.environ import envs as _srt_envs
+
+        self._debug_mfu_metrics = bool(_srt_envs.SGLANG_DEBUG_MFU_METRICS.get())
+        if self._debug_mfu_metrics:
+            self.estimated_component_flops_per_gpu_total = Counter(
+                name="sglang:estimated_component_flops_per_gpu_total",
+                documentation=(
+                    "Estimated floating point operations per GPU by model component."
+                ),
+                labelnames=list(labels.keys()) + ["component"],
+            )
+            self.estimated_component_bytes_per_gpu_total = Counter(
+                name="sglang:estimated_component_bytes_per_gpu_total",
+                documentation=(
+                    "Estimated memory traffic bytes per GPU by model component and direction."
+                ),
+                labelnames=list(labels.keys()) + ["component", "direction"],
+            )
 
         self.dp_cooperation_realtime_tokens_total = Counter(
             name="sglang:dp_cooperation_realtime_tokens_total",
@@ -1655,6 +1697,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         num_flops_per_gpu: float = 0.0,
         num_read_bytes_per_gpu: float = 0.0,
         num_write_bytes_per_gpu: float = 0.0,
+        *,
+        flops_bf16: float = 0.0,
+        flops_fp8: float = 0.0,
+        flops_mxfp4: float = 0.0,
+        equiv_bf16_flops: float = 0.0,
+        scheduled_flops: float = 0.0,
+        components: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if num_flops_per_gpu > 0:
             self.estimated_flops_per_gpu_total.labels(**self.labels).inc(
@@ -1668,6 +1717,40 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             self.estimated_write_bytes_per_gpu_total.labels(**self.labels).inc(
                 num_write_bytes_per_gpu
             )
+        for precision, val in (
+            ("bf16", flops_bf16),
+            ("fp8", flops_fp8),
+            ("mxfp4", flops_mxfp4),
+        ):
+            if val > 0:
+                self.estimated_flops_by_precision_per_gpu_total.labels(
+                    **self.labels, precision=precision
+                ).inc(val)
+        if equiv_bf16_flops > 0:
+            self.estimated_equiv_bf16_flops_per_gpu_total.labels(**self.labels).inc(
+                equiv_bf16_flops
+            )
+        if scheduled_flops > 0:
+            self.estimated_scheduled_flops_per_gpu_total.labels(**self.labels).inc(
+                scheduled_flops
+            )
+        if self._debug_mfu_metrics and components:
+            for comp_name, comp in components.items():
+                c_flops = comp.total_flops
+                if c_flops > 0:
+                    self.estimated_component_flops_per_gpu_total.labels(
+                        **self.labels, component=comp_name
+                    ).inc(c_flops)
+                c_read = comp.read_bytes
+                if c_read > 0:
+                    self.estimated_component_bytes_per_gpu_total.labels(
+                        **self.labels, component=comp_name, direction="read"
+                    ).inc(c_read)
+                c_write = comp.write_bytes
+                if c_write > 0:
+                    self.estimated_component_bytes_per_gpu_total.labels(
+                        **self.labels, component=comp_name, direction="write"
+                    ).inc(c_write)
 
     def log_stats(self, stats: SchedulerStats) -> None:
         # Basics

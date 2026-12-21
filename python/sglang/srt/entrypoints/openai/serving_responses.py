@@ -101,6 +101,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
 )
+from sglang.srt.entrypoints.openai.serving_base import warn_if_slow_preprocessing
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
@@ -120,6 +121,8 @@ from sglang.srt.function_call.kimi_k3_tool_schema import (
     resolve_walle_level,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.process_request_preprocessor import _RemoteTraceback
+from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
@@ -205,7 +208,8 @@ _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotati
 class OpenAIServingResponses(OpenAIServingChat):
     """Handler for /v1/responses requests"""
 
-    # Needs a tool server and extra constructor arguments a preprocessor child lacks.
+    # Children instantiate OpenAIServingChat instead of OpenAIServingResponses.
+    # Only _process_messages runs there for Responses requests.
     supports_process_preprocessing = False
 
     def __init__(
@@ -346,6 +350,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         request: ResponsesRequest,
         raw_request: Optional[Request] = None,
     ) -> Union[ResponsesResponse, ORJSONResponse, StreamingResponse]:
+        received_time = monotonic_time()
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
@@ -519,7 +524,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
             logger.exception("Error in preprocessing prompt inputs")
-            return self.create_error_response(f"{e} {e.__cause__}")
+            cause = (
+                e.__cause__.original_cause
+                if isinstance(e.__cause__, _RemoteTraceback)
+                else e.__cause__
+            )
+            return self.create_error_response(f"{e} {cause}")
 
         try:
             cache_params = self._cache_request_params(request)
@@ -731,6 +741,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         ),
                         sampling_params=sampling_params,
                         stream=request.stream,
+                        received_time=received_time,
                         rid=request.request_id,
                         session_id=request.session_id,
                         extra_key=request.extra_key,
@@ -965,6 +976,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         try:
             chat_request = ChatCompletionRequest(
                 model=request.model,
+                rid=request.request_id,
                 messages=messages,
                 stream=request.stream,
                 tools=chat_tools or None,
@@ -1052,7 +1064,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
-        processed_messages = self._process_messages(
+        processed_messages = await self._run_process_messages(
             chat_request,
             is_multimodal,
             output_constrained=request.has_json_schema_constraint(),
@@ -1072,6 +1084,43 @@ class OpenAIServingResponses(OpenAIServingChat):
         engine_prompts = [engine_prompt]
 
         return messages, request_prompts, engine_prompts, processed_messages
+
+    async def _run_process_messages(
+        self,
+        chat_request: ChatCompletionRequest,
+        is_multimodal: bool,
+        *,
+        output_constrained: bool,
+    ) -> MessageProcessingResult:
+        preprocessor = self.tokenizer_manager.process_request_preprocessor
+        if preprocessor is not None:
+            offloaded = await preprocessor.process_messages(
+                chat_request,
+                is_multimodal,
+                output_constrained=output_constrained,
+            )
+            if offloaded is not None:
+                return offloaded
+
+        def process_timed():
+            started = monotonic_time()
+            result = self._process_messages(
+                chat_request,
+                is_multimodal,
+                output_constrained=output_constrained,
+            )
+            return result, monotonic_time() - started
+
+        (
+            processed_messages,
+            elapsed_s,
+        ) = await self.tokenizer_manager.run_in_request_preprocessor(process_timed)
+        warn_if_slow_preprocessing(
+            what="responses conversion on the in-process thread",
+            elapsed_s=elapsed_s,
+            request=chat_request,
+        )
+        return processed_messages
 
     def _make_request_with_harmony(
         self,
@@ -1381,17 +1430,41 @@ class OpenAIServingResponses(OpenAIServingChat):
             status=status,
         )
 
+    def _response_call_ids(self, request: ResponsesRequest, custom_names: set[str]):
+        history = None
+
+        def calls():
+            for item in self._response_input_history(request):
+                if not isinstance(item, dict):
+                    item = item.model_dump(exclude_none=True)
+                role = item.get("role")
+                if item.get("type") in ("function_call", "custom_tool_call"):
+                    yield item["name"], item.get("call_id") or item.get("id")
+                elif isinstance(role, str) and role.lower() == "assistant":
+                    for call in item.get("tool_calls") or []:
+                        yield call["function"]["name"], call.get("id")
+
+        def call_id(call: ToolCallItem) -> str:
+            nonlocal history
+            if self.tool_call_parser != "kimi_k3" or call.name in custom_names:
+                return f"call_{random_uuid()[:24]}"
+            if history is None:
+                history = self._k3_tool_history(calls())
+            return self._process_tool_call_id(call, history)
+
+        return call_id
+
     @staticmethod
     def _make_tool_call_item(
         name: str,
         arguments: str,
         custom_names: set[str],
         tool_names: dict[str, dict[str, str]],
+        call_id: str,
     ) -> Union[ResponseFunctionToolCall, ResponseCustomToolCall]:
         """A call against a ``custom`` tool reports its freeform payload rather
         than the JSON arguments of the shim function tool. A call against a
         namespace member reports ``namespace`` and the bare function ``name``."""
-        call_id = f"call_{random_uuid()[:24]}"
         if name in custom_names:
             return ResponseCustomToolCall(
                 type="custom_tool_call",
@@ -1642,9 +1715,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request.tools
                 ).items()
             }
+        call_id = self._response_call_ids(request, custom_names)
         for call in calls:
             item = self._make_tool_call_item(
-                call.name, call.parameters, custom_names, tool_names
+                call.name, call.parameters, custom_names, tool_names, call_id(call)
             )
             if (
                 isinstance(item, ResponseFunctionToolCall)
@@ -2832,6 +2906,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             "output_index": -1,
             "text": "",
         }
+        call_id = self._response_call_ids(request, custom_names)
         tool_call_states: dict[int, dict[str, Any]] = {}
         # Items closed during the stream, in wire order. Feeds the final
         # ``response.completed`` snapshot and the stored response.
@@ -3303,7 +3378,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                     if is_custom
                                     else f"fc_{random_uuid()[:8]}"
                                 ),
-                                "call_id": f"call_{random_uuid()[:24]}",
+                                "call_id": call_id(call),
                                 "output_index": current_output_index,
                                 "name": name,
                                 "namespace": namespace,

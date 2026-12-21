@@ -16,6 +16,7 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_next_stage
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
@@ -150,7 +151,7 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
                     with torch.profiler.record_function("send_reqs_to_next_stage"):
-                        self.send_req_work = self._pp_send_pyobj_to_next_stage(
+                        self.send_req_work = self._pp_send_reqs_to_next_stage(
                             recv_reqs,
                             async_send=True,
                         )
@@ -361,7 +362,7 @@ class SchedulerPPMixin:
                 if tmbs[next_mb_id] is not None:
                     self.process_disagg_prefill_transfer_queue(next_release_rids)
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_pyobj_to_next_stage(
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(
                         recv_reqs, async_send=True
                     )
                     send_transfer_work = self._pp_send_pyobj_to_next_stage(
@@ -544,7 +545,7 @@ class SchedulerPPMixin:
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_pyobj_to_next_stage(
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(
                         recv_reqs, async_send=True
                     )
                     send_retract_work = self._pp_send_pyobj_to_next_stage(
@@ -782,6 +783,18 @@ class SchedulerPPMixin:
             self.pp_outputs,
         )
         return next_pp_outputs, next_batch_result, d2h_event
+
+    def _pp_send_reqs_to_next_stage(
+        self: Scheduler, recv_reqs: List, async_send: bool = False
+    ):
+        if (
+            get_parallel().pp_rank == 0
+            and get_parallel().attn_tp_rank == 0
+            and get_parallel().attn_cp_rank == 0
+            and recv_reqs
+        ):
+            recv_reqs = strip_mm_features_for_pp_next_stage(recv_reqs)
+        return self._pp_send_pyobj_to_next_stage(recv_reqs, async_send=async_send)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PP_COMM_WAIT)
     def _pp_send_pyobj_to_next_stage(self: Scheduler, data, async_send: bool = False):

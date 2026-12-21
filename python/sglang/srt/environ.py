@@ -331,6 +331,11 @@ class Envs:
     # Overrides whether the reader frees its registration. Unset, the transport
     # decides (see deregister_memory_region).
     SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE = EnvBool(True)
+    # CUDA RDMA readers can trade a local copy per batch for one reusable
+    # registration of up to 256 MiB. Persistent reader registrations
+    # (SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE=0) and the NVLINK weight
+    # memory pool use direct registration even when staging is enabled.
+    SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING = EnvBool(False)
     # HCAs for remote-instance weight transfers, same formats MOONCAKE_DEVICE
     # takes and falling back to it when unset. Separate because mooncake store
     # has to match the HCA the rest of the cluster handshakes on, while this
@@ -401,10 +406,9 @@ class Envs:
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
     SGLANG_LOG_REQUEST_EXCEEDED_MS = EnvInt(-1)
-    # WARNING when chat tool schema validation (on the tokenizer worker's event
-    # loop) or request conversion on the in-process preprocessing thread
-    # (queueing excluded) takes at least this many ms; either delays the next
-    # token of every stream on that worker. <= 0 disables.
+    # Warn when tool schema validation or conversion takes at least this many ms.
+    # Set to 0 or less to disable warnings.
+    # Thread timing excludes queueing; process timing includes queueing and IPC.
     SGLANG_LOG_SLOW_PREPROCESSING_MS = EnvInt(200)
     # WARNING (with the blocking call's stack) when a tokenizer worker's event
     # loop stops running callbacks for at least this many ms. <= 0 disables.
@@ -544,6 +548,7 @@ class Envs:
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
+    SGLANG_DEBUG_MFU_METRICS = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E_SYNC = EnvBool(False)
