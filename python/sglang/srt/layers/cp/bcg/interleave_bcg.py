@@ -16,7 +16,10 @@ from sglang.srt.layers.cp.interleave import (
     position_owned_rows_per_request,
     run_indexer_with_kv_gather,
 )
-from sglang.srt.layers.cp.padding import physical_rank_len
+from sglang.srt.layers.cp.padding import (
+    get_cp_padding_align_size,
+    physical_rank_len,
+)
 from sglang.srt.layers.cp.utils import cp_interleave_input_ids
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -119,11 +122,18 @@ def fill_graph_gather_index(
 
 
 class InterleaveCPBCGInput(PrefillCPBCGInput):
+    # Multimodal batches replay only when the model exposes prepare_cp_inputs,
+    # which PrefillCPBCGInput.prepare calls to inject their embeddings.
+    mm_replay_supported = False
+
     @classmethod
     def create(cls, runner):
         result = super().create(runner)
+        result.mm_replay_supported = hasattr(
+            runner.model_runner.model, "prepare_cp_inputs"
+        )
         # Each local shard is CP-aligned before rank-major MoE all-gather.
-        alignment = get_parallel().attn_cp_size ** 2
+        alignment = get_parallel().attn_cp_size * get_cp_padding_align_size()
         capacity = (runner.max_num_tokens + alignment - 1) // alignment * alignment
         result.input_ids_global = torch.zeros(
             capacity, dtype=torch.int64, device=runner.device
@@ -139,10 +149,20 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
             if get_parallel().attn_dcp_size > 1
             else None
         )
+        # Inverse of graph_gather_index over the captured rank-major rows.
+        result.graph_scatter_index = (
+            torch.full((capacity,), -1, dtype=torch.int64, device=runner.device)
+            if get_parallel().attn_dcp_size > 1
+            else None
+        )
         return result
 
     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
-        return batch_size > 0 and not contains_mm_inputs and prefix_lens is not None
+        return (
+            batch_size > 0
+            and prefix_lens is not None
+            and (not contains_mm_inputs or self.mm_replay_supported)
+        )
 
     # GLM-5.3 Flash (KDA hybrid), the dense-DSA GLM MoE family (GLM-5.2 /
     # GLM-5.3 and their fine-tunes) and Kimi-K3.1 share the interleave BCG path.
@@ -227,6 +247,19 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
                 stride=metadata.per_rank_actual_token[0],
             )
             metadata.graph_gather_index = graph_index
+            gathered_rows = (
+                get_parallel().attn_cp_size * metadata.per_rank_actual_token[0]
+            )
+            graph_scatter = self.graph_scatter_index[:gathered_rows]
+            graph_scatter.fill_(-1)
+            graph_scatter.scatter_(
+                0,
+                graph_index,
+                torch.arange(
+                    graph_index.shape[0], dtype=torch.int64, device=graph_index.device
+                ),
+            )
+            metadata.graph_scatter_index = graph_scatter
 
 
 def cp_interleave_indexer_rows(forward_batch):

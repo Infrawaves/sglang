@@ -129,9 +129,13 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -1981,11 +1985,17 @@ class KimiK3MoE(nn.Module):
         # starts; only `a`'s producer can still be in flight at PDL entry.
         return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
-    def _forward_cp_shard_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _forward_cp_shard_rows(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        prefix_sum: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """This rank's CP rows of the complete output, for rows gathered
         rank-major over the attention-CP group (the TP group under CP-TP group
         sharing): the stage's output contract when it declares
-        output_on_cp_shards."""
+        output_on_cp_shards. A pending prefix_sum (this rank's residual rows) is
+        added in the tail, so the output is the next stream itself."""
         num_tokens, hidden_size = hidden_states.shape
         group = get_parallel().attn_cp_group
         rank, size = group.rank_in_group, group.world_size
@@ -1995,7 +2005,7 @@ class KimiK3MoE(nn.Module):
         if num_tokens == 0 or not self._eligible_for_fused_front:
             out = self.forward(hidden_states).tensor_split(size)[rank]
             assert out.shape == (rows, hidden_size), (out.shape, rows)
-            return out
+            return out if prefix_sum is None else out + prefix_sum
         # Fused front over every gathered row, then reduce-scatter the
         # TP-partial latent and shared sums onto this rank's rows, where the
         # latent norm, the up projection and the add run.
@@ -2004,12 +2014,27 @@ class KimiK3MoE(nn.Module):
         shared_output = hidden_states.new_empty((num_tokens, hidden_size))
         self._forward_routed(hidden_states, router_logits, routed_input, latent)
         self._forward_shared(gate_up, shared_output)
-        latent_rows = latent.new_empty((rows, self.moe_hidden_size))
-        shared_rows = shared_output.new_empty((rows, hidden_size))
-        group.reduce_scatter_tensor(latent_rows, latent)
-        group.reduce_scatter_tensor(shared_rows, shared_output)
+        if prefix_sum is not None:
+            # The shared output's reduce-scatter folds the residual add into its
+            # epilogue when the tuned collective takes this batch.
+            shared_with_res = k3_sp_collective.reduce_scatter_res_cp(
+                shared_output, prefix_sum
+            )
+            if shared_with_res is not None:
+                latent_rows = latent.new_empty((rows, self.moe_hidden_size))
+                group.reduce_scatter_tensor(latent_rows, latent)
+                out_rows, _ = self.routed_expert_up_proj(
+                    self._latent_norm(latent_rows)
+                )
+                return out_rows + shared_with_res
+        # One reduce-scatter carries both partial sums: their rows match.
+        combined = torch.cat([latent, shared_output], dim=1)
+        combined_rows = combined.new_empty((rows, self.moe_hidden_size + hidden_size))
+        group.reduce_scatter_tensor(combined_rows, combined)
+        latent_rows = combined_rows[:, : self.moe_hidden_size].contiguous()
+        shared_rows = combined_rows[:, self.moe_hidden_size :]
         out_rows, _ = self.routed_expert_up_proj(self._latent_norm(latent_rows))
-        return out_rows + shared_rows
+        return _add3(out_rows, shared_rows, prefix_sum)
 
     def forward(
         self,
@@ -2029,7 +2054,7 @@ class KimiK3MoE(nn.Module):
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         if cp_shard_rows:
-            return self._forward_cp_shard_rows(hidden_states)
+            return self._forward_cp_shard_rows(hidden_states, prefix_sum=prefix_sum)
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
             out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
         else:
@@ -2041,9 +2066,23 @@ class KimiK3MoE(nn.Module):
         return out.view(num_tokens, hidden_size)
 
 
+# Small BCG buckets run the KDA body on their live rows as an eager split op;
+# larger buckets keep the captured graph (a break per layer is not worth it).
+_KDA_EXACT_ROWS_MAX_BUCKET = 256
+
+
+def _kda_exact_rows_applies(forward_batch: ForwardBatch) -> bool:
+    if not is_in_breakable_cuda_graph() or not is_interleave_extend(forward_batch):
+        return False
+    graph_num_tokens = forward_batch.attn_cp_metadata.graph_num_tokens
+    return (
+        graph_num_tokens is not None
+        and graph_num_tokens <= _KDA_EXACT_ROWS_MAX_BUCKET
+    )
+
+
 class KimiK3DeltaAttention(nn.Module):
     """KDA attention; optional full-rank gate."""
-
     def __init__(
         self,
         layer_idx: int,
@@ -2676,7 +2715,35 @@ class KimiK3DeltaAttention(nn.Module):
         # Under interleave prefill CP the boundary hands the CP shards
         # gathered rank-major; the recurrence needs sequence order.
         gathered_rows = hidden_states.shape[0]
+        if _kda_exact_rows_applies(forward_batch):
+            # Small BCG buckets: run the KDA body on the live rows only as an
+            # eager split op, writing back into the captured bucket shape.
+            return self._bcg_pre_o_proj_exact(hidden_states)
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        core_attn_out = self._pre_o_proj_sequence_order(hidden_states, forward_batch)
+        # Back to the boundary's interleave rows before o_proj, whose input is
+        # narrower than its output; o_proj is row-wise.
+        return cp_sequence_to_interleave_order(
+            core_attn_out, forward_batch, gathered_rows
+        )
+
+    @eager_on_graph(
+        output_factory=lambda layer, hidden_states: torch.empty_like(hidden_states)
+    )
+    def _bcg_pre_o_proj_exact(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        forward_batch = get_forward_batch()
+        live = int(forward_batch.attn_cp_metadata.total_seq_lens)
+        if live == 0:
+            return hidden_states.new_zeros(hidden_states.shape)
+        seq = cp_interleave_to_sequence_order(hidden_states, forward_batch)[:live]
+        core_attn_out = self._pre_o_proj_sequence_order(seq, forward_batch)
+        return cp_sequence_to_interleave_order(
+            core_attn_out, forward_batch, hidden_states.shape[0]
+        )
+
+    def _pre_o_proj_sequence_order(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
@@ -2724,12 +2791,7 @@ class KimiK3DeltaAttention(nn.Module):
         if not fused_onorm:
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
-        core_attn_out = core_attn_out.squeeze(0).flatten(-2)
-        # Back to the boundary's interleave rows before o_proj, whose input is
-        # narrower than its output; o_proj is row-wise.
-        return cp_sequence_to_interleave_order(
-            core_attn_out, forward_batch, gathered_rows
-        )
+        return core_attn_out.squeeze(0).flatten(-2)
 
     def forward(
         self,
@@ -3086,14 +3148,15 @@ def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
     this rank's rows adds the residual in its tail add and writes the next
     stream itself; one gathered over attention DP returns its output to this
     rank's tokens first."""
+    parallel = get_parallel()
     return (
         config.attn_res_block_size is not None
         and _is_moe_layer(config, layer_idx)
         and _uses_latent_moe(config)
         and not (is_dp_attention_enabled() and not _uses_ep_a2a())
-        # A prefill-CP extend gathers the MoE input over attention CP, so
-        # its output rows are not this rank's residual rows.
-        and get_parallel().attn_cp_size == 1
+        # Under CP-TP group sharing the MoE either runs on the residual's CP
+        # rows (a2a MoE) or reduce-scatters onto them (_forward_cp_shard_rows).
+        and (parallel.attn_cp_size == 1 or parallel.enable_cp_tp_group_sharing)
     )
 
 
@@ -3436,6 +3499,7 @@ class KimiK3DecoderLayer(nn.Module):
             hidden_states = self.mlp(
                 hidden_states,
                 prefix_sum=residual_batch.written_residual(forward_batch),
+                cp_shard_rows=self.ffn_boundary.outputs_on_cp_shards(forward_batch),
             )
         elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)

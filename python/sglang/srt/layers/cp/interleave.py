@@ -81,6 +81,8 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     # position layout of prefill CP with DCP). local_index is DSV4's tail rows,
     # padding included.
     gather_index: Optional[torch.Tensor] = None
+    # Inverse of gather_index over the rank-major slots (-1 = padding row).
+    scatter_index: Optional[torch.Tensor] = None
     local_index: Optional[torch.Tensor] = None
     moe_local_token_count: Optional[torch.Tensor] = None
     # Only sequence-dependent graph segments use this capacity. Eager cache
@@ -98,6 +100,8 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     # graph_num_tokens at a fixed address. Only the captured sequence
     # reorders read it; eager gathers keep the live gather_index.
     graph_gather_index: Optional[torch.Tensor] = None
+    # Inverse of graph_gather_index over the captured rank-major rows.
+    graph_scatter_index: Optional[torch.Tensor] = None
     # Eager only: shard of forward_batch.positions, set by cp_shard_model_inputs
     # for the duration of the model body so per-layer RoPE reuses it.
     local_positions: Optional[torch.Tensor] = None
@@ -156,6 +160,10 @@ def cp_interleave_to_sequence_order(hidden_states, forward_batch):
     metadata = forward_batch.attn_cp_metadata
     gather_index = _sequence_gather_index(metadata)
     if gather_index is not None:
+        if _use_interleave_rows(hidden_states):
+            from sglang.kernels.ops.memory.interleave_rows import gather_rows_by_index
+
+            return gather_rows_by_index(hidden_states, gather_index)
         return hidden_states.index_select(0, gather_index)
     size = get_parallel().attn_cp_size
     rows = hidden_states.shape[0] // size
@@ -189,6 +197,18 @@ def _sequence_gather_index(metadata) -> Optional[torch.Tensor]:
     return metadata.gather_index
 
 
+def _sequence_scatter_index(metadata, gathered_rows: int) -> Optional[torch.Tensor]:
+    # Same graph/eager split as _sequence_gather_index; the inverse map has one
+    # entry per rank-major row, so it only applies when it matches gathered_rows.
+    if metadata.graph_gather_index is not None:
+        index = metadata.graph_scatter_index
+    else:
+        index = metadata.scatter_index
+    if index is None or index.shape[0] != gathered_rows:
+        return None
+    return index
+
+
 def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows):
     """Restore interleave order after linear attention and before CP attention.
 
@@ -202,6 +222,14 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
     metadata = forward_batch.attn_cp_metadata
     size = get_parallel().attn_cp_size
     gather_index = _sequence_gather_index(metadata)
+    scatter_index = _sequence_scatter_index(metadata, gathered_rows)
+    if gather_index is not None and scatter_index is not None:
+        if _use_interleave_rows(hidden_states):
+            from sglang.kernels.ops.memory.interleave_rows import (
+                scatter_rows_by_index,
+            )
+
+            return scatter_rows_by_index(hidden_states, scatter_index, gathered_rows)
     if gather_index is None and _use_interleave_rows(hidden_states):
         from sglang.kernels.ops.memory.interleave_rows import interleave_rows
 
@@ -352,13 +380,21 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         slot[order] = torch.arange(total_seq_lens) - starts[owner[order]]
         device = torch.device(get_device().device)
         local_rows = (owner == self.cp_rank).nonzero().squeeze(1)
-        gather_index, local_sequence_rows, prefix_lens_dev = _packed_h2d(
-            [
-                owner * stride + slot,
-                local_rows,
-                torch.tensor(prefix_lens, dtype=torch.int64),
-            ],
-            device=device,
+        gather_index_cpu = owner * stride + slot
+        # Inverse of gather_index over the rank-major slots (-1 = padding row),
+        # so the sequence-to-rank-major scatter writes each output row once.
+        scatter_index = torch.full((size * stride,), -1, dtype=torch.int64)
+        scatter_index[gather_index_cpu] = torch.arange(total_seq_lens)
+        gather_index, local_sequence_rows, prefix_lens_dev, scatter_index = (
+            _packed_h2d(
+                [
+                    gather_index_cpu,
+                    local_rows,
+                    torch.tensor(prefix_lens, dtype=torch.int64),
+                    scatter_index,
+                ],
+                device=device,
+            )
         )
         return InterleaveContextParallelMetadata(
             per_rank_actual_token=counts.tolist(),
@@ -366,6 +402,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             total_seq_lens=total_seq_lens,
             bs=len(extend_lens),
             gather_index=gather_index,
+            scatter_index=scatter_index,
             local_sequence_rows=local_sequence_rows,
             prefix_lens_cpu=list(prefix_lens),
             prefix_lens=prefix_lens_dev.to(torch.int32),

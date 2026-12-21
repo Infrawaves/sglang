@@ -231,10 +231,17 @@ class PrefillCPBCGInput:
         global_positions = forward_batch.positions[:raw_tokens]
         is_first_pp_rank = runner.model_runner.pp_group.is_first_rank
         if is_first_pp_rank:
-            global_input_ids = forward_batch.input_ids[:raw_tokens]
-            global_input_embeds = runner.model_runner.model.get_input_embeddings()(
-                global_input_ids
-            )
+            model = runner.model_runner.model
+            # prepare_mm_inputs copies into forward_batch.input_embeds when set;
+            # this replay view keeps the CP-local fixed buffer there.
+            forward_batch.input_embeds = None
+            if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
+                global_input_embeds, _, _ = prepare_inputs(forward_batch)
+            else:
+                global_input_embeds = model.get_input_embeddings()(
+                    forward_batch.input_ids[:raw_tokens]
+                )
+            global_input_embeds = global_input_embeds[:raw_tokens]
             local_input_embeds, local_positions = cp_split_before_forward(
                 global_input_embeds,
                 global_positions,
