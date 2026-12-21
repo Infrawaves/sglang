@@ -2727,14 +2727,18 @@ class KimiK3DeltaAttention(nn.Module):
             core_attn_out, forward_batch, gathered_rows
         )
 
-    @eager_on_graph(
-        output_factory=lambda layer, hidden_states: torch.empty_like(hidden_states)
-    )
+    def _allocate_pre_o_proj(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # The graph break precedes o_proj: rows are gathered, heads are TP-local.
+        return hidden_states.new_empty(
+            (hidden_states.shape[0], self.o_proj.input_size_per_partition)
+        )
+
+    @eager_on_graph(output_factory=_allocate_pre_o_proj)
     def _bcg_pre_o_proj_exact(self, hidden_states: torch.Tensor) -> torch.Tensor:
         forward_batch = get_forward_batch()
         live = int(forward_batch.attn_cp_metadata.total_seq_lens)
         if live == 0:
-            return hidden_states.new_zeros(hidden_states.shape)
+            return self._allocate_pre_o_proj(hidden_states).zero_()
         seq = cp_interleave_to_sequence_order(hidden_states, forward_batch)[:live]
         core_attn_out = self._pre_o_proj_sequence_order(seq, forward_batch)
         return cp_sequence_to_interleave_order(
