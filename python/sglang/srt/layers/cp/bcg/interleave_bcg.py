@@ -4,6 +4,8 @@ Keep full-sequence KPool positions separate from the local DSA positions.
 Graph row capacity is fixed while live token counts and prefix state can change.
 """
 
+from typing import Protocol, runtime_checkable
+
 import torch
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -118,10 +120,28 @@ def fill_graph_gather_index(
     out[total:].copy_(spare[:need])
 
 
+@runtime_checkable
+class _HasMropeFlag(Protocol):
+    is_mrope_enabled: bool
+
+
+def _uses_mrope(model) -> bool:
+    return isinstance(model, _HasMropeFlag) and model.is_mrope_enabled
+
+
 class InterleaveCPBCGInput(PrefillCPBCGInput):
+    # CP replay supplies 1-D positions before the runner can select mRoPE.
+    mm_replay_supported = False
+
     @classmethod
     def create(cls, runner):
         result = super().create(runner)
+        model = runner.model_runner.model
+        result.mm_replay_supported = (
+            callable(getattr(model, "prepare_cp_inputs", None))
+            and not _uses_mrope(model)
+            and not _uses_mrope(getattr(model, "language_model", None))
+        )
         # Each local shard is CP-aligned before rank-major MoE all-gather.
         alignment = get_parallel().attn_cp_size ** 2
         capacity = (runner.max_num_tokens + alignment - 1) // alignment * alignment
@@ -139,10 +159,20 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
             if get_parallel().attn_dcp_size > 1
             else None
         )
+        # Inverse of graph_gather_index over the captured rank-major rows.
+        result.graph_scatter_index = (
+            torch.full((capacity,), -1, dtype=torch.int64, device=runner.device)
+            if get_parallel().attn_dcp_size > 1
+            else None
+        )
         return result
 
     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
-        return batch_size > 0 and not contains_mm_inputs and prefix_lens is not None
+        return (
+            batch_size > 0
+            and prefix_lens is not None
+            and (not contains_mm_inputs or self.mm_replay_supported)
+        )
 
     # GLM-5.3 Flash (KDA hybrid), the dense-DSA GLM MoE family (GLM-5.2 /
     # GLM-5.3 and their fine-tunes) and Kimi-K3.1 share the interleave BCG path.
@@ -227,6 +257,19 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
                 stride=metadata.per_rank_actual_token[0],
             )
             metadata.graph_gather_index = graph_index
+            gathered_rows = (
+                get_parallel().attn_cp_size * metadata.per_rank_actual_token[0]
+            )
+            graph_scatter = self.graph_scatter_index[:gathered_rows]
+            graph_scatter.fill_(-1)
+            graph_scatter.scatter_(
+                0,
+                graph_index,
+                torch.arange(
+                    graph_index.shape[0], dtype=torch.int64, device=graph_index.device
+                ),
+            )
+            metadata.graph_scatter_index = graph_scatter
 
 
 def cp_interleave_indexer_rows(forward_batch):

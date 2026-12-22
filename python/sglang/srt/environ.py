@@ -2642,9 +2642,6 @@ class Envs:
     # Same for the latent down-projection; its quantized input is shared with the
     # streamed or resident MXFP8 shared experts.
     SGLANG_K3_LATENT_DOWN_FP8 = EnvBool(False)
-    # Under CP-TP group sharing with an EP all-to-all, let the MoE write the residual
-    # stream in its tail add (one 3-way add for two). Same results.
-    SGLANG_K3_CP_MOE_WRITES_STREAM = EnvBool(False)
     # Keep the full MXFP8 shared experts of every layer on each GPU instead of
     # streaming them (needs STREAM_FP8): about 9 GB more per GPU, no copies.
     SGLANG_K3_SHARED_EXPERTS_RESIDENT = EnvBool(False)
