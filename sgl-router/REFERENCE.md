@@ -554,16 +554,15 @@ embeddings, a PD fleet answers 400 and `--dp-aware` pins no rank.
 routed exactly like `/v1/chat/completions`, and converts the reply (or stream)
 back to the Messages format. Consecutive turns of the same role are merged, as
 the Messages API does, and a final assistant turn is sent as a prefill
-(`continue_final_message`). Kimi's `video` block is accepted with the same
-`base64` and `url` sources as `image`. Besides the Messages fields, only
+(`continue_final_message`). Besides the Messages fields, only
 `chat_template_kwargs` and `continue_final_message` reach the chat request.
 Every error uses the Anthropic error envelope; 5xx messages are replaced with a
 generic one, and a failed stream still closes its open block and ends with
 `message_stop`.
 
 `/v1/messages/count_tokens` is answered by the router from the model's chat
-template, without calling an engine. Image and video tokens are not counted, and
-a model without a chat template answers 500 rather than a raw-text estimate.
+template, without calling an engine. Image tokens are not counted, and a model
+without a chat template answers 500 rather than a raw-text estimate.
 
 `thinking` sets the `thinking` / `enable_thinking` chat template kwargs. The
 engine's own `/v1/messages` also adapts it per reasoning parser (for example

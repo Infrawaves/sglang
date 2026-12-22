@@ -437,13 +437,7 @@ fn convert_block(block: &Value, at: &str) -> Result<Option<Value>, String> {
         "text" => {
             json!({"type": "text", "text": block.get("text").and_then(Value::as_str).unwrap_or("")})
         }
-        "image" => {
-            json!({"type": "image_url", "image_url": {"url": source_url(block, at, "image/png")?}})
-        }
-        // Kimi extension, not an Anthropic block type.
-        "video" => {
-            json!({"type": "video_url", "video_url": {"url": source_url(block, at, "video/mp4")?}})
-        }
+        "image" => json!({"type": "image_url", "image_url": {"url": source_url(block, at)?}}),
         "search_result" => json!({"type": "text", "text": search_result_text(block)}),
         "thinking" | "redacted_thinking" => return Ok(None),
         "" => return Err(format!("messages.{at}.type: field required")),
@@ -455,7 +449,7 @@ fn convert_block(block: &Value, at: &str) -> Result<Option<Value>, String> {
     }))
 }
 
-fn source_url(block: &Value, at: &str, default_media: &str) -> Result<String, String> {
+fn source_url(block: &Value, at: &str) -> Result<String, String> {
     let source = block
         .get("source")
         .ok_or_else(|| format!("messages.{at}.source: field required"))?;
@@ -464,7 +458,7 @@ fn source_url(block: &Value, at: &str, default_media: &str) -> Result<String, St
             let media = source
                 .get("media_type")
                 .and_then(Value::as_str)
-                .unwrap_or(default_media);
+                .unwrap_or("image/png");
             let data = source
                 .get("data")
                 .and_then(Value::as_str)
@@ -687,30 +681,6 @@ mod tests {
     }
 
     #[test]
-    fn videos() {
-        let c = chat(req(json!([{"role": "user", "content": [
-            {"type": "video", "source": {"type": "base64", "media_type": "video/webm", "data": "AAA"}},
-            {"type": "video", "source": {"type": "url", "url": "data:video/mp4;base64,BBB"}},
-            {"type": "text", "text": "describe"},
-            {"type": "tool_result", "tool_use_id": "t", "content": [
-                {"type": "text", "text": "recorded"},
-                {"type": "video", "source": {"type": "base64", "data": "CCC"}}]},
-        ]}])));
-        assert_eq!(
-            c["messages"],
-            json!([
-                {"role": "user", "content": [
-                    {"type": "video_url", "video_url": {"url": "data:video/webm;base64,AAA"}},
-                    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,BBB"}},
-                    {"type": "text", "text": "describe"}]},
-                {"role": "tool", "tool_call_id": "t", "content": [
-                    {"type": "text", "text": "recorded"},
-                    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,CCC"}}]},
-            ])
-        );
-    }
-
-    #[test]
     fn tool_round_trip_and_thinking_history() {
         let c = chat(json!({"model": "m", "max_tokens": 8, "messages": [
             {"role": "user", "content": "weather in bj?"},
@@ -857,13 +827,8 @@ mod tests {
             ),
             (
                 json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": [
-                    {"type": "video"}]}]}),
-                "messages.0.content.0.source: field required",
-            ),
-            (
-                json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": [
-                    {"type": "video", "source": {"type": "file", "file_id": "f"}}]}]}),
-                "expected base64 or url, got file",
+                    {"type": "video", "source": {"type": "url", "url": "https://x/v.mp4"}}]}]}),
+                "video",
             ),
         ] {
             let err = to_chat(req.clone(), false).expect_err(&req.to_string());

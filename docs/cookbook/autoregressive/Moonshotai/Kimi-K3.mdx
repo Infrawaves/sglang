@@ -195,7 +195,7 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-`video_url` also takes the URL as a plain string. `/v1/responses` accepts the same field in an `input_video` part, and `/v1/messages` a `video` block with a `base64` or `url` source, as for `image`.
+`video_url` also takes the URL as a plain string, and `/v1/responses` accepts the same field in an `input_video` part.
 
 ## 2. Configuration Tips
 
