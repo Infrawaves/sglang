@@ -16,6 +16,7 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.io_struct import ImagesReadyReq
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_next_stage
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -784,6 +785,39 @@ class SchedulerPPMixin:
         )
         return next_pp_outputs, next_batch_result, d2h_event
 
+    def _pp_prepare_recv_reqs_for_relay(self: Scheduler, recv_reqs: List) -> List:
+        """Prepare ingested requests for PP relay without shipping MM tensors.
+
+        - On PP rank 0, replace each ``ImagesReadyReq`` with the lightweight
+          ``pp_ack_only`` verdict recorded by ``handle_images_ready`` (or omit
+          it if PP0 ignored it as stale). On PP>0, ``pp_ack_only`` messages are
+          already lightweight and are forwarded unchanged.
+        - On PP rank 0, strip raw multimodal feature/embedding payloads from
+          shallow copies of tokenized requests via
+          ``strip_mm_features_for_pp_next_stage`` so cross-node Gloo relay never
+          pickles multi-MB visual payloads that PP>0 never consumes (while
+          leaving PP0's live ``Req.multimodal_inputs`` untouched).
+        """
+        if not recv_reqs or self._pp_topology_safe()[1] != 0:
+            return recv_reqs
+
+        relay_outcomes = getattr(self, "_pp_images_ready_relay", None)
+        relayed: List = []
+        changed = False
+        for req in recv_reqs:
+            if isinstance(req, ImagesReadyReq):
+                changed = True
+                if relay_outcomes is not None and id(req) in relay_outcomes:
+                    ack = relay_outcomes[id(req)]
+                    if ack is not None:
+                        relayed.append(ack)
+                elif req.pp_ack_only:
+                    relayed.append(req)
+                continue
+            relayed.append(req)
+        base_reqs = relayed if changed else recv_reqs
+        return strip_mm_features_for_pp_next_stage(base_reqs)
+
     def _pp_send_reqs_to_next_stage(
         self: Scheduler, recv_reqs: List, async_send: bool = False
     ):
@@ -793,7 +827,7 @@ class SchedulerPPMixin:
             and get_parallel().attn_cp_rank == 0
             and recv_reqs
         ):
-            recv_reqs = strip_mm_features_for_pp_next_stage(recv_reqs)
+            recv_reqs = self._pp_prepare_recv_reqs_for_relay(recv_reqs)
         return self._pp_send_pyobj_to_next_stage(recv_reqs, async_send=async_send)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PP_COMM_WAIT)

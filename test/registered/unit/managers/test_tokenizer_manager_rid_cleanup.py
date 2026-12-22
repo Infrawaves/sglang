@@ -662,8 +662,8 @@ class TestAbortOutputPayload(CustomTestCase):
         self.assertNotIn("prompt_token_ids", without_ids.out_list[0])
 
     def test_abort_output_ids_match_the_streaming_mode(self):
-        """Only incremental streaming collapses the abort chunk to the last
-        token; cumulative chunks supersede, so they carry the whole generation.
+        """Incremental streaming emits only the unsent suffix on abort;
+        cumulative chunks carry the whole generation.
         """
         cases = [
             ("incremental stream", True, True, [7]),
@@ -678,6 +678,8 @@ class TestAbortOutputPayload(CustomTestCase):
                 state = _make_req_state(rid)
                 state.obj.stream = is_stream
                 state.output_ids = [5, 6, 7]
+                if is_stream:
+                    state.last_output_offset = 2  # Already emitted [5, 6].
                 tm.rid_to_state[rid] = state
 
                 tm._handle_abort_req(_make_abort_req(rid))
@@ -1578,6 +1580,7 @@ class TestDisconnectAfterDispatchAbortsRequest(CustomTestCase):
         tm._dispatch_to_scheduler = Mock()
         rid = "disconnect_zombie"
         obj = _make_generate_obj(rid, is_single=True)
+        obj.cache_ttl_seconds = None  # Don't request cache accounting via MagicMock.
         obj.return_prompt_token_ids = False
         tokenized = MagicMock()
         tokenized.rid = rid
