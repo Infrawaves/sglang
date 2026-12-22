@@ -1974,6 +1974,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                     image_url_obj[key] = content_part[key]
             return {"type": "image_url", "image_url": image_url_obj}
 
+        if part_type == "input_video":
+            # The chat part takes and validates both a URL string and an object.
+            return {"type": "video_url", "video_url": content_part.get("video_url")}
+
         if part_type == "text":
             return content_part
 

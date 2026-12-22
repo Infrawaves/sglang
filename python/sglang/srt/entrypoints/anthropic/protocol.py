@@ -65,6 +65,26 @@ class ImageBlock(BaseModel):
     source: Optional[Union[dict[str, Any], str]] = None
 
 
+class Base64VideoSource(BaseModel):
+    type: Literal["base64"]
+    media_type: str = "video/mp4"
+    data: str = Field(min_length=1)
+
+
+class URLVideoSource(BaseModel):
+    type: Literal["url"]
+    url: str = Field(min_length=1)
+
+
+class VideoBlock(BaseModel):
+    """Kimi extension: the Anthropic API has no ``video`` block."""
+
+    type: Literal["video"] = "video"
+    source: Annotated[
+        Union[Base64VideoSource, URLVideoSource], Field(discriminator="type")
+    ]
+
+
 class ToolUseBlock(BaseModel):
     type: Literal["tool_use"] = "tool_use"
     id: str
@@ -114,6 +134,7 @@ AnthropicContentBlock = Annotated[
     Union[
         TextBlock,
         ImageBlock,
+        VideoBlock,
         ToolUseBlock,
         ToolResultBlock,
         ToolReferenceBlock,

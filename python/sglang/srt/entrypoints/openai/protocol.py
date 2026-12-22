@@ -729,6 +729,12 @@ class ChatCompletionMessageContentVideoPart(BaseModel):
     video_url: ChatCompletionMessageContentVideoURL
     modalities: Optional[Literal["video"]] = "video"
 
+    @field_validator("video_url", mode="before")
+    @classmethod
+    def _accept_bare_url(cls, value: Any) -> Any:
+        # Kimi's API takes "video_url": "<url>" as well as {"url": "<url>"}.
+        return {"url": value} if isinstance(value, str) and value else value
+
 
 class ChatCompletionMessageContentInputAudio(BaseModel):
     data: str

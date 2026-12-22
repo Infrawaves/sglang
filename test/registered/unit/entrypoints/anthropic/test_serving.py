@@ -500,6 +500,86 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIn("https://docs.sglang.ai", tool_message["content"])
         self.assertIn("Anthropic API notes", tool_message["content"])
 
+    def test_video_blocks_become_video_url_parts(self):
+        """Kimi's video block converts in place, in user turns and tool results."""
+        request = self._anthropic_request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "video",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "video/webm",
+                                "data": "AAAA",
+                            },
+                        },
+                        {
+                            "type": "video",
+                            "source": {
+                                "type": "url",
+                                "url": "data:video/mp4;base64,BBBB",
+                            },
+                        },
+                        {"type": "text", "text": "describe"},
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_1",
+                            "content": [
+                                {"type": "text", "text": "recorded"},
+                                {
+                                    "type": "video",
+                                    "source": {"type": "base64", "data": "CCCC"},
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ]
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+
+        self.assertEqual(
+            [
+                (
+                    message.role,
+                    part.video_url.url if part.type == "video_url" else part.text,
+                )
+                for message in chat_request.messages
+                for part in message.content
+            ],
+            [
+                ("user", "data:video/webm;base64,AAAA"),
+                ("user", "data:video/mp4;base64,BBBB"),
+                ("user", "describe"),
+                ("tool", "recorded"),
+                ("tool", "data:video/mp4;base64,CCCC"),
+            ],
+        )
+
+    def test_unusable_video_sources_are_rejected(self):
+        """A video without a usable source is an error, not silently dropped."""
+        for fields, error in (
+            ({}, "source\n  Field required"),
+            ({"source": {"type": "file", "file_id": "f"}}, "'base64', 'url'"),
+            ({"source": {"type": "base64"}}, "data\n  Field required"),
+            ({"source": {"type": "url", "url": ""}}, "at least 1 character"),
+        ):
+            video = {"type": "video", **fields}
+            tool_result = {
+                "type": "tool_result",
+                "tool_use_id": "call_1",
+                "content": [video],
+            }
+            for block in (video, tool_result):
+                with self.subTest(fields=fields, block=block["type"]):
+                    with self.assertRaisesRegex(ValueError, error):
+                        self._anthropic_request(
+                            messages=[{"role": "user", "content": [block]}]
+                        )
+
     def test_mixed_tool_reference_content_preserves_part_order(self):
         request = self._tool_result_request(
             [

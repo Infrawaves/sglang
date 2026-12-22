@@ -228,10 +228,12 @@ class AnthropicServing:
         """Convert an Anthropic Messages request to an OpenAI ChatCompletion request."""
         openai_messages = []
 
-        def _convert_anthropic_image_source_to_openai_part(
+        def _convert_anthropic_media_source_to_openai_part(
+            block_type: str,
             source: Any,
         ) -> Optional[dict]:
-            # Source may arrive as a Pydantic model (typed ImageBlock.source)
+            part_type = f"{block_type}_url"
+            # Source may arrive as a Pydantic model (typed VideoBlock.source)
             # or as a raw dict when parsed from a nested tool_result payload.
             if isinstance(source, BaseModel):
                 source = source.model_dump(exclude_none=True)
@@ -240,13 +242,14 @@ class AnthropicServing:
 
             source_type = source.get("type")
             if source_type == "base64":
+                # Only images can lack it here: VideoBlock fills in its default.
                 media_type = source.get("media_type", "image/png")
                 data = source.get("data", "")
                 if not data:
                     return None
                 return {
-                    "type": "image_url",
-                    "image_url": {
+                    "type": part_type,
+                    part_type: {
                         "url": f"data:{media_type};base64,{data}",
                     },
                 }
@@ -254,8 +257,8 @@ class AnthropicServing:
             url = source.get("url")
             if url:
                 return {
-                    "type": "image_url",
-                    "image_url": {
+                    "type": part_type,
+                    part_type: {
                         "url": url,
                     },
                 }
@@ -315,12 +318,12 @@ class AnthropicServing:
                         if text:
                             tool_text_parts.append(text)
                             tool_content_parts.append({"type": "text", "text": text})
-                    elif item_type == "image":
-                        image_part = _convert_anthropic_image_source_to_openai_part(
-                            item.get("source")
+                    elif item_type in ("image", "video"):
+                        media_part = _convert_anthropic_media_source_to_openai_part(
+                            item_type, item.get("source")
                         )
-                        if image_part is not None:
-                            tool_content_parts.append(image_part)
+                        if media_part is not None:
+                            tool_content_parts.append(media_part)
                     elif item_type == "tool_reference":
                         # Anthropic uses `tool_name`; the SGLang chat template
                         # matches on `name`. Translate at the boundary.
@@ -480,12 +483,12 @@ class AnthropicServing:
                 if block.type == "text" and block.text is not None:
                     content_parts.append({"type": "text", "text": block.text})
 
-                elif block.type == "image" and block.source:
-                    image_part = _convert_anthropic_image_source_to_openai_part(
-                        block.source
+                elif block.type in ("image", "video") and block.source:
+                    media_part = _convert_anthropic_media_source_to_openai_part(
+                        block.type, block.source
                     )
-                    if image_part is not None:
-                        content_parts.append(image_part)
+                    if media_part is not None:
+                        content_parts.append(media_part)
 
                 elif block.type == "search_result":
                     search_text = _text_from_search_result(block.model_dump())

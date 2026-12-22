@@ -237,6 +237,28 @@ class TestChatCompletionRequest(unittest.TestCase):
         self.assertEqual(request.messages[0].content[0].image_url.detail, "auto")
         self.assertEqual(request.messages[2].content[1].image_url.url, url)
 
+    def test_video_url_may_be_a_bare_string(self):
+        """A bare-string video_url parses like {"url": ...}; nothing else is let in."""
+        url = "data:video/mp4;base64,AAAA"
+
+        def request_with(video_url):
+            return ChatCompletionRequest(
+                model="test-model",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [{"type": "video_url", "video_url": video_url}],
+                    }
+                ],
+            )
+
+        self.assertEqual(request_with(url), request_with({"url": url}))
+        self.assertEqual(request_with(url).messages[0].content[0].video_url.url, url)
+        for video_url in ("", None, 1, [url], {}):
+            with self.subTest(video_url=video_url):
+                with self.assertRaises(ValidationError):
+                    request_with(video_url)
+
     def test_sampling_param_build(self):
         req = ChatCompletionRequest(
             model="x",

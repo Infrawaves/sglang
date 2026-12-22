@@ -2679,6 +2679,47 @@ class MultimodalRequestTestCase(CustomTestCase):
         self.assertEqual(seen_details, ["original"])
         serving.tokenizer_manager.generate_request.assert_not_called()
 
+    def test_video_parts_reach_the_engine(self):
+        """input_video and Chat's video_url both take a URL string or an object;
+        a part without a URL is a 400 before generation."""
+        url = "data:video/mp4;base64,AAAA"
+        serving = make_serving(is_multimodal=True)
+        serving.chat_encoding_spec = "kimi_k3"
+        serving.template_manager.chat_template_name = None
+        serving.tokenizer_manager.tokenizer.apply_chat_template.return_value = [7, 9]
+
+        def request_with(part):
+            return ResponsesRequest(
+                model="x",
+                input=[
+                    {
+                        "role": "user",
+                        "content": [part, {"type": "input_text", "text": "describe"}],
+                    }
+                ],
+                store=False,
+            )
+
+        for part_type in ("input_video", "video_url"):
+            for video_url in (url, {"url": url}):
+                with self.subTest(part_type=part_type, video_url=video_url):
+                    *_, processed = asyncio.run(
+                        serving._make_request(
+                            request_with({"type": part_type, "video_url": video_url}),
+                            None,
+                            serving.tokenizer_manager.tokenizer,
+                        )
+                    )
+                    self.assertEqual(processed.video_data, [url])
+                    self.assertEqual(processed.modalities, ["video"])
+
+        response = asyncio.run(
+            serving.create_responses(request_with({"type": "input_video"}))
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b"video_url", response.body)
+        serving.tokenizer_manager.generate_request.assert_not_called()
+
     def test_multimodal_token_first_specs_route_through_prompt_ids(self):
         """Bug regression: token-first encoders leave prompt == "" with
         non-empty prompt_ids; forwarding the empty text 400s in
