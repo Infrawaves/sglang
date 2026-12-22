@@ -129,6 +129,28 @@ class TestDefaultModelLoader(CustomTestCase):
                     startup_prefetch_active=True,
                 )
 
+    def test_source_init_new_sets_encoder_only_weight_prefixes(self):
+        model = SimpleNamespace(
+            encoder_only_safetensors_weight_prefixes=("vision_tower.", "mm_projector.")
+        )
+        enc_cfg = SimpleNamespace(
+            model_path="/tmp/model",
+            revision=None,
+            hf_config=SimpleNamespace(encoder_only=True),
+        )
+        full_cfg = SimpleNamespace(
+            model_path="/tmp/model",
+            revision=None,
+            hf_config=SimpleNamespace(encoder_only=False),
+        )
+        enc_src = DefaultModelLoader.Source.init_new(enc_cfg, model)
+        full_src = DefaultModelLoader.Source.init_new(full_cfg, model)
+        self.assertEqual(
+            enc_src.required_safetensors_weight_prefixes,
+            ("vision_tower.", "mm_projector."),
+        )
+        self.assertIsNone(full_src.required_safetensors_weight_prefixes)
+
 
 if __name__ == "__main__":
     unittest.main()

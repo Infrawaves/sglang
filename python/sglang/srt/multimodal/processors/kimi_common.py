@@ -21,6 +21,7 @@ from sglang.srt.multimodal.cache import (
     snapshot_media,
 )
 from sglang.srt.multimodal.cache.digest import media_identity
+from sglang.srt.multimodal.media_budget import decoding_admitted_media
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 
 _CALLER_IDENTITY_KEYS = ("hash", "pad_value", "pad_values", "identity")
@@ -32,6 +33,7 @@ class KimiLoadedImage:
 
     image: Any
     content_digest: str
+    source: Any = None
 
 
 def unwrap_kimi_images(images):
@@ -88,8 +90,9 @@ class KimiGridMMDataMixin:
             return super()._load_single_item(data, modality, *args, **kwargs)
         # hash the bytes already on the host, before nvJPEG creates a GPU tensor
         snapshot = snapshot_media(data)
-        image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
-        return KimiLoadedImage(image, snapshot.content_digest)
+        with decoding_admitted_media(snapshot.data):
+            image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
+        return KimiLoadedImage(image, snapshot.content_digest, source=data)
 
     def process_mm_data(self, input_text, images=None, **kwargs):
         return super().process_mm_data(
