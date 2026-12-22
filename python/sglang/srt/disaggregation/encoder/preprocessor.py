@@ -26,6 +26,11 @@ from sglang.srt.multimodal.encoder_preprocessing import (
     EncoderPreprocessOutput,
     invoke_encoder_preprocessor,
 )
+from sglang.srt.multimodal.media_budget import (
+    MediaThreadPool,
+    decoding_admitted_media,
+    media_budget,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import (
     _glm_effective_presize_budget,
@@ -126,6 +131,7 @@ class EncoderPreprocessor:
         model_config: ModelConfig,
         encoder_media_processor_config: EncoderMediaProcessorConfig,
         model_preprocessor: Optional[Callable] = None,
+        gpu_id: Optional[int] = None,
     ):
         self.server_args = server_args
         self.model_config = model_config
@@ -136,12 +142,19 @@ class EncoderPreprocessor:
         ).lower()
 
         self.device = get_device().device
+        self.gpu_id = gpu_id
 
         use_image_processor_gpu = envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
         self.use_image_processor_gpu = (
             use_image_processor_gpu
             and resolve_image_processor_backend(get_mm()) != "pil"
         )
+        video_gpu_env = envs.SGLANG_ENCODER_VIDEO_DECODE_USE_GPU
+        self.use_video_decode_gpu = (
+            bool(video_gpu_env.get())
+            if video_gpu_env.is_set()
+            else self.use_image_processor_gpu
+        ) and self.device == "cuda"
 
         self._load_mm_processor(server_args)
         self._supported_modalities = frozenset(
@@ -157,11 +170,21 @@ class EncoderPreprocessor:
         self.model_audio_sr = self._resolve_audio_sr()
         logger.info(f"Resolved model audio sample rate: {self.model_audio_sr} Hz")
 
-        self.preproc_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+        def _init_worker_device():
+            if (
+                self.gpu_id is not None
+                and self.device == "cuda"
+                and torch.cuda.is_available()
+            ):
+                torch.cuda.set_device(self.gpu_id)
+
+        self.preproc_executor = MediaThreadPool(
+            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get(),
+            initializer=_init_worker_device,
         )
-        self.io_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
+        self.io_executor = MediaThreadPool(
+            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get(),
+            initializer=_init_worker_device,
         )
 
     # ------------------------------------------------------------------
@@ -184,6 +207,20 @@ class EncoderPreprocessor:
                 revision=get_model().revision,
                 **image_processor_kwargs,
             )
+            if (
+                self.image_processor is not None
+                and self.model_type in ("kimi_k3", "kimi_k31")
+                and isinstance(
+                    getattr(self.image_processor, "media_proc_cfg", None), dict
+                )
+            ):
+                from sglang.srt.multimodal.processors.kimi_k3 import (
+                    _apply_k3_video_config_overrides,
+                )
+
+                self.image_processor.media_proc_cfg = _apply_k3_video_config_overrides(
+                    self.image_processor.media_proc_cfg
+                )
         except Exception as e:
             logger.warning(f"Failed to load image processor: {e}")
             self.image_processor = None
@@ -307,21 +344,36 @@ class EncoderPreprocessor:
         data,
         modality: Modality,
         frame_count_limit=None,
-        discard_alpha_channel=True,
+        discard_alpha_channel=None,
     ):
         from sglang.srt.disaggregation.encoder.server import BadRequestError, MMError
 
+        if discard_alpha_channel is None:
+            discard_alpha_channel = (
+                self.encoder_media_processor_config.discard_alpha_channel
+            )
+
         media_metadata = {}
         content_hash = None
-        if isinstance(data, dict):
-            if "url" not in data:
-                return data
-            media_metadata = {key: value for key, value in data.items() if key != "url"}
-            content_hash = parse_content_hash(data.get("content_hash"))
-            data = data["url"]
         try:
+            if isinstance(data, dict):
+                if "bytes" in data:
+                    media_metadata = {
+                        key: value for key, value in data.items() if key != "bytes"
+                    }
+                    content_hash = parse_content_hash(data.get("content_hash"))
+                    data = data["bytes"]
+                elif "url" in data:
+                    media_metadata = {
+                        key: value for key, value in data.items() if key != "url"
+                    }
+                    content_hash = parse_content_hash(data.get("content_hash"))
+                    data = data["url"]
+                else:
+                    return data
             if modality == Modality.IMAGE:
-                if content_hash is not None:
+                admitted_data = None
+                if content_hash is not None and not isinstance(data, (bytes, bytearray)):
                     snapshot = snapshot_media(data)
                     if snapshot.content_digest != content_hash:
                         raise BadRequestError(
@@ -329,12 +381,16 @@ class EncoderPreprocessor:
                             f"expected {content_hash}, got {snapshot.content_digest}"
                         )
                     data = snapshot.data
+                    admitted_data = data
+                elif isinstance(data, bytearray):
+                    data = bytes(data)
                 gpu_image_decode = (
                     self.encoder_media_processor_config.image_decode_mode
                     if self.use_image_processor_gpu
                     else False
                 )
-                img, _ = load_image(data, gpu_image_decode)
+                with decoding_admitted_media(admitted_data):
+                    img, _ = load_image(data, gpu_image_decode)
                 if (
                     discard_alpha_channel
                     and not isinstance(img, torch.Tensor)
@@ -352,7 +408,13 @@ class EncoderPreprocessor:
                     }
                 return img
             elif modality == Modality.VIDEO:
-                vid = load_video(data, frame_count_limit)
+                if isinstance(data, bytearray):
+                    data = bytes(data)
+                use_video_gpu = bool(getattr(self, "use_video_decode_gpu", False))
+                gpu_id = getattr(self, "gpu_id", None)
+                if use_video_gpu and gpu_id is not None and torch.cuda.is_available():
+                    torch.cuda.set_device(gpu_id)
+                vid = load_video(data, use_gpu=use_video_gpu)
                 if (
                     media_metadata
                     and self.encoder_media_processor_config.preserve_media_metadata
@@ -371,9 +433,19 @@ class EncoderPreprocessor:
         except CLIENT_MEDIA_EXCEPTIONS as e:
             # Not ValueError: the DP envelope classifies by `.code`, which only
             # MMError carries.
-            raise BadRequestError(f"Error while loading data {data}: {e}") from e
+            label = (
+                f"<bytes len={len(data)}>"
+                if isinstance(data, (bytes, bytearray))
+                else data
+            )
+            raise BadRequestError(f"Error while loading data {label}: {e}") from e
         except Exception as e:
-            raise RuntimeError(f"Error while loading data {data}: {e}")
+            label = (
+                f"<bytes len={len(data)}>"
+                if isinstance(data, (bytes, bytearray))
+                else data
+            )
+            raise RuntimeError(f"Error while loading data {label}: {e}")
 
     def _submit_data_loading_tasks(self, items, modalities):
         futures = []
@@ -409,10 +481,19 @@ class EncoderPreprocessor:
             )
 
             async_futures = [asyncio.wrap_future(f) for f in futures]
-            results = await asyncio.gather(*async_futures)
+            raw_results = await asyncio.gather(*async_futures, return_exceptions=True)
+            first_error = next(
+                (r for r in raw_results if isinstance(r, BaseException)), None
+            )
+            if first_error is not None:
+                if modality == Modality.VIDEO:
+                    self._close_video_decoders(
+                        [r for r in raw_results if not isinstance(r, BaseException)]
+                    )
+                raise first_error
 
             nested_results = [[] for _ in range(len(mm_items))]
-            for idx, result in zip(flat_indices, results):
+            for idx, result in zip(flat_indices, raw_results):
                 nested_results[idx].append(result)
 
             return nested_results
@@ -422,17 +503,31 @@ class EncoderPreprocessor:
                 mm_items, [modality] * len(mm_items)
             )
             async_futures = [asyncio.wrap_future(f) for f in futures]
-            return await asyncio.gather(*async_futures)
+            raw_results = await asyncio.gather(*async_futures, return_exceptions=True)
+            first_error = next(
+                (r for r in raw_results if isinstance(r, BaseException)), None
+            )
+            if first_error is not None:
+                if modality == Modality.VIDEO:
+                    self._close_video_decoders(
+                        [r for r in raw_results if not isinstance(r, BaseException)]
+                    )
+                raise first_error
+            return raw_results
 
     async def _flatten_and_load_images(self, mm_items):
         return await self._flatten_and_load_data_by_modality(mm_items, Modality.IMAGE)
 
     @staticmethod
     def _close_video_decoders(video_items) -> None:
-        for video in video_items or []:
+        for item in video_items or []:
+            video = item.get("video") if isinstance(item, dict) else item
             close = getattr(video, "close", None)
             if callable(close):
-                close()
+                try:
+                    close()
+                except Exception:
+                    logger.debug("Failed to close video decoder", exc_info=True)
 
     async def _dp_sharded_decode_single_video(
         self,
@@ -539,97 +634,97 @@ class EncoderPreprocessor:
         video_items = await asyncio.gather(*async_futures)
 
         video_processor_kwargs = {}
-        if "qwen" in self.model_type:
-            video_processed = [
-                await preprocess_video(
-                    video, video_config=self.vision_config.get("video", {})
-                )
-                for video in video_items
-            ]
-            videos, video_metadata = map(list, zip(*video_processed))
-            video_processor_kwargs["do_sample_frames"] = False
-            if video_metadata:
-                video_processor_kwargs["video_metadata"] = video_metadata
-            return videos, video_processor_kwargs
-
-        if "glm" in self.model_type:
-            budget_kwargs = glm_budget_kwargs(
-                self.video_processor,
-                user_max_image_tokens=glm_max_image_tokens_from_configs(video_configs),
-                count=len(video_items),
-                split=True,
-            )
-            if budget_kwargs is not None:
-                video_processor_kwargs.update(budget_kwargs)
-                video_configs = [
-                    _glm_effective_presize_budget(
-                        config, budget_kwargs.get("max_image_tokens")
+        try:
+            if "qwen" in self.model_type:
+                video_processed = [
+                    await preprocess_video(
+                        video, video_config=self.vision_config.get("video", {})
                     )
-                    for config in video_configs
+                    for video in video_items
                 ]
+                videos, video_metadata = map(list, zip(*video_processed))
+                video_processor_kwargs["do_sample_frames"] = False
+                if video_metadata:
+                    video_processor_kwargs["video_metadata"] = video_metadata
+                return videos, video_processor_kwargs
 
-            framed = any(isinstance(video, list) for video in video_items)
-            if framed:
-                processed = await asyncio.gather(
-                    *[
-                        asyncio.get_running_loop().run_in_executor(
-                            self.io_executor, preprocess_video_frames_sync, video
-                        )
-                        for video in video_items
-                    ]
+            if "glm" in self.model_type:
+                budget_kwargs = glm_budget_kwargs(
+                    self.video_processor,
+                    user_max_image_tokens=glm_max_image_tokens_from_configs(video_configs),
+                    count=len(video_items),
+                    split=True,
                 )
-            else:
-                parallel = get_parallel()
-                tp_size = parallel.attn_tp_size
-                sampled = None
-                if len(video_items) == 1:
-                    vr = video_items[0]
-                    config = video_configs[0]
-                    sampled = glm_sample_frame_indices(
-                        len(vr),
-                        vr.avg_fps,
-                        len(vr) / vr.avg_fps if vr.avg_fps else 0,
-                        target_fps=config.get("fps"),
-                        max_frame_count=config.get("max_frames"),
-                    )
-                if (
-                    self.server_args.mm_enable_dp_encoder
-                    and tp_size > 1
-                    and sampled is not None
-                    and len(sampled) >= max(32, tp_size * 2)
-                ):
-                    result = await self._dp_sharded_decode_single_video(
-                        video_items[0],
-                        video_configs[0],
-                        video_processor_kwargs=video_processor_kwargs,
-                        precomputed_indices=sampled,
-                    )
-                    self._close_video_decoders(video_items)
-                    return result
+                if budget_kwargs is not None:
+                    video_processor_kwargs.update(budget_kwargs)
+                    video_configs = [
+                        _glm_effective_presize_budget(
+                            config, budget_kwargs.get("max_image_tokens")
+                        )
+                        for config in video_configs
+                    ]
 
-                processed = await asyncio.gather(
-                    *[
-                        asyncio.get_running_loop().run_in_executor(
-                            self.io_executor,
-                            glm_sample_and_decode_sync,
-                            video,
-                            video_configs[index],
+                framed = any(isinstance(video, list) for video in video_items)
+                if framed:
+                    processed = await asyncio.gather(
+                        *[
+                            asyncio.get_running_loop().run_in_executor(
+                                self.io_executor, preprocess_video_frames_sync, video
+                            )
+                            for video in video_items
+                        ]
+                    )
+                else:
+                    parallel = get_parallel()
+                    tp_size = parallel.attn_tp_size
+                    sampled = None
+                    if len(video_items) == 1:
+                        vr = video_items[0]
+                        config = video_configs[0]
+                        sampled = glm_sample_frame_indices(
+                            len(vr),
+                            vr.avg_fps,
+                            len(vr) / vr.avg_fps if vr.avg_fps else 0,
+                            target_fps=config.get("fps"),
+                            max_frame_count=config.get("max_frames"),
                         )
-                        for index, video in enumerate(video_items)
-                    ]
-                )
-            videos, video_metadata = map(list, zip(*processed))
-            video_processor_kwargs["do_sample_frames"] = False
-            video_processor_kwargs["return_metadata"] = True
-            if video_metadata:
-                video_processor_kwargs["video_metadata"] = video_metadata
+                    if (
+                        self.server_args.mm_enable_dp_encoder
+                        and tp_size > 1
+                        and sampled is not None
+                        and len(sampled) >= max(32, tp_size * 2)
+                    ):
+                        return await self._dp_sharded_decode_single_video(
+                            video_items[0],
+                            video_configs[0],
+                            video_processor_kwargs=video_processor_kwargs,
+                            precomputed_indices=sampled,
+                        )
+
+                    processed = await asyncio.gather(
+                        *[
+                            asyncio.get_running_loop().run_in_executor(
+                                self.io_executor,
+                                glm_sample_and_decode_sync,
+                                video,
+                                video_configs[index],
+                            )
+                            for index, video in enumerate(video_items)
+                        ]
+                    )
+                videos, video_metadata = map(list, zip(*processed))
+                video_processor_kwargs["do_sample_frames"] = False
+                video_processor_kwargs["return_metadata"] = True
+                if video_metadata:
+                    video_processor_kwargs["video_metadata"] = video_metadata
+                return videos, video_processor_kwargs
+
+            raise NotImplementedError(
+                f"Video processing is not supported for {self.model_type} model."
+            )
+        finally:
+            # Upstream #51125: always close video decoders on every exit path.
             self._close_video_decoders(video_items)
-            return videos, video_processor_kwargs
-
-        self._close_video_decoders(video_items)
-        raise NotImplementedError(
-            f"Video processing is not supported for {self.model_type} model."
-        )
 
     async def _flatten_and_load_audios(self, mm_items):
         return await self._flatten_and_load_data_by_modality(mm_items, Modality.AUDIO)
@@ -678,7 +773,33 @@ class EncoderPreprocessor:
     ) -> tuple[EncoderPreprocessResult, List[int]]:
         """Flatten requests, run the processor once, and return batch layout."""
         flat_items, items_per_req = self._flatten_batch_requests(requests, modality)
-        result = await self.process_mm_items(flat_items, modality)
+        # Bound encoded media bytes per request (scale linearly for fused multi-request batches).
+        from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES
+
+        batch_limit = MAX_REQUEST_BYTES * max(len(requests), 1)
+        with media_budget(batch_limit):
+            result = await self.process_mm_items(flat_items, modality)
+        if self.model_type in ("kimi_k3", "kimi_k31") and modality == Modality.VIDEO:
+            actual_grids = len(result.grid_thw)
+            expected_grids = sum(items_per_req)
+            if actual_grids != expected_grids:
+                has_explicit_chunks = any(
+                    isinstance(leaf, dict)
+                    and isinstance(leaf.get("video_chunks"), list)
+                    and len(leaf["video_chunks"]) > 0
+                    for req in requests
+                    for leaf in self._flatten_nested_items(req["mm_items"])
+                )
+                if len(requests) == 1 and actual_grids > 0 and not has_explicit_chunks:
+                    # Direct /encode video calls without pre-planned video_chunks can
+                    # expand to >1 chunk grids during preprocessing; align layout to
+                    # actual produced grids for single-request video batches.
+                    items_per_req = [actual_grids]
+                elif has_explicit_chunks:
+                    raise ValueError(
+                        f"Kimi-K3 explicit video_chunks grid count mismatch: "
+                        f"planned {expected_grids}, produced {actual_grids}"
+                    )
         return result, items_per_req
 
     def _flatten_batch_requests(
@@ -699,7 +820,7 @@ class EncoderPreprocessor:
         if not (self.image_processor or model_preprocessor):
             raise ValueError("No image processor available")
         images = await self._flatten_and_load_images(mm_items)
-        if self.model_type in ["kimi_k25", "kimi_k3", "kimi_vl"]:
+        if self.model_type in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl"):
             images = self._normalize_kimi_encoder_images(images)
         original_image_sizes = [_get_original_image_size(item) for item in images]
         if model_preprocessor:
@@ -736,24 +857,40 @@ class EncoderPreprocessor:
             self.preproc_executor,
             functools.partial(self.image_processor, images=images, **image_config),
         )
-        if self.model_type == "kimi_k3":
+        if self.model_type in ("kimi_k3", "kimi_k31"):
             processor_input["original_image_sizes"] = original_image_sizes
         return processor_input
 
     async def _process_video_items(self, mm_items, model_preprocessor):
         if model_preprocessor:
-            if not self.encoder_media_processor_config.preprocess_off_event_loop:
-                return model_preprocessor(mm_items, Modality.VIDEO, self.vision_config)
+            if (
+                not self.encoder_media_processor_config.preprocess_off_event_loop
+                and self.model_type not in ("kimi_k3", "kimi_k31")
+            ):
+                return invoke_encoder_preprocessor(
+                    model_preprocessor,
+                    mm_items,
+                    Modality.VIDEO,
+                    self.vision_config,
+                    image_processor=self.image_processor,
+                    use_gpu_preprocessing=self.use_image_processor_gpu,
+                )
             videos = await self._flatten_and_load_data_by_modality(
                 mm_items, Modality.VIDEO
             )
             try:
-                return await asyncio.get_running_loop().run_in_executor(
-                    self.preproc_executor,
+                invoke = functools.partial(
+                    invoke_encoder_preprocessor,
                     model_preprocessor,
                     videos,
                     Modality.VIDEO,
                     self.vision_config,
+                    image_processor=self.image_processor,
+                    use_gpu_preprocessing=self.use_image_processor_gpu,
+                )
+                return await asyncio.get_running_loop().run_in_executor(
+                    self.preproc_executor,
+                    invoke,
                 )
             finally:
                 self._close_video_decoders(videos)
@@ -881,9 +1018,9 @@ class EncoderPreprocessor:
         attrs = _mm_grid_attrs[modality]
         model_type = (self.model_type or "").lower()
         if modality == Modality.IMAGE:
-            # Kimi K2.5/K3 emit grid_thws, while Kimi-VL emits image_grid_hws.
+            # Kimi K2.5/K3/K3.1 emit grid_thws, while Kimi-VL emits image_grid_hws.
             # Other model types keep the generic attr order above.
-            if model_type in ("kimi_k25", "kimi_k3"):
+            if model_type in ("kimi_k25", "kimi_k3", "kimi_k31"):
                 attrs = ("grid_thws", "image_grid_thw", "image_grid_hws")
             elif model_type == "kimi_vl":
                 attrs = ("image_grid_hws", "image_grid_thw", "grid_thws")
@@ -947,8 +1084,8 @@ class EncoderPreprocessor:
             return self._get_feat_extract_output_lengths(input_length)
         else:
             if (
-                self.model_type in ["kimi_k25", "kimi_k3", "kimi_vl"]
-                and modality == Modality.IMAGE
+                self.model_type in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl")
+                and modality in (Modality.IMAGE, Modality.VIDEO)
             ):
                 return self._kimi_tokens_from_patch_grid(grid)
             merge_size = getattr(self.image_processor, "merge_size", 2)
@@ -1048,10 +1185,24 @@ class EncoderPreprocessor:
         """Number of grid entries each leaf produces under the model's processor.
 
         Most processors map 1 leaf -> 1 grid. Kimi-VL/K2.5/K3 image processors expand
-        a leaf shaped {"type": "image", "image": [pil1, pil2, ...]} into N grids.
+        a leaf shaped {"type": "image", "image": [pil1, pil2, ...]} into N grids, and
+        Kimi-K3 video requests with explicit ``video_chunks`` expand into M chunk grids.
         """
+        if self.model_type in ("kimi_k3", "kimi_k31") and modality == Modality.VIDEO:
+            counts = []
+            for leaf in leaves:
+                if (
+                    isinstance(leaf, dict)
+                    and isinstance(leaf.get("video_chunks"), list)
+                    and len(leaf["video_chunks"]) > 0
+                ):
+                    counts.append(len(leaf["video_chunks"]))
+                else:
+                    counts.append(1)
+            return counts
+
         if (
-            self.model_type not in ("kimi_k25", "kimi_k3", "kimi_vl")
+            self.model_type not in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl")
             or modality != Modality.IMAGE
         ):
             return [1] * len(leaves)
