@@ -185,8 +185,8 @@ def cp_interleave_to_sequence_order(hidden_states, forward_batch):
 
 
 def _use_interleave_rows(x) -> bool:
-    """interleave_rows is a Triton kernel: any GPU device, contiguous rows."""
-    return x.device.type != "cpu" and x.is_contiguous()
+    """Triton row copies require a feature axis; token IDs are 1-D."""
+    return x.ndim >= 2 and x.device.type != "cpu" and x.is_contiguous()
 
 
 def _sequence_gather_index(metadata) -> Optional[torch.Tensor]:

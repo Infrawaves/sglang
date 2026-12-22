@@ -90,6 +90,7 @@ def gather_rows_by_index(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
     """Row-wise ``x.index_select(0, index)`` as one coalesced copy kernel."""
     assert x.device.type != "cpu" and x.is_contiguous() and x.ndim >= 2
     assert index.device == x.device and index.ndim == 1
+    assert index.is_contiguous()
     out = x.new_empty((index.shape[0], *x.shape[1:]))
     width = math.prod(x.shape[1:])
     if index.shape[0] and width:
@@ -134,6 +135,7 @@ def scatter_rows_by_index(
     """
     assert x.device.type != "cpu" and x.is_contiguous() and x.ndim >= 2
     assert dst_to_src.device == x.device and dst_to_src.ndim == 1
+    assert dst_to_src.is_contiguous()
     assert dst_to_src.shape[0] == output_rows
     out = x.new_empty((output_rows, *x.shape[1:]))
     width = math.prod(x.shape[1:])
