@@ -21,11 +21,6 @@ import torch
 from sglang.srt.runtime_context import get_parallel
 
 
-# Interleave shards pad each rank to this many rows. k3_ar_fusion's MoE front
-# all-gather requires n_local % 4 == 0; other CP kernels accept any equal length.
-_CP_LOCAL_ROW_ALIGN = 4
-
-
 def get_cp_padding_align_size() -> int:
     """Return the token-count alignment required by the active CP strategy."""
     from sglang.srt.layers.cp.base import is_zigzag
@@ -33,7 +28,7 @@ def get_cp_padding_align_size() -> int:
     attn_cp_size = get_parallel().attn_cp_size
     if is_zigzag():
         return attn_cp_size * 2
-    return _CP_LOCAL_ROW_ALIGN
+    return attn_cp_size
 
 
 def physical_rank_len(logical_tokens: List[int]) -> int:

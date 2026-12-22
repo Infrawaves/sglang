@@ -16,10 +16,7 @@ from sglang.srt.layers.cp.interleave import (
     position_owned_rows_per_request,
     run_indexer_with_kv_gather,
 )
-from sglang.srt.layers.cp.padding import (
-    get_cp_padding_align_size,
-    physical_rank_len,
-)
+from sglang.srt.layers.cp.padding import physical_rank_len
 from sglang.srt.layers.cp.utils import cp_interleave_input_ids
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -133,7 +130,7 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
             runner.model_runner.model, "prepare_cp_inputs"
         )
         # Each local shard is CP-aligned before rank-major MoE all-gather.
-        alignment = get_parallel().attn_cp_size * get_cp_padding_align_size()
+        alignment = get_parallel().attn_cp_size ** 2
         capacity = (runner.max_num_tokens + alignment - 1) // alignment * alignment
         result.input_ids_global = torch.zeros(
             capacity, dtype=torch.int64, device=runner.device

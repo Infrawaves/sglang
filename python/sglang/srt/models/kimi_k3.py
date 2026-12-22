@@ -129,13 +129,9 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-    eager_on_graph,
-)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -2014,19 +2010,6 @@ class KimiK3MoE(nn.Module):
         shared_output = hidden_states.new_empty((num_tokens, hidden_size))
         self._forward_routed(hidden_states, router_logits, routed_input, latent)
         self._forward_shared(gate_up, shared_output)
-        if prefix_sum is not None:
-            # The shared output's reduce-scatter folds the residual add into its
-            # epilogue when the tuned collective takes this batch.
-            shared_with_res = k3_sp_collective.reduce_scatter_res_cp(
-                shared_output, prefix_sum
-            )
-            if shared_with_res is not None:
-                latent_rows = latent.new_empty((rows, self.moe_hidden_size))
-                group.reduce_scatter_tensor(latent_rows, latent)
-                out_rows, _ = self.routed_expert_up_proj(
-                    self._latent_norm(latent_rows)
-                )
-                return out_rows + shared_with_res
         # One reduce-scatter carries both partial sums: their rows match.
         combined = torch.cat([latent, shared_output], dim=1)
         combined_rows = combined.new_empty((rows, self.moe_hidden_size + hidden_size))
@@ -2066,23 +2049,9 @@ class KimiK3MoE(nn.Module):
         return out.view(num_tokens, hidden_size)
 
 
-# Small BCG buckets run the KDA body on their live rows as an eager split op;
-# larger buckets keep the captured graph (a break per layer is not worth it).
-_KDA_EXACT_ROWS_MAX_BUCKET = 256
-
-
-def _kda_exact_rows_applies(forward_batch: ForwardBatch) -> bool:
-    if not is_in_breakable_cuda_graph() or not is_interleave_extend(forward_batch):
-        return False
-    graph_num_tokens = forward_batch.attn_cp_metadata.graph_num_tokens
-    return (
-        graph_num_tokens is not None
-        and graph_num_tokens <= _KDA_EXACT_ROWS_MAX_BUCKET
-    )
-
-
 class KimiK3DeltaAttention(nn.Module):
     """KDA attention; optional full-rank gate."""
+
     def __init__(
         self,
         layer_idx: int,
@@ -2715,39 +2684,7 @@ class KimiK3DeltaAttention(nn.Module):
         # Under interleave prefill CP the boundary hands the CP shards
         # gathered rank-major; the recurrence needs sequence order.
         gathered_rows = hidden_states.shape[0]
-        if _kda_exact_rows_applies(forward_batch):
-            # Small BCG buckets: run the KDA body on the live rows only as an
-            # eager split op, writing back into the captured bucket shape.
-            return self._bcg_pre_o_proj_exact(hidden_states)
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
-        core_attn_out = self._pre_o_proj_sequence_order(hidden_states, forward_batch)
-        # Back to the boundary's interleave rows before o_proj, whose input is
-        # narrower than its output; o_proj is row-wise.
-        return cp_sequence_to_interleave_order(
-            core_attn_out, forward_batch, gathered_rows
-        )
-
-    def _allocate_pre_o_proj(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # The graph break precedes o_proj: rows are gathered, heads are TP-local.
-        return hidden_states.new_empty(
-            (hidden_states.shape[0], self.o_proj.input_size_per_partition)
-        )
-
-    @eager_on_graph(output_factory=_allocate_pre_o_proj)
-    def _bcg_pre_o_proj_exact(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        forward_batch = get_forward_batch()
-        live = int(forward_batch.attn_cp_metadata.total_seq_lens)
-        if live == 0:
-            return self._allocate_pre_o_proj(hidden_states).zero_()
-        seq = cp_interleave_to_sequence_order(hidden_states, forward_batch)[:live]
-        core_attn_out = self._pre_o_proj_sequence_order(seq, forward_batch)
-        return cp_sequence_to_interleave_order(
-            core_attn_out, forward_batch, hidden_states.shape[0]
-        )
-
-    def _pre_o_proj_sequence_order(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
-    ) -> torch.Tensor:
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
@@ -2795,7 +2732,12 @@ class KimiK3DeltaAttention(nn.Module):
         if not fused_onorm:
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
-        return core_attn_out.squeeze(0).flatten(-2)
+        core_attn_out = core_attn_out.squeeze(0).flatten(-2)
+        # Back to the boundary's interleave rows before o_proj, whose input is
+        # narrower than its output; o_proj is row-wise.
+        return cp_sequence_to_interleave_order(
+            core_attn_out, forward_batch, gathered_rows
+        )
 
     def forward(
         self,

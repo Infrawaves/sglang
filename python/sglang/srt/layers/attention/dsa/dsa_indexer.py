@@ -36,7 +36,10 @@ from sglang.srt.layers.attention.dsa.dcp_row_plan import (
     DcpRowPlan,
     dcp_gather_index_k_planned,
 )
-from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+    BaseIndexerMetadata,
+    DSAIndexerMetadata,
+)
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
 from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     GRAPH_WEIGHTS_PROJ_LORA_ERROR,
@@ -2179,8 +2182,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 dtype=torch.float32,
                 device=x_meta.device,
             )
-            kvcache_range = metadata.get_indexer_kvcache_range()
-            ks = None if kvcache_range is None else kvcache_range[0]
+            # Dummy scores are row-local. Only the fused SGL prefill dispatch
+            # needs packed starts; its short-row kernels never read the scores.
+            ks = None
+            if (
+                isinstance(metadata, DSAIndexerMetadata)
+                and metadata.topk_backend.is_sgl_kernel()
+                and not metadata.force_unfused_topk
+                and envs.SGLANG_DSA_FUSE_TOPK.get()
+            ):
+                kvcache_range = metadata.get_indexer_kvcache_range()
+                if kvcache_range is not None:
+                    ks = kvcache_range[0]
             raw_topk_result = metadata.topk_transform(
                 dummy_logits, self.index_topk, ks=ks
             )

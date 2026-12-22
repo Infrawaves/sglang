@@ -47,16 +47,16 @@ class _State:
 
 
 _STATE: Optional[_State] = None
-_CP_STATE: Optional[_State] = None
 _INITIALIZED = False
-_CP_INITIALIZED = False
 _O_PROJ_RESULT_BUFFERS: dict[int, torch.Tensor] = {}
 
 
-def _probe_state(
-    group: GroupCoordinator, a2a_allowed: tuple[str, ...]
-) -> Optional[_State]:
-    """Build the collective state over ``group``, or None outside its envelope."""
+def _init_state() -> Optional[_State]:
+    global _STATE, _INITIALIZED
+    if _INITIALIZED:
+        return _STATE
+    _INITIALIZED = True
+
     explicit = envs.SGLANG_K3_SP_COLLECTIVE.is_set()
     if explicit and not envs.SGLANG_K3_SP_COLLECTIVE.get():
         return None
@@ -67,6 +67,7 @@ def _probe_state(
     from sglang.srt.utils.common import get_device_sm
 
     a2a = get_exec().moe.moe_a2a_backend
+    group = get_parallel().attn_tp_group
     comm = group.ca_comm
     device_sm = get_device_sm()
     is_custom_allreduce = isinstance(comm, CustomAllReduceV2)
@@ -79,7 +80,7 @@ def _probe_state(
     if (
         device_sm not in (100, 103)
         or group.world_size not in _SUPPORTED_WORLD_SIZES
-        or a2a not in a2a_allowed
+        or a2a not in ("megamoe", "deepep")
         or not is_custom_allreduce
         or comm_disabled
         or not has_multicast
@@ -101,7 +102,7 @@ def _probe_state(
         (logger.warning if explicit else logger.info)(message)
         return None
 
-    from sglang.kernels.ops.communication import sp_collective
+    from sglang.kernels.ops.communication import attn_res_collective, sp_collective
 
     # Refuse to enable without a checked-in table for this exact device.
     if (
@@ -121,25 +122,8 @@ def _probe_state(
         return None
 
     sp_collective.register_comm(comm.obj)
-    return _State(group, comm)
-
-
-def _init_state() -> Optional[_State]:
-    global _STATE, _INITIALIZED
-    if _INITIALIZED:
-        return _STATE
-    _INITIALIZED = True
-
-    state = _probe_state(get_parallel().attn_tp_group, ("megamoe", "deepep"))
-    if state is None:
-        return None
-    group, comm = state.group, state.comm
-    explicit = envs.SGLANG_K3_SP_COLLECTIVE.is_set()
-
-    from sglang.kernels.ops.communication import attn_res_collective
-
     attn_res_collective.register_comm(comm.obj)
-    _STATE = state
+    _STATE = _State(group, comm)
     logger.info(
         "K3 SP collective enabled (TP%d, fused RS residual + AG)",
         group.world_size,
@@ -187,31 +171,6 @@ def _create_sp_symm_buffers(state: _State) -> None:
 
 def enabled() -> bool:
     return _init_state() is not None
-
-
-def _init_cp_state() -> Optional[_State]:
-    """The same collective over the attention-CP group under CP-TP group
-    sharing, where the TP group is the CP group (``attn_cp_group is tp_group``).
-    The SP-MoE state above runs over the attention-TP group, which is one rank
-    wide there."""
-    global _CP_STATE, _CP_INITIALIZED
-    if _CP_INITIALIZED:
-        return _CP_STATE
-    _CP_INITIALIZED = True
-    parallel = get_parallel()
-    if not parallel.enable_cp_tp_group_sharing:
-        return None
-    _CP_STATE = _probe_state(parallel.attn_cp_group, ("megamoe", "deepep", "none"))
-    if _CP_STATE is not None:
-        logger.info(
-            "K3 SP collective enabled for attention CP (CP%d, fused RS residual)",
-            _CP_STATE.group.world_size,
-        )
-    return _CP_STATE
-
-
-def cp_enabled() -> bool:
-    return _init_cp_state() is not None
 
 
 def install_o_proj_wrapper(o_proj) -> None:
@@ -416,21 +375,7 @@ def reduce_scatter_res(
     tensor: torch.Tensor, residual: Optional[torch.Tensor]
 ) -> Optional[torch.Tensor]:
     """Return a fused local shard, or None when the NCCL fallback should run."""
-    return _reduce_scatter_res_with(_init_state(), tensor, residual)
-
-
-def reduce_scatter_res_cp(
-    tensor: torch.Tensor, residual: Optional[torch.Tensor]
-) -> Optional[torch.Tensor]:
-    """``reduce_scatter_res`` over the attention-CP group (CP-TP group sharing)."""
-    return _reduce_scatter_res_with(_init_cp_state(), tensor, residual)
-
-
-def _reduce_scatter_res_with(
-    state: Optional[_State],
-    tensor: torch.Tensor,
-    residual: Optional[torch.Tensor],
-) -> Optional[torch.Tensor]:
+    state = _init_state()
     if state is None or not _eligible(state, tensor, residual):
         return None
     from sglang.kernels.ops.communication import sp_collective

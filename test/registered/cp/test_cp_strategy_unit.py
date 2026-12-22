@@ -157,6 +157,65 @@ class TestPrefillCPBCGReplay(CustomTestCase):
             cp_strategy="zigzag",
         )
 
+    def test_mm_replay_preserves_bucket_and_exports_live_embeddings(self):
+        """Bucket padding must not become image placeholders or draft input rows."""
+        from contextlib import nullcontext
+
+        from sglang.srt.layers.cp.bcg import bcg
+
+        ids = torch.arange(96)
+        local = torch.empty(24, 1)
+        adapter = bcg.PrefillCPBCGInput(
+            input_embeds=local, positions=torch.empty(24), bucket_local_tokens={96: 24}
+        )
+        static = SimpleNamespace(
+            input_ids=ids, positions=ids, extend_num_tokens=93, input_embeds=local
+        )
+        outer = SimpleNamespace(input_ids=ids[:93], mm_input_embeds=None)
+
+        def embed(batch):
+            self.assertIsNone(batch.input_embeds)
+            self.assertEqual(batch.input_ids.numel(), 93)
+            batch.mm_input_embeds = batch.input_ids.float()[:, None] + 100
+            return batch.mm_input_embeds, batch.positions, {}
+
+        pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        model = SimpleNamespace(
+            pp_group=pp,
+            prepare_cp_inputs=embed,
+            lm_head=None,
+            logits_processor=lambda ids, hidden, head, batch, aux: batch.mm_input_embeds,
+        )
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(model=model, pp_group=pp),
+            prefill_cp_bcg_input=adapter,
+            _prefill_forward_context=lambda *a, **kw: nullcontext(),
+            backend=SimpleNamespace(replay=lambda *a: local),
+        )
+        with (
+            patch.object(bcg, "prepare_cp_forward", return_value=None),
+            patch.object(
+                bcg, "cp_split_before_forward", lambda x, p, b: (x[::4], p[::4])
+            ),
+            patch.object(
+                bcg, "cp_gather_after_forward", return_value=torch.empty(96, 1)
+            ),
+            patch.object(torch.cuda, "current_stream", return_value=None),
+        ):
+            adapter.prepare(runner, static, static_num_tokens=96, capture=False)
+            self.assertIs(static.input_ids, ids)
+            torch.testing.assert_close(local[:, 0], ids[:93:4].float() + 100)
+            result = bcg.execute_prefill_cp_bcg(runner, outer, static, 96, 93)
+            torch.testing.assert_close(result[:, 0], ids[:93].float() + 100)
+            saved = static.input_embeds
+            with (
+                patch.object(model, "prepare_cp_inputs", side_effect=ValueError("MM")),
+                self.assertRaisesRegex(ValueError, "MM"),
+            ):
+                adapter.prepare(runner, static, static_num_tokens=96, capture=False)
+            self.assertIs(static.input_ids, ids)
+            self.assertIs(static.input_embeds, saved)
+
     def test_interleave_replay_uses_total_tokens_across_requests(self):
         """A captured token shape remains reusable when request boundaries change."""
         runner = self._make_runner()
