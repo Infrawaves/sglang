@@ -1338,6 +1338,10 @@ _DFLASH_VERIFY_BS_BUCKETS: Tuple[int, ...] = (
 
 def dflash_verify_bs_bucket(bs: int) -> int:
     """Smallest fixed bucket >= bs; above the table, 1.5x geometric steps."""
+    if bs < 0:
+        raise ValueError("DFLASH verify batch size must be non-negative")
+    if bs == 0:
+        return 0
     for bucket in _DFLASH_VERIFY_BS_BUCKETS:
         if bs <= bucket:
             return bucket
@@ -1364,6 +1368,11 @@ def build_speculative_verify_target_probs(
     device = next_token_logits.device
     rows = bs * draft_token_num
     padded_rows = dflash_verify_bs_bucket(bs) * draft_token_num
+    if bs == 0:
+        return next_token_logits.new_empty(
+            (0, draft_token_num, next_token_logits.shape[-1]),
+            dtype=torch.result_type(next_token_logits, sampling_info.temperatures),
+        )
     pad_rows = padded_rows - rows
 
     def expand(values: torch.Tensor, pad_value: float | int) -> torch.Tensor:

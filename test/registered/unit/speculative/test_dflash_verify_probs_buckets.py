@@ -43,6 +43,25 @@ class TestDflashVerifyProbsBuckets(CustomTestCase):
         for bs in (1025, 1500, 2000, 3000, 4000):
             self.assertLessEqual(dflash_verify_bs_bucket(bs), bs * 3 // 2)
 
+    def test_empty_verify_preserves_probability_layout(self):
+        """Empty batches have no row zero to gather and no top-k to reduce."""
+        self.assertEqual(dflash_verify_bs_bucket(0), 0)
+        with self.assertRaises(ValueError):
+            dflash_verify_bs_bucket(-1)
+        logits = torch.empty((0, 16), dtype=torch.bfloat16)
+        for indices in (None, torch.empty(0, dtype=torch.long)):
+            probs = build_speculative_verify_target_probs(
+                next_token_logits=logits,
+                sampling_info=_sampling_info(0, need_top_k=True, need_top_p=True),
+                draft_token_num=5,
+                bs=0,
+                row_to_request=indices,
+                logit_rows=indices,
+            )
+            self.assertEqual(probs.shape, (0, 5, 16))
+            self.assertEqual(probs.device, logits.device)
+            self.assertEqual(probs.dtype, torch.float32)
+
     def test_output_storage_is_bucket_sized(self):
         """All full-vocabulary verify allocations must come from bucket-sized
         storage, so forward_stream reuses one segment per bucket instead of
