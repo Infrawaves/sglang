@@ -40,7 +40,7 @@ from sglang.srt.layers.layer_boundary.adapters.attention import (
     get_attn_tp_context,
     tp_gather,
 )
-from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
+from sglang.srt.layers.layer_boundary.contracts import ProjectionFusion, ReadoutFusion
 from sglang.srt.layers.layer_boundary.layout import (
     SumGroup,
     _cp_shard_token_rows,
@@ -48,6 +48,7 @@ from sglang.srt.layers.layer_boundary.layout import (
 )
 from sglang.srt.layers.layer_boundary.output import (
     DeferredFinalize,
+    DeferredProjection,
     UnreducedOutput,
     complete_owed,
 )
@@ -289,7 +290,9 @@ def _attn_input_scattered(
 
 
 def _run_entry(
-    hidden_states: Union[torch.Tensor, UnreducedOutput, DeferredFinalize],
+    hidden_states: Union[
+        torch.Tensor, UnreducedOutput, DeferredFinalize, DeferredProjection
+    ],
     residual: Optional[torch.Tensor],
     forward_batch: ForwardBatch,
     norm: torch.nn.Module,
@@ -298,6 +301,7 @@ def _run_entry(
     is_plain_add: bool,
     carried_fusions: Tuple[Callable, ...],
     carried_read_fusions: Tuple[ReadoutFusion, ...] = (),
+    projection_fusions: Tuple[ProjectionFusion, ...] = (),
     read: ResidualReadout = NORM_READOUT,
     expected_sum: Optional[SumGroup] = None,
     completed_step: Optional[Callable] = None,
@@ -329,6 +333,12 @@ def _run_entry(
         read = bound
     if residual is not None and update.is_plain_add != is_plain_add:
         raise RuntimeError("producer update does not match the boundary's capability")
+    if pending is not None and isinstance(pending.owed, DeferredProjection):
+        for fused in projection_fusions:
+            result = fused.run(pending.owed, residual, forward_batch)
+            if result is not None:
+                return read.read(result, norm)
+        hidden_states = pending.project_deferred()
     if pending is not None:
         if isinstance(pending.owed, DeclaredSum):
             if pending.owed.group is not expected_sum:
@@ -563,11 +573,13 @@ def _then_attn_cp_gather(
     **call,
 ):
     """DSA and MLA CP: complete this rank's shard, then gather the shards, of
-    equal length, over the attention-CP group. The residual stays on the
-    shard."""
+    equal length, over the attention-CP group, unless the read's own kernel
+    already gathered them (GatheredInput). The residual stays on the shard."""
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
+    if isinstance(hidden_states, GatheredInput):
+        return hidden_states.value, residual
     return attn_cp_interleave_gather(hidden_states), residual
 
 
