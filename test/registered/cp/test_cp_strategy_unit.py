@@ -157,6 +157,39 @@ class TestPrefillCPBCGReplay(CustomTestCase):
             cp_strategy="zigzag",
         )
 
+    def test_mm_replay_requires_single_axis_positions(self):
+        """A CP graph with a 1-D position buffer cannot replay mRoPE images."""
+        prepare = SimpleNamespace(prepare_cp_inputs=lambda batch: None)
+        models = [
+            (SimpleNamespace(), False),
+            (prepare, True),
+            (SimpleNamespace(**vars(prepare), is_mrope_enabled=False), True),
+            (SimpleNamespace(**vars(prepare), is_mrope_enabled=True), False),
+            (
+                SimpleNamespace(
+                    **vars(prepare),
+                    language_model=SimpleNamespace(is_mrope_enabled=True),
+                ),
+                False,
+            ),
+        ]
+        runner = SimpleNamespace(device="cpu", max_num_tokens=16)
+        for model, supported in models:
+            with (
+                self.subTest(model=model),
+                get_parallel().override(attn_cp_size=2, attn_dcp_size=2),
+            ):
+                runner.model_runner = SimpleNamespace(
+                    model=model,
+                    model_config=SimpleNamespace(hidden_size=4),
+                    dtype=torch.float32,
+                )
+                adapter = InterleaveCPBCGInput.create(runner)
+                self.assertEqual(adapter.allows_replay(1, 16, [0], True), supported)
+                self.assertTrue(adapter.allows_replay(1, 16, [0], False))
+                self.assertFalse(adapter.allows_replay(0, 16, [0], True))
+                self.assertFalse(adapter.allows_replay(1, 16, None, True))
+
     def test_mm_replay_preserves_bucket_and_exports_live_embeddings(self):
         """Bucket padding must not become image placeholders or draft input rows."""
         from contextlib import nullcontext

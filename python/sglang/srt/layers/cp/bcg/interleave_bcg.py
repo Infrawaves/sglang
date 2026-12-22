@@ -4,6 +4,8 @@ Keep full-sequence KPool positions separate from the local DSA positions.
 Graph row capacity is fixed while live token counts and prefix state can change.
 """
 
+from typing import Protocol, runtime_checkable
+
 import torch
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -118,16 +120,27 @@ def fill_graph_gather_index(
     out[total:].copy_(spare[:need])
 
 
+@runtime_checkable
+class _HasMropeFlag(Protocol):
+    is_mrope_enabled: bool
+
+
+def _uses_mrope(model) -> bool:
+    return isinstance(model, _HasMropeFlag) and model.is_mrope_enabled
+
+
 class InterleaveCPBCGInput(PrefillCPBCGInput):
-    # Multimodal batches replay only when the model exposes prepare_cp_inputs,
-    # which PrefillCPBCGInput.prepare calls to inject their embeddings.
+    # CP replay supplies 1-D positions before the runner can select mRoPE.
     mm_replay_supported = False
 
     @classmethod
     def create(cls, runner):
         result = super().create(runner)
-        result.mm_replay_supported = hasattr(
-            runner.model_runner.model, "prepare_cp_inputs"
+        model = runner.model_runner.model
+        result.mm_replay_supported = (
+            callable(getattr(model, "prepare_cp_inputs", None))
+            and not _uses_mrope(model)
+            and not _uses_mrope(getattr(model, "language_model", None))
         )
         # Each local shard is CP-aligned before rank-major MoE all-gather.
         alignment = get_parallel().attn_cp_size ** 2
