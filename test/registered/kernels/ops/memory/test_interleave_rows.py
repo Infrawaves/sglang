@@ -3,6 +3,8 @@ interleave CP row order, in both directions, including the zero padding of a
 partial last token group and row counts whose element offsets overflow int32."""
 
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -31,6 +33,77 @@ def _to_rank_major_ref(x: torch.Tensor, cp_size: int, output_rows: int) -> torch
     return (
         padded.reshape(-1, cp_size, *x.shape[1:]).transpose(0, 1).flatten(0, 1)
     ).contiguous()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
+@pytest.mark.parametrize("indexed", [False, True])
+def test_token_ids_and_feature_rows(indexed):
+    """Non-A2A token IDs and feature rows must follow the same padded layout."""
+    from sglang.srt.layers.cp import interleave, utils
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    ids = torch.arange(11, 16, device=_DEVICE)
+    metadata = interleave.InterleaveContextParallelMetadata(
+        total_seq_lens=5, per_rank_actual_token=[4, 4]
+    )
+    if indexed:
+        metadata.local_sequence_rows = ids.new_tensor([1, 3])
+        metadata.gather_index = ids.new_tensor([4, 0, 5, 1, 6])
+        metadata.scatter_index = ids.new_tensor([1, 3, -1, -1, 0, 2, 4, -1])
+        expected = ids.new_tensor([12, 14, 0, 0, 11, 13, 15, 0])
+    else:
+        expected = ids.new_tensor([11, 13, 15, 0, 12, 14, 0, 0])
+    batch = SimpleNamespace(
+        cp_active=True, forward_mode=ForwardMode.EXTEND, attn_cp_metadata=metadata
+    )
+    with (
+        patch.object(
+            interleave, "get_parallel", return_value=SimpleNamespace(attn_cp_size=2)
+        ),
+        patch.object(
+            utils,
+            "get_moe_a2a_backend",
+            return_value=SimpleNamespace(is_none=lambda: True),
+        ),
+    ):
+        if indexed:
+            reordered = utils.cp_interleave_input_ids(ids, batch)
+        else:
+            reordered = interleave.cp_sequence_to_interleave_order(ids, batch, 8)
+        torch.testing.assert_close(reordered, expected)
+        torch.testing.assert_close(
+            interleave.cp_interleave_to_sequence_order(reordered, batch), ids
+        )
+        for width in (1, 128):
+            x = ids[:, None].repeat(1, width).bfloat16()
+            assert interleave._use_interleave_rows(x)
+            rows = interleave.cp_sequence_to_interleave_order(x, batch, 8)
+            torch.testing.assert_close(
+                rows, expected[:, None].expand(-1, width).bfloat16()
+            )
+            torch.testing.assert_close(
+                interleave.cp_interleave_to_sequence_order(rows, batch), x
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
+def test_indexed_rows_reject_strided_indices():
+    from sglang.kernels.ops.memory.interleave_rows import (
+        gather_rows_by_index,
+        scatter_rows_by_index,
+    )
+
+    x = torch.arange(16, device=_DEVICE).reshape(4, 4)
+    index = x.new_tensor([2, 0, 1, 0, 3, 0, 0, 0])[::2]
+    with pytest.raises(AssertionError):
+        gather_rows_by_index(x, index)
+    with pytest.raises(AssertionError):
+        scatter_rows_by_index(x, index, 4)
+    expected = x.index_select(0, index)
+    torch.testing.assert_close(gather_rows_by_index(x, index.contiguous()), expected)
+    torch.testing.assert_close(
+        scatter_rows_by_index(x, index.contiguous(), 4), expected
+    )
 
 
 def _padded_rows(tokens: int, cp_size: int) -> int:

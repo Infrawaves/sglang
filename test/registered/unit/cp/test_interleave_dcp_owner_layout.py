@@ -183,6 +183,76 @@ class TestPositionOwnerLayout(CustomTestCase):
             written.append(loc)
         self.assertEqual(sorted(torch.cat(written).tolist()), sorted(slots.tolist()))
 
+    def test_k_only_prefix_hits_use_local_scores_and_owned_slots(self):
+        """Packed KV starts can exceed the dummy score width even for short requests."""
+        from sglang.srt.layers.attention.dsa import dsa_indexer
+        from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+            DSAIndexerMetadata,
+            DSATopKBackend,
+            TopkTransformMethod,
+        )
+
+        requests = [(1020, 4), (1020, 4), (508, 4)]
+        batch, positions = _forward_batch(0, requests)
+        cp = batch.attn_cp_metadata
+        slots = positions + torch.arange(3).repeat_interleave(4) * 4096
+        cp.local_out_cache_loc = slots[cp.local_sequence_rows]
+        batch.out_cache_loc = slots
+        starts = torch.tensor([0, 1024, 2048], dtype=torch.int32)
+        lengths = torch.tensor([1021, 1021, 509], dtype=torch.int32)
+        attn = SimpleNamespace(
+            dsa_seqlens_expanded=lengths,
+            indexer_k_start_end=(starts, starts + lengths),
+            cu_seqlens_q=torch.arange(4, dtype=torch.int32),
+            topk_indices_offset=starts,
+            seq_lens_cpu_max=2048,
+        )
+        metadata = DSAIndexerMetadata(
+            attn_metadata=attn,
+            topk_transform_method=TopkTransformMethod.RAGGED,
+            topk_backend=DSATopKBackend.TORCH,
+            force_unfused_topk=True,
+        )
+        stored = {}
+        indexer = SimpleNamespace(
+            index_topk=2048,
+            use_dsa_indexer_fusion=False,
+            _aiter_fused_fp8_active=lambda batch: False,
+            _get_k_bf16=lambda x, positions: x,
+            _store_index_k_cache=lambda **kwargs: stored.update(kwargs),
+        )
+        key = torch.arange(4).view(4, 1)
+        output = torch.full((4, 2048), -1, dtype=torch.int32)
+        skip = dsa_indexer.Indexer._should_skip_logits_computation
+        self.assertTrue(skip(indexer, batch, metadata))
+        attn.seq_lens_cpu_max = 2049
+        self.assertFalse(skip(indexer, batch, metadata))
+        attn.seq_lens_cpu_max = 1024
+        with _topology(rank=0), patch.object(
+            dsa_indexer, "dsa_shards_index_k", return_value=True
+        ):
+            for buffer in (None, output):
+                result = dsa_indexer.Indexer._forward_cuda_k_only(
+                    indexer,
+                    key,
+                    key[:, 0],
+                    batch,
+                    0,
+                    None,
+                    metadata,
+                    topk_result=buffer,
+                )
+                if buffer is not None:
+                    self.assertIsNone(result)
+                    self.assertTrue(torch.all(buffer[3] == -1))
+                    result = buffer[:3]
+                self.assertEqual(stored["out_cache_loc"].tolist(), [1020, 5116, 8700])
+                torch.testing.assert_close(stored["key"], key[:3])
+                for row, length in zip(result, lengths.tolist()):
+                    self.assertEqual(
+                        sorted(row[row != -1].tolist()), list(range(length))
+                    )
+
     def test_graph_indexer_stores_the_local_index_k_on_the_owner(self):
         """The prefill-graph DSA indexer keeps the local (ungathered) index-K under
         PCP+DCP; it must write that shard to the owner's slots, not demand a

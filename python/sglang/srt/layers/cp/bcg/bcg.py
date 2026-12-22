@@ -231,10 +231,21 @@ class PrefillCPBCGInput:
         global_positions = forward_batch.positions[:raw_tokens]
         is_first_pp_rank = runner.model_runner.pp_group.is_first_rank
         if is_first_pp_rank:
-            global_input_ids = forward_batch.input_ids[:raw_tokens]
-            global_input_embeds = runner.model_runner.model.get_input_embeddings()(
-                global_input_ids
-            )
+            model = runner.model_runner.model
+            input_ids = forward_batch.input_ids
+            if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
+                # MM placeholders belong to live rows, not the captured bucket.
+                # The CP-local embedding buffer cannot hold global embeddings.
+                input_embeds = forward_batch.input_embeds
+                try:
+                    forward_batch.input_ids = input_ids[:raw_tokens]
+                    forward_batch.input_embeds = None
+                    global_input_embeds, _, _ = prepare_inputs(forward_batch)
+                finally:
+                    forward_batch.input_ids = input_ids
+                    forward_batch.input_embeds = input_embeds
+            else:
+                global_input_embeds = model.get_input_embeddings()(input_ids[:raw_tokens])
             local_input_embeds, local_positions = cp_split_before_forward(
                 global_input_embeds,
                 global_positions,
@@ -350,6 +361,11 @@ def execute_prefill_cp_bcg(
             hidden_states, hidden_states_before_norm = hidden_states
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
+        # Draft extend consumes the target's global, unpadded MM embeddings.
+        if static_forward_batch.mm_input_embeds is not None:
+            forward_batch.mm_input_embeds = static_forward_batch.mm_input_embeds[
+                :raw_num_tokens
+            ]
         return model.logits_processor(
             forward_batch.input_ids,
             hidden_states,

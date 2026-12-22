@@ -83,13 +83,16 @@ def pcg_dsa_indexer_prefill_split(
     in_cp = forward_batch.attn_cp_metadata is not None
     # Empty buffer encodes return_indices=False for graph dispatch.
     return_indices = topk_result.numel() != 0
+    # Owned-KV CP keeps the local key and stores only this rank's positions, so
+    # it needs no CP all-gather and can take the K-only path.
+    owns_kv = in_cp and writes_owned_kv_only(forward_batch)
     k_only = not return_indices or (
-        indexer._should_skip_logits_computation(forward_batch)
-        and not indexer.dsa_enable_prefill_cp
+        indexer._should_skip_logits_computation(forward_batch, metadata)
+        and (not indexer.dsa_enable_prefill_cp or owns_kv)
     )
     # The K-only path stores the local K without the CP all-gather, so a
     # top-k-reuse layer under CP takes the gathered store below instead.
-    if k_only and not in_cp:
+    if k_only and (not in_cp or owns_kv):
         indexer._forward_cuda_k_only(
             x,
             positions,
@@ -98,7 +101,7 @@ def pcg_dsa_indexer_prefill_split(
             act_quant,
             metadata=metadata,
             return_indices=return_indices,
-            num_tokens=extend_num_tokens,
+            num_tokens=None if owns_kv else extend_num_tokens,
             topk_result=topk_result,
         )
         return

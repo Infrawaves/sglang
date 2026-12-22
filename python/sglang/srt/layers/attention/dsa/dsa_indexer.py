@@ -36,7 +36,10 @@ from sglang.srt.layers.attention.dsa.dcp_row_plan import (
     DcpRowPlan,
     dcp_gather_index_k_planned,
 )
-from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+    BaseIndexerMetadata,
+    DSAIndexerMetadata,
+)
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
 from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     GRAPH_WEIGHTS_PROJ_LORA_ERROR,
@@ -2091,6 +2094,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             or forward_batch.forward_mode.is_decode_or_idle()
         )
         x_meta = x[0] if isinstance(x, tuple) else x
+        # Position-sharded CP: the rank stores only its owned rows in its own
+        # slots, so the global out_cache_loc / num_tokens slicing does not apply.
+        owns = writes_owned_kv_only(forward_batch)
+        if owns:
+            assert num_tokens is None
 
         # Fast path: only compute and store k cache, skip all q and weights ops.
         # num_tokens (graph contract) slices to the unpadded count.
@@ -2098,13 +2106,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if num_tokens is not None:
             assert num_tokens <= forward_batch.out_cache_loc.shape[0]
             out_cache_loc = forward_batch.out_cache_loc[:num_tokens]
-        elif not forward_batch.out_cache_loc.is_contiguous():
+        elif not owns and not forward_batch.out_cache_loc.is_contiguous():
             forward_batch.out_cache_loc = forward_batch.out_cache_loc.contiguous()
 
         # Keep K in the same no-Hadamard space as the fused Q/K writer.
         if self._aiter_fused_fp8_active(forward_batch):
             key = self._get_k_bf16(x, positions, rotate=False)
-            if num_tokens is not None:
+            if owns:
+                out_cache_loc, key = owned_kv_write(forward_batch, key)
+            elif num_tokens is not None:
                 key = key[:num_tokens]
             self._store_index_k_cache(
                 forward_batch=forward_batch,
@@ -2115,7 +2125,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         elif self.use_dsa_indexer_fusion:
             key_raw, _ = self._fused_k_weights(x)
-            if num_tokens is not None:
+            if owns:
+                out_cache_loc, key_raw, positions = owned_kv_write(
+                    forward_batch, key_raw, positions
+                )
+            elif num_tokens is not None:
                 assert num_tokens <= key_raw.shape[0]
                 key_raw = key_raw[:num_tokens]
                 positions = positions[:num_tokens]
@@ -2129,7 +2143,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         else:
             key = self._get_k_bf16(x, positions)
-            if num_tokens is not None:
+            if owns:
+                out_cache_loc, key = owned_kv_write(forward_batch, key)
+            elif num_tokens is not None:
                 assert num_tokens <= key.shape[0]
                 key = key[:num_tokens]
             self._store_index_k_cache(
@@ -2166,7 +2182,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 dtype=torch.float32,
                 device=x_meta.device,
             )
-            raw_topk_result = metadata.topk_transform(dummy_logits, self.index_topk)
+            # Dummy scores are row-local. Only the fused SGL prefill dispatch
+            # needs packed starts; its short-row kernels never read the scores.
+            ks = None
+            if (
+                isinstance(metadata, DSAIndexerMetadata)
+                and metadata.topk_backend.is_sgl_kernel()
+                and not metadata.force_unfused_topk
+                and envs.SGLANG_DSA_FUSE_TOPK.get()
+            ):
+                kvcache_range = metadata.get_indexer_kvcache_range()
+                if kvcache_range is not None:
+                    ks = kvcache_range[0]
+            raw_topk_result = metadata.topk_transform(
+                dummy_logits, self.index_topk, ks=ks
+            )
         if topk_result is not None:
             # PCG/BCG: fill the valid prefix of the padded static buffer and
             # leave padded rows at the -1 sentinel.
@@ -2362,7 +2392,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         # Optimization: fast path when skipping topk computation
-        if skip_logits_computation and (not self.dsa_enable_prefill_cp):
+        if skip_logits_computation and (
+            not self.dsa_enable_prefill_cp or writes_owned_kv_only(forward_batch)
+        ):
             topk_result = self._forward_cuda_k_only(
                 x,
                 positions,
