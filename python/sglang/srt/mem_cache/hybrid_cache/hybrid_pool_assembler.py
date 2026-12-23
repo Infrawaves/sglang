@@ -1176,6 +1176,7 @@ def build_hybrid_mamba_stack(
     start_layer: int,
     load_cache_event,
     storage_backend: Optional[str],
+    kv_only: bool = False,
     host_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
     device_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
     prefetch_threshold: int = 256,
@@ -1201,7 +1202,10 @@ def build_hybrid_mamba_stack(
     )
     kv_pool = config.root
     kv_host_size, mamba_host_size = None, 0
-    if get_memory().hicache_size > 0:
+    stage_state = kv_only and getattr(params, "enable_mamba_extra_buffer", False)
+    if kv_only and not stage_state:
+        kv_host_size = get_memory().hicache_size or None
+    elif get_memory().hicache_size > 0:
         kv_host_size, mamba_host_size = _split_hicache_size(
             get_memory().hicache_size, (kv_pool, mamba_pool)
         )
@@ -1252,26 +1256,32 @@ def build_hybrid_mamba_stack(
         kv_entries = _build_pool_entries(
             config=config, root_host_pool=kv_host_pool, node_leader=node_leader
         )
-    # WORLD-collective on every rank when enabled; launch validation already
-    # pinned the backend to Mooncake, so this gate is rank-independent.
-    kda_node_aggregate = (
-        maybe_create_kda_node_aggregate_context(tp_cache_group=params.tp_cache_group)
-        if storage_backend == "mooncake"
-        else None
-    )
-    entries = kv_entries + [
-        _mamba_entry(
-            params=params,
-            mamba_pool=mamba_pool,
-            info=mamba_info,
-            layer_mapping=mamba_layer_mapping,
-            transfer_layer_id_max=transfer_layer_id_max,
-            host_size=mamba_host_size,
-            host_evict_fn=host_mamba_evict_fn,
-            device_evict_fn=device_mamba_evict_fn,
-            node_aggregate=kda_node_aggregate,
-        ),
-    ]
+    entries = kv_entries
+    if not kv_only or stage_state:
+        # WORLD-collective on every rank when enabled; launch validation already
+        # pinned the backend to Mooncake, so this gate is rank-independent.
+        kda_node_aggregate = (
+            maybe_create_kda_node_aggregate_context(
+                tp_cache_group=params.tp_cache_group
+            )
+            if storage_backend == "mooncake"
+            else None
+        )
+        entries = kv_entries + [
+            _mamba_entry(
+                params=params,
+                mamba_pool=mamba_pool,
+                info=mamba_info,
+                layer_mapping=mamba_layer_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+                host_size=mamba_host_size,
+                host_evict_fn=None if stage_state else host_mamba_evict_fn,
+                device_evict_fn=None if stage_state else device_mamba_evict_fn,
+                node_aggregate=kda_node_aggregate,
+            ),
+        ]
+    if stage_state:
+        entries[-1].host_pool.checkpoint_write_only = True
     host_pool_group = HostPoolGroup(entries)
     cache_controller = _build_cache_controller(
         params=params,
@@ -1435,6 +1445,10 @@ def build_unified_host_stack(
         for s in sub_pools
     }
     transfer_layer_id_max = max(k for m in layer_maps.values() for k in m) + 1
+    kv_only = cache is not None and getattr(params, "request_mamba_only", False)
+    if kv_only and not params.enable_mamba_extra_buffer:
+        # The request owns its final recurrent state, not the radix tree.
+        sub_pools = [s for s in sub_pools if not s.holds_state]
     for s in sub_pools:
         if not layer_maps[s.name]:
             # A draft-only band still needs a transfer completion event before
@@ -1540,6 +1554,7 @@ def build_unified_host_stack(
             host_pools[s.name] = build_host(s.name, drafts)
         device_layer_num = storage.host_layout(s.name).device_layer_num
         alloc = storage.host_load_alloc(s.name)
+        staging = kv_only and s.holds_state
         entries.append(
             build_pool_entry(
                 name=PoolName(s.external.host_pool),
@@ -1552,10 +1567,10 @@ def build_unified_host_stack(
                     draft_layer_num=len(drafts),
                 ),
                 transfer_layer_id_max=transfer_layer_id_max + len(drafts),
-                host_evict_fn=evict_host(component),
+                host_evict_fn=None if staging else evict_host(component),
                 device_evict_fn=(
                     None
-                    if cache is None
+                    if cache is None or staging
                     else partial(
                         _evict_for_host_load, cache, storage, s.name, component
                     )
@@ -1575,7 +1590,10 @@ def build_unified_host_stack(
                     transfer_layer_id_max=transfer_layer_id_max,
                 )
             )
-        component_host_pools[component] = host_pools[s.name]
+        if staging:
+            host_pools[s.name].checkpoint_write_only = True
+        else:
+            component_host_pools[component] = host_pools[s.name]
 
     format_tag = storage.plan.storage_format_tag()
     if format_tag is not None:
@@ -1599,7 +1617,7 @@ def build_unified_host_stack(
         component_host_pools=component_host_pools,
         sidecars=[c.sidecar_spec() for c in owner_config.sidecars]
         + _mtp_swa_sidecar_specs(host_pool_group),
-        loads_state_layer_wise=any(s.holds_state for s in sub_pools),
+        loads_state_layer_wise=not kv_only and any(s.holds_state for s in sub_pools),
         pools_desc=" + ".join(e.name.value.upper() for e in entries),
         device_pool_names=owner_config.pool_names,
     )
@@ -2271,12 +2289,14 @@ class _MambaStrategy(StackStrategy):
         model_name=None,
         enable_storage_metrics=False,
     ):
+        kv_only = getattr(params, "request_mamba_only", False)
         full_layer_mapping = _stage_local_layer_mapping(
             kvcache.full_attention_layer_id_mapping, kvcache.start_layer
         )
         host_pool_group, cache_controller, config = build_hybrid_mamba_stack(
             params=params,
             kv_pool=kvcache,
+            kv_only=kv_only,
             mamba_pool=params.token_to_kv_pool_allocator.state.pool,
             full_layer_mapping=full_layer_mapping,
             start_layer=kvcache.start_layer,
@@ -2289,18 +2309,18 @@ class _MambaStrategy(StackStrategy):
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
         )
+        pools = {ComponentType.FULL: host_pool_group.get_pool(PoolName.KV)}
+        if not kv_only:
+            pools[ComponentType.MAMBA] = host_pool_group.get_pool(PoolName.MAMBA)
         return StackBuildResult(
             host_pool_group=host_pool_group,
             cache_controller=cache_controller,
-            component_host_pools={
-                ComponentType.FULL: host_pool_group.get_pool(PoolName.KV),
-                ComponentType.MAMBA: host_pool_group.get_pool(PoolName.MAMBA),
-            },
+            component_host_pools=pools,
             sidecars=[c.sidecar_spec() for c in config.sidecars],
             device_pool_names=config.pool_names,
-            loads_state_layer_wise=True,
+            loads_state_layer_wise=not kv_only,
             pools_desc=" + ".join(
-                [name.value.upper() for name in config.pool_names] + ["MAMBA"]
+                e.name.value.upper() for e in host_pool_group.entries
             ),
         )
 
@@ -2687,7 +2707,16 @@ def attach_hybrid_pool_to_unified_cache(
             )
         else:
             components = set(cache.components.keys())
-            strategy = _select_strategy(kvcache, components)
+            # Keep the hybrid layer mapping and packed draft/indexer pools, even
+            # when only FULL belongs to the tree. Do not change linker dispatch.
+            if (
+                getattr(params, "request_mamba_only", False)
+                and components == {ComponentType.FULL}
+                and kvcache.layer_router.wrapped_view() is not None
+            ):
+                strategy = _MambaStrategy()
+            else:
+                strategy = _select_strategy(kvcache, components)
             # Rank-independent: every rank rejects before any stack collective.
             if get_memory().enable_mla_hicache_per_node and not isinstance(
                 strategy, _MambaStrategy

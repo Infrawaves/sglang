@@ -86,7 +86,10 @@ def _estimate_hicache_bytes(
             "set --hicache-ratio or --hicache-size explicitly."
         )
     total = _pool_bytes(pool)
-    if params.req_to_token_pool.holds_state_slots:
+    if params.req_to_token_pool.holds_state_slots and (
+        not getattr(params, "request_mamba_only", False)
+        or params.enable_mamba_extra_buffer
+    ):
         total += _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
     drafts = params.mtp_draft_device_pools
     if draft_plan is not None and draft_plan.mode == "sidecar":

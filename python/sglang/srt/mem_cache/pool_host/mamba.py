@@ -76,6 +76,8 @@ def _npu_hicache_mamba_io_mode() -> str:
 
 
 class MambaPoolHost(HostKVCache):
+    # Registered for PUT, but never a Decode prefetch dependency.
+    checkpoint_write_only: bool = False
     mtp_draft_buffer_infos: tuple[MambaStateBufferInfo, ...] = ()
 
     # Class-level defaults so a model without side state, and the test stubs that

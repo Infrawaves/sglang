@@ -62,6 +62,7 @@ class _BoundedMambaAllocator:
 
 
 class _RatioCache:
+    metrics_collector = None
     tree_components = (ComponentType.FULL, ComponentType.MAMBA)
 
     def __init__(self, pool_size: int):
@@ -669,9 +670,34 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             speculative_num_draft_tokens=draft_tokens,
         )
         args.update(schedule)
+        if schedule.get("disaggregation_mode") == "decode":
+            fake._calculate_mamba_ratio = MethodType(
+                KVCacheConfigurator._calculate_mamba_ratio, fake
+            )
         with rc.get_context().override_server_args(**args):
             remaining = KVCacheConfigurator._handle_max_mamba_cache(fake, 120 / 1024)
             return get_schedule().max_mamba_cache_size, remaining * (1 << 30)
+
+    def test_state_free_writer_budgets_in_transfer_rows(self):
+        from sglang.srt.environ import envs
+
+        with envs.SGLANG_DECODE_STATE_FREE_RADIX.override(True):
+            slots, remaining = self._size(
+                0,
+                draft_tokens=2,
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_radix_cache=True,
+                disaggregation_decode_extra_slots=64,
+                max_running_requests=32,
+                disable_overlap_schedule=False,
+                enable_hierarchical_cache=True,
+                hicache_storage_backend="mooncake",
+                hicache_write_policy="write_through",
+                mamba_radix_cache_strategy="extra_buffer",
+            )
+        self.assertEqual(slots, 32 * 3)
+        # 96 rows, three persistent slots and two draft states per row.
+        self.assertEqual(remaining, (120 - 4 * (96 * 3 + 1 + 97 * 2)) << 20)
 
     def test_auto_capacity_reserves_backend_state(self):
         self.assertEqual(self._size(0), (9, 80 << 20))

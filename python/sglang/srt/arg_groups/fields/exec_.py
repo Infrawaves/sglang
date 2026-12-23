@@ -522,7 +522,7 @@ class ExecMamba(msgspec.Struct):
     decode_state_free_radix = Derived(
         fn="sglang.srt.arg_groups.model_override_base.decode_state_free_radix_of",
         doc="Whether a PD decode server's radix cache holds FULL KV only and "
-        "each request keeps its own single Mamba state slot.",
+        "requests own their live and optional L3 tracking slots.",
     )
     enable_mamba_extra_buffer_lazy = Derived(
         fn="sglang.srt.arg_groups.overrides.mamba_extra_buffer_lazy_of",

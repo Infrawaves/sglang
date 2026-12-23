@@ -1107,7 +1107,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         specs = {spec.pool_name: spec for spec in sidecar_pool_specs}
         trailing_pages = {PoolName.MAMBA: 1, PoolName.SWA: swa_trailing_pages}
+        state_write_only = (
+            getattr(
+                self.registered_pools.get(PoolName.MAMBA),
+                "checkpoint_write_only",
+                False,
+            )
+            is True
+        )
         for pool_name in self.registered_pools:
+            if pool_name == PoolName.MAMBA and state_write_only:
+                continue
             # A bundled pool has no objects of its own; the KV suffix covers it.
             if pool_name == PoolName.KV or pool_name in self.bundled_pools:
                 continue
@@ -1144,7 +1154,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         draft_swa_pool = self.registered_pools.get(PoolName.DRAFT_SWA)
         # These auxiliary pools use TP-rank suffixes even with an MLA primary.
         if (
-            PoolName.MAMBA in self.registered_pools
+            (PoolName.MAMBA in self.registered_pools and not state_write_only)
             or (
                 draft_pool is not None
                 and not isinstance(draft_pool, MLATokenToKVPoolHost)

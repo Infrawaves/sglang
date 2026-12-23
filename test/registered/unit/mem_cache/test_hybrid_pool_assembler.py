@@ -1367,6 +1367,15 @@ class TestHybridMambaDeclaredIndexer(CustomTestCase):
         )
 
     def test_stack_declares_indexer_and_skips_empty_layers(self):
+        self._check_hybrid_stack(kv_only=False)
+
+    def test_state_free_keeps_indexer_without_tree_state(self):
+        self._check_hybrid_stack(kv_only=True)
+
+    def test_state_free_staging_has_no_tree_eviction(self):
+        self._check_hybrid_stack(kv_only=True, stage=True)
+
+    def _check_hybrid_stack(self, *, kv_only, stage=False):
         from sglang.srt.mem_cache.pool_host.mla import (
             MLAHostAllocation,
             MLATokenToKVPoolHost,
@@ -1387,6 +1396,7 @@ class TestHybridMambaDeclaredIndexer(CustomTestCase):
         full_mapping = {0: 0, 2: 1, 4: 2}
         params = SimpleNamespace(
             page_size=64,
+            enable_mamba_extra_buffer=stage,
             mtp_draft_device_pools=(),
             mtp_draft_mamba_pools=(),
             token_to_kv_pool_allocator=SimpleNamespace(
@@ -1425,6 +1435,18 @@ class TestHybridMambaDeclaredIndexer(CustomTestCase):
             )
 
         with (
+            patch.object(
+                hybrid_pool_assembler,
+                "maybe_create_node_leader_context",
+                return_value=None,
+            ),
+            patch.object(
+                pool_host_dsa, "host_memory_budget_bytes", return_value=1 << 30
+            ),
+            patch(
+                "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
+                side_effect=lambda dims, dtype: torch.empty(dims, dtype=dtype),
+            ),
             patch.object(hybrid_pool_assembler, "build_kv_host_pool", dummy_kv_host),
             patch.object(
                 hybrid_pool_assembler,
@@ -1450,6 +1472,7 @@ class TestHybridMambaDeclaredIndexer(CustomTestCase):
         ):
             group, _, config = hybrid_pool_assembler.build_hybrid_mamba_stack(
                 params=params,
+                kv_only=kv_only,
                 kv_pool=kv_pool,
                 mamba_pool=mamba_pool,
                 full_layer_mapping=full_mapping,
@@ -1460,7 +1483,14 @@ class TestHybridMambaDeclaredIndexer(CustomTestCase):
 
         self.addCleanup(group.get_pool(PoolName.INDEXER).destroy)
         names = [e.name for e in group.entries]
-        self.assertEqual(names, [PoolName.KV, PoolName.INDEXER, PoolName.MAMBA])
+        expected = [PoolName.KV, PoolName.INDEXER]
+        if stage:
+            entry = group.entry_map[PoolName.MAMBA]
+            self.assertIsNone(entry.host_evict_fn)
+            self.assertIsNone(entry.device_evict_fn)
+        if not kv_only or stage:
+            expected.append(PoolName.MAMBA)
+        self.assertEqual(names, expected)
         indexer = group.entry_map[PoolName.INDEXER]
         kv = group.entry_map[PoolName.KV]
         # KV still maps every DSA transfer layer. The indexer drops device layer 1.

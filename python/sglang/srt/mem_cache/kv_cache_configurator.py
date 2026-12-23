@@ -3080,14 +3080,12 @@ class KVCacheConfigurator:
         return int(rest_memory * (1 << 30))  # return in bytes
 
     def _calculate_mamba_ratio(self) -> int:
-        # A state-free decode tree holds no state: one slot per request, as
-        # without a radix cache.
-        if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:
+        if get_memory().disable_radix_cache:
             return 1
 
-        # Host-only checkpoints keep the live slot plus the ping-pong slots
-        # the extra-buffer kernel writes. They do not keep a donate slot.
-        if host_only_mamba_checkpoint():
+        # Host-only and state-free L3 writes use request tracking slots,
+        # never a separate tree donation slot.
+        if get_exec().mamba.decode_state_free_radix or host_only_mamba_checkpoint():
             if not get_exec().mamba.enable_mamba_extra_buffer:
                 return 1
             return 1 + get_mamba_tracking_slots(
@@ -3483,6 +3481,20 @@ class KVCacheConfigurator:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
 
+        # DecodeHybridReqToTokenPool also allocates live/tracking slots and
+        # speculative scratch for rows receiving PD transfers. Charge those
+        # separately: they must not increase the running-request cap.
+        staging = (
+            get_exec().mamba.decode_state_free_radix
+            and get_exec().mamba.enable_mamba_extra_buffer
+        )
+        if staging:
+            extra_rows = get_disagg().disaggregation_decode_extra_slots or 0
+            row_bytes = self._calculate_mamba_ratio() * (stage_per_req + extra_per_slot)
+            if reserves_spec_state:
+                row_bytes += stage_per_req * get_spec().speculative_num_draft_tokens
+            total_rest_memory -= extra_rows * row_bytes / (1 << 30)
+
         if get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
             get_context().override(
@@ -3510,19 +3522,19 @@ class KVCacheConfigurator:
             # a state-free decode tree caches no Mamba state either
             or get_exec().mamba.decode_state_free_radix
         ) and get_schedule().max_running_requests is not None:
-            # Use explicitly set max_running_requests when no tree holds states
+            # Speculative intermediates are per request, not per tracking slot.
+            requests = max(1, get_schedule().max_running_requests // self.attn_dp_size)
             get_context().override(
                 "mamba_pool.from_max_running_requests",
-                max_mamba_cache_size=max(
-                    1, get_schedule().max_running_requests // self.attn_dp_size
-                ),
+                max_mamba_cache_size=requests
+                * (self._calculate_mamba_ratio() if staging else 1),
             )
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm and on PD prefill.
             if reserves_spec_state:
                 intermediate_size = (
                     stage_per_req
-                    * (get_schedule().max_mamba_cache_size + 1)
+                    * (requests + 1)
                     * get_spec().speculative_num_draft_tokens
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))

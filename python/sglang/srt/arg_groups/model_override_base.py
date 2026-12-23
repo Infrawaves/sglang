@@ -279,8 +279,14 @@ def decode_state_free_radix_of(cfg: Any) -> bool:
 def mamba_extra_buffer_of(cfg: Any) -> bool:
     """Return whether the resolved Mamba cache strategy requires an extra buffer."""
     if decode_state_free_radix_of(cfg):
-        # The tree caches no state, so there is nothing to track checkpoints for.
-        return False
+        # The decode tree never owns checkpoints. Only the Mooncake writer
+        # needs tracking slots; PD does not support lazy tracking.
+        return (
+            getattr(cfg, "enable_hierarchical_cache", False)
+            and getattr(cfg, "hicache_storage_backend", None) == "mooncake"
+            and getattr(cfg, "hicache_write_policy", None) == "write_through"
+            and cfg.mamba_radix_cache_strategy in ("extra_buffer", "extra_buffer_lazy")
+        )
     return cfg.disable_radix_cache is False and cfg.mamba_radix_cache_strategy in (
         "extra_buffer",
         "extra_buffer_lazy",

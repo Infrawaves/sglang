@@ -97,6 +97,10 @@ from sglang.srt.mem_cache.unified_cache.components import (
     SWAComponent,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.components.mamba import (
+    backup_mamba_slot,
+    select_finished_checkpoint,
+)
 from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
 )
@@ -172,6 +176,11 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+
+class _StagedCheckpoint(NamedTuple):
+    # None is an aggregate skip ticket, not a tree lock.
+    slot: torch.Tensor | None
 
 
 class _OngoingWriteThrough(NamedTuple):
@@ -295,6 +304,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # The tree holds no Mamba state but requests do: the cache only frees
         # each request's own state slot when it leaves (state-free PD decode).
         self.request_mamba_only = params.request_mamba_only
+        self.stage_decode_state = (
+            self.request_mamba_only and params.enable_mamba_extra_buffer
+        )
         assert not (self.request_mamba_only and self.is_mamba_enabled)
         # Whether the mamba extra (ping-pong) buffer is enabled.
         self.enable_mamba_extra_buffer = (
@@ -327,6 +339,10 @@ class UnifiedRadixCache(BasePrefixCache):
             if self.disable
             else params
         )
+        if self.request_mamba_only and tree_params.is_eagle:
+            # Hybrid prefill hashes ordinary tokens even with EAGLE. Removing
+            # TREE_STATE on decode must not switch its L3 keys to bigrams.
+            tree_params = replace(tree_params, is_eagle=False)
         self.tree_core = create_tree_core(
             name=self._tree_core_backend,
             params=tree_params,
@@ -530,7 +546,9 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheRequestHandle, int
         ] = {}
         self.storage_prefetch_retries = StoragePrefetchRetries()
-        self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
+        self.ongoing_backup: dict[
+            int, tuple[NodeId, DecLockRefParams] | _StagedCheckpoint
+        ] = {}
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -1543,9 +1561,11 @@ class UnifiedRadixCache(BasePrefixCache):
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
         is_finished = req.finished()
-        self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
-        if is_finished:
-            self._release_request_mamba(req)
+        try:
+            self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        finally:
+            if is_finished:
+                self._release_request_mamba(req)
 
     def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         # A finished request hands its component state (mamba) to the tree
@@ -1658,6 +1678,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
         req.kv.record_insert(page_aligned_len)
+        if (
+            is_finished
+            and self.stage_decode_state
+            and self.enable_storage
+            and self.cache_controller.storage_backend_type == "mooncake"
+            and self.cache_controller.write_policy == "write_through"
+        ):
+            self._stage_decode_checkpoint(
+                req, result.last_device_node, page_aligned_len
+            )
         if (
             self.kda_l3_stats is not None
             and insert_params.mamba_value is not None
@@ -2447,6 +2477,81 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             )
         return transfers
+
+    def _stage_decode_checkpoint(self, req: Req, node_id: NodeId, length: int) -> None:
+        # Never donate the live state: speculative acceptance and overlap can
+        # leave it past the committed KV. Select a completed tracking boundary.
+        cc = self.cache_controller
+        pool = self.host_pool_group.get_pool(PoolName.MAMBA)
+        try:
+            transfer, prefix, page = self._prepare_decode_checkpoint(
+                req, node_id, length, pool
+            )
+        except Exception:
+            # Do not strand peers at the backup collective on a local D2H
+            # failure. Propagate the error: CUDA failures are not cache misses.
+            self.ongoing_backup[cc.write_checkpoint(None, None, 0)] = _StagedCheckpoint(
+                None
+            )
+            raise
+        slot = transfer.host_indices if transfer is not None else None
+        try:
+            op_id = cc.write_checkpoint(transfer, prefix, page)
+        except Exception:
+            if slot is not None:
+                pool.free(slot)
+            raise
+        self.ongoing_backup[op_id] = _StagedCheckpoint(slot)
+
+    def _prepare_decode_checkpoint(self, req, node_id, length, pool):
+        # A missing slot still needs a skip ticket to keep ranks in step.
+        skip = (None, None, 0)
+        checkpoint = select_finished_checkpoint(self.req_to_token_pool, req, length)
+        if checkpoint is None or node_id is None:
+            return skip
+        boundary, idx = checkpoint
+        if (
+            boundary <= 0
+            or boundary % self.page_size
+            or idx is None
+            or req.kv.mamba_ping_pong_empty[idx]
+        ):
+            return skip
+        # Reuse the canonical chain, including salts and matched KV. The
+        # checkpoint may fall inside an already cached compressed node.
+        hashes = self.get_prefix_hash_values(node_id) + self.tree_core.get_hash_values(
+            node_id
+        )
+        if len(hashes) * self.page_size != length:
+            return skip
+        page = boundary // self.page_size - 1
+        prefix = hashes[:page] if self.hicache_storage_pass_prefix_keys else None
+        slot = pool.alloc(1)
+        if slot is None:
+            return skip
+        try:
+            src = req.kv.mamba_ping_pong_track_buffer[idx].reshape(-1)
+            # Finish D2H before the request returns its source slot.
+            backup_mamba_slot(self.cache_controller, slot, src.to(dtype=torch.int64))
+            transfer = PoolTransfer(
+                name=PoolName.MAMBA,
+                host_indices=slot,
+                keys=[hashes[page]],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+            return transfer, prefix, page
+        except Exception:
+            pool.free(slot)
+            raise
+
+    def _release_storage_backup(self, op_id: int) -> None:
+        entry = self.ongoing_backup.pop(op_id, None)
+        if isinstance(entry, _StagedCheckpoint):
+            if entry.slot is not None:
+                self.host_pool_group.get_pool(PoolName.MAMBA).free(entry.slot)
+        elif entry is not None:
+            node_id, lock_params = entry
+            self.dec_host_lock_ref(node_id, lock_params)
 
     @rank_consensus
     def write_backup_storage(self, node_id: NodeId) -> None:
@@ -3900,10 +4005,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     # Storage write acked: free the staging.
                     self.buffer_pipeline.finish_storage_write_ack(operation.id)
                 else:
-                    entry = self.ongoing_backup.pop(operation.id, None)
-                    if entry is not None:
-                        node_id, lock_params = entry
-                        self.dec_host_lock_ref(node_id, lock_params)
+                    self._release_storage_backup(operation.id)
                     if self.kda_l3_stats is not None:
                         self.kda_l3_stats.on_backup_ack(operation.id)
                 if (

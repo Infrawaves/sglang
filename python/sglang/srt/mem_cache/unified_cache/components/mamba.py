@@ -66,6 +66,53 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def backup_mamba_slot(
+    controller, host_indices: torch.Tensor, device_indices: torch.Tensor
+) -> None:
+    from sglang.srt.managers.cache_controller import CacheOperation
+
+    if controller is None or controller.l2_transfer_engine is None:
+        raise RuntimeError(
+            "Mamba checkpoint backup requires the hicache transfer engine"
+        )
+    transfer = PoolTransfer(
+        name=PoolName.MAMBA,
+        host_indices=host_indices,
+        device_indices=device_indices,
+    )
+    empty = host_indices.new_empty(0)
+    operation = CacheOperation(empty, empty, node_id=-1, pool_transfers=[transfer])
+    write_host, write_device, write_pools = controller._move_write_operation(operation)
+    completion = controller.l2_transfer_engine.submit_device_to_host(
+        controller._l2_transfers(write_host, write_device, write_pools)
+    )
+    # The transfer engine owns the layout lease. Finish before the host
+    # index is stored or the source slot is freed.
+    completion.finish_event.synchronize()
+
+
+def select_finished_checkpoint(
+    pool, req: Req, token_ids_len: int
+) -> Optional[tuple[int, int]]:
+    # None means donate nothing, not "no slot found".
+    keep_idx = pool.get_mamba_ping_pong_keep_idx(req)
+    cache_len = req.kv.mamba_last_track_seqlen or 0
+
+    if cache_len <= token_ids_len:
+        return cache_len, keep_idx
+
+    # Overshoot: the latest state ran past the key. The other slot always
+    # holds a tensor; only this seqlen says whether a key can name it.
+    previous_cache_len = req.kv.mamba_prev_track_seqlen
+    if (
+        pool.mamba_ping_pong_track_buffer_size != 2
+        or previous_cache_len is None
+        or previous_cache_len > token_ids_len
+    ):
+        return None
+    return previous_cache_len, pool.get_mamba_ping_pong_other_idx(keep_idx)
+
+
 class MambaComponent(TreeComponent):
     component_type = ComponentType.MAMBA
 
@@ -273,33 +320,8 @@ class MambaComponent(TreeComponent):
         insert_params.mamba_host_value = host_indices
         insert_params.mamba_host_src = None
 
-    def _backup_mamba_slot(
-        self, host_indices: torch.Tensor, device_indices: torch.Tensor
-    ) -> None:
-        from sglang.srt.managers.cache_controller import CacheOperation
-
-        controller = self.cache.cache_controller
-        if controller is None or controller.l2_transfer_engine is None:
-            raise RuntimeError(
-                "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT requires the hicache "
-                "transfer engine"
-            )
-        transfer = PoolTransfer(
-            name=PoolName.MAMBA,
-            host_indices=host_indices,
-            device_indices=device_indices,
-        )
-        empty = host_indices.new_empty(0)
-        operation = CacheOperation(empty, empty, node_id=-1, pool_transfers=[transfer])
-        write_host, write_device, write_pools = controller._move_write_operation(
-            operation
-        )
-        completion = controller.l2_transfer_engine.submit_device_to_host(
-            controller._l2_transfers(write_host, write_device, write_pools)
-        )
-        # The transfer engine owns the layout lease. Finish before the host
-        # index is stored or the source slot is freed.
-        completion.finish_event.synchronize()
+    def _backup_mamba_slot(self, host_indices, device_indices) -> None:
+        backup_mamba_slot(self.cache.cache_controller, host_indices, device_indices)
 
     def _stash_host_checkpoint_source(
         self, insert_params: InsertParams, slot: torch.Tensor
@@ -769,7 +791,6 @@ class MambaComponent(TreeComponent):
                 exc_info=True,
             )
 
-
     def _alloc_mamba_slot(self, req: Optional[Req] = None) -> torch.Tensor:
         """Allocate a slot required for request state or load-back."""
         slot = self._try_alloc_mamba_slot(req)
@@ -812,24 +833,9 @@ class MambaComponent(TreeComponent):
     def _select_finished_checkpoint(
         self, req: Req, token_ids_len: int
     ) -> Optional[tuple[int, int]]:
-        # None means donate nothing, not "no slot found".
-        pool = self.cache.req_to_token_pool
-        keep_idx = pool.get_mamba_ping_pong_keep_idx(req)
-        cache_len = req.kv.mamba_last_track_seqlen or 0
-
-        if cache_len <= token_ids_len:
-            return cache_len, keep_idx
-
-        # Overshoot: the latest state ran past the key. The other slot always
-        # holds a tensor; only this seqlen says whether a key can name it.
-        previous_cache_len = req.kv.mamba_prev_track_seqlen
-        if (
-            pool.mamba_ping_pong_track_buffer_size != 2
-            or previous_cache_len is None
-            or previous_cache_len > token_ids_len
-        ):
-            return None
-        return previous_cache_len, pool.get_mamba_ping_pong_other_idx(keep_idx)
+        return select_finished_checkpoint(
+            self.cache.req_to_token_pool, req, token_ids_len
+        )
 
     def prepare_for_caching_req(
         self,

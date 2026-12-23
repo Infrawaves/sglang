@@ -211,6 +211,9 @@ def _trailing_chain_groups(
 
 
 class StorageOperation(BaseStorageOperation):
+    # A checkpoint may target a page whose KV was written by an earlier op.
+    checkpoint_only = False
+
     def __init__(
         self,
         host_indices: torch.Tensor,
@@ -376,6 +379,7 @@ def _find_pool_transfer(
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
     # Class default so controllers built without __init__ keep per-rank Mamba IO.
+    checkpoint_write_only = False
     kda_node_aggregate: Optional[KDANodeAggregateContext] = None
     # SGLANG_KDA_L3_STATS, read once at import: log each L3 Mamba hit query.
     _kda_l3_stats_enabled: bool = kda_l3_stats.enabled()
@@ -436,6 +440,9 @@ class HybridCacheController(BaseHiCacheController):
         self.extra_host_mem_release_queues: dict[PoolName, Queue[torch.Tensor]] = {}
         # Set before the storage attach below, which registers the Mamba pool.
         mamba_entry = getattr(mem_pool_host, "entry_map", {}).get(PoolName.MAMBA)
+        self.checkpoint_write_only = getattr(
+            getattr(mamba_entry, "host_pool", None), "checkpoint_write_only", False
+        )
         self.kda_node_aggregate = getattr(
             getattr(mamba_entry, "host_pool", None), "node_aggregate", None
         )
@@ -1703,6 +1710,21 @@ class HybridCacheController(BaseHiCacheController):
                 if is_source and objects:
                     self.pp_prefetch_command_queue.task_done()
 
+    def write_checkpoint(self, transfer, prefix_keys, start_page: int) -> int:
+        # Even a rank without a free slot must queue a skip ticket: aggregate
+        # backup performs a collective for *every* operation on the node.
+        operation = StorageOperation(
+            torch.empty(0, dtype=torch.int64),
+            [],
+            hash_value=transfer.keys if transfer is not None else [],
+            prefix_keys=prefix_keys,
+            pool_transfers=[transfer] if transfer is not None else [],
+            start_page=start_page,
+        )
+        operation.checkpoint_only = True
+        self.backup_queue.put(operation)
+        return operation.id
+
     def write_storage(
         self,
         host_indices: torch.Tensor,
@@ -2020,7 +2042,7 @@ class HybridCacheController(BaseHiCacheController):
             operation.skip_reason = "terminated"
         elif kv_completed_pages != len(operation.hash_value):
             operation.skip_reason = "kv_short"
-        node = self.kda_node_aggregate
+        node = None if self.checkpoint_write_only else self.kda_node_aggregate
         exchanged = False
         transfers_nonkv = []
         sidecar_hashes = operation.sidecar_hash_values or operation.hash_value
@@ -2319,7 +2341,7 @@ class HybridCacheController(BaseHiCacheController):
                 synced = True
                 mamba_ok = self._set_node_aggregated_mamba(operation, mamba, slots)
                 storage_transfers = [t for t in backup_transfers if t is not mamba]
-            if backup_transfers:
+            if storage_transfers:
                 # Sidecar backup also carries caller + trace ids so its mooncake
                 # spans correlate to the backup root; no request_id (per-node).
                 for extra_info, transfers in _trailing_chain_groups(
@@ -2336,7 +2358,9 @@ class HybridCacheController(BaseHiCacheController):
                             transfers, extra_info=extra_info
                         )
                     )
-            if not self.backup_skip:
+            if not self.backup_skip and not getattr(
+                operation, "checkpoint_only", False
+            ):
                 self._page_backup_kv_with_trace(operation)
         finally:
             if node is not None:
@@ -2357,7 +2381,7 @@ class HybridCacheController(BaseHiCacheController):
             pool_hits = count_pool_hits(results)
             operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
 
-        if self.backup_skip:
+        if self.backup_skip and not getattr(operation, "checkpoint_only", False):
             sidecar_ok = bool(backup_transfers)
             if sidecar_ok:
                 for transfer in backup_transfers:

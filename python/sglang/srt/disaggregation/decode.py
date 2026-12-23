@@ -996,7 +996,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req,
             self.tree_cache,
             req.origin_input_ids,
-            cow_mamba=self.tree_cache.supports_mamba() and not full_kv_only,
+            cow_mamba=(
+                self.tree_cache.supports_mamba()
+                and not getattr(self.tree_cache, "request_mamba_only", False)
+                and not full_kv_only
+            ),
             full_kv_only=full_kv_only,
             max_prefix_len=max_prefix_len,
         )

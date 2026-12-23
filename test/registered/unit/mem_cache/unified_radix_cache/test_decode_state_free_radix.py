@@ -7,13 +7,22 @@ for a Mamba state (no copy-on-write, no eviction for state slots)."""
 import unittest
 from array import array
 from dataclasses import replace
+from queue import Queue
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
+import torch
+
+from sglang.srt.arg_groups.model_override_base import mamba_extra_buffer_of
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
 from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
 from sglang.srt.mem_cache.kv.plan import TREE_STATE
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -31,12 +40,13 @@ register_cuda_ci(est_time=20, stage="stage-b", runner_config="1-gpu-small")
 PAGE = 1
 
 
-def _state_free_cache():
+def _state_free_cache(*, is_eagle=False, tracking=False):
     """Pools of a hybrid-SSM model, tree of FULL KV only."""
     cfg = CacheConfig(
         components=(ComponentType.FULL, ComponentType.MAMBA),
         page_size=PAGE,
         mamba_cache_size=8,
+        enable_mamba_extra_buffer=tracking,
     )
     hybrid, allocator, req_to_token_pool = build_fixture(cfg)
     params = replace(
@@ -47,7 +57,8 @@ def _state_free_cache():
             if slot.family != TREE_STATE
         ),
         request_mamba_only=True,
-        enable_mamba_extra_buffer=False,
+        is_eagle=is_eagle,
+        enable_mamba_extra_buffer=tracking,
     )
     return UnifiedRadixCache(params=params), allocator, req_to_token_pool
 
@@ -72,6 +83,134 @@ def _request(req_to_token_pool, allocator, tokens, rid):
 
 
 class TestDecodeStateFreeRadix(CustomTestCase):
+    def test_tracking_only_for_mooncake_write_through(self):
+        cfg = SimpleNamespace(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disable_radix_cache=False,
+            enable_hierarchical_cache=True,
+            hicache_storage_backend="mooncake",
+            hicache_write_policy="write_through",
+            mamba_radix_cache_strategy="extra_buffer",
+        )
+        with envs.SGLANG_DECODE_STATE_FREE_RADIX.override(True):
+            self.assertTrue(mamba_extra_buffer_of(cfg))
+            cfg.hicache_storage_backend = None
+            self.assertFalse(mamba_extra_buffer_of(cfg))
+            cfg.hicache_storage_backend = "mooncake"
+            cfg.mamba_radix_cache_strategy = "no_buffer"
+            self.assertFalse(mamba_extra_buffer_of(cfg))
+
+    def _writer(self):
+        cache, allocator, table = _state_free_cache(tracking=True)
+        cc = HybridCacheController.__new__(HybridCacheController)
+        cc.pp_prefetch_command_group = None
+        cc.storage_config = SimpleNamespace(is_storage_writer=True)
+        cc.storage_backend_type = "mooncake"
+        cc.write_policy = "write_through"
+        cc.storage_backend = mock.Mock()
+        cc.storage_backend.batch_set_v2.return_value = {PoolName.MAMBA: [True]}
+        cc.storage_page_group = 1
+        cc.kda_node_aggregate = None
+        cc.mem_pool_host = mock.Mock(entry_map={})
+        cc._page_backup_kv_with_trace = mock.Mock()
+        cc.backup_queue = Queue()
+        cc.ack_backup_queue = Queue()
+        cc.prefetch_hit_queue = Queue()
+        cc.ack_prefetch_queue = Queue()
+        cc.host_mem_release_queue = Queue()
+        cc.l2_transfer_engine = mock.Mock()
+        cc._move_write_operation = lambda op: (
+            op.host_indices,
+            op.device_indices,
+            op.pool_transfers,
+        )
+        cc._l2_transfers = lambda h, d, pools: pools
+        cache.cache_controller = cc
+        cache.host_pool_group = cc.mem_pool_host
+        cache.hicache_storage_pass_prefix_keys = True
+        pool = cc.mem_pool_host.get_pool.return_value
+        pool.alloc.return_value = torch.tensor([5])
+        return cache, allocator, table, cc, pool
+
+    def test_staging_uses_previous_boundary_and_releases_only_on_ack(self):
+        cache, allocator, table, cc, pool = self._writer()
+        free = table.mamba_allocator.available_size()
+        req = _request(table, allocator, list(range(12)), "stage")
+        req.kv.mamba_last_track_idx = 1
+        req.kv.mamba_last_track_seqlen = 16
+        req.kv.mamba_prev_track_seqlen = 8
+        source = req.kv.mamba_ping_pong_track_buffer[0].item()
+        req.finished_reason = FINISH_LENGTH(length=0)
+        cache.enable_storage = cache.tree_core.enable_storage = True
+        # Inject distinct page keys: selecting the leaf's last hash would
+        # incorrectly publish the checkpoint for page 8 under page 12.
+        with mock.patch(
+            "sglang.srt.mem_cache.utils.get_storage_hash_str",
+            return_value=[f"page-{i}" for i in range(1, 13)],
+        ):
+            release_kv_cache(req, cache, checkpoint=True)
+        cache.unlock(req.lock)
+        self.assertEqual(table.mamba_allocator.available_size(), free)
+        copy = cc.l2_transfer_engine.submit_device_to_host
+        copy.return_value.finish_event.synchronize.assert_called_once()
+        self.assertEqual(copy.call_args.args[0][0].device_indices.item(), source)
+        op = cc.backup_queue.get_nowait()
+        self.assertTrue(op.checkpoint_only)
+        self.assertEqual(op.start_page, 7)
+        self.assertEqual(op.hash_value, ["page-8"])
+        self.assertEqual(len(op.prefix_keys), 7)
+        self.assertEqual(op.pool_transfers[0].name, PoolName.MAMBA)
+        self.assertEqual(op.pool_transfers[0].keys, op.hash_value)
+        cc._page_backup_with_stable_layout(op)
+        cc.storage_backend.batch_set_v2.assert_called_once()
+        cc._page_backup_kv_with_trace.assert_not_called()
+        pool.free.assert_not_called()
+        cc.ack_backup_queue.put(op)
+        cache._drain_storage_control_queues_impl(0, 0, 1, 0, {}, False)
+        cache._release_storage_backup(op.id)
+        pool.free.assert_called_once_with(pool.alloc.return_value)
+        self.assertFalse(cache.ongoing_backup)
+
+    def test_transfer_error_releases_slots_and_queues_skip(self):
+        cache, allocator, table, cc, pool = self._writer()
+        free = table.mamba_allocator.available_size()
+        req = _request(table, allocator, list(range(12)), "error")
+        req.finished_reason = FINISH_LENGTH(length=0)
+        req.kv.mamba_last_track_seqlen = 8
+        cache.enable_storage = cache.tree_core.enable_storage = True
+        cc.l2_transfer_engine.submit_device_to_host.side_effect = RuntimeError("D2H")
+        with (
+            mock.patch(
+                "sglang.srt.mem_cache.utils.get_storage_hash_str",
+                return_value=[str(i) for i in range(12)],
+            ),
+            self.assertRaisesRegex(RuntimeError, "D2H"),
+        ):
+            release_kv_cache(req, cache, checkpoint=True)
+        self.assertEqual(table.mamba_allocator.available_size(), free)
+        op = cc.backup_queue.get_nowait()
+        self.assertEqual(op.pool_transfers, [])
+        cache._release_storage_backup(op.id)
+        pool.free.assert_called_once_with(pool.alloc.return_value)
+
+    def test_missing_checkpoint_queues_skip_without_writing_kv(self):
+        cache, allocator, table, cc, pool = self._writer()
+        req = _request(table, allocator, list(range(12)), "skip")
+        cache._stage_decode_checkpoint(req, None, 12)
+        op = cc.backup_queue.get_nowait()
+        cc._page_backup_with_stable_layout(op)
+        cc.storage_backend.batch_set_v2.assert_not_called()
+        cc._page_backup_kv_with_trace.assert_not_called()
+        cache._release_storage_backup(op.id)
+        pool.alloc.assert_not_called()
+        pool.free.assert_not_called()
+        release_kv_cache(req, cache, checkpoint=False)
+
+    def test_eagle_preserves_hybrid_prefill_token_keys(self):
+        cache, _, _ = _state_free_cache(is_eagle=True)
+        self.assertFalse(cache.tree_core.is_eagle)
+
     def test_tree_holds_no_mamba_component(self):
         cache, _, _ = _state_free_cache()
         self.assertFalse(cache.is_mamba_enabled)

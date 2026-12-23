@@ -1295,6 +1295,17 @@ class TestKDANodeAggregatedRead(CustomTestCase):
         )
         return ctrl, operation
 
+    def test_write_only_checkpoint_does_not_join_prefetch_exchange(self):
+        ctrl, operation = self._setup()
+        ctrl.checkpoint_write_only = True
+        operation.pool_transfers = [
+            PoolTransfer(name=PoolName.INDEXER, indices_from_pool=PoolName.KV)
+        ]
+        with _FakeNodeCollectives() as node:
+            ctrl._page_transfer_sidecar(operation, 2)
+        self.assertEqual(node.calls, [])
+        ctrl.storage_backend.batch_io_node_aggregated_mamba.assert_not_called()
+
     def test_leader_reads_one_object_with_every_rank_slot(self):
         ctrl, operation = self._setup()
         with _FakeNodeCollectives() as node:
@@ -1432,6 +1443,19 @@ class TestKDANodeAggregatedBackup(CustomTestCase):
             p.start()
             self.addCleanup(p.stop)
         return ctrl, operation
+
+    def test_checkpoint_only_and_skip_ticket_keep_collective_order(self):
+        ctrl, operation = self._setup()
+        ctrl.backup_queue = Queue()
+        ctrl._page_backup_kv_with_trace = Mock()
+        with _FakeNodeCollectives() as node:
+            for transfer in (operation.pool_transfers[0], None):
+                ctrl.write_checkpoint(transfer, None, 0)
+                op = ctrl.backup_queue.get_nowait()
+                ctrl._page_backup_with_stable_layout(op)
+                self.assertEqual(op.completed_tokens, 0)
+        ctrl._page_backup_kv_with_trace.assert_not_called()
+        self.assertEqual([c[0] for c in node.calls], ["gather", "min"] * 2)
 
     def test_node_min_runs_after_the_kv_write(self):
         """TP0's MLA write must not wait for the leader's KDA write."""

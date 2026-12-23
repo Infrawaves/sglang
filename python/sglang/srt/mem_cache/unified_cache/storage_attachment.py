@@ -473,9 +473,8 @@ class StorageAttachment:
                 cache.ongoing_prefetch.pop(handle, None)
 
         for ack_id in list(cache.ongoing_backup):
-            node_id, lock_params = cache.ongoing_backup.pop(ack_id)
             try:
-                cache.dec_host_lock_ref(node_id, lock_params)
+                cache._release_storage_backup(ack_id)
             except Exception:
                 logger.exception("Failed to release host lock for backup op %s", ack_id)
 

@@ -2026,7 +2026,9 @@ class Envs:
     # model: the radix tree keeps FULL KV only. Prefill always sends a
     # request's final recurrent state and decode never computes a prompt, so a
     # cached prefix only saves KV transfer and no tree-held state is ever read;
-    # each request keeps its own one state slot. Set 0 to keep tree states.
+    # each request keeps a live slot. With Mooncake write_through and
+    # extra_buffer, tracking slots export the last aligned checkpoint to L3
+    # through a write-only host pool. Set 0 to keep tree states.
     SGLANG_DECODE_STATE_FREE_RADIX = EnvBool(True)
     # Opt-in: store radix mamba checkpoints only in the hicache host pool.
     # Matched prefixes and donated checkpoints then occupy no GPU mamba slot,
