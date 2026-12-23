@@ -219,7 +219,7 @@ async fn prepare<'a>(
     let (routing, request) = match endpoint {
         Endpoint::Chat | Endpoint::Completions | Endpoint::Responses => {
             let path = endpoint.path();
-            let mut fields = parse_request_fields(&body, path)?;
+            let mut fields = parse_request_fields(&body, path, ctx.tokenizers.is_kimi_k31())?;
             let model = match fields.model.take() {
                 Some(model) => ModelId(model),
                 // `model` is optional in the Responses API; use the served model.
@@ -795,6 +795,60 @@ fn parse_optional_positive_f64_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn kimi_k31_tool_results_are_checked_before_dispatch() {
+        use serde_json::{json, Value};
+
+        let mut ctx = AppContext::stub();
+        ctx.config.model.id = "moonshotai/Kimi-K3.1-Pro".into();
+        ctx.config.model.aliases = vec!["pro".into()];
+        ctx.policies =
+            Arc::new(crate::policies::factory::build_registry_with_defaults(&ctx.config).unwrap());
+        ctx.config.model.tokenizer_path = None;
+        ctx.tokenizers =
+            Arc::new(crate::tokenizer::TokenizerRegistry::load_from_config(&ctx.config).unwrap());
+        let check = |messages: Value| {
+            let body =
+                Bytes::from(json!({"model":"pro", "stream":true, "messages":messages}).to_string());
+            let ctx = &ctx;
+            async move {
+                prepare(ctx, Endpoint::Chat, &HeaderMap::new(), body, false)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let calls = json!({"role":"assistant", "tool_calls":[
+            {"id":"a","function":{"name":"f","arguments":"{}"}},
+            {"id":"b","function":{"name":"f","arguments":"{}"}}
+        ]});
+        let result = |id: &str| json!({"role":"tool","tool_call_id":id,"content":"ok"});
+        for messages in [
+            json!([calls, result("b"), result("x")]),
+            json!([calls, result("a"), result("a")]),
+            json!([calls, result("a")]),
+            json!([calls]),
+            json!([result("a")]),
+            json!([calls, result("b"), {"role":"user","content":"next"}, result("a")]),
+            json!([{"role":"assistant","tool_calls":[{"id":"a"},{"id":"a"}]}, result("a")]),
+            json!([{"role":"assistant","tool_calls":[{"id":""}]}, result("")]),
+        ] {
+            assert!(
+                matches!(check(messages.clone()).await, Err(ApiError::BadRequest(_))),
+                "{messages}"
+            );
+        }
+        check(json!([
+            calls,
+            result("b"),
+            result("a"),
+            calls,
+            result("a"),
+            result("b")
+        ]))
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn aliases_match_whole_names_and_the_longest_lora_prefix() {

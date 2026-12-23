@@ -70,6 +70,7 @@ pub struct TokenizerRegistry {
     openai: Option<Arc<dyn OpenAiTokenizer>>,
     /// The model config SGLang's OpenAI chat layer reads.
     chat_model: ChatModel,
+    kimi_k31: bool,
 }
 
 /// `get_context_length` over the model's text config.
@@ -125,6 +126,9 @@ impl TokenizerRegistry {
     pub fn load_from_config(cfg: &crate::config::Config) -> Result<Self> {
         let mut me = TokenizerRegistry::default();
         let m = &cfg.model;
+        let name = m.id.rsplit('/').next().unwrap_or_default();
+        me.kimi_k31 = name.eq_ignore_ascii_case("kimi-k3.1-pro")
+            || name.eq_ignore_ascii_case("kimi-k3.1-pro-highspeed");
         let Some(tokenizer_path) = &m.tokenizer_path else {
             tracing::info!(model = %m.id, "tokenizer disabled; workers tokenize requests");
             return Ok(me);
@@ -140,12 +144,13 @@ impl TokenizerRegistry {
                 pieces: TokenPieces::from_tokenizer_json(&json),
             }));
         }
+        let config = files.json("config.json").ok().flatten();
+        me.kimi_k31 |= config.as_ref().is_some_and(|c| {
+            c["model_type"] == "kimi_k31"
+                || c["architectures"][0] == "KimiK31ForConditionalGeneration"
+        });
         me.chat_model = ChatModel {
-            context_length: files
-                .json("config.json")
-                .ok()
-                .flatten()
-                .map(|config| context_length(&config)),
+            context_length: config.as_ref().map(context_length),
             generation_config: files
                 .json("generation_config.json")
                 .ok()
@@ -218,6 +223,11 @@ impl TokenizerRegistry {
 
     pub fn openai(&self) -> Option<Arc<dyn OpenAiTokenizer>> {
         self.openai.clone()
+    }
+
+    /// K3 and K3.1 share a renderer, but only K3.1 requires paired tool IDs.
+    pub(crate) fn is_kimi_k31(&self) -> bool {
+        self.kimi_k31
     }
 
     pub fn chat_model(&self) -> &ChatModel {

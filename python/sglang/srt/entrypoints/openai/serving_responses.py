@@ -1004,6 +1004,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         except ValidationError as e:
             # The broad handler would log a traceback and echo the whole input.
             raise _InputValidationError(validation_error_message(e.errors())) from None
+        # Stored history and parallel calls are only complete after normalization.
+        if error := self._kimi_k31_tool_result_error(chat_request):
+            raise _InputValidationError(error)
         chat_request._template_tools = self._response_tools_to_template_tools(request)
 
         media_error = self._validate_media_content(chat_request)

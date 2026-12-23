@@ -958,6 +958,51 @@ class OpenAIServingChat(OpenAIServingBase):
     def _request_id_prefix(self) -> str:
         return "chatcmpl-"
 
+    @property
+    def is_kimi_k31(self) -> bool:
+        # K3 and K3.1 share the encoder. Use the deployment's identity, not a
+        # client-provided model alias, to select the stricter pairing contract.
+        if self.chat_encoding_spec != "kimi_k3":
+            return False
+        config = self.tokenizer_manager.model_config.hf_config
+        architectures = config.architectures or ()
+        name = self.tokenizer_manager.served_model_name.rsplit("/", 1)[-1].lower()
+        return (
+            config.model_type == "kimi_k31"
+            or (
+                bool(architectures)
+                and architectures[0] == "KimiK31ForConditionalGeneration"
+            )
+            or name in ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed")
+        )
+
+    def _kimi_k31_tool_result_error(self, request: ChatCompletionRequest) -> str | None:
+        """Check each parallel batch before the renderer can fall back to position."""
+        if not self.is_kimi_k31:
+            return None
+        pending: set[str] = set()
+        for message in request.messages:
+            if message.role == "tool":
+                call_id = message.tool_call_id
+                if not call_id or not call_id.strip():
+                    return "tool_call_id is required"
+                if call_id not in pending:
+                    return "tool_call_id does not match an unanswered tool call"
+                pending.remove(call_id)
+                continue
+            if pending:
+                return "Missing tool results for assistant tool_calls"
+            if message.role == "assistant":
+                for call in message.tool_calls or ():
+                    if not call.id or not call.id.strip():
+                        return "tool_calls.id is required"
+                    if call.id in pending:
+                        return "Duplicate tool call ID in assistant tool_calls"
+                    pending.add(call.id)
+        if pending:
+            return "Missing tool results for assistant tool_calls"
+        return None
+
     def _kimi_k3_effort_tiers(self) -> dict:
         """K3.1 adds a native "medium" thinking tier on top of K3's three."""
         model_type = getattr(
@@ -1888,9 +1933,10 @@ class OpenAIServingChat(OpenAIServingBase):
             if m3_error:
                 return m3_error
         if self.chat_encoding_spec == "kimi_k3":
-            k3_error = _validate_kimi_k3_message_tools(request)
-            if k3_error:
-                return k3_error
+            if error := _validate_kimi_k3_message_tools(request):
+                return error
+            if error := self._kimi_k31_tool_result_error(request):
+                return error
         if request.return_flat_raw_output_top_logprobs and not request.return_meta_info:
             return "return_flat_raw_output_top_logprobs requires return_meta_info=true."
 

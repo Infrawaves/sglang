@@ -480,6 +480,108 @@ class ServingChatTestCase(CustomTestCase):
         self.fastapi_request = Mock(spec=Request)
         self.fastapi_request.headers = {}
 
+    def test_k31_tool_pairing_before_stream_and_input_ids(self):
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.tm.model_config.hf_config.model_type = "kimi_k31"
+
+        def calls(*ids):
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": key, "function": {"name": "f", "arguments": "{}"}}
+                    for key in ids
+                ],
+            }
+
+        def result(key):
+            return {"role": "tool", "tool_call_id": key, "content": "ok"}
+
+        parallel = calls("a", "b")
+        a, b = result("a"), result("b")
+        for messages, reason in [
+            ([parallel, b, result("private-id")], "unanswered"),
+            ([parallel, a, a], "unanswered"),
+            ([parallel, a], "Missing"),
+            ([parallel], "Missing"),
+            ([parallel, b, {"role": "user", "content": "next"}, a], "Missing"),
+            ([calls("a", "a"), a], "Duplicate"),
+            ([a], "unanswered"),
+            ([calls(None), a], "required"),
+            ([calls("a"), result(" ")], "required"),
+        ]:
+            for stream in (False, True):
+                with self.subTest(messages=messages, stream=stream):
+                    request = ChatCompletionRequest(
+                        messages=messages,
+                        stream=stream,
+                        input_ids=[1, 2] if stream else None,
+                    )
+                    response = asyncio.run(
+                        self.chat.handle_request(request, self.fastapi_request)
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn(reason, json.loads(response.body)["error"]["message"])
+                    self.assertNotIn(b"private-id", response.body)
+        self.tm.generate_request.assert_not_called()
+        request = ChatCompletionRequest(messages=[parallel, b, a, parallel, a, b])
+        self.assertIsNone(self.chat._validate_request(request))
+        self.assertEqual(request.messages[1].tool_call_id, "b")
+        # K3's positional pairing remains available outside K3.1.
+        self.tm.model_config.hf_config.model_type = "kimi_k3"
+        request = ChatCompletionRequest(messages=[calls(None), result(None)])
+        self.assertIsNone(self.chat._validate_request(request))
+        self.tm.served_model_name = "moonshotai/Kimi-K3.1-Pro-Highspeed"
+        self.assertIn("required", self.chat._validate_request(request))
+
+    def test_k31_messages_pair_one_result_block_per_call(self):
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.tm.model_config.hf_config.model_type = "kimi_k31"
+        serving = AnthropicServing(self.chat)
+        request = AnthropicMessagesRequest(
+            model="x",
+            max_tokens=16,
+            stream=True,
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "name": "f", "id": "a", "input": {}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "a",
+                            "content": [
+                                {"type": "text", "text": "before"},
+                                {"type": "tool_reference", "tool_name": "f"},
+                                {"type": "text", "text": "after"},
+                            ],
+                        }
+                    ],
+                },
+            ],
+        )
+        chat = serving._convert_to_chat_completion_request(request)
+        self.assertIsNone(self.chat._validate_request(chat))
+        self.assertEqual([m.role for m in chat.messages], ["assistant", "tool"])
+        self.assertEqual(
+            [p.type for p in chat.messages[1].content],
+            ["text", "tool_reference", "text"],
+        )
+        request.messages[1].content[0].tool_use_id = "other"
+        response = asyncio.run(serving.handle_messages(request, self.fastapi_request))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            json.loads(response.body)["error"]["type"], "invalid_request_error"
+        )
+        self.tm.generate_request.assert_not_called()
+
     def test_non_streaming_cache_headers_preserve_the_model_for_internal_callers(self):
         """Usage headers must not turn the internal model into an HTTP response."""
         self.chat.chat_encoding_spec = "kimi_k3"

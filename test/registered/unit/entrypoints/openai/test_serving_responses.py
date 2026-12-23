@@ -1486,6 +1486,61 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             )
         return history
 
+    def test_k31_pairing_uses_restored_and_merged_history(self):
+        self.serving.tokenizer_manager.model_config.hf_config.model_type = "kimi_k31"
+        self.serving.msg_store["resp_prev"] = [
+            {"role": "user", "content": "hi"},
+            {
+                "type": "function_call",
+                "call_id": "a",
+                "name": "lookup",
+                "arguments": "{}",
+            },
+            {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+            {"type": "custom_tool_call", "call_id": "b", "name": "f", "input": "test"},
+        ]
+        self.serving.response_store["resp_prev"] = Mock(id="resp_prev")
+        result = {"type": "custom_tool_call_output", "call_id": "b", "output": "ok"}
+        for stream in (False, True):
+            request = ResponsesRequest(
+                model="x",
+                previous_response_id="resp_prev",
+                stream=stream,
+                store=False,
+                input=[
+                    result,
+                    {
+                        "type": "function_call_output",
+                        "call_id": "wrong",
+                        "output": "ok",
+                    },
+                ],
+            )
+            response = asyncio.run(self.serving.create_responses(request))
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("unanswered", orjson.loads(response.body)["error"]["message"])
+        self.serving.tokenizer_manager.generate_request.assert_not_called()
+        request = ResponsesRequest(
+            model="x",
+            previous_response_id="resp_prev",
+            store=False,
+            input=[
+                result,
+                {"type": "function_call_output", "call_id": "a", "output": "ok"},
+            ],
+        )
+        asyncio.run(
+            self.serving._make_request(
+                request,
+                self.serving.response_store["resp_prev"],
+                self.serving.tokenizer_manager.tokenizer,
+            )
+        )
+        self.assertEqual(
+            [m["role"] for m in self.render.call_args.args[0]],
+            ["user", "assistant", "tool", "tool"],
+        )
+
     def test_k3_function_call_ids_across_replay_and_stored_responses(self):
         history = self._lookup_history("lookup_2", "lookup_1", "call_abc")
         for stream in (False, True):

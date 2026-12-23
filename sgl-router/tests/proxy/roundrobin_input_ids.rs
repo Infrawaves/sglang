@@ -511,6 +511,70 @@ async fn kimi_ids_forward_with_engine_rendering_fallback() {
     }
 }
 
+/// A K3.1 checkpoint with a local served name can lower directly to /generate.
+/// Invalid Chat and Messages histories must fail before even a streaming 200.
+#[tokio::test]
+async fn kimi_k31_rejects_unpaired_tools_before_lowering() {
+    let mock = MockWorker::start(vec![]).await;
+    let fixture = kimi_fixture::tokenizer();
+    std::fs::write(
+        fixture.path().join("config.json"),
+        r#"{"model_type":"kimi_k3","architectures":["KimiK31ForConditionalGeneration"]}"#,
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.model.tokenizer_path = Some(fixture.path().join("tiktoken.model").display().to_string());
+    let profile = EngineProfile {
+        openai: Some(Arc::new(OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            context_length: Some(1 << 20),
+            ..Default::default()
+        })),
+        ..WireProtocol::default().into()
+    };
+    let ctx = build_ctx_with_profile(mock.url.clone(), cfg, profile);
+    let mut chat = json!([
+        {"role":"user", "content":"go"},
+        {"role":"assistant", "tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+        {"role":"tool", "tool_call_id":"wrong", "content":"ok"}
+    ]);
+    let messages = json!([
+        {"role":"user", "content":"go"},
+        {"role":"assistant", "content":[{"type":"tool_use","id":"a","name":"lookup","input":{}}]},
+        {"role":"user", "content":[{"type":"tool_result","tool_use_id":"wrong","content":"ok"}]}
+    ]);
+    for (path, history) in [("/v1/chat/completions", &chat), ("/v1/messages", &messages)] {
+        for stream in [false, true] {
+            let body = json!({"model":MODEL,"stream":stream,"messages":history,"max_tokens":8});
+            let req = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = build_router(ctx.clone()).oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let bytes = axum::body::to_bytes(response.into_body(), 2048)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("tool_call_id"));
+        }
+    }
+    assert!(mock.captured.lock().unwrap().last_body.is_none());
+    chat[2]["tool_call_id"] = json!("a");
+    send(ctx, json!({"model": MODEL, "messages":chat,"max_tokens":8})).await;
+    let body = captured(&mock);
+    assert!(body["input_ids"].is_array());
+    assert!(
+        body.get("messages").is_none(),
+        "valid chat should still lower"
+    );
+}
+
 /// With the workers' OpenAI settings and K3's parsers, a Kimi-K3 chat is
 /// lowered to `/generate` on the router's ids, with K3's OpenAI-layer rules.
 #[tokio::test]

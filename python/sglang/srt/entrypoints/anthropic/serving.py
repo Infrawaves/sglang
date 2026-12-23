@@ -338,6 +338,11 @@ class AnthropicServing:
                             )
 
                 tool_text = "\n".join(tool_text_parts)
+                # One result block answers one call, even with interleaved references.
+                if self.openai_serving_chat.is_kimi_k31 and any(
+                    part["type"] == "tool_reference" for part in tool_content_parts
+                ):
+                    return [tool_content_parts], tool_text
                 # GLM templates expand references only at the start of a tool
                 # message, so isolate reference runs without changing part order.
                 tool_content_groups: list[list[dict]] = []

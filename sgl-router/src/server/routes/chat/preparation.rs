@@ -183,6 +183,9 @@ impl PreparedRequest {
         policy_needs_token_count: bool,
         lower: bool,
     ) -> Result<Self, ApiError> {
+        if let Some(message) = fields.tool_error {
+            return Err(ApiError::BadRequest(message.into()));
+        }
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
         if path == CHAT_PATH && ctx.tokenizers.is_minimax_m31(&model.0) {
@@ -971,6 +974,7 @@ pub(super) struct RoutingFields {
     caller_set_rid: bool,
     /// A completions `prompt` listing several prompts, as strings or id lists.
     prompt_batch: bool,
+    tool_error: Option<&'static str>,
 }
 
 impl RoutingFields {
@@ -1127,6 +1131,7 @@ enum RequestKey {
     Rid,
     /// The Responses API request ID (`request_id`).
     RequestId,
+    Messages,
     Prompt,
     Other,
 }
@@ -1167,6 +1172,7 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "max_output_tokens" => RequestKey::Routing(RoutingKey::MaxOutputTokens),
                     "rid" => RequestKey::Rid,
                     "request_id" => RequestKey::RequestId,
+                    "messages" => RequestKey::Messages,
                     "prompt" => RequestKey::Prompt,
                     other => match SamplingField::from_wire_name(other) {
                         Some(field) => RequestKey::Sampling(field),
@@ -1179,7 +1185,77 @@ impl<'de> Deserialize<'de> for RequestKey {
     }
 }
 
+// Inspect only the pairing fields on the existing JSON pass. Lowering a Chat
+// request to /generate removes the messages before the worker can check them.
+struct KimiToolCheck;
+
+impl<'de> serde::de::DeserializeSeed<'de> for KimiToolCheck {
+    type Value = Option<&'static str>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for KimiToolCheck {
+    type Value = Option<&'static str>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an array of chat messages")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        #[derive(Deserialize)]
+        struct Message<'a> {
+            #[serde(borrow)]
+            role: std::borrow::Cow<'a, str>,
+            tool_calls: Option<Vec<Call>>,
+            tool_call_id: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Call {
+            id: Option<String>,
+        }
+
+        const MISSING: &str = "Missing tool results for assistant tool_calls";
+        let mut pending = std::collections::HashSet::new();
+        let mut check = |message: Message<'de>| -> Result<(), &'static str> {
+            if message.role.eq_ignore_ascii_case("tool") {
+                let id = message
+                    .tool_call_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or("tool_call_id is required")?;
+                if !pending.remove(&id) {
+                    return Err("tool_call_id does not match an unanswered tool call");
+                }
+            } else if !pending.is_empty() {
+                return Err(MISSING);
+            } else if message.role.eq_ignore_ascii_case("assistant") {
+                for call in message.tool_calls.into_iter().flatten() {
+                    let id = call
+                        .id
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("tool_calls.id is required")?;
+                    if !pending.insert(id) {
+                        return Err("Duplicate tool call ID in assistant tool_calls");
+                    }
+                }
+            }
+            Ok(())
+        };
+        while let Some(message) = seq.next_element()? {
+            if let Err(reason) = check(message) {
+                // Finish the lightweight parse so model lookup still takes precedence.
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(Some(reason));
+            }
+        }
+        Ok((!pending.is_empty()).then_some(MISSING))
+    }
+}
+
 struct RoutingFieldsVisitor {
+    check_tool_ids: bool,
     read_sampling: bool,
     responses: bool,
 }
@@ -1237,7 +1313,10 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     fields.prompt_batch =
                         prompt.get(0).is_some_and(|p| p.is_string() || p.is_array());
                 }
-                RequestKey::RequestId | RequestKey::Other => {
+                RequestKey::Messages if self.check_tool_ids => {
+                    fields.tool_error = map.next_value_seed(KimiToolCheck)?;
+                }
+                RequestKey::Messages | RequestKey::RequestId | RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -1252,6 +1331,7 @@ impl<'de> Deserialize<'de> for RoutingFields {
         d.deserialize_map(RoutingFieldsVisitor {
             read_sampling: true,
             responses: false,
+            check_tool_ids: false,
         })
     }
 }
@@ -1260,6 +1340,7 @@ fn parse_fields(
     body: &[u8],
     read_sampling: bool,
     responses: bool,
+    check_tool_ids: bool,
 ) -> Result<RoutingFields, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_slice(body);
     let fields = serde::Deserializer::deserialize_map(
@@ -1267,6 +1348,7 @@ fn parse_fields(
         RoutingFieldsVisitor {
             read_sampling,
             responses,
+            check_tool_ids,
         },
     )?;
     de.end()?;
@@ -1816,21 +1898,23 @@ fn sampling_violation(spec: &ParamSpec, provided: SamplingValue) -> Option<Strin
 
 #[cfg(test)]
 pub(super) fn parse_routing_fields(body: &Bytes) -> Result<RoutingFields, ApiError> {
-    parse_request_fields(body, CHAT_PATH)
+    parse_request_fields(body, CHAT_PATH, false)
 }
 
 /// Routing fields of an OpenAI chat, completions or Responses body.
 pub(super) fn parse_request_fields(
     body: &Bytes,
     path: &'static str,
+    kimi_k31: bool,
 ) -> Result<RoutingFields, ApiError> {
+    let check_tool_ids = kimi_k31 && path == CHAT_PATH;
     let responses = path == RESPONSES_PATH;
-    let err = match parse_fields(body, true, responses) {
+    let err = match parse_fields(body, true, responses, check_tool_ids) {
         Ok(fields) => return Ok(fields),
         Err(e) => e,
     };
     // Retry without numeric conversion so sampling rules can handle values such as 1e400.
-    if let Ok(fields) = parse_fields(body, false, responses) {
+    if let Ok(fields) = parse_fields(body, false, responses, check_tool_ids) {
         return Ok(fields);
     }
     // Keep deserialization details out of the client-visible error.
@@ -2604,6 +2688,21 @@ mod tests {
                 expected,
                 "scope={scope:?}, request={value:?}, rendered={rendered:?}"
             );
+        }
+    }
+
+    #[test]
+    fn kimi_tool_check_is_scoped_to_k31_chat() {
+        let body = Bytes::from_static(br#"{"messages":[{"role":"tool","content":"ok"}]}"#);
+        for (path, k31) in [
+            (CHAT_PATH, false),
+            (RESPONSES_PATH, true),
+            (COMPLETIONS_PATH, true),
+        ] {
+            assert!(parse_request_fields(&body, path, k31)
+                .unwrap()
+                .tool_error
+                .is_none());
         }
     }
 
