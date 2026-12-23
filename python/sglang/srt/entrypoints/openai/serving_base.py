@@ -47,6 +47,9 @@ def warn_if_slow_preprocessing(
 class OpenAIServingBase(ABC):
     """Abstract base class for OpenAI endpoint handlers"""
 
+    # Only this fixed classification may survive redaction on the worker hop.
+    _DECODE_FAILURE_HEADER = "x-sgl-decode-failure"
+
     # Whether _convert_to_internal_request may run in a process-mode request
     # preprocessor child (SGLANG_REQUEST_PREPROCESSOR_MODE=process). Opt in only
     # if the conversion reads no handler state beyond what the constructor builds
@@ -155,9 +158,16 @@ class OpenAIServingBase(ABC):
                     adapted_request, processed_request, raw_request
                 )
         except HTTPException as e:
-            return self.create_error_response(
+            response = self.create_error_response(
                 message=e.detail, err_type=str(e.status_code), status_code=e.status_code
             )
+            if (
+                e.status_code == 500
+                and e.headers
+                and e.headers.get(self._DECODE_FAILURE_HEADER) == "kv-transfer"
+            ):
+                response.headers[self._DECODE_FAILURE_HEADER] = "kv-transfer"
+            return response
         except ValueError as e:
             return self.create_error_response(
                 message=str(e),

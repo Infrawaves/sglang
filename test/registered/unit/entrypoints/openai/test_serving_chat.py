@@ -8949,14 +8949,14 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
         self.assertEqual(end[0]["choices"][0]["finish_reason"], "server_interrupted")
         self.assertIsInstance(end[0]["choices"][0]["usage"], dict)
 
-    def _abort_before_first_token(self, status_code):
+    def _abort_before_first_token(self, status_code, message="grammar failed"):
         async def _gen():
             yield self._event(
                 text="",
                 finish={
                     "type": "abort",
                     "status_code": status_code,
-                    "message": "grammar failed",
+                    "message": message,
                 },
             )
 
@@ -8996,7 +8996,19 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                     self._abort_before_first_token(status)
                 self.assertEqual(ctx.exception.status_code, status.value)
                 self.assertEqual(ctx.exception.detail, status.phrase)
+                self.assertNotIn("x-sgl-decode-failure", ctx.exception.headers or {})
                 self.assertIn("grammar failed", "\n".join(logs.output))
+
+    def test_decode_transfer_failure_before_first_token_keeps_detail_private(self):
+        """The router can identify a KV failure without exposing rank or request IDs."""
+        with self.assertRaises(HTTPException) as ctx:
+            self._abort_before_first_token(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "Decode transfer failed for request rank=0 rid=synthetic",
+            )
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertEqual(ctx.exception.detail, "Internal Server Error")
+        self.assertEqual(ctx.exception.headers, {"x-sgl-decode-failure": "kv-transfer"})
 
     def test_other_encodings_still_emit_the_abort_error_frame(self):
         """The mid-stream abort change is K3-gated; stock sglang behavior is untouched."""
