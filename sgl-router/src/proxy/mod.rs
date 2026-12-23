@@ -27,12 +27,10 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Copy)]
 pub(crate) struct DecodeTransferFailure;
 
-fn worker_response(status: StatusCode, bytes: Bytes) -> Response<Body> {
-    let transfer_failed = status == StatusCode::INTERNAL_SERVER_ERROR
-        && String::from_utf8_lossy(&bytes).contains("Decode transfer failed for request");
+fn worker_response(status: StatusCode, bytes: Bytes, transfer_failed: bool) -> Response<Body> {
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
-    if transfer_failed {
+    if status == StatusCode::INTERNAL_SERVER_ERROR && transfer_failed {
         response.extensions_mut().insert(DecodeTransferFailure);
     }
     response
@@ -160,8 +158,7 @@ impl BreakerOutcome {
 /// request failed" from "broken-and-saying-so", and counting them caused the
 /// worse fleet-wide false-shed above. Detecting a chronically-failing worker is
 /// left to higher-level signals (health checks, readiness probes).
-fn breaker_outcome(status: reqwest::StatusCode) -> BreakerOutcome {
-    use reqwest::StatusCode;
+fn breaker_outcome(status: StatusCode) -> BreakerOutcome {
     match status {
         StatusCode::SERVICE_UNAVAILABLE
         | StatusCode::TOO_MANY_REQUESTS
@@ -430,7 +427,10 @@ impl Proxy {
             let total = bytes.len();
             truncate_error_body(bytes, total)
         };
-        let mut out = worker_response(status, bytes);
+        // Non-streaming workers still return the original error detail.
+        let transfer_failed = status == StatusCode::INTERNAL_SERVER_ERROR
+            && String::from_utf8_lossy(&bytes).contains("Decode transfer failed for request");
+        let mut out = worker_response(status, bytes, transfer_failed);
         out.headers_mut().insert(
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
@@ -527,6 +527,11 @@ impl Proxy {
         // truncate it rather than pumping it as SSE. No stream hooks fire, and
         // the load guards can be released once the error body has been read.
         if !status.is_success() {
+            // K3 redacts the first-frame 500 body. Never forward the internal header.
+            let transfer_failed = resp
+                .headers()
+                .get("x-sgl-decode-failure")
+                .is_some_and(|value| value == "kv-transfer");
             let mut stream = resp.bytes_stream();
             let mut prefix = Vec::with_capacity(MAX_UPSTREAM_ERROR_BODY_BYTES + 1);
             let mut total = 0usize;
@@ -561,7 +566,7 @@ impl Proxy {
             }
             permit.disarm();
             let body = truncate_error_body(Bytes::from(prefix), total);
-            let mut out = worker_response(status, body);
+            let mut out = worker_response(status, body, transfer_failed);
             out.headers_mut().insert(
                 HeaderName::from_static("content-type"),
                 HeaderValue::from_str(&content_type)

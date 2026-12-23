@@ -308,12 +308,27 @@ async fn late_prefill_bad_request_supersedes_decode_500() {
         let prefill_url =
             start_prefill_with_body(release.clone(), StatusCode::BAD_REQUEST, rejected.clone())
                 .await;
-        let decode = MockWorker::start_returning_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error": {"message": "Decode transfer failed for request"}}),
-        )
-        .await;
-        let ctx = pd_ctx(&prefill_url, &decode.url, false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decode_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || async move {
+                let mut headers = axum::http::HeaderMap::new();
+                let message = if stream {
+                    headers.insert("x-sgl-decode-failure", "kv-transfer".parse().unwrap());
+                    "Internal Server Error"
+                } else {
+                    "Decode transfer failed for request rank=0"
+                };
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    headers,
+                    axum::Json(json!({"error": {"message": message, "type": "500", "code": 500}})),
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ctx = pd_ctx(&prefill_url, &decode_url, false);
         let worker = ctx.registry.get(&WorkerId("d".into())).unwrap();
         let response = tokio::spawn(build_router(ctx.clone()).oneshot(chat(stream)));
         wait_until(|| worker.router_inflight_load() > 0 || response.is_finished()).await;
@@ -321,7 +336,8 @@ async fn late_prefill_bad_request_supersedes_decode_500() {
         release.notify_one();
         let response = response.await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(outcomes(&ctx, &decode.url, "decode"), ["error"]);
+        assert_eq!(outcomes(&ctx, &decode_url, "decode"), ["error"]);
+        assert!(!response.headers().contains_key("x-sgl-decode-failure"));
         assert_eq!(
             response.headers()["x-router-error-code"],
             "prefill_request_rejected"
