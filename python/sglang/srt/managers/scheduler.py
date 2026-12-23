@@ -2661,7 +2661,7 @@ class Scheduler(
         for tokenized_req in tokenized_reqs:
             # The request broadcast makes this skip consistent across ranks.
             if tokenized_req.mm_inputs is None:
-                request_errors.append(None)
+                request_errors.append(tokenized_req.pp_mm_input_error)
                 continue
 
             local_error = None
@@ -2691,6 +2691,7 @@ class Scheduler(
                     for item in tokenized_req.mm_inputs.mm_items:
                         item.release_transport_proxies()
                 tokenized_req.mm_inputs = None
+                tokenized_req.pp_mm_input_error = error_msg
                 request_errors.append(error_msg)
             else:
                 request_errors.append(None)

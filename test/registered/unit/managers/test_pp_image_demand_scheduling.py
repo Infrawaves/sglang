@@ -3,8 +3,7 @@
 Covers:
 1. TokenizerManager gate: EPD demand encoding is allowed with ``pp_size > 1``
    (e.g. B200 PP2 x TP8) while still rejecting DP attention / dp > 1 / non-PD
-   prefill; non-EPD ``SGLANG_K3_IMAGE_DEMAND_PREPROCESS`` still requires
-   ``pp_size == 1`` (cuda_vmm constraint).
+   prefill; local-ViT demand preprocessing also supports PP with CUDA VMM.
 2. PP2 & PP3 lockstep lifecycle:
    - Stage-1 metadata relayed from PP0 -> PP1 -> PP2.
    - ``WAIT_FOR_MM`` / early preparation sends ``MaterializeImagesReq`` only on PP0
@@ -54,9 +53,11 @@ maybe_stub_sgl_kernel()
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
+    BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     ImagesReadyReq,
     MaterializeImagesReq,
+    TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.mm_utils import (  # noqa: E402
@@ -316,7 +317,7 @@ def _relay_through_pp(stages: list[Scheduler], pp0_recv_reqs: list, pp_size: int
 # ---------------------------------------------------------------------------
 
 
-def test_mm_demand_gate_allows_epd_with_pp_and_keeps_non_epd_pp1_only():
+def test_mm_demand_gate_allows_epd_and_local_vit_with_pp():
     # EPD with PP2 (B200 PP2 x TP8, cpu transport) is ALLOWED.
     assert (
         _check_gate(epd=True, pp_size=2, mm_feature_transport="cpu") is None
@@ -325,11 +326,9 @@ def test_mm_demand_gate_allows_epd_with_pp_and_keeps_non_epd_pp1_only():
         _check_gate(epd=True, pp_size=4, mm_feature_transport="cpu") is None
     )
 
-    # Non-EPD demand preprocess still requires pp_size == 1 (cuda_vmm).
-    reason_non_epd = _check_gate(
-        epd=False, pp_size=2, mm_feature_transport="cuda_vmm"
-    )
-    assert reason_non_epd is not None and "pp 1" in reason_non_epd
+    # Local-ViT demand preprocessing supports PP when CUDA VMM consumers are
+    # confined to PP0, whose ranks are hosted with the tokenizer.
+    assert _check_gate(epd=False, pp_size=2, mm_feature_transport="cuda_vmm") is None
     assert (
         _check_gate(epd=False, pp_size=1, mm_feature_transport="cuda_vmm") is None
     )
@@ -579,6 +578,49 @@ def test_pp2_stale_images_ready_is_omitted_from_relay():
 # ---------------------------------------------------------------------------
 # 6. TokenizedGenerateReqInput & BatchTokenizedGenerateReqInput PP tensor stripping
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("embedding", [False, True])
+def test_pp_relay_preserves_vmm_failure_per_request(batched, embedding):
+    def make_request(rid, mm_inputs):
+        fields = dict(
+            rid=rid,
+            input_text="hi",
+            input_ids=array("q", [1]),
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            mm_inputs=mm_inputs,
+        )
+        if embedding:
+            return TokenizedEmbeddingReqInput(**fields)
+        return TokenizedGenerateReqInput(
+            **fields,
+            input_embeds=None,
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+
+    req = make_request("failed", MultimodalInputs(mm_items=[]))
+    if batched:
+        batch_type = (
+            BatchTokenizedEmbeddingReqInput
+            if embedding
+            else BatchTokenizedGenerateReqInput
+        )
+        req = batch_type(batch=[make_request("text", None), req])
+
+    pp0, pp1 = [_make_stage_scheduler(pp_rank=i, pp_size=2) for i in range(2)]
+    pp0._gather_vmm_materialization_errors = lambda error: [error, "copy failed"]
+    errors = pp0._materialize_cuda_vmm_inputs(req)
+    assert "rank 1: copy failed" in errors[-1]
+    if batched:
+        assert errors[0] is None
+    [[forwarded]] = _relay_through_pp([pp0, pp1], [req], 2)
+    assert pp1._materialize_cuda_vmm_inputs(forwarded) == errors
 
 
 def test_pp_relay_strips_tokenized_mm_tensors_without_mutating_pp0():
