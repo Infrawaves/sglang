@@ -57,6 +57,7 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     BatchTokenizedGenerateReqInput,
     ImagesReadyReq,
     MaterializeImagesReq,
+    SessionParams,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
@@ -64,6 +65,7 @@ from sglang.srt.managers.mm_utils import (  # noqa: E402
     strip_mm_features_for_pp_relay,
 )
 from sglang.srt.managers.req_types import (  # noqa: E402
+    FINISH_LENGTH,
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
@@ -77,12 +79,18 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
     ListKind,
 )
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
+from sglang.srt.mem_cache.base_prefix_cache import (  # noqa: E402
+    InsertParams,
+    MatchPrefixParams,
+)
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey  # noqa: E402
 from sglang.srt.multimodal.demand_preprocess import ImageDemandStatus  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
+from sglang.srt.session.session_controller import Session, SessionController  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -621,6 +629,78 @@ def test_pp_relay_preserves_vmm_failure_per_request(batched, embedding):
         assert errors[0] is None
     [[forwarded]] = _relay_through_pp([pp0, pp1], [req], 2)
     assert pp1._materialize_cuda_vmm_inputs(forwarded) == errors
+
+
+@pytest.mark.parametrize("materialized", [False, True])
+def test_pp_session_image_append_preserves_text_prefix_hit(materialized):
+    def tokenized_turn(rid, ids, *, previous_rid=None, mm_inputs=None):
+        return TokenizedGenerateReqInput(
+            rid=rid,
+            input_text=None,
+            input_ids=array("q", ids),
+            input_embeds=None,
+            mm_inputs=mm_inputs,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            session_params=SessionParams(id="session", rid=previous_rid),
+            cache_salt="tenant",
+        )
+
+    sessions = [Session(1024, session_id="session") for _ in range(2)]
+    caches = [RadixCache.create_simulated() for _ in sessions]
+    for session, cache in zip(sessions, caches):
+        text = session.create_req(tokenized_turn("text", [1] * 16), None, 128)
+        text.request_finish(FINISH_LENGTH(0))
+        session.finish_req(text)
+        cache.insert(
+            InsertParams(key=RadixKey(text.origin_input_ids, cache_salt=text.cache_salt))
+        )
+
+    feature = torch.ones(8)
+    item = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(0, 7)], feature=feature)
+    item.set_pad_value()
+    padded_ids = item.padding_sequence(8)
+    raw = MultimodalProcessorOutput(
+        mm_items=[item], input_ids=[42] * 8, padded_input_ids=padded_ids
+    )
+    wire = tokenized_turn("image", [42] * 8, previous_rid="text", mm_inputs=raw)
+    if materialized:
+        # CUDA VMM has already reconstructed its features before request dispatch.
+        wire.mm_inputs = MultimodalInputs.from_processor_output(raw)
+
+    stages = [_make_stage_scheduler(pp_rank=i, pp_size=2) for i in range(2)]
+    local_requests = []
+    with (
+        envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(False),
+        envs.SGLANG_MM_DISABLE_REQUEST_CACHE_NAMESPACE.override(False),
+    ):
+        for rank, (session, stage) in enumerate(zip(sessions, stages)):
+            local = session.create_req(wire, None, 128)
+            inputs = wire.mm_inputs
+            if isinstance(inputs, MultimodalProcessorOutput):
+                inputs = MultimodalInputs.from_processor_output(inputs)
+            inputs = SessionController.with_session_mm_offsets(wire, local, inputs)
+            assert stage._try_apply_padded_mm_input_ids(wire, local, inputs)
+            local.extend_image_inputs(inputs)
+            local_requests.append(local)
+            if rank == 0:
+                assert local.multimodal_inputs.mm_items[0].feature is feature
+                with _stage_topology(rank, 2):
+                    [wire] = pickle.loads(
+                        pickle.dumps(stage._pp_prepare_recv_reqs_for_relay([wire]))
+                    )
+                assert wire.mm_inputs.mm_items[0].offsets == [(0, 7)]
+
+    for local, cache in zip(local_requests, caches):
+        assert local.multimodal_inputs.mm_items[0].offsets == [(16, 23)]
+        assert local.cache_salt == "tenant"
+        key = RadixKey(local.origin_input_ids, cache_salt=local.cache_salt)
+        assert cache.match_prefix(MatchPrefixParams(key=key)).device_prefix_len == 16
 
 
 def test_pp_relay_strips_tokenized_mm_tensors_without_mutating_pp0():

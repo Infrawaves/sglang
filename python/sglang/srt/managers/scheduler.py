@@ -4080,7 +4080,9 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
-            SessionController.adjust_mm_offsets(recv_req, req, image_inputs)
+            image_inputs = SessionController.with_session_mm_offsets(
+                recv_req, req, image_inputs
+            )
 
             # The following steps are already fast, execute locally on each rank.
             # Expand a single image token into multiple dummy tokens for receiving image embeddings.
