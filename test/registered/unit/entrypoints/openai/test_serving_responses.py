@@ -1328,12 +1328,12 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             "<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>"
         )
 
-    def _respond(self, request, text, *, stream_events=None):
+    def _respond(self, request, text, *, stream_events=None, finish_type="stop"):
         async def generate(internal_request, raw_request):
             for end in ([len(text) // 2] if request.stream else []) + [len(text)]:
                 chunk = engine_chunk(text[:end])
                 chunk["meta_info"]["finish_reason"] = (
-                    {"type": "stop"} if end == len(text) else None
+                    {"type": finish_type} if end == len(text) else None
                 )
                 yield chunk
 
@@ -1344,7 +1344,14 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                 events = event_payloads(
                     await collect_stream_events(response.body_iterator)
                 )
-                self.assertEqual(events[-1]["type"], "response.completed")
+                self.assertEqual(
+                    events[-1]["type"],
+                    (
+                        "response.incomplete"
+                        if finish_type == "length"
+                        else "response.completed"
+                    ),
+                )
                 if stream_events is not None:
                     stream_events.extend(events)
                 return ResponsesResponse.model_validate(events[-1]["response"])
@@ -1486,6 +1493,114 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             )
         return history
 
+    def test_k31_incomplete_output_is_not_an_executable_call(self):
+        """Only completed calls require results when continuing a truncated response."""
+        self.serving.tokenizer_manager.model_config.hf_config.model_type = "kimi_k31"
+        partial = '<|open|>call tool="get_weather" index="2"<|sep|>'
+        text = self._call("Paris").split(TOOLS_CLOSE)[0] + partial
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                first = self._respond(
+                    ResponsesRequest(
+                        model="x", input="hi", tools=[self.TOOL], stream=stream
+                    ),
+                    text,
+                    finish_type="length",
+                )
+                # The non-streaming parser emits only closed calls.
+                expected = ["completed", "incomplete"] if stream else ["completed"]
+                self.assertEqual([item.status for item in first.output], expected)
+                retry = ResponsesRequest(
+                    model="x", previous_response_id=first.id, input="retry", store=False
+                )
+                response = asyncio.run(self.serving.create_responses(retry))
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(
+                    "Missing", orjson.loads(response.body)["error"]["message"]
+                )
+                call_id = first.output[0].call_id
+                retry.input = [
+                    {"type": "function_call_output", "call_id": call_id, "output": "ok"}
+                ]
+                asyncio.run(
+                    self.serving._make_request(
+                        retry, first, self.serving.tokenizer_manager.tokenizer
+                    )
+                )
+                self.assertEqual(
+                    [c["id"] for c in self.render.call_args.args[0][1]["tool_calls"]],
+                    [call_id],
+                )
+                self.assertEqual(
+                    [
+                        item.status
+                        for item in self.serving.response_store[first.id].output
+                    ],
+                    expected,
+                )
+
+        first = self._respond(
+            ResponsesRequest(model="x", input="hi", tools=[self.TOOL], stream=True),
+            TOOLS_OPEN + partial.replace('index="2"', 'index="1"'),
+            finish_type="length",
+        )
+        self.assertEqual(first.output[0].status, "incomplete")
+        retry = ResponsesRequest(
+            model="x", previous_response_id=first.id, input="retry", store=False
+        )
+        asyncio.run(
+            self.serving._make_request(
+                retry, first, self.serving.tokenizer_manager.tokenizer
+            )
+        )
+        self.assertEqual(
+            [m["role"] for m in self.render.call_args.args[0]], ["user", "user"]
+        )
+
+    def test_k31_client_call_cannot_bypass_pairing(self):
+        """An explicit empty call_id must not fall back to the output item's id."""
+        self.serving.tokenizer_manager.model_config.hf_config.model_type = "kimi_k31"
+        call = {
+            "type": "function_call",
+            "id": "fc_1",
+            "name": "lookup",
+            "call_id": "a",
+            "arguments": "{}",
+        }
+        partial = [
+            dict(call, status="incomplete"),
+            {"role": "user", "content": "retry"},
+        ]
+        result = {"type": "function_call_output", "call_id": "fc_1", "output": "ok"}
+        custom = {
+            "type": "custom_tool_call",
+            "name": "f",
+            "id": "fc_1",
+            "call_id": "",
+            "input": "hi",
+        }
+        for items in [
+            partial,
+            [custom, result],
+            [dict(call, call_id=""), result],
+            [dict(call, call_id=None), result],
+            [call, result],
+        ]:
+            for stream in (False, True):
+                response = asyncio.run(
+                    self.serving.create_responses(
+                        ResponsesRequest(
+                            model="x", input=items, stream=stream, store=False
+                        )
+                    )
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    orjson.loads(response.body)["error"]["type"],
+                    "invalid_request_error",
+                )
+        self.serving.tokenizer_manager.generate_request.assert_not_called()
+
     def test_k31_pairing_uses_restored_and_merged_history(self):
         self.serving.tokenizer_manager.model_config.hf_config.model_type = "kimi_k31"
         self.serving.msg_store["resp_prev"] = [
@@ -1518,6 +1633,9 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             )
             response = asyncio.run(self.serving.create_responses(request))
             self.assertEqual(response.status_code, 400)
+            self.assertEqual(
+                orjson.loads(response.body)["error"]["type"], "invalid_request_error"
+            )
             self.assertIn("unanswered", orjson.loads(response.body)["error"]["message"])
         self.serving.tokenizer_manager.generate_request.assert_not_called()
         request = ResponsesRequest(

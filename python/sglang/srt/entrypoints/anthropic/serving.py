@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import uuid
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union
 
 from fastapi import HTTPException, Request
@@ -22,6 +23,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicCountTokensResponse,
     AnthropicError,
     AnthropicErrorResponse,
+    AnthropicMessage,
     AnthropicMessageEndDelta,
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
@@ -182,6 +184,23 @@ def _scrub_error_message(message: str, status_code: int) -> str:
     return cleaned or "Request failed"
 
 
+def _merge_turns(messages: list[AnthropicMessage]) -> list[AnthropicMessage]:
+    turns = []
+    for role, group in groupby(messages, key=lambda msg: msg.role):
+        turn = list(group)
+        if len(turn) == 1 or role == "system":
+            turns.extend(turn)
+            continue
+        blocks: list[AnthropicContentBlock] = []
+        for msg in turn:
+            if isinstance(msg.content, str):
+                blocks.append(TextBlock(text=msg.content))
+            else:
+                blocks.extend(msg.content)
+        turns.append(turn[0].model_copy(update={"content": blocks}))
+    return turns
+
+
 class AnthropicServing:
     """Handler for Anthropic Messages API requests.
 
@@ -227,6 +246,7 @@ class AnthropicServing:
     ) -> ChatCompletionRequest:
         """Convert an Anthropic Messages request to an OpenAI ChatCompletion request."""
         openai_messages = []
+        kimi_k31 = self.openai_serving_chat.is_kimi_k31
 
         def _convert_anthropic_image_source_to_openai_part(
             source: Any,
@@ -339,7 +359,7 @@ class AnthropicServing:
 
                 tool_text = "\n".join(tool_text_parts)
                 # One result block answers one call, even with interleaved references.
-                if self.openai_serving_chat.is_kimi_k31 and any(
+                if kimi_k31 and any(
                     part["type"] == "tool_reference" for part in tool_content_parts
                 ):
                     return [tool_content_parts], tool_text
@@ -449,8 +469,11 @@ class AnthropicServing:
                 openai_messages.append({"role": "user", "content": list(parts)})
             parts.clear()
 
-        # Convert messages
-        for msg in anthropic_request.messages:
+        # Messages joins adjacent same-role blocks before matching parallel calls.
+        turns = anthropic_request.messages
+        if kimi_k31:
+            turns = _merge_turns(turns)
+        for msg in turns:
             if msg.role == "system" and self._merge_inline_system:
                 continue
             if isinstance(msg.content, str):
@@ -499,7 +522,11 @@ class AnthropicServing:
 
                 elif block.type == "tool_use":
                     tool_call = {
-                        "id": block.id or f"call_{uuid.uuid4().hex}",
+                        "id": (
+                            block.id
+                            if kimi_k31
+                            else block.id or f"call_{uuid.uuid4().hex}"
+                        ),
                         "type": "function",
                         "function": {
                             "name": block.name or "",
@@ -513,8 +540,11 @@ class AnthropicServing:
                         block.content
                     )
 
-                    # Use tool_use_id (per spec) with fallback to id
-                    tool_call_id = block.tool_use_id or block.id or ""
+                    # Legacy id is only a substitute for an absent tool_use_id.
+                    if kimi_k31 and "tool_use_id" in block.model_fields_set:
+                        tool_call_id = block.tool_use_id
+                    else:
+                        tool_call_id = block.tool_use_id or block.id or ""
 
                     # Tool results from user become separate tool messages.
                     # Flush any pending text/image first so the wire order
@@ -1500,6 +1530,7 @@ class AnthropicServing:
                 tool_choice=request.tool_choice,
                 output_config=request.output_config,
             )
+            # Token estimates may include a partial history with outstanding calls.
             chat_request = self._convert_to_chat_completion_request(messages_request)
         except asyncio.CancelledError:
             raise

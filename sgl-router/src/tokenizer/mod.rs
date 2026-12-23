@@ -70,7 +70,52 @@ pub struct TokenizerRegistry {
     openai: Option<Arc<dyn OpenAiTokenizer>>,
     /// The model config SGLang's OpenAI chat layer reads.
     chat_model: ChatModel,
-    kimi_k31: bool,
+    tool_policy: ToolPolicy,
+}
+
+/// During a rolling update one strict worker is enough to require paired IDs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToolPolicy {
+    #[default]
+    Standard,
+    Glm,
+    KimiK31,
+}
+
+impl ToolPolicy {
+    pub(crate) fn for_model(id: &str, config: &serde_json::Value) -> Self {
+        let name = id
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let arch = config["architectures"][0].as_str().unwrap_or_default();
+        let model_type = config["model_type"].as_str().unwrap_or_default();
+        // KimiLinearConfig promotes dsa_config.index_topk; KimiK3Config copies it from text_config.
+        let dsa = !config["index_topk"].is_null()
+            || !config["dsa_config"]["index_topk"].is_null()
+            || !config["text_config"]["dsa_config"]["index_topk"].is_null();
+        if matches!(name.as_str(), "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed")
+            || model_type == "kimi_k31"
+            || arch == "KimiK31ForConditionalGeneration"
+            || config["is_kimi_k31"] == true
+            || (matches!(arch, "KimiK3LinearForCausalLM" | "KimiLinearForCausalLM") && dsa)
+        {
+            Self::KimiK31
+        } else if model_type.starts_with("glm")
+            || arch.starts_with("Glm")
+            || name.starts_with("glm-")
+            || name.starts_with("glm_")
+            || matches!(
+                config["tool_call_parser"].as_str(),
+                Some("glm" | "glm45" | "glm47" | "flint")
+            )
+        {
+            Self::Glm
+        } else {
+            Self::Standard
+        }
+    }
 }
 
 /// `get_context_length` over the model's text config.
@@ -126,9 +171,7 @@ impl TokenizerRegistry {
     pub fn load_from_config(cfg: &crate::config::Config) -> Result<Self> {
         let mut me = TokenizerRegistry::default();
         let m = &cfg.model;
-        let name = m.id.rsplit('/').next().unwrap_or_default();
-        me.kimi_k31 = name.eq_ignore_ascii_case("kimi-k3.1-pro")
-            || name.eq_ignore_ascii_case("kimi-k3.1-pro-highspeed");
+        me.tool_policy = ToolPolicy::for_model(&m.id, &serde_json::Value::Null);
         let Some(tokenizer_path) = &m.tokenizer_path else {
             tracing::info!(model = %m.id, "tokenizer disabled; workers tokenize requests");
             return Ok(me);
@@ -145,10 +188,9 @@ impl TokenizerRegistry {
             }));
         }
         let config = files.json("config.json").ok().flatten();
-        me.kimi_k31 |= config.as_ref().is_some_and(|c| {
-            c["model_type"] == "kimi_k31"
-                || c["architectures"][0] == "KimiK31ForConditionalGeneration"
-        });
+        if let Some(config) = &config {
+            me.tool_policy = ToolPolicy::for_model(&m.id, config);
+        }
         me.chat_model = ChatModel {
             context_length: config.as_ref().map(context_length),
             generation_config: files
@@ -185,6 +227,9 @@ impl TokenizerRegistry {
                         });
                 // Kimi-K3's encoding spec, or DeepSeek's with the checkpoint its output is parsed with.
                 if let Some(processor) = formatter.processor() {
+                    if matches!(processor, sglang_processor::ChatFormatter::Glm53(_)) {
+                        me.tool_policy = me.tool_policy.max(ToolPolicy::Glm);
+                    }
                     let model = ChatModel::for_formatter(processor);
                     me.chat_model.chat_encoding_spec = model.chat_encoding_spec;
                     me.chat_model.deepseek = model.deepseek;
@@ -225,9 +270,8 @@ impl TokenizerRegistry {
         self.openai.clone()
     }
 
-    /// K3 and K3.1 share a renderer, but only K3.1 requires paired tool IDs.
-    pub(crate) fn is_kimi_k31(&self) -> bool {
-        self.kimi_k31
+    pub(crate) fn tool_policy(&self) -> ToolPolicy {
+        self.tool_policy
     }
 
     pub fn chat_model(&self) -> &ChatModel {
@@ -370,6 +414,18 @@ mod tests {
             ),
             proxy: crate::config::ProxyConfig::default(),
             router_inflight_load: crate::config::InflightLoadConfig::default(),
+        }
+    }
+
+    #[test]
+    fn kimi_k31_deployment_identity() {
+        let profiles: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kimi_k3/k31_profiles.json"
+        ))
+        .unwrap();
+        for case in profiles {
+            let policy = ToolPolicy::for_model(case["id"].as_str().unwrap(), &case["config"]);
+            assert_eq!(policy == ToolPolicy::KimiK31, case["strict"], "{case}");
         }
     }
 

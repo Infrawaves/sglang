@@ -34,6 +34,7 @@ use tracing::warn;
 use url::Url;
 
 use crate::state::kv_events::EventConfig;
+use crate::tokenizer::ToolPolicy;
 
 /// Default timeout for `/server_info`. Conservative for a small JSON
 /// payload served by SGLang's HTTP server.
@@ -57,6 +58,7 @@ const FETCH_BACKOFF_BASE: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, Default)]
 pub struct ServerInfo {
     pub served_model_name: Option<String>,
+    pub tool_policy: ToolPolicy,
     pub event_config: Option<EventConfig>,
     pub disaggregation_role: Option<DisaggregationRole>,
     /// Whether the engine was launched with `--enable-http2` (Granian,
@@ -145,7 +147,7 @@ impl WorkerIntrospector {
         let model_info_url = format!("{base}/model_info");
         let (parsed, model_info) = tokio::join!(
             Self::fetch_with_retry::<serde_json::Value>(&self.client, &server_info_url, worker_url),
-            Self::fetch_with_retry::<ModelInfoBody>(&self.client, &model_info_url, worker_url),
+            Self::fetch_with_retry::<serde_json::Value>(&self.client, &model_info_url, worker_url),
         );
         // A worker that answers one endpoint and not the other still gets
         // registered with whatever did answer.
@@ -169,8 +171,10 @@ impl WorkerIntrospector {
         // record, kept as the fallback for workers that predate the field
         // there. An empty string is the same as absent on either.
         let non_empty = |name: String| Some(name).filter(|name| !name.is_empty());
-        let served_model_name = model_info
-            .and_then(|body| body.served_model_name)
+        let model_info = model_info.unwrap_or_default();
+        let served_model_name = model_info["served_model_name"]
+            .as_str()
+            .map(str::to_owned)
             .and_then(non_empty)
             .or_else(|| parsed.served_model_name.and_then(non_empty));
         if served_model_name.is_none() {
@@ -197,6 +201,10 @@ impl WorkerIntrospector {
         );
 
         ServerInfo {
+            tool_policy: ToolPolicy::for_model(
+                served_model_name.as_deref().unwrap_or_default(),
+                &model_info,
+            ),
             served_model_name,
             event_config,
             disaggregation_role,
@@ -374,15 +382,6 @@ pub(crate) fn resolve_event_config(
         dp_size: block.dp_size,
         is_bigram,
     }
-}
-
-/// Projection of `/model_info` used by the introspector: the identity the
-/// worker currently serves under. `#[serde(default)]` so an engine that
-/// predates the field still deserialises.
-#[derive(Debug, Default, Deserialize)]
-struct ModelInfoBody {
-    #[serde(default)]
-    served_model_name: Option<String>,
 }
 
 /// Projection of `/server_info` used by the introspector. Every field is
@@ -683,6 +682,23 @@ mod tests {
             got.event_config.is_none(),
             "event_config must be None on connection refused"
         );
+    }
+
+    #[tokio::test]
+    async fn kimi_k31_detected_from_worker_without_server_args() {
+        for model in [
+            json!({"model_type":"kimi_k31"}),
+            json!({"is_kimi_k31":true}),
+            json!({"architectures":["KimiK31ForConditionalGeneration"]}),
+        ] {
+            let (url, _shutdown) =
+                spawn_fake_worker_with_model_info(json!({"served_model_name":"pro"}), Some(model))
+                    .await;
+            assert_eq!(
+                fast_introspector().fetch(&url).await.tool_policy,
+                ToolPolicy::KimiK31
+            );
+        }
     }
 
     #[tokio::test]

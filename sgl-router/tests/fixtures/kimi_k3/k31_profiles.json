@@ -1,0 +1,10 @@
+[
+  {"id":"moonshotai/Kimi-K3.1-Pro", "config":{"architectures":["KimiK3ForConditionalGeneration"]}, "strict":true},
+  {"id":"Kimi-K3.1-Pro-Highspeed", "config":{"architectures":["KimiK3ForConditionalGeneration"]}, "strict":true},
+  {"id":"local-pro", "config":{"model_type":"kimi_k31", "architectures":["KimiK3ForConditionalGeneration"]}, "strict":true},
+  {"id":"pro", "config":{"architectures":["KimiK31ForConditionalGeneration"]}, "strict":true},
+  {"id":"local-pro", "config":{"architectures":["KimiK3LinearForCausalLM"], "index_topk":2048}, "strict":true},
+  {"id":"local-pro", "config":{"architectures":["KimiK3LinearForCausalLM"], "text_config":{"dsa_config":{"index_topk":2048,"index_num_heads":8,"index_head_dim":64,"dsa_layers":[]}}}, "strict":true},
+  {"id":"local-pro", "config":{"architectures":["KimiK3LinearForCausalLM"], "index_topk":null}, "strict":false},
+  {"id":"local-pro", "config":{"architectures":["KimiK3ForConditionalGeneration"]}, "strict":false}
+]

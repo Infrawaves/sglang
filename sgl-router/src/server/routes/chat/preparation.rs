@@ -1917,9 +1917,45 @@ pub(super) fn parse_request_fields(
     if let Ok(fields) = parse_fields(body, false, responses, check_tool_ids) {
         return Ok(fields);
     }
+    if check_tool_ids && err.is_data() {
+        if let Some(message) = kimi_tool_field_error(body) {
+            return Err(ApiError::BadRequest(message));
+        }
+    }
     // Keep deserialization details out of the client-visible error.
     tracing::debug!(error = %err, path, "routing-fields deserialize failed");
     Err(invalid_request())
+}
+
+// Only inspect the full body on a type error; serde errors can contain client data.
+fn kimi_tool_field_error(body: &[u8]) -> Option<String> {
+    let body = serde_json::from_slice::<Value>(body).ok()?;
+    let messages = body.get("messages")?;
+    let Some(messages) = messages.as_array() else {
+        return Some("messages: expected an array".into());
+    };
+    for (i, message) in messages.iter().enumerate() {
+        if !message["role"].is_string() {
+            return Some(format!("messages[{i}].role: expected a string"));
+        }
+        if !message["tool_call_id"].is_null() && !message["tool_call_id"].is_string() {
+            return Some(format!("messages[{i}].tool_call_id: expected a string"));
+        }
+        if message["tool_calls"].is_null() {
+            continue;
+        }
+        let Some(calls) = message["tool_calls"].as_array() else {
+            return Some(format!("messages[{i}].tool_calls: expected an array"));
+        };
+        for (j, call) in calls.iter().enumerate() {
+            if !call.is_object() || (!call["id"].is_null() && !call["id"].is_string()) {
+                return Some(format!(
+                    "messages[{i}].tool_calls[{j}].id: expected a string"
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn invalid_request() -> ApiError {
@@ -2687,6 +2723,23 @@ mod tests {
                 input_ids_forwarding(scope, value, tokens.as_ref()),
                 expected,
                 "scope={scope:?}, request={value:?}, rendered={rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_k31_bad_id_types_report_paths_only() {
+        for (msg, field) in [
+            (json!({"role":"tool","tool_call_id":42}), "tool_call_id"),
+            (
+                json!({"role":"assistant","tool_calls":[{"id":["secret"]}]}),
+                "tool_calls[0].id",
+            ),
+        ] {
+            let body = Bytes::from(json!({"messages":[msg]}).to_string());
+            let error = parse_request_fields(&body, CHAT_PATH, true).unwrap_err();
+            assert!(
+                matches!(error, ApiError::BadRequest(message) if message == format!("messages[0].{field}: expected a string"))
             );
         }
     }

@@ -53,6 +53,7 @@ from fastapi.responses import ORJSONResponse, StreamingResponse
 from jsonschema import SchemaError
 
 from sglang.srt.cache_accounting.gt import GT_HEADER, format_gt_header
+from sglang.srt.configs.model_config import is_kimi_k31 as is_kimi_k31_config
 from sglang.srt.constrained.json_schema_validation import (
     validate_xgrammar_json_schema,
 )
@@ -527,6 +528,10 @@ def kimi_k3_partial_segments(
 _KIMI_K3_TOOL_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,255}")
 
 
+class _InvalidRequestError(str):
+    """Carry the OpenAI error category through the string validation interface."""
+
+
 def _validate_kimi_k3_message_tools(request: ChatCompletionRequest) -> str | None:
     """Message-level tool rules of the Kimi-K3 encoding, which renders such
     tools only from a system message without content."""
@@ -973,6 +978,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 bool(architectures)
                 and architectures[0] == "KimiK31ForConditionalGeneration"
             )
+            or is_kimi_k31_config(config)
             or name in ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed")
         )
 
@@ -1936,7 +1942,7 @@ class OpenAIServingChat(OpenAIServingBase):
             if error := _validate_kimi_k3_message_tools(request):
                 return error
             if error := self._kimi_k31_tool_result_error(request):
-                return error
+                return _InvalidRequestError(error)
         if request.return_flat_raw_output_top_logprobs and not request.return_meta_info:
             return "return_flat_raw_output_top_logprobs requires return_meta_info=true."
 
@@ -4961,6 +4967,8 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         if self.chat_encoding_spec != "kimi_k3":
             return super().create_error_response(message, err_type, status_code, param)
+        if isinstance(message, _InvalidRequestError):
+            err_type = "invalid_request_error"
         error = ErrorResponse(
             object="error",
             message=message,

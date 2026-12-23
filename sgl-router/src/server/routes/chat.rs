@@ -219,7 +219,12 @@ async fn prepare<'a>(
     let (routing, request) = match endpoint {
         Endpoint::Chat | Endpoint::Completions | Endpoint::Responses => {
             let path = endpoint.path();
-            let mut fields = parse_request_fields(&body, path, ctx.tokenizers.is_kimi_k31())?;
+            let mut fields = parse_request_fields(
+                &body,
+                path,
+                matches!(endpoint, Endpoint::Chat)
+                    && ctx.tool_policy() == crate::tokenizer::ToolPolicy::KimiK31,
+            )?;
             let model = match fields.model.take() {
                 Some(model) => ModelId(model),
                 // `model` is optional in the Responses API; use the served model.

@@ -3719,6 +3719,7 @@ def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:
     """
     from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.configs.embedding_model_spec import resolved_embedding_plan
+    from sglang.srt.configs.model_config import is_kimi_k31
 
     result = {
         "has_image_understanding": model_config.is_image_understandable_model,
@@ -3727,6 +3728,8 @@ def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:
         "architectures": getattr(model_config.hf_config, "architectures", None),
         # "hf_config": model_config.hf_config.to_dict(),
     }
+    if is_kimi_k31(model_config.hf_config):
+        result["is_kimi_k31"] = True
     embedding_model_spec = getattr(model_config, "embedding_model_spec", None)
     if embedding_model_spec is not None:
         result["embedding"] = resolved_embedding_plan(

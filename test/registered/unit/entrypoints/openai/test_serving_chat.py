@@ -19,6 +19,7 @@ import re
 import unittest
 import uuid
 from http import HTTPStatus
+from pathlib import Path
 from typing import Optional
 from unittest.mock import Mock, patch
 
@@ -499,6 +500,8 @@ class ServingChatTestCase(CustomTestCase):
         parallel = calls("a", "b")
         a, b = result("a"), result("b")
         for messages, reason in [
+            ([calls("a"), result("private-id")], "unanswered"),
+            ([calls("a"), calls("b"), b, a], "Missing"),
             ([parallel, b, result("private-id")], "unanswered"),
             ([parallel, a, a], "unanswered"),
             ([parallel, a], "Missing"),
@@ -509,18 +512,18 @@ class ServingChatTestCase(CustomTestCase):
             ([calls(None), a], "required"),
             ([calls("a"), result(" ")], "required"),
         ]:
-            for stream in (False, True):
-                with self.subTest(messages=messages, stream=stream):
+            for stream, ids in itertools.product((False, True), (None, [1, 2])):
+                with self.subTest(messages=messages, stream=stream, input_ids=ids):
                     request = ChatCompletionRequest(
-                        messages=messages,
-                        stream=stream,
-                        input_ids=[1, 2] if stream else None,
+                        messages=messages, stream=stream, input_ids=ids
                     )
                     response = asyncio.run(
                         self.chat.handle_request(request, self.fastapi_request)
                     )
                     self.assertEqual(response.status_code, 400)
-                    self.assertIn(reason, json.loads(response.body)["error"]["message"])
+                    error = json.loads(response.body)["error"]
+                    self.assertEqual(error["type"], "invalid_request_error")
+                    self.assertIn(reason, error["message"])
                     self.assertNotIn(b"private-id", response.body)
         self.tm.generate_request.assert_not_called()
         request = ChatCompletionRequest(messages=[parallel, b, a, parallel, a, b])
@@ -532,6 +535,149 @@ class ServingChatTestCase(CustomTestCase):
         self.assertIsNone(self.chat._validate_request(request))
         self.tm.served_model_name = "moonshotai/Kimi-K3.1-Pro-Highspeed"
         self.assertIn("required", self.chat._validate_request(request))
+
+    def test_k31_deployment_identity(self):
+        """A local name must not disable pairing on a DSA checkpoint."""
+        from sglang.srt.configs.kimi_k3 import KimiK3Config, KimiK31Config
+        from sglang.srt.utils.common import build_model_info_fields
+
+        self.chat.chat_encoding_spec = "kimi_k3"
+        profiles = (
+            Path(__file__).resolve().parents[5]
+            / "sgl-router/tests/fixtures/kimi_k3/k31_profiles.json"
+        )
+        request = ChatCompletionRequest(
+            model="kimi-k3.1-pro", messages=[{"role": "tool", "content": "orphan"}]
+        )
+        for case in json.loads(profiles.read_text()):
+            with self.subTest(case=case):
+                config = case["config"]
+                cls = (
+                    KimiK31Config
+                    if config.get("model_type") == "kimi_k31"
+                    else KimiK3Config
+                )
+                self.tm.model_config.hf_config = cls(**config)
+                self.tm.served_model_name = case["id"]
+                self.assertEqual(
+                    bool(self.chat._validate_request(request)), case["strict"]
+                )
+                if "index_topk" in config or "text_config" in config:
+                    self.tm.model_config.embedding_model_spec = None
+                    info = build_model_info_fields(
+                        self.tm.model_config, self.tm.server_args
+                    )
+                    self.assertEqual(info.get("is_kimi_k31", False), case["strict"])
+        self.tm.served_model_name = "kimi-k3.1-pro"
+        self.chat.chat_encoding_spec = None
+        self.assertIsNone(self.chat._validate_request(request))
+
+    def test_k31_parallel_result_ids_reach_encoder(self):
+        """The checkpoint template needs the original IDs, not positional results."""
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.tm.model_config.hf_config.model_type = "kimi_k31"
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2]
+        request = ChatCompletionRequest(
+            messages=[
+                {"role": "user", "content": "weather"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": k,
+                            "function": {
+                                "name": "weather",
+                                "arguments": json.dumps(
+                                    {"city": city}, ensure_ascii=False
+                                ),
+                            },
+                        }
+                        for k, city in [("a", "北京"), ("b", "上海")]
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "b", "content": "30C"},
+                {"role": "tool", "tool_call_id": "a", "content": "26C"},
+            ]
+        )
+        self.assertIsNone(self.chat._validate_request(request))
+        self.chat._process_messages(request, is_multimodal=False)
+        messages = self.tm.tokenizer.apply_chat_template.call_args.args[0]
+        results = {m["tool_call_id"]: m["content"] for m in messages[2:]}
+        self.assertEqual(
+            [
+                (json.loads(call["function"]["arguments"])["city"], results[call["id"]])
+                for call in messages[1]["tool_calls"]
+            ],
+            [("北京", "26C"), ("上海", "30C")],
+        )
+
+    def test_k31_messages_merge_parallel_turns(self):
+        """Adjacent Messages calls share a batch; a new user turn ends it."""
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.tm.model_config.hf_config.model_type = "kimi_k31"
+        serving = AnthropicServing(self.chat)
+        calls = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": key},
+                    {"type": "tool_use", "name": "f", "id": key, "input": {}},
+                ],
+            }
+            for key in ("a", "b")
+        ]
+        b, a = [
+            {"type": "tool_result", "tool_use_id": key, "content": key.upper()}
+            for key in ("b", "a")
+        ]
+
+        def messages(*results, stream=False):
+            return AnthropicMessagesRequest(
+                model="x",
+                max_tokens=16,
+                stream=stream,
+                messages=[
+                    {"role": "user", "content": "go"},
+                    *calls,
+                    {"role": "user", "content": list(results)},
+                ],
+            )
+
+        request = messages(b, a)
+        chat = serving._convert_to_chat_completion_request(request)
+        self.assertIsNone(self.chat._validate_request(chat))
+        self.assertEqual([c.id for c in chat.messages[1].tool_calls], ["a", "b"])
+        self.assertEqual(chat.messages[1].reasoning_content, "a\nb")
+        self.assertEqual([m.tool_call_id for m in chat.messages[2:]], ["b", "a"])
+        self.assertEqual(len(request.messages[1].content), 2)
+        legacy = messages(b, {"type": "tool_result", "id": "a", "content": "A"})
+        self.assertIsNone(
+            self.chat._validate_request(
+                serving._convert_to_chat_completion_request(legacy)
+            )
+        )
+        for results in (
+            [b],
+            [b, {"type": "text", "text": "next"}, a],
+            [b, b],
+            [b, dict(a, tool_use_id="", id="a")],
+            [b, dict(a, tool_use_id=None, id="a")],
+        ):
+            for stream in (False, True):
+                response = asyncio.run(
+                    serving.handle_messages(
+                        messages(*results, stream=stream), self.fastapi_request
+                    )
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    json.loads(response.body)["error"]["type"], "invalid_request_error"
+                )
+        self.tm.generate_request.assert_not_called()
 
     def test_k31_messages_pair_one_result_block_per_call(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
