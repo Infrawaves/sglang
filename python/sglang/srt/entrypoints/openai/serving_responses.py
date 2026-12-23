@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Set
 from contextlib import AsyncExitStack
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, Union
@@ -2204,7 +2205,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             merged.append(msg)
         return merged
 
-    def _response_replay_history(self, request: ResponsesRequest, output: list) -> list:
+    def _response_replay_history(
+        self,
+        request: ResponsesRequest,
+        output: list,
+        *,
+        incomplete_custom_ids: Set[str] = frozenset(),
+    ) -> list:
         history = self._response_input_history(request)
         strict_ids = self.is_kimi_k31
         for item in output:
@@ -2213,7 +2220,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             if (
                 strict_ids
                 and data.get("type") in ("function_call", "custom_tool_call")
-                and data.get("status") == "incomplete"
+                and (
+                    data.get("status") == "incomplete"
+                    or data.get("id") in incomplete_custom_ids
+                )
             ):
                 continue
             history.append(data)
@@ -2932,6 +2942,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         }
         call_id = self._response_call_ids(request, custom_names)
         tool_call_states: dict[int, dict[str, Any]] = {}
+        incomplete_custom_ids: set[str] = set()
         # Items closed during the stream, in wire order. Feeds the final
         # ``response.completed`` snapshot and the stored response.
         emitted_items: list = []
@@ -3122,6 +3133,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             arguments = state["arguments"]
             events: list = []
             if state["custom"]:
+                # Custom calls have no wire status. Keep the parser verdict for replay only.
+                if tool_index in _incomplete_tool_call_indices(tool_parser):
+                    incomplete_custom_ids.add(state["item_id"])
                 payload = decode_custom_tool_input(arguments)
                 # Deltas cannot be retracted, so a payload that no longer
                 # extends what was already streamed defers to the streamed text.
@@ -3614,7 +3628,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if stored is None or stored.status != "cancelled":
                     self.response_store[final_response.id] = final_response
                     self.msg_store[final_response.id] = self._response_replay_history(
-                        request, final_response.output
+                        request,
+                        final_response.output,
+                        incomplete_custom_ids=incomplete_custom_ids,
                     )
 
         yield _send_event(

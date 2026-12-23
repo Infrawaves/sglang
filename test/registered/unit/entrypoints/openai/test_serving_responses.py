@@ -1557,6 +1557,45 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             [m["role"] for m in self.render.call_args.args[0]], ["user", "user"]
         )
 
+    def test_k31_truncated_custom_call_replay(self):
+        """Retry skips a truncated custom call, not its completed sibling."""
+        self.serving.tokenizer_manager.model_config.hf_config.model_type = "kimi_k31"
+        tool = {"type": "custom", "name": "apply_patch"}
+        complete = self._call("patch", tool="apply_patch", key="input")
+        for has_complete in (False, True):
+            with self.subTest(has_complete=has_complete):
+                prefix = complete.split(TOOLS_CLOSE)[0] if has_complete else TOOLS_OPEN
+                index = 2 if has_complete else 1
+                first = self._respond(
+                    ResponsesRequest(model="x", input="hi", tools=[tool], stream=True),
+                    prefix + f'<|open|>call tool="apply_patch" index="{index}"<|sep|>',
+                    finish_type="length",
+                )
+                self.assertEqual(len(first.output), index)
+                self.assertEqual(first.output[-1].type, "custom_tool_call")
+                retry = ResponsesRequest(
+                    model="x", previous_response_id=first.id, input="retry", store=False
+                )
+                if has_complete:
+                    error = asyncio.run(self.serving.create_responses(retry))
+                    self.assertEqual(error.status_code, 400)
+                    self.assertIn(
+                        "Missing", orjson.loads(error.body)["error"]["message"]
+                    )
+                    retry.input = [
+                        {
+                            "type": "custom_tool_call_output",
+                            "call_id": first.output[0].call_id,
+                            "output": "ok",
+                        }
+                    ]
+                response = self._respond(retry, "ok")
+                self.assertIsInstance(response, ResponsesResponse)
+                self.assertEqual(response.status, "completed")
+                self.assertEqual(
+                    self.serving.response_store[first.id].output, first.output
+                )
+
     def test_k31_client_call_cannot_bypass_pairing(self):
         """An explicit empty call_id must not fall back to the output item's id."""
         self.serving.tokenizer_manager.model_config.hf_config.model_type = "kimi_k31"
