@@ -46,15 +46,24 @@ fn chat(stream: bool) -> Request<Body> {
 
 /// A prefill worker that answers `status` once `release` is notified.
 async fn start_prefill(release: Arc<tokio::sync::Notify>, status: StatusCode) -> String {
+    start_prefill_with_body(release, status, json!({})).await
+}
+
+async fn start_prefill_with_body(
+    release: Arc<tokio::sync::Notify>,
+    status: StatusCode,
+    body: Value,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(move || {
             let release = release.clone();
+            let body = body.clone();
             async move {
                 release.notified().await;
-                (status, axum::Json(json!({})))
+                (status, axum::Json(body))
             }
         }),
     );
@@ -286,6 +295,43 @@ async fn decode_failure_leaves_prefill_running() {
     }
 }
 
+/// A decode KV failure can arrive before prefill finishes rejecting a corrupt image.
+#[tokio::test]
+async fn late_prefill_bad_request_supersedes_decode_500() {
+    let rejected = json!({"error": {
+        "message": "Could not decode image: image is corrupted or truncated",
+        "type": "BadRequestError",
+        "code": 400,
+    }});
+    for stream in [false, true] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let prefill_url =
+            start_prefill_with_body(release.clone(), StatusCode::BAD_REQUEST, rejected.clone())
+                .await;
+        let decode = MockWorker::start_returning_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": {"message": "Decode transfer failed for request"}}),
+        )
+        .await;
+        let ctx = pd_ctx(&prefill_url, &decode.url, false);
+        let worker = ctx.registry.get(&WorkerId("d".into())).unwrap();
+        let response = tokio::spawn(build_router(ctx.clone()).oneshot(chat(stream)));
+        wait_until(|| worker.router_inflight_load() > 0 || response.is_finished()).await;
+        wait_until(|| worker.router_inflight_load() == 0).await;
+        release.notify_one();
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(outcomes(&ctx, &decode.url, "decode"), ["error"]);
+        assert_eq!(
+            response.headers()["x-router-error-code"],
+            "prefill_request_rejected"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), rejected);
+        assert_eq!(outcomes(&ctx, &prefill_url, "prefill"), ["client_error"]);
+    }
+}
+
 /// A scheduler rejection reaches a streaming client as prefill's own 4xx, not a
 /// 502: prefill never streams, so the engine reports it as a status, not an SSE event.
 #[tokio::test]
@@ -318,7 +364,10 @@ async fn streaming_pd_prefill_rejection_keeps_its_status() {
         .unwrap()
         .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(response.headers()["x-router-error-code"], "prefill_request_rejected");
+        assert_eq!(
+            response.headers()["x-router-error-code"],
+            "prefill_request_rejected"
+        );
         assert_eq!(outcomes(&ctx, &prefill_url, "prefill"), ["client_error"]);
     }
 }
