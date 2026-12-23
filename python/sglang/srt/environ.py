@@ -335,6 +335,11 @@ class Envs:
     # Overrides whether the reader frees its registration. Unset, the transport
     # decides (see deregister_memory_region).
     SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE = EnvBool(True)
+    # CUDA RDMA readers can trade a local copy per batch for one reusable
+    # registration of up to 256 MiB. Persistent reader registrations
+    # (SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE=0) and the NVLINK weight
+    # memory pool use direct registration even when staging is enabled.
+    SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING = EnvBool(False)
     # HCAs for remote-instance weight transfers, same formats MOONCAKE_DEVICE
     # takes and falling back to it when unset. Separate because mooncake store
     # has to match the HCA the rest of the cluster handshakes on, while this
@@ -405,10 +410,9 @@ class Envs:
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
     SGLANG_LOG_REQUEST_EXCEEDED_MS = EnvInt(-1)
-    # WARNING when chat tool schema validation (on the tokenizer worker's event
-    # loop) or request conversion on the in-process preprocessing thread
-    # (queueing excluded) takes at least this many ms; either delays the next
-    # token of every stream on that worker. <= 0 disables.
+    # Warn when tool schema validation or conversion takes at least this many ms.
+    # Set to 0 or less to disable warnings.
+    # Thread timing excludes queueing; process timing includes queueing and IPC.
     SGLANG_LOG_SLOW_PREPROCESSING_MS = EnvInt(200)
     # WARNING (with the blocking call's stack) when a tokenizer worker's event
     # loop stops running callbacks for at least this many ms. <= 0 disables.
@@ -548,6 +552,7 @@ class Envs:
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
+    SGLANG_DEBUG_MFU_METRICS = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E_SYNC = EnvBool(False)
@@ -2425,6 +2430,10 @@ class Envs:
     # so its output depends on the scores only. Covers the ragged and packed
     # prefill entries and the DCP decode merge, not the paged entry without DCP.
     SGLANG_ENABLE_DSA_CANONICAL_TOPK = EnvBool(False)
+    # Opt-in: eager DCP prefill packs and unpacks the KV and index-K gathers
+    # with one per-forward row plan instead of per-request loops; every rank
+    # sends the same collective either way.
+    SGLANG_OPT_DSA_DCP_BATCHED_GATHER = EnvBool(False)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
@@ -2562,17 +2571,23 @@ class Envs:
     # kernels/ops/attention/dcp_push_combine.py.
     SGLANG_DCP_PUSH_COMBINE = EnvBool(True)
     SGLANG_DCP_PUSH_COMBINE_MAX_ROWS = EnvInt(_k31_gb_best(1536, 1024))
-    # Fuse the dense BF16 K3 o_proj with SP reduce-scatter and prefix addition,
-    # and the next layer's SP all-gather with its qkv_proj; keeps the residual
-    # stream token-sharded like SGLANG_K3_SP_ATTN_RES, whose fused collectives
-    # it replaces. Only enable with SGLANG_K3_SP_COLLECTIVE.
-    # NOTE: not wired into K3's layer_boundary path yet (v0.5.22+); has no
-    # effect on the model forward until re-integrated.
+    # Fuse the dense BF16 K3 o_proj with its reduce-scatter and prefix addition,
+    # and the next attention's all-gather with its qkv_proj: under SP (with
+    # SGLANG_K3_SP_COLLECTIVE) on every SP-MoE layer, under prefill CP with
+    # CP-TP group sharing on the KDA layers. Turns SGLANG_K3_SP_ATTN_RES on;
+    # batches the fused kernels do not take fall back to its fused collectives
+    # under SP, and to the CP collectives under prefill CP.
     SGLANG_K3_SP_GEMM_FUSION = EnvBool(False)
+    # The fused AG + qkv_proj (exit grid barrier) and o_proj + RS (cooperative
+    # launch) kernels need their whole grid co-resident. Keep a residency
+    # margin so every cluster can launch beside kernels on other streams
+    # (e.g. the PP stage NCCL send/recv).
+    SGLANG_K3_GEMM_RESERVED_SMS = EnvInt(2)
     # Keep K3's post-MoE residual stream token-sharded between consecutive
     # SP-MoE layers. The next attention-residual aggregation and snapshot
     # bank write run on the local shard, then only the normalized attention
     # input is all-gathered. Works with NCCL or SGLANG_K3_SP_COLLECTIVE.
+    # Also on when SGLANG_K3_SP_GEMM_FUSION is set.
     SGLANG_K3_SP_ATTN_RES = EnvBool(False)
     # Merge the router gate and routed_expert_down_proj weights so the K3 MoE
     # front reads hidden_states once, and run the top-k plus the bf16 cast in one

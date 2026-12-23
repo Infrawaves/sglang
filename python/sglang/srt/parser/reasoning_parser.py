@@ -683,6 +683,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self._stream_text = ""
         self._streamed_reasoning: list[str] = []
         self.replayed_reasoning_chars = 0
+        self.think_close_seen = False
         self._discard_delayed_think_close = False
 
     def _parse_json_channels(self, text: str, *, final: bool) -> StreamingParseResult:
@@ -712,6 +713,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
                 self._streamed_reasoning.clear()
             if not end:
                 return StreamingParseResult(reasoning_text=reasoning)
+            self.think_close_seen = True
             self._in_reasoning = False
 
         if not self._reasoning_done:
@@ -842,7 +844,6 @@ class KimiK3Detector(BaseReasoningFormatDetector):
                     self.stripped_think_start = True
 
             close_idx = buf.find(self.think_end_token)
-            tools_idx = buf.find(self.tool_start_token)
             channel_idx = self._next_channel_idx(buf)
             if self._skipped_think_channel(
                 buf,
@@ -859,7 +860,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
                     normal_text=(replay + self._drain_content()) or None
                 )
 
-            if close_idx != -1 and not (tools_idx != -1 and tools_idx < close_idx):
+            if close_idx != -1 and (channel_idx == -1 or close_idx < channel_idx):
+                self.think_close_seen = True
                 reasoning_text = buf[:close_idx]
                 self._buffer = buf[close_idx + len(self.think_end_token) :]
                 self._in_reasoning = False

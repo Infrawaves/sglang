@@ -75,6 +75,10 @@ class MockTokenizerManager:
         self.create_abort_task = Mock()
         # create_responses preflights the adapted request before dispatch.
         self.validate_request_params = Mock()
+        self.process_request_preprocessor = None
+
+    async def run_in_request_preprocessor(self, func, *args, **kwargs):
+        return func(*args, **kwargs)
 
     def config_value(self, name: str):
         """The value in effect for one config field."""

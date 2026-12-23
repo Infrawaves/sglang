@@ -14,7 +14,7 @@
 """A residual read that aggregates a bank of snapshots of itself."""
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import torch
 
@@ -100,6 +100,8 @@ class AttnBankState:
     # The bank stays on each rank's attention-TP slice across layers;
     # otherwise every rank writes every row and the attention reads them all.
     reads_slices: bool = False
+    # Fused all-gather + qkv_proj for this layer's attention input
+    fused_attn_input_gather: Optional[Any] = None
 
     def _aggregate(
         self, contribution, residual, norm, *, score_proj, score_norm, write
@@ -178,6 +180,30 @@ class AttnBankState:
         if read is None:
             return None
         normed, residual = read
+        return normed, None if self.writes_block else residual
+
+    def read_and_gather_attn_input_into_fused_projection(
+        self, contribution, residual, norm
+    ):
+        """Used for fuse AG+GEMM kernel."""
+        bank = self.bank.require()
+        # The stack's first read banks nothing yet and returns its own norm.
+        if bank.num_valid_blocks == 0:
+            return None
+        slot = self.fused_attn_input_gather.local_input_slot(contribution.shape[0])
+        if slot is None:
+            return None
+        _, residual = bank.forward(
+            contribution,
+            residual,
+            self.attn_score_proj,
+            self.attn_score_norm,
+            norm,
+            rows=_bank_rows(bank, contribution),
+            write=self.writes_block,
+            out=slot,
+        )
+        normed = self.fused_attn_input_gather.gather(slot)
         return normed, None if self.writes_block else residual
 
     def residual_ops(self) -> LayerResidualOps:

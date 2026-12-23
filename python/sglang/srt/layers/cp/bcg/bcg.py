@@ -124,14 +124,18 @@ class PrefillCPBCGInput:
     def min_capture_tokens(cp_size: int) -> int:
         return cp_size
 
-    def _max_local_tokens(self, extend_seq_lens: Any) -> int:
+    def _max_local_tokens(
+        self, extend_seq_lens: Any, prefix_lens: Optional[Any] = None
+    ) -> int:
         raise NotImplementedError
 
-    def required_local_tokens(self, extend_seq_lens: Any) -> Optional[int]:
+    def required_local_tokens(
+        self, extend_seq_lens: Any, prefix_lens: Optional[Any] = None
+    ) -> Optional[int]:
         """Return the largest aligned local shard, uniformly across CP ranks."""
         if extend_seq_lens is None or len(extend_seq_lens) == 0:
             return None
-        max_local_tokens = self._max_local_tokens(extend_seq_lens)
+        max_local_tokens = self._max_local_tokens(extend_seq_lens, prefix_lens)
         align_size = get_cp_padding_align_size()
         return (max_local_tokens + align_size - 1) // align_size * align_size
 
@@ -165,8 +169,11 @@ class PrefillCPBCGInput:
         extend_seq_lens: Any,
         capture_num_tokens: list[int],
         max_padding_factor: int,
+        prefix_lens: Optional[Any] = None,
     ) -> Optional[int]:
-        required_local_tokens = self.required_local_tokens(extend_seq_lens)
+        required_local_tokens = self.required_local_tokens(
+            extend_seq_lens, prefix_lens
+        )
         if required_local_tokens is None:
             return None
         return self.select_replay_bucket(
@@ -224,10 +231,21 @@ class PrefillCPBCGInput:
         global_positions = forward_batch.positions[:raw_tokens]
         is_first_pp_rank = runner.model_runner.pp_group.is_first_rank
         if is_first_pp_rank:
-            global_input_ids = forward_batch.input_ids[:raw_tokens]
-            global_input_embeds = runner.model_runner.model.get_input_embeddings()(
-                global_input_ids
-            )
+            model = runner.model_runner.model
+            input_ids = forward_batch.input_ids
+            if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
+                # MM placeholders belong to live rows, not the captured bucket.
+                # The CP-local embedding buffer cannot hold global embeddings.
+                input_embeds = forward_batch.input_embeds
+                try:
+                    forward_batch.input_ids = input_ids[:raw_tokens]
+                    forward_batch.input_embeds = None
+                    global_input_embeds, _, _ = prepare_inputs(forward_batch)
+                finally:
+                    forward_batch.input_ids = input_ids
+                    forward_batch.input_embeds = input_embeds
+            else:
+                global_input_embeds = model.get_input_embeddings()(input_ids[:raw_tokens])
             local_input_embeds, local_positions = cp_split_before_forward(
                 global_input_embeds,
                 global_positions,
@@ -343,6 +361,11 @@ def execute_prefill_cp_bcg(
             hidden_states, hidden_states_before_norm = hidden_states
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
+        # Draft extend consumes the target's global, unpadded MM embeddings.
+        if static_forward_batch.mm_input_embeds is not None:
+            forward_batch.mm_input_embeds = static_forward_batch.mm_input_embeds[
+                :raw_num_tokens
+            ]
         return model.logits_processor(
             forward_batch.input_ids,
             hidden_states,

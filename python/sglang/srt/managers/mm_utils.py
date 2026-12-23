@@ -14,6 +14,7 @@ from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import msgspec
 import numpy as np
 import torch
 from torch import nn
@@ -45,7 +46,12 @@ from sglang.srt.multimodal.transport import (
     TensorTransportMode,
     determine_tensor_transport_mode,
 )
-from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
+    CudaIpcTensorTransportProxy,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_server_args,
@@ -1734,6 +1740,169 @@ _SHM_FEATURE_REQ_TYPES = (
     TokenizedEmbeddingReqInput,
     ImagesReadyReq,
 )
+
+# Request types whose multimodal features can be stripped when forwarding from
+# PP stage 0 to downstream stages. ImagesReadyReq is excluded because
+# Scheduler._attach_demand_features requires item.feature to be non-None.
+_PP_STRIP_MM_REQ_TYPES = (
+    TokenizedGenerateReqInput,
+    TokenizedEmbeddingReqInput,
+)
+
+_PP_STRIP_MODEL_DATA_KEYS = (
+    CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
+)
+
+
+def _model_specific_data_has_pp_strip_entries(data: Any) -> bool:
+    if not isinstance(data, dict) or not data:
+        return False
+    return any(
+        key in _PP_STRIP_MODEL_DATA_KEYS
+        or isinstance(value, CudaIpcTensorTransportProxy)
+        for key, value in data.items()
+    )
+
+
+def _item_has_mm_payload(item: Any) -> bool:
+    return isinstance(item, MultimodalDataItem) and (
+        item.feature is not None
+        or item.precomputed_embeddings is not None
+        or _model_specific_data_has_pp_strip_entries(item.model_specific_data)
+    )
+
+
+def _shallow_replace(obj, **changes):
+    if isinstance(obj, msgspec.Struct):
+        return msgspec.structs.replace(obj, **changes)
+    cloned = copy.copy(obj)
+    for k, v in changes.items():
+        setattr(cloned, k, v)
+    return cloned
+
+
+def _strip_model_specific_data_for_pp(data: Any):
+    if not _model_specific_data_has_pp_strip_entries(data):
+        return None
+    return {
+        key: value
+        for key, value in data.items()
+        if key not in _PP_STRIP_MODEL_DATA_KEYS
+        and not isinstance(value, CudaIpcTensorTransportProxy)
+    }
+
+
+def _ensure_pp_identity_ready(item: MultimodalDataItem) -> bool:
+    if item.identity is not None and item.pad_value is not None:
+        return True
+    if item.identity is not None:
+        item.set_pad_value()
+        return True
+    # Derive identity before clearing payloads so PP0 and downstream PP stages
+    # agree on placeholder pad_value / RadixCache prefix keys. Non-droppable
+    # payloads (e.g. CUDA IPC proxies or SHM pointers) cannot be hashed safely
+    # here; skip stripping rather than risking stage divergence.
+    if not (
+        _is_droppable_mm_payload(item.feature)
+        and _is_droppable_mm_payload(item.precomputed_embeddings)
+        and not _model_specific_data_has_pp_strip_entries(item.model_specific_data)
+    ):
+        return False
+    item.set_pad_value()
+    return item.identity is not None and item.pad_value is not None
+
+
+def _strip_mm_items_for_pp(mm_items):
+    """Return a shallow-copied item list with raw feature payloads cleared, or None if already clean."""
+    if not any(_item_has_mm_payload(item) for item in mm_items):
+        return None
+    stripped_items = []
+    changed = False
+    for item in mm_items:
+        if _item_has_mm_payload(item) and _ensure_pp_identity_ready(item):
+            changes: Dict[str, Any] = {
+                "feature": None,
+                "precomputed_embeddings": None,
+            }
+            stripped_model_data = _strip_model_specific_data_for_pp(
+                item.model_specific_data
+            )
+            if stripped_model_data is not None:
+                changes["model_specific_data"] = stripped_model_data
+            stripped_items.append(_shallow_replace(item, **changes))
+            changed = True
+        else:
+            stripped_items.append(item)
+    return stripped_items if changed else None
+
+
+def _strip_mm_inputs_for_pp(mm_inputs):
+    if isinstance(mm_inputs, dict):
+        mm_items = mm_inputs.get("mm_items")
+        if not mm_items:
+            return None
+        stripped_items = _strip_mm_items_for_pp(mm_items)
+        if stripped_items is None:
+            return None
+        stripped_mm = dict(mm_inputs)
+        stripped_mm["mm_items"] = stripped_items
+        return stripped_mm
+    if (
+        isinstance(mm_inputs, (MultimodalProcessorOutput, MultimodalInputs))
+        and mm_inputs.mm_items
+    ):
+        stripped_items = _strip_mm_items_for_pp(mm_inputs.mm_items)
+        if stripped_items is None:
+            return None
+        return _shallow_replace(mm_inputs, mm_items=stripped_items)
+    return None
+
+
+def _strip_req_mm_features_for_pp(req):
+    if isinstance(req, _PP_STRIP_MM_REQ_TYPES):
+        mm_inputs = req.mm_inputs
+        if not mm_inputs:
+            return None
+        stripped_mm = _strip_mm_inputs_for_pp(mm_inputs)
+        if stripped_mm is None:
+            return None
+        return _shallow_replace(req, mm_inputs=stripped_mm)
+    if isinstance(req, BaseBatchReq) and req.batch:
+        new_batch = None
+        for idx, sub_req in enumerate(req.batch):
+            stripped_sub = _strip_req_mm_features_for_pp(sub_req)
+            if stripped_sub is not None:
+                if new_batch is None:
+                    new_batch = list(req.batch)
+                new_batch[idx] = stripped_sub
+        if new_batch is None:
+            return None
+        return _shallow_replace(req, batch=new_batch)
+    return None
+
+
+def strip_mm_features_for_pp_next_stage(recv_reqs: List) -> List:
+    """Return a copy of recv_reqs with raw multimodal feature payloads stripped
+    for forwarding from PP stage 0 to downstream PP stages (pp_rank > 0).
+
+    Only PP stage 0 runs the vision/multimodal encoder; downstream PP stages
+    consume hidden states via pp_proxy_tensors and only need lightweight item
+    metadata (offsets, hash/pad_value, model_specific_data, mrope_positions).
+    Original request and MultimodalDataItem objects on PP0 are NOT mutated so
+    PP0 keeps its normal encoder execution and transport proxy lifecycle.
+    """
+    if not recv_reqs:
+        return recv_reqs
+    stripped_reqs = None
+    for idx, req in enumerate(recv_reqs):
+        stripped_req = _strip_req_mm_features_for_pp(req)
+        if stripped_req is not None:
+            if stripped_reqs is None:
+                stripped_reqs = list(recv_reqs)
+            stripped_reqs[idx] = stripped_req
+    return stripped_reqs if stripped_reqs is not None else recv_reqs
 
 
 def _feature_has_shm(feat) -> bool:
