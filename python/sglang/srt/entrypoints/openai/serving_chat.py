@@ -3968,6 +3968,11 @@ class OpenAIServingChat(OpenAIServingBase):
                                 detail = finish_reason.get(
                                     "message", "Generation aborted."
                                 )
+                                headers = None
+                                if code == HTTPStatus.INTERNAL_SERVER_ERROR and str(
+                                    detail
+                                ).startswith("Decode transfer failed for request"):
+                                    headers = {self._DECODE_FAILURE_HEADER: "kv-transfer"}
                                 if code >= 500:
                                     logger.warning(
                                         "Request %s aborted before its first frame "
@@ -3978,7 +3983,7 @@ class OpenAIServingChat(OpenAIServingBase):
                                     )
                                     detail = code.phrase
                                 raise HTTPException(
-                                    status_code=code.value, detail=detail
+                                    status_code=code.value, detail=detail, headers=headers
                                 )
                             # A mid-stream failure may only be expressed
                             # through finish_reason -- an error-only SSE frame
