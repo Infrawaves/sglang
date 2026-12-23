@@ -12,7 +12,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::policies::dp_rank::select_dp_rank;
 use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
-use crate::proxy::Proxy;
+use crate::proxy::{DecodeTransferFailure, Proxy};
 use crate::server::app_context::AppContext;
 use crate::server::error::{ApiError, PREFILL_REQUEST_REJECTED, X_ROUTER_ERROR_CODE};
 use crate::server::metrics::{
@@ -30,7 +30,7 @@ use sglang_api_types::runtime::v1::DisaggregatedParams;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 // Expose the selected decode worker to both PD workers and the client.
@@ -377,7 +377,7 @@ async fn dispatch<T: Transport>(
         match prefill_task {
             Some((task, prefill)) => {
                 let wait = ctx.config.proxy.stream_after_prefill;
-                forward_pd(task, prefill, response, wait).await
+                forward_pd::<T>(task, prefill, response, wait).await
             }
             None => (response.await, None),
         }
@@ -478,6 +478,9 @@ trait Transport: Clone + Send + Sync + 'static {
     type Response: Send + 'static;
 
     fn status(response: &Self::Response) -> u16;
+    fn is_decode_transfer_failure(_response: &Self::Response) -> bool {
+        false
+    }
     fn respond(
         request: &mut PreparedRequest,
         response: Self::Response,
@@ -555,6 +558,13 @@ impl Transport for Http {
         } else {
             response
         }
+    }
+
+    fn is_decode_transfer_failure(response: &Self::Response) -> bool {
+        response
+            .extensions()
+            .get::<DecodeTransferFailure>()
+            .is_some()
     }
 
     fn status(response: &Response<Body>) -> u16 {
@@ -877,21 +887,20 @@ async fn prefill_failure(result: Result<Response<Body>, ApiError>) -> PrefillFai
 /// `prefill` rather than to the decode worker the dispatch had selected.
 struct Blame {
     prefill: Arc<Worker>,
-    /// Whether decode had already reached the wire when it was dropped. False
-    /// only if prefill failed before decode's future was ever polled, which is
-    /// a pre-dispatch drop and must stay uncounted.
-    decode_dispatched: bool,
+    /// A decode dropped before its first poll has no worker outcome.
+    decode_outcome: Option<RequestOutcome>,
 }
 
-/// Returns decode's response as soon as decode answers, or with
-/// `stream_after_prefill` once prefill also completes, unless prefill fails
-/// first; then prefill's failure is returned along with the blamed prefill.
-async fn forward_pd<R>(
-    mut task: tokio::task::JoinHandle<PrefillFailure<R>>,
+// Prefill can notify decode of an abort before its own HTTP 400 is ready.
+// Bound the extra wait for a real decode failure with a stalled prefill.
+const PREFILL_REJECTION_GRACE: Duration = Duration::from_secs(1);
+
+async fn forward_pd<T: Transport>(
+    mut task: tokio::task::JoinHandle<PrefillFailure<T::Response>>,
     prefill: Arc<Worker>,
-    decode: impl Future<Output = Result<R, ApiError>>,
+    decode: impl Future<Output = Result<T::Response, ApiError>>,
     stream_after_prefill: bool,
-) -> (Result<R, ApiError>, Option<Blame>) {
+) -> (Result<T::Response, ApiError>, Option<Blame>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
     // `Relaxed` needs no ordering beyond what the select already gives.
@@ -904,7 +913,9 @@ async fn forward_pd<R>(
     let blame = |prefill| {
         Some(Blame {
             prefill,
-            decode_dispatched: dispatched.load(Ordering::Relaxed),
+            decode_outcome: dispatched
+                .load(Ordering::Relaxed)
+                .then_some(RequestOutcome::Cancelled),
         })
     };
     let mut held = None;
@@ -921,10 +932,22 @@ async fn forward_pd<R>(
             },
             // Dropping the handle leaves prefill running.
             response = &mut decode, if held.is_none() => {
-                if !stream_after_prefill {
+                if stream_after_prefill {
+                    held = Some(response);
+                    continue;
+                }
+                if !matches!(&response, Ok(r) if T::is_decode_transfer_failure(r)) {
                     return (response, None);
                 }
-                held = Some(response);
+                match tokio::time::timeout(PREFILL_REJECTION_GRACE, &mut task).await {
+                    Ok(Ok(Some(Ok(rejection)))) if T::status(&rejection) == 400 => {
+                        return (Ok(rejection), Some(Blame {
+                            prefill,
+                            decode_outcome: Some(RequestOutcome::Error),
+                        }));
+                    }
+                    _ => return (response, None),
+                }
             }
         }
     }
@@ -1054,19 +1077,14 @@ impl DispatchMetrics {
         }
         let outcome = dispatch_outcome::<T>(result);
         let worker_url = match blame {
-            // The prefill task books its own outcome, so recording `outcome`
-            // here would double-count it against prefill. Decode still has to
-            // be accounted for: its dispatch reached the worker and was then
-            // abandoned, and leaving it out would silently shrink decode's
-            // dispatch counts during exactly the prefill incident an operator
-            // is reading them to understand.
+            // Prefill books its own outcome. Decode may already have returned a 500.
             Some(blame) => {
-                if blame.decode_dispatched {
+                if let Some(decode_outcome) = blame.decode_outcome {
                     self.registry.record_worker_request(
                         &self.worker_url,
                         &self.model,
                         self.mode,
-                        RequestOutcome::Cancelled,
+                        decode_outcome,
                     );
                 }
                 &blame.prefill.url
@@ -1135,6 +1153,43 @@ impl Drop for RequestDurationGuard {
 mod tests {
     use super::*;
 
+    /// A slow or unhealthy prefill cannot replace a real decode error or stall retries.
+    #[tokio::test(start_paused = true)]
+    async fn decode_500_survives_without_prefill_rejection() {
+        let prefill = Arc::new(Worker::new(crate::discovery::WorkerSpec {
+            mode: WorkerMode::Prefill,
+            ..Default::default()
+        }));
+        for delay in [0, 5] {
+            let task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                Some(Err(ApiError::PrefillFailed { status: None }))
+            });
+            let decode = async {
+                Ok(Response::builder()
+                    .status(500)
+                    .extension(DecodeTransferFailure)
+                    .body(Body::from("original failure"))
+                    .unwrap())
+            };
+            let (response, blame) = tokio::time::timeout(
+                Duration::from_secs(2),
+                forward_pd::<Http>(task, Arc::clone(&prefill), decode, false),
+            )
+            .await
+            .unwrap();
+            let response = response.unwrap();
+            assert_eq!(response.status(), 500);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 64)
+                    .await
+                    .unwrap(),
+                "original failure"
+            );
+            assert!(blame.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn stream_after_prefill_waits_for_prefill() {
         let prefill = Arc::new(Worker::new(crate::discovery::WorkerSpec {
@@ -1145,12 +1200,13 @@ mod tests {
             let done = Arc::new(AtomicBool::new(false));
             let finished = Arc::clone(&done);
             let task = tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 finished.store(true, Ordering::SeqCst);
                 None
             });
             let decode = async { Ok(Response::new(Body::empty())) };
-            let (response, blame) = forward_pd(task, Arc::clone(&prefill), decode, wait).await;
+            let (response, blame) =
+                forward_pd::<Http>(task, Arc::clone(&prefill), decode, wait).await;
             assert!(response.is_ok() && blame.is_none());
             assert_eq!(done.load(Ordering::SeqCst), wait);
         }

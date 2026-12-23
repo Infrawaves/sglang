@@ -15,13 +15,28 @@ use crate::server::header_utils::should_forward_request_header;
 use crate::workers::WireProtocol;
 use anyhow::Context;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use bytes::Bytes;
 use futures::StreamExt;
 use reqwest::{Client, RequestBuilder, Url};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+/// Internal only: decode may report a secondary failure before prefill replies.
+#[derive(Clone, Copy)]
+pub(crate) struct DecodeTransferFailure;
+
+fn worker_response(status: StatusCode, bytes: Bytes) -> Response<Body> {
+    let transfer_failed = status == StatusCode::INTERNAL_SERVER_ERROR
+        && String::from_utf8_lossy(&bytes).contains("Decode transfer failed for request");
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = status;
+    if transfer_failed {
+        response.extensions_mut().insert(DecodeTransferFailure);
+    }
+    response
+}
 
 /// Cap on a non-2xx upstream body forwarded to the client. A worker validation
 /// error on a `Union` field emits one entry per branch, each echoing `input`,
@@ -415,8 +430,7 @@ impl Proxy {
             let total = bytes.len();
             truncate_error_body(bytes, total)
         };
-        let mut out = Response::new(Body::from(bytes));
-        *out.status_mut() = status;
+        let mut out = worker_response(status, bytes);
         out.headers_mut().insert(
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
@@ -547,8 +561,7 @@ impl Proxy {
             }
             permit.disarm();
             let body = truncate_error_body(Bytes::from(prefix), total);
-            let mut out = Response::new(Body::from(body));
-            *out.status_mut() = status;
+            let mut out = worker_response(status, body);
             out.headers_mut().insert(
                 HeaderName::from_static("content-type"),
                 HeaderValue::from_str(&content_type)
@@ -1154,9 +1167,7 @@ mod tests {
             post(|| async {
                 (
                     StatusCode::BAD_REQUEST,
-                    Body::from_stream(futures::stream::pending::<
-                        Result<Bytes, std::io::Error>,
-                    >()),
+                    Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>()),
                 )
             }),
         );
