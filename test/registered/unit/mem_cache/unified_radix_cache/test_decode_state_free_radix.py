@@ -95,11 +95,25 @@ class TestDecodeStateFreeRadix(CustomTestCase):
         )
         with envs.SGLANG_DECODE_STATE_FREE_RADIX.override(True):
             self.assertTrue(mamba_extra_buffer_of(cfg))
+            with envs.SGLANG_DECODE_MOONCAKE_READ_ONLY.override(True):
+                self.assertFalse(mamba_extra_buffer_of(cfg))
+                with mock.patch.object(cfg, "disaggregation_mode", "prefill"):
+                    self.assertTrue(mamba_extra_buffer_of(cfg))
             cfg.hicache_storage_backend = None
             self.assertFalse(mamba_extra_buffer_of(cfg))
             cfg.hicache_storage_backend = "mooncake"
             cfg.mamba_radix_cache_strategy = "no_buffer"
             self.assertFalse(mamba_extra_buffer_of(cfg))
+
+    def test_read_only_skips_backup_before_locking_host_pages(self):
+        cache, _, _ = _state_free_cache()
+        cache.enable_storage = True
+        cache.cache_controller = mock.Mock()
+        cache.cache_controller.storage_backend.decode_read_only = True
+        cache.tree_core = mock.Mock()
+        cache.write_backup_storage(1)
+        cache.tree_core.build_storage_backup_spec.assert_not_called()
+        self.assertFalse(cache.ongoing_backup)
 
     def _writer(self):
         cache, allocator, table = _state_free_cache(tracking=True)

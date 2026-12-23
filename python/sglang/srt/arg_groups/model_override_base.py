@@ -279,6 +279,10 @@ def decode_state_free_radix_of(cfg: Any) -> bool:
 def mamba_extra_buffer_of(cfg: Any) -> bool:
     """Return whether the resolved Mamba cache strategy requires an extra buffer."""
     if decode_state_free_radix_of(cfg):
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_DECODE_MOONCAKE_READ_ONLY.get():
+            return False
         # The decode tree never owns checkpoints. Only the Mooncake writer
         # needs tracking slots; PD does not support lazy tracking.
         return (

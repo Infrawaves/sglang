@@ -2030,6 +2030,9 @@ class Envs:
     # extra_buffer, tracking slots export the last aligned checkpoint to L3
     # through a write-only host pool. Set 0 to keep tree states.
     SGLANG_DECODE_STATE_FREE_RADIX = EnvBool(True)
+    # Decode-only Mooncake reader: keep L1 -> L2 and L3 fetches, but skip
+    # storage writes and state-free checkpoint tracking/staging.
+    SGLANG_DECODE_MOONCAKE_READ_ONLY = EnvBool(False)
     # Opt-in: store radix mamba checkpoints only in the hicache host pool.
     # Matched prefixes and donated checkpoints then occupy no GPU mamba slot,
     # so the pool ratio is the live slot plus the ping-pong slots extra-buffer

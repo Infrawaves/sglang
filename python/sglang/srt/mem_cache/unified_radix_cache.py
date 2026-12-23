@@ -2557,6 +2557,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def write_backup_storage(self, node_id: NodeId) -> None:
         if not self.enable_storage or self.cache_controller is None:
             return
+        backend = getattr(self.cache_controller, "storage_backend", None)
+        if getattr(backend, "decode_read_only", False) is True:
+            return
         spec = self.tree_core.build_storage_backup_spec(
             node_id, self.hicache_storage_pass_prefix_keys
         )

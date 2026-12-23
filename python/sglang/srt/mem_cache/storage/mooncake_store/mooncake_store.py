@@ -561,6 +561,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         self, storage_config: HiCacheStorageConfig = None, mem_pool: HostKVCache = None
     ):
         MooncakeBaseStore.__init__(self)
+        if envs.SGLANG_DECODE_MOONCAKE_READ_ONLY.get():
+            from sglang.srt.runtime_context import get_disagg
+
+            self.decode_read_only = get_disagg().disaggregation_mode == "decode"
         self.dcp_size = storage_config.dcp_size if storage_config is not None else 1
         self.mem_pool_host: Optional[HostKVCache] = None
         MooncakeDistributedStore = self._import_mooncake_store()
@@ -769,8 +773,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.local_rank = (
                 storage_config.tp_rank if storage_config is not None else 0
             )
-            self.warmup()
-            logger.info("Mooncake store warmup successfully.")
+            if self.decode_read_only:
+                logger.info("Decode Mooncake read-only: skipping warmup PUT and backups")
+            else:
+                self.warmup()
+                logger.info("Mooncake store warmup successfully.")
 
             self.enable_storage_metrics = False
             if storage_config is not None:
@@ -920,6 +927,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             raise ValueError("Launch mooncake store server timeout")
 
     def warmup(self):
+        if self.decode_read_only:
+            return
         warmup_key = "sglang_mooncake_store_warmup_key" + uuid.uuid4().hex
         warmup_value = bytes(4 * 1024)  # 4 KB
 
@@ -2703,7 +2712,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # it is unnecessary to close it manually.
         pass
 
+    # Also guard against unexpected writes outside the unified tree path.
+    decode_read_only = False
+
     def clear(self) -> None:
+        if self.decode_read_only:
+            raise RuntimeError("Cannot clear Mooncake from a read-only decode instance")
         self.store.remove_all()
 
     def _put_batch_zero_copy_impl(
@@ -2714,6 +2728,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         group_ids: Optional[List[str]] = None,
         session_ids: Optional[List[str]] = None,
     ) -> List[int]:
+        if self.decode_read_only:
+            raise RuntimeError("Cannot write to Mooncake from a read-only decode instance")
         config = None
         if self._can_use_group_semantics() and group_ids is not None:
             if len(group_ids) != len(key_strs):
