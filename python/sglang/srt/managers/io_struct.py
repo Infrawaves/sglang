@@ -1208,6 +1208,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Set when mm_inputs carry feature-less image items whose features the
     # scheduler requests on demand (SGLANG_K3_IMAGE_DEMAND_PREPROCESS).
     mm_demand_ticket: Optional[int] = None
+    # PP0 clears failed inputs before relay; downstream stages need the same abort.
+    pp_mm_input_error: Optional[str] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1589,6 +1591,8 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     time_stats: Optional[PickleWrapper] = None
     # LoRA adapter name; KV events namespace this request's blocks by it.
     lora_name: Optional[str] = None
+    # PP0 clears failed inputs before relay; downstream stages need the same abort.
+    pp_mm_input_error: Optional[str] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -2393,6 +2397,7 @@ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
 
     error_msg: str
     error_code: int
+    failed_url: Optional[str] = None
 
 
 class MaterializeImagesReq(BaseReq, kw_only=True):
@@ -2406,7 +2411,12 @@ class MaterializeImagesReq(BaseReq, kw_only=True):
 
 class ImagesReadyReq(BaseReq, kw_only=True):
     """Tokenizer-to-scheduler answer to one MaterializeImagesReq: either the
-    requested items with features, or an error for the whole round."""
+    requested items with features, or an error for the whole round.
+
+    When relayed across pipeline stages from PP rank 0, ``pp_ack_only=True``
+    marks a lightweight status-only ACK (``mm_inputs=None``) carrying PP0's
+    authoritative ready/failed verdict without cross-node embedding tensors.
+    """
 
     ticket: int
     materialization_id: int
@@ -2414,6 +2424,7 @@ class ImagesReadyReq(BaseReq, kw_only=True):
     mm_inputs: Optional[MultimodalProcessorOutput] = None
     error_msg: Optional[str] = None
     status_code: Optional[int] = None
+    pp_ack_only: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

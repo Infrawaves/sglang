@@ -147,7 +147,7 @@ class Disagg(msgspec.Struct):
     encoder_transfer_backend: A[
         str,
         Arg(
-            help="The backend for encoder disaggregation transfer. Auto selects a model- and TP-aware backend.",
+            help="The backend for encoder disaggregation transfer. Auto selects zmq_to_tokenizer for Kimi K3/K3.1 and zmq_to_scheduler otherwise.",
             choices=["auto", "zmq_to_scheduler", "zmq_to_tokenizer", "mooncake"],
         ),
     ] = "auto"
@@ -162,9 +162,26 @@ class Disagg(msgspec.Struct):
         List[str],
         "One or more EncoderBootstrapServer URLs to register this encoder with on startup, for dynamic encoder discovery. Example: --encoder-register-urls http://prefill0:8997 http://prefill1:8997. Used with --encoder-only servers.",
     ] = msgspec.field(default_factory=list)
+    encoder_router_url: A[
+        Optional[str],
+        "URL of the control-plane encoder router (python -m "
+        "sglang.srt.disaggregation.encoder.router) used by --language-only prefill "
+        "workers. Each encode item asks the router (POST /allocate) for an encoder, "
+        "then posts its media directly to that encoder; media never passes through "
+        "the router. Encoders are discovered via K8s EndpointSlice, --encoder-urls, "
+        "or --encoder-register-urls. When the router is unreachable, prefill falls "
+        "back to --encoder-urls. Requires --encoder-transfer-backend zmq_to_tokenizer.",
+    ] = None
     enable_adaptive_dispatch_to_encoder: A[
         bool,
         "When enabled, adaptively dispatch: multi-image requests go to encoder in language_only epd mode, single-image requests are processed locally.",
+    ] = False
+    epd_enable_local_fallback: A[
+        bool,
+        "Linked with --language-only: retain and load local vision weights on prefill "
+        "workers during EPD canary rollout so items that fail across all encoders "
+        "(non-400) automatically fall back to local preprocessing + ViT. Default False "
+        "omits vision_tower/mm_projector to save ~0.9 GiB/rank.",
     ] = False
 
     disaggregation_decode_host_receive_threshold: A[

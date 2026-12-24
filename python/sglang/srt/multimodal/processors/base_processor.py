@@ -9,6 +9,7 @@ import re
 import threading
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import (
     Any,
     Dict,
@@ -30,6 +31,10 @@ from sglang.srt.multimodal.cache import (
     MultimodalPreprocessCache,
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
+)
+from sglang.srt.multimodal.media_budget import (
+    MediaThreadPool,
+    clear_inherited_media_budget,
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
@@ -64,6 +69,20 @@ from sglang.srt.utils import (
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+
+_DEFER_CUDA_IPC_WRAP: ContextVar[bool] = ContextVar(
+    "sglang_defer_cuda_ipc_wrap", default=False
+)
+
+
+@contextmanager
+def defer_cuda_ipc_wrap() -> Iterator[None]:
+    """Keep CUDA features unwrapped until per-dispatch cloning acquires leases."""
+    token = _DEFER_CUDA_IPC_WRAP.set(True)
+    try:
+        yield
+    finally:
+        _DEFER_CUDA_IPC_WRAP.reset(token)
 
 
 @dataclasses.dataclass
@@ -232,6 +251,7 @@ def _forget_parent_executor_wakeups():
     # thread may hold at fork time; since Python 3.12.8 / 3.13.1 the worker's exit
     # hook takes those locks, so the worker would never exit.
     concurrent.futures.process._threads_wakeups.clear()
+    clear_inherited_media_budget()
 
 
 class BaseMultimodalProcessor(ABC):
@@ -356,7 +376,7 @@ class BaseMultimodalProcessor(ABC):
         else:
             self.mm_io_worker_num = self.auto_mm_io_worker_num
             io_worker_source = "auto"
-        self.io_executor = concurrent.futures.ThreadPoolExecutor(
+        self.io_executor = MediaThreadPool(
             max_workers=self.mm_io_worker_num,
             thread_name_prefix="sglang-mm-io",
         )
@@ -2078,6 +2098,9 @@ class BaseMultimodalProcessor(ABC):
             # Leave namespace binding to finalization: fast paths may have
             # already built padding, which must change together with identity.
             item.set_pad_value()
+
+        if _DEFER_CUDA_IPC_WRAP.get():
+            return mm_items
 
         # Pool misses fall back to plain CPU tensors. The scheduler copies out
         # and releases each successful pool slice.

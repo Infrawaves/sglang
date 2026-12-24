@@ -1376,12 +1376,48 @@ class TestMultimodalFeatureTransport(CustomTestCase):
         )
 
     @override_platform(is_cuda=True)
-    def test_cuda_vmm_rejects_pipeline_parallelism(self):
+    def test_cuda_vmm_allows_pipeline_when_pp0_consumers_are_node_local(self):
         server_args = ServerArgs(
-            model_path="dummy", mm_feature_transport="cuda_vmm", pp_size=2
+            model_path="dummy", mm_feature_transport="cuda_vmm", pp_size=2, nnodes=2
         )
 
-        with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+        with envs.SGLANG_MM_FEATURE_CACHE_MB.override(256):
+            handle_multimodal_feature_transport(server_args)
+
+        self.assertEqual(
+            resolution_result(server_args, "mm_feature_transport"), "cuda_vmm"
+        )
+
+    @override_platform(is_cuda=True)
+    def test_cuda_vmm_allows_single_node_pipeline(self):
+        server_args = ServerArgs(
+            model_path="dummy", mm_feature_transport="cuda_vmm", pp_size=2, nnodes=1
+        )
+
+        handle_multimodal_feature_transport(server_args)
+        self.assertEqual(
+            resolution_result(server_args, "mm_feature_transport"), "cuda_vmm"
+        )
+
+    @override_platform(is_cuda=True)
+    def test_cuda_vmm_rejects_uneven_stage_distribution(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            mm_feature_transport="cuda_vmm",
+            tp_size=2,
+            pp_size=3,
+            nnodes=2,
+        )
+        with self.assertRaisesRegex(ValueError, "pp_size divisible by nnodes"):
+            handle_multimodal_feature_transport(server_args)
+
+    @override_platform(is_cuda=True)
+    def test_cuda_vmm_rejects_pipeline_stage_spanning_nodes(self):
+        server_args = ServerArgs(
+            model_path="dummy", mm_feature_transport="cuda_vmm", pp_size=2, nnodes=4
+        )
+
+        with self.assertRaisesRegex(ValueError, "PP0-local CUDA VMM"):
             handle_multimodal_feature_transport(server_args)
 
 
