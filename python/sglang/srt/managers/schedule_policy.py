@@ -8,6 +8,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -1141,6 +1142,14 @@ class PrefillAdder:
             self.log_device_hit_tokens += device_hit
             self.log_host_hit_tokens += host_hit
             self.log_storage_hit_tokens += storage_hit
+            if cst.leader is not None:
+                cst.leader.record(
+                    "tier_hit",
+                    req.cache_request_handle,
+                    device_hit,
+                    host_hit,
+                    storage_hit,
+                )
 
         fulfilled_storage_hit = req.fulfilled_storage_hit_len(prefix_len)
         reason = None
@@ -1304,6 +1313,12 @@ class PrefillAdder:
                 self.rem_chunk_tokens
             )
             if _rem_tokens is None:
+                if cst.leader is not None:
+                    cst.leader.record(
+                        "continuation_defer",
+                        req.cache_request_handle,
+                        reason="chunk_capacity",
+                    )
                 return req
             if self.kv_shard_granule:
                 # Align the absolute boundary to keep pages within one scratch region.
@@ -1341,6 +1356,10 @@ class PrefillAdder:
             chunk_limit=_rem_tokens,
         )
         if _rem_tokens is None:
+            if cst.leader is not None:
+                cst.leader.record(
+                    "continuation_defer", req.cache_request_handle, reason="fit_chunk"
+                )
             return req
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
@@ -1370,6 +1389,10 @@ class PrefillAdder:
             max_new_tokens=self._swa_new_tokens(req) if not truncated else 0,
             chunk_limit=self.rem_chunk_tokens,
         ):
+            if cst.leader is not None:
+                cst.leader.record(
+                    "continuation_defer", req.cache_request_handle, reason="final_shape"
+                )
             return req
         # The continuing chunk must fit. Keep reservation outside assert for -O.
         reserved = self._kv_shard_reserve_scratch(
@@ -1393,6 +1416,15 @@ class PrefillAdder:
             is_chunked_continuation=True,
         )
 
+        if cst.leader is not None:
+            cst.leader.record(
+                "admit",
+                req.cache_request_handle,
+                req.prefix_len,
+                new_len,
+                truncated,
+                reason="continuation",
+            )
         # Return if chunked prefill not finished
         return req if truncated else None
 
@@ -1633,6 +1665,8 @@ class PrefillAdder:
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
+            if cst.leader is not None:
+                cst.leader.reject(req, "prefill_max_requests")
             return AddReqResult.OTHER
 
         if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):
@@ -1656,6 +1690,8 @@ class PrefillAdder:
                 and self.tree_cache.buffer_pipeline is not None
             ):
                 self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
+            if cst.leader is not None:
+                cst.leader.reject(req, "mamba_slots")
             return AddReqResult.NO_TOKEN
         request_slot_reserve = self._request_slot_reserve_for_req(req)
         total_tokens += request_slot_reserve
@@ -1682,6 +1718,8 @@ class PrefillAdder:
             ):
                 return AddReqResult.WAIT_FOR_MM
             if not self._round_robin_can_admit(req):
+                if cst.leader is not None:
+                    cst.leader.reject(req, "round_robin")
                 return AddReqResult.NO_TOKEN
 
             # A rejected candidate must not report prefillable or queue H2D.
@@ -1694,6 +1732,8 @@ class PrefillAdder:
                     waiting_queue_len=self.waiting_queue_len,
                 )
             ):
+                if cst.leader is not None:
+                    cst.leader.reject(req, "prefill_delayer")
                 return AddReqResult.OTHER
 
             # Reserve sharded scratch before any load-back is queued: a load
@@ -1707,6 +1747,8 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
+                    if cst.leader is not None:
+                        cst.leader.reject(req, "shard_scratch")
                     return AddReqResult.OTHER
 
             if req.needs_host_load_back():
@@ -1756,6 +1798,8 @@ class PrefillAdder:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
+                        if cst.leader is not None:
+                            cst.leader.reject(req, "load_back_budget")
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
@@ -1767,6 +1811,8 @@ class PrefillAdder:
                             )
                         )
                 if loaded is None:
+                    if cst.leader is not None:
+                        cst.leader.reject(req, "load_back_failed")
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
@@ -1840,6 +1886,8 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
+                    if cst.leader is not None:
+                        cst.leader.reject(req, "shard_scratch")
                     return AddReqResult.OTHER
 
             self._commit_prefill_admission(req, admission, state_slots)
@@ -1872,6 +1920,8 @@ class PrefillAdder:
             # The replay rows share the chunk with the extend.
             chunk_limit -= replay_len
             if chunk_limit <= 0:
+                if cst.leader is not None:
+                    cst.leader.reject(req, "replay_budget")
                 return AddReqResult.OTHER
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
@@ -1882,6 +1932,8 @@ class PrefillAdder:
             chunk_limit=chunk_limit,
         )
         if not can_admit:
+            if cst.leader is not None:
+                cst.leader.reject(req, "prefill_memory")
             return AddReqResult.NO_TOKEN
 
         # Without chunking, allow the first request even above the input cap.
@@ -1890,6 +1942,8 @@ class PrefillAdder:
             and self.can_run_list
             and input_tokens >= self.rem_input_tokens
         ):
+            if cst.leader is not None:
+                cst.leader.reject(req, "input_budget")
             return AddReqResult.OTHER
 
         is_chunked = False
@@ -1901,6 +1955,8 @@ class PrefillAdder:
             )
             extend_len = self._get_dllm_extend_len(req, prefix_len)
             if extend_len <= 0:
+                if cst.leader is not None:
+                    cst.leader.reject(req, "dllm_budget")
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
@@ -1909,6 +1965,8 @@ class PrefillAdder:
                 or get_schedule().schedule_policy == "shortest-prefill-first"
             ):
                 # Only one unfinished chunked request can be tracked.
+                if cst.leader is not None:
+                    cst.leader.reject(req, "chunked_slot")
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
@@ -1930,6 +1988,8 @@ class PrefillAdder:
                 end = (prefix_len + extend_len) // self.page_size * self.page_size
                 extend_len = end - prefix_len
             if extend_len <= 0:
+                if cst.leader is not None:
+                    cst.leader.reject(req, "alignment")
                 return AddReqResult.OTHER
             is_chunked = True
             max_new_tokens = 0
@@ -1954,9 +2014,13 @@ class PrefillAdder:
                 auxiliary_swa_host_hit_length=req.auxiliary_swa_host_hit_length,
             )
         ):
+            if cst.leader is not None:
+                cst.leader.reject(req, "final_shape")
             return AddReqResult.NO_TOKEN
 
         if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:
+            if cst.leader is not None:
+                cst.leader.reject(req, "tile_budget")
             return verdict
 
         return _PrefillAdmission(
@@ -1983,6 +2047,14 @@ class PrefillAdder:
             ),
             replay_len=admission.replay_len,
         )
+        if cst.leader is not None:
+            cst.leader.record(
+                "admit",
+                req.cache_request_handle,
+                admission.prefix_len,
+                admission.extend_len,
+                admission.is_chunked,
+            )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
     def preempt_to_schedule(self, req: Req) -> bool:

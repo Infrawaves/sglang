@@ -58,6 +58,7 @@ from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_page_group import batch_spans
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.observability.trace import (
     TraceNullContext,
     TraceReqContext,
@@ -1387,6 +1388,13 @@ class HybridCacheController(BaseHiCacheController):
             assume_stored=assume_stored,
             start_page=start_page,
         )
+        if cst.active is not None:
+            cst.active.operation(
+                "prefetch_submit",
+                operation,
+                start_page * self.page_size,
+                len(new_input_tokens),
+            )
         self.prefetch_queue.put(operation)
         return operation
 
@@ -1466,6 +1474,14 @@ class HybridCacheController(BaseHiCacheController):
             self.pp_prefetch_states[rid] = state
             self.pp_prefetch_decisions[rid] = PPPrefetchDecision.TICKETED
 
+        if cst.active is not None:
+            cst.active.operation(
+                "prefetch_submit",
+                operation,
+                len(ticket.matched_prefix_tokens),
+                len(prefetch_key),
+                reason="pp",
+            )
         self.pp_prefetch_command_queue.put(ticket)
         return PrefetchSubmission(operation=operation, decision=True)
 
@@ -1487,6 +1503,10 @@ class HybridCacheController(BaseHiCacheController):
                 raise
             if indices is not None:
                 allocated.append((name, indices))
+            elif cst.active is not None:
+                cst.active.operation(
+                    "pp_alloc_failed", operation, size, reason=name.value
+                )
             return indices
 
         host_indices = alloc(PoolName.KV, operation.storage_hit_count)
@@ -1670,6 +1690,13 @@ class HybridCacheController(BaseHiCacheController):
                     operation = state.operation
 
                 try:
+                    if cst.active is not None:
+                        cst.active.operation(
+                            "pp_ticket",
+                            operation,
+                            len(ticket.matched_prefix_tokens),
+                            len(ticket.prefetch_key),
+                        )
                     hash_value, storage_hit_count = self._storage_hit_query(operation)
                     storage_hit_count = min(
                         storage_hit_count,
@@ -1683,10 +1710,21 @@ class HybridCacheController(BaseHiCacheController):
                         or not self._allocate_pp_prefetch_buffers(ticket, operation)
                     ):
                         storage_hit_count = 0
+                    if cst.active is not None:
+                        cst.active.operation(
+                            "pp_alloc",
+                            operation,
+                            operation.storage_hit_count,
+                            storage_hit_count,
+                        )
                 except Exception:
                     logger.exception(
                         "PP HiCache query or allocation failed for req=%s.", rid
                     )
+                    if cst.active is not None:
+                        cst.active.operation(
+                            "query_error", operation, reason="pp_query_or_alloc"
+                        )
                     operation.query_pool_hit_pages = {}
                     hash_value, storage_hit_count = [], 0
 
@@ -1712,6 +1750,10 @@ class HybridCacheController(BaseHiCacheController):
                     operation.mark_terminate()
                 if operation.pool_transfers:
                     self._resolve_sidecar_kv_derived_pool_transfers(operation)
+                if cst.active is not None:
+                    cst.active.operation(
+                        "io_queued", operation, storage_hit_count, reason="pp"
+                    )
                 self.prefetch_buffer.put(operation)
             except Exception:
                 logger.exception("PP HiCache ticket processing failed.")
@@ -1743,6 +1785,13 @@ class HybridCacheController(BaseHiCacheController):
         return operation.id
 
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:
+        if cst.active is not None:
+            cst.active.operation(
+                "query_start",
+                operation,
+                len(operation.token_ids),
+                operation.assume_stored,
+            )
         hash_value = get_storage_hash_str(
             operation.token_ids, operation.last_hash, page_size=self.page_size
         )
@@ -1756,6 +1805,13 @@ class HybridCacheController(BaseHiCacheController):
             operation.pool_storage_result.update_kv_hit_pages(kv_hit_pages)
             operation.query_pool_hit_pages = {}
             operation.query_done_ts = time.monotonic()
+            if cst.active is not None:
+                cst.active.operation(
+                    "query_end",
+                    operation,
+                    kv_hit_pages * self.page_size,
+                    reason="assumed",
+                )
             return hash_value, kv_hit_pages * self.page_size
 
         # Carry caller_id/caller_role + the exported span ids (when present)
@@ -1765,6 +1821,8 @@ class HybridCacheController(BaseHiCacheController):
             extra_info=_storage_trace_extra(operation, include_request_id=True) or None,
             start_page=operation.start_page,
         )
+        if cst.active is not None:
+            cst.active.operation("exists_start", operation)
         # Grouped L3 objects need the v2 query, which returns the segment chain.
         if operation.pool_transfers or self.storage_page_group > 1:
             hit_result = self.storage_backend.batch_exists_v2(
@@ -1778,6 +1836,8 @@ class HybridCacheController(BaseHiCacheController):
             )
 
         kv_hit_pages = hit_result.kv_hit_pages
+        if cst.active is not None:
+            cst.active.operation("exists_end", operation, kv_hit_pages)
         operation.pool_storage_result.update_kv_hit_pages(kv_hit_pages)
         operation.pool_storage_result.restorable_prefix_pages = (
             hit_result.restorable_prefix_pages
@@ -1793,6 +1853,8 @@ class HybridCacheController(BaseHiCacheController):
             if transfer.name in pool_hits:
                 operation.query_pool_hit_pages[transfer.name] = pool_hits[transfer.name]
         operation.query_done_ts = time.monotonic()
+        if cst.active is not None:
+            cst.active.operation("query_end", operation, kv_hit_pages * self.page_size)
 
         return (
             hash_value[:kv_hit_pages],
@@ -1803,6 +1865,8 @@ class HybridCacheController(BaseHiCacheController):
         """One MIN collective for the folded hit count and every pool's own
         boundary, so per-pool beliefs stay rank-identical. A pool omitted
         by any rank heals from the folded cut without learning presence."""
+        if cst.active is not None:
+            cst.active.operation("hit_sync_start", operation, storage_hit_count)
         if self.storage_page_group > 1 or any(
             transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
             for transfer in operation.pool_transfers or []
@@ -1862,6 +1926,16 @@ class HybridCacheController(BaseHiCacheController):
             )
             if pages != _NO_POOL_VERDICT
         }
+        if cst.active is not None:
+            hits_by_pool = operation.query_pool_hit_pages
+            cst.active.operation(
+                "hit_sync_done",
+                operation,
+                storage_hit_count,
+                hits_by_pool.get(PoolName.KV, -1),
+                hits_by_pool.get(PoolName.MAMBA, -1),
+                hits_by_pool.get(PoolName.INDEXER, -1),
+            )
         # Capture query coordinates before buffer mode trims a resident head.
         # PP tickets do not carry the original start_page yet; leave them unset.
         kv_pages = operation.query_pool_hit_pages.get(PoolName.KV)
@@ -1967,6 +2041,8 @@ class HybridCacheController(BaseHiCacheController):
         return host_indices, device_indices, resolved_pool_transfers
 
     def _page_transfer(self, operation: PrefetchOperation) -> bool:
+        if cst.active is not None:
+            cst.active.operation("io_start", operation, operation.storage_hit_count)
         # PP ticket workers can enter transfer without a local hit query, so
         # initialize here too; _init_op_trace is idempotent.
         _init_op_trace(operation, rid=operation.request_id, role="Prefetch")
@@ -1974,6 +2050,8 @@ class HybridCacheController(BaseHiCacheController):
             with self.mem_pool_host.layout_lease():
                 return self._page_transfer_with_stable_layout(operation)
         finally:
+            if cst.active is not None:
+                cst.active.operation("io_end", operation, reason=operation.skip_reason)
             _finish_op_trace(operation)
 
     def _page_transfer_kv_batch(
@@ -2010,6 +2088,8 @@ class HybridCacheController(BaseHiCacheController):
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
         # KV pools and KV-derived pools first — determines actual completed page count
         kv_completed_pages = super()._page_transfer(operation)
+        if cst.active is not None:
+            cst.active.operation("kv_read_done", operation, kv_completed_pages)
 
         # Read non-KV derived sidecar pool, e.g. SWA, Mamba.
         if operation.pool_transfers is None:
@@ -2021,6 +2101,13 @@ class HybridCacheController(BaseHiCacheController):
                 "Prefetch sidecar read failed for request %s", operation.request_id
             )
             pool_hits = {}
+        if cst.active is not None:
+            cst.active.operation(
+                "aux_read_done",
+                operation,
+                pool_hits.get(PoolName.MAMBA, -1),
+                reason=operation.skip_reason,
+            )
         # Every rank reduces the sidecar ACK, even if it read no usable pools.
         self.prefetch_sync_queue.put(
             PrefetchAck(
@@ -2607,8 +2694,29 @@ class HybridCacheController(BaseHiCacheController):
                 ack = self.prefetch_sync_queue.get(block=True, timeout=1)
                 if ack is None:
                     continue
+                if cst.active is not None and not ack.completed_req:
+                    cst.active.operation(
+                        "ack_sync_begin",
+                        ack.operation,
+                        ack.completed_tokens
+                        if ack.completed_tokens is not None
+                        else -1,
+                    )
                 self._reduce_prefetch_ack(ack)
+                if cst.active is not None and not ack.completed_req:
+                    cst.active.operation(
+                        "ack_sync",
+                        ack.operation,
+                        ack.completed_tokens
+                        if ack.completed_tokens is not None
+                        else -1,
+                        ack.pool_hits.get(PoolName.MAMBA, -1)
+                        if ack.pool_hits is not None
+                        else -1,
+                    )
                 if not getattr(ack.operation, "is_pp_broadcast", False):
+                    if cst.active is not None and ack.completed_req:
+                        cst.active.operation("ack_ready", ack.operation)
                     self.ack_prefetch_queue.put(ack)
                     continue
 
@@ -2631,6 +2739,8 @@ class HybridCacheController(BaseHiCacheController):
                         : operation.completed_tokens // self.page_size
                     ]
                     operation.storage_hit_count = operation.completed_tokens
+                    if cst.active is not None:
+                        cst.active.operation("ack_ready", operation, reason="pp")
                     state.ready_event.set()
                     if state.release_requested:
                         self._free_pp_prefetch_state(state)

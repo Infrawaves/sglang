@@ -113,6 +113,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
     uses_joint_lru,
 )
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.observability.metrics_collector import (
     StorageMetrics,
     StorageMetricsCollector,
@@ -532,6 +533,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self.storage_prefetch_retries = StoragePrefetchRetries()
         self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
         if self.buffer_pipeline is not None:
+            if cst.leader is not None:
+                cst.leader.record("cache_reset")
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
             self.storage_existence_cache.clear_inflight()
@@ -994,6 +997,16 @@ class UnifiedRadixCache(BasePrefixCache):
             self.writing_check(write_back=True)
 
         # Report full-layer tokens only
+        if cst.leader is not None:
+            cst.leader.record(
+                "evict",
+                None,
+                params.num_tokens,
+                tracker[BASE_COMPONENT_TYPE],
+                params.mamba_num,
+                tracker.get(ComponentType.MAMBA, 0),
+                int((time.perf_counter() - start_time) * 1e9),
+            )
         self.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
         return EvictResult(
             num_tokens_evicted=tracker[BASE_COMPONENT_TYPE],
@@ -2633,6 +2646,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if prefetch_length < self.prefetch_threshold:
             if prefetch_length > 0:
                 stats["declined_too_short"] += 1
+            if cst.leader is not None:
+                cst.leader.record(
+                    "prefetch_skip", request, prefetch_length, reason="too_short"
+                )
             # No lookup was issued, so no retry is armed: polling here would
             # spend the re-issue budget the admission-time device-hit-loss
             # re-query needs once the device match evicts while queued.
@@ -2766,6 +2783,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _mark_prefetch_deadline_expired(self, operation: PrefetchOperation) -> None:
+        if cst.leader is not None:
+            cst.leader.operation("deadline", operation, operation.completed_tokens)
         operation.deadline_expired = True
         self.storage_prefetch_retries.cancel(operation.handle.rid)
         # Only a rank-agreed verdict can suppress retries, including on peers
@@ -2848,8 +2867,12 @@ class UnifiedRadixCache(BasePrefixCache):
         ready_tensor = torch.tensor(int(ready), dtype=torch.int, device="cpu")
         self._all_reduce(ready_tensor, torch.distributed.ReduceOp.MAX)
         if ready_tensor.item() == 0:
+            if cst.leader is not None:
+                cst.leader.record("pp_ready_check", request, 0)
             return False
 
+        if cst.leader is not None:
+            cst.leader.record("pp_take", request)
         state = self.cache_controller.take_ready_pp_prefetch(req_id)
         if state is None:
             raise RuntimeError(
@@ -2857,6 +2880,10 @@ class UnifiedRadixCache(BasePrefixCache):
             )
 
         operation = state.operation
+        if cst.leader is not None:
+            cst.leader.operation(
+                "ack_consumed", operation, operation.completed_tokens, 1, reason="pp"
+            )
         if operation.host_indices is None or operation.completed_tokens == 0:
             self.prefetch_loaded_tokens_by_reqid[request] = 0
             return True
@@ -3117,6 +3144,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 operation, completed_tokens, expected_tokens, all_succeeded
             )
         if pool_transfers and not all_succeeded:
+            if cst.leader is not None:
+                cst.leader.operation(
+                    "discard",
+                    operation,
+                    completed_tokens,
+                    expected_tokens,
+                    reason="hybrid_incomplete",
+                )
             # Drop each pool's beliefs beyond what it served (KV and its
             # sidecars beyond the completed span); the next insert re-writes
             # only the missing pools. A deadline is not evidence of absent data.
@@ -3349,6 +3384,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True)
     def _abandon_attempt(self, request: CacheRequestHandle) -> None:
+        if cst.leader is not None:
+            cst.leader.record("abandon", request)
         rid = request.rid
         self._storage_prefetch_wait.pop(request, None)
         if self.linker is not None:
@@ -3582,6 +3619,13 @@ class UnifiedRadixCache(BasePrefixCache):
         info = self.ongoing_prefetch.get(request)
         if info is None:
             return
+        if cst.leader is not None:
+            cst.leader.operation(
+                "prefetch_retired",
+                info.operation,
+                info.operation.storage_hit_count,
+                info.operation.deadline_expired,
+            )
         # The op is retired without an IO transfer, so retire its hicache root
         # span now (idempotent with the zero-hit finish in prefetch_thread_func).
         self.cache_controller._finish_op_trace(info.operation)
@@ -3640,6 +3684,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 return True
 
             if buffer_mode and cc.prefetch_rate_limited():
+                if cst.leader is not None:
+                    cst.leader.operation(
+                        "host_defer", operation, hit_tokens, reason="rate_limit"
+                    )
                 # Pool is load-saturated: hold the KNOWN hit until staged
                 # prefetches ahead of us are consumed. The op stays in
                 # ongoing_prefetch, so wait_complete keeps gating admission.
@@ -3650,6 +3698,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 anchor, full_match_len = self.buffer_pipeline.try_lock_anchor(
                     request, operation.storage_hit_count
                 )
+                if cst.leader is not None and anchor in (
+                    "cap_busy",
+                    "anchor_lost",
+                    "unservable",
+                ):
+                    cst.leader.operation(
+                        "anchor", operation, full_match_len, reason=anchor
+                    )
                 if anchor == "anchor_lost":
                     self._prefetch_outcome_stats["declined_anchor_lost"] += 1
                     self._handle_storage_prefetch_anchor_loss(request)
@@ -3751,6 +3807,10 @@ class UnifiedRadixCache(BasePrefixCache):
                         break
                     parked.popleft()
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
+                if cst.leader is not None:
+                    cst.leader.operation(
+                        "hit_consumed", operation, operation.storage_hit_count
+                    )
                 self._invalidate_absent_from_hit_query(operation)
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
@@ -3815,6 +3875,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.buffer_pipeline.pending_hit_allocs
                 )
                 if parked_ahead or not _try_alloc_storage_hit(operation):
+                    if cst.leader is not None and parked_ahead:
+                        cst.leader.operation(
+                            "host_defer", operation, hit_tokens, reason="fifo"
+                        )
                     # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
                     self.buffer_pipeline.pending_hit_allocs.append(operation)
@@ -3835,6 +3899,13 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
                         operation.pool_transfers_done = True
                 if ack.completed_req:
+                    if cst.leader is not None:
+                        cst.leader.operation(
+                            "ack_consumed",
+                            operation,
+                            operation.completed_tokens,
+                            is_current,
+                        )
                     if is_current:
                         # check_prefetch_progress() is not called for this rid yet.
                         # Let us insert the prefetch result into the radix tree.
@@ -4053,6 +4124,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 else ()
             )
 
+        if cst.leader is not None and storage_queue_sizes and self.ongoing_prefetch:
+            cst.leader.record(
+                "poll_cut", None, storage_queue_sizes[0], storage_queue_sizes[1]
+            )
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order matched on every rank.
         digest = self.tree_core.write_back_duplicate_reclaim_digest
@@ -4351,6 +4426,24 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_queue_sizes,
             extra_pool_names,
         ) = self._sync_hicache_ready_counts()
+        if (
+            cst.leader is not None
+            and storage_queue_sizes
+            and (
+                self.ongoing_prefetch
+                or storage_queue_sizes[0]
+                or storage_queue_sizes[1]
+                or load_finish_count
+            )
+        ):
+            cst.leader.record(
+                "drain_counts",
+                None,
+                storage_queue_sizes[0],
+                storage_queue_sizes[1],
+                write_finish_count,
+                load_finish_count,
+            )
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
 

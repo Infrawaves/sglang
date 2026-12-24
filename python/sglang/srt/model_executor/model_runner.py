@@ -203,6 +203,7 @@ from sglang.srt.model_executor.runner import (
 )
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.platforms import current_platform
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.runtime_context import (
     assert_published,
     get_context,
@@ -1971,6 +1972,8 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        if cst.active is not None and not self.is_draft_worker:
+            cst.active.record("forward", None, self.forward_pass_id)
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:

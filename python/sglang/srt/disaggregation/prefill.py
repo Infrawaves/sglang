@@ -91,6 +91,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
@@ -606,6 +607,9 @@ class PrefillBootstrapQueue:
 
         self.queue.leave([queue[i] for i in indices_to_remove])
 
+        if cst.leader is not None:
+            for req in bootstrapped_reqs:
+                cst.leader.record("waiting_enter", req.cache_request_handle)
         return bootstrapped_reqs
 
     def release_memory_occupation(self):
@@ -1081,6 +1085,16 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             if req is not batch.chunked_req:
                 req.time_stats.set_prefill_finished_time()
+                if cst.leader is not None:
+                    cst.leader.record(
+                        "prefill_result",
+                        req.cache_request_handle,
+                        batch.forward_iter,
+                        req.cached_tokens,
+                        req.cached_tokens_device,
+                        req.cached_tokens_host,
+                        req.cached_tokens_storage,
+                    )
 
                 # Its KV never landed: abort instead of sending it to decode.
                 if req.discard_output_reason is not None:
