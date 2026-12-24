@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -36,6 +37,7 @@ from sglang.srt.mem_cache.prefill_budget import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -266,6 +268,35 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIsNone(adder.new_chunked_req)
         self.assertIsNone(req.extend_end)
         self.mock_tree_cache.init_load_back.assert_not_called()
+
+    def test_cache_trace_other_can_mean_commit_or_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = cst.Recorder(directory, capacity=32, tp=0, pp=0, dp=0)
+            with patch.object(cst, "leader", recorder):
+                for blocked in (True, False):
+                    adder = self.create_shortest_prefill_adder(
+                        chunk_tokens=512, schedule_policy="hrrn"
+                    )
+                    adder.chunked_req_limit = 256 if blocked else None
+                    req = self.create_shared_req("candidate")
+                    req.full_untruncated_fill_ids = list(range(1024))
+                    result = adder.add_one_req(
+                        req, has_chunked_req=True, truncation_align_size=None
+                    )
+                    self.assertEqual(result, AddReqResult.OTHER)
+                    self.assertEqual(len(adder.can_run_list), int(not blocked))
+                    recorder.decision(req, adder, result.name)
+            rows = [
+                cst.ROW.unpack_from(recorder.buf, cst.HEADER + i * cst.ROW.size)
+                for i in range(recorder.seqs[0])
+            ]
+            recorder.buf.close()
+            self.assertEqual(
+                [r[2].rstrip(b"\0") for r in rows],
+                [b"reject", b"decision", b"admit", b"decision"],
+            )
+            self.assertEqual(rows[0][7].rstrip(b"\0"), b"chunked_slot")
+            self.assertEqual([rows[1][8], rows[3][8]], [0, 1])
 
     def test_hrrn_chunk_limit_guards_single_unfinished_chunk(self):
         # With a limit applied the capped continuation leaves budget behind; a

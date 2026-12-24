@@ -354,6 +354,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
 from sglang.srt.multimodal.demand_preprocess import ImageDemandState
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
@@ -816,9 +817,23 @@ class Scheduler(
         self.init_internal_state()
 
         self.init_rank_consensus_checker()
+        self.maybe_init_cache_schedule_trace()
 
         self.is_initializing = False
         self.init_startup_timing_summary()
+
+    def maybe_init_cache_schedule_trace(self) -> None:
+        """Start the per-rank flight recorder after worker initialization."""
+        if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.enable_hicache_storage
+            and get_memory().hicache_host_memory_mode == "buffer_only"
+        ):
+            cst.initialize(
+                directory=envs.SGLANG_DEBUG_CACHE_SCHEDULE_TRACE_DIR.get(),
+                capacity=envs.SGLANG_DEBUG_CACHE_SCHEDULE_TRACE_CAPACITY.get(),
+                parallel=get_parallel(),
+            )
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
@@ -1701,6 +1716,8 @@ class Scheduler(
             if target > chunk:
                 self._pp_held_chunk, self._pp_dip_steps = target, 0
         if target > chunk and adder.rem_chunk_tokens is not None:
+            if cst.leader is not None:
+                cst.leader.record("budget_change", req.cache_request_handle, chunk, target)
             adder.rem_chunk_tokens += target - chunk
             return target
         return chunk
@@ -3774,6 +3791,13 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        if cst.leader is not None:
+            cst.leader.record(
+                "scheduler_received",
+                req.cache_request_handle,
+                int(req.time_stats.created_time * 1_000_000_000),
+                int(req.time_stats.scheduler_recv_time * 1_000_000_000),
+            )
         if recv_req.pp_prefetch_ticketed is True:
             self.tree_cache.bind_prefetch_ticket(req.rid)
         self._maybe_namespace_elastic_radix_cache(req)
@@ -4787,10 +4811,13 @@ class Scheduler(
                 self.prefill_delayer, token_usage=max_pool_usage
             )
 
+        trace = cst.leader
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
         )
+        if trace is not None and trace.round:
+            trace.end(cache=self.tree_cache, batch=ret)
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -4808,6 +4835,7 @@ class Scheduler(
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        trace = cst.leader
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
@@ -4823,9 +4851,18 @@ class Scheduler(
             running_batch.batch_is_full = False
 
         has_resume = self.chunked_req is not None or bool(self.suspended_prefill_queue)
+        if trace is not None and (has_resume or self.waiting_queue):
+            trace.begin(
+                cache=self.tree_cache,
+                waiting=self.waiting_queue,
+                bootstrap=self.disagg_prefill_bootstrap_queue,
+                running=running_batch,
+            )
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and not has_resume:
+            if trace is not None and trace.round:
+                trace.stop = "batch_full"
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
@@ -4840,6 +4877,8 @@ class Scheduler(
                 ),
             )
         ):
+            if trace is not None:
+                trace.stop = "min_free_slots"
             return None, running_batch
 
         num_allocatable_reqs = self.get_num_allocatable_reqs(
@@ -4862,6 +4901,8 @@ class Scheduler(
             and not self.enable_priority_preemption
         ):
             running_batch.batch_is_full = True
+            if trace is not None:
+                trace.stop = "request_slots"
             return None, running_batch
 
         # Get priority queue
@@ -4882,6 +4923,8 @@ class Scheduler(
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
             # in the waiting queue.
+            if trace is not None:
+                trace.stop = "test_retract"
             return None, running_batch
 
         # Determine chunked_prefill_size for this batch
@@ -4944,6 +4987,14 @@ class Scheduler(
                     )
                 ),
             )
+            if trace is not None:
+                trace.record(
+                    "continuation_limit",
+                    self.chunked_req.cache_request_handle,
+                    adder.chunked_req_limit
+                    if adder.chunked_req_limit is not None
+                    else -1,
+                )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
 
         if self.enable_lora:
@@ -4992,17 +5043,37 @@ class Scheduler(
             )
             if self.chunked_req is not None:
                 candidates.insert(0, self.chunked_req)
+        if trace is not None:
+            trace.record(
+                "budget",
+                None,
+                chunk_limit_budget,
+                self.max_prefill_tokens,
+                len(candidates),
+            )
         # Ordinary candidates keep the existing matching and allocation path.
         for req in candidates:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.budget_state() == AddReqResult.OTHER:
+                if trace is not None:
+                    trace.stop = (
+                        "input_budget"
+                        if adder.rem_input_tokens <= 0
+                        else "chunk_budget"
+                    )
                 break
+            if trace is not None:
+                trace.candidate(req)
             # A forward batch runs one pooling mode, including resumed chunks.
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
             ):
+                if trace is not None:
+                    trace.record(
+                        "skip", req.cache_request_handle, reason="pooling_mode"
+                    )
                 continue
             if round_robin_enabled:
                 if (
@@ -5016,24 +5087,36 @@ class Scheduler(
                         >= get_schedule().prefill_max_requests
                     )
                 ):
+                    if trace is not None:
+                        trace.stop = "round_robin_limit"
                     break
                 if id(req) in resume_ids:
                     req.init_next_round_input(self.tree_cache)
                     previous_size = len(adder.can_run_list)
                     chunked_req = adder.add_chunked_req(req)
                     if len(adder.can_run_list) == previous_size:
+                        if trace is not None:
+                            trace.stop = "continuation_deferred"
                         break
                     round_robin_chunked_req = chunked_req
                     if (
                         round_robin_chunked_req is not None
                         or adder.budget_state() != AddReqResult.CONTINUE
                     ):
+                        if trace is not None:
+                            trace.stop = "round_robin_continuation"
                         break
                     continue
                 if fresh_blocked:
+                    if trace is not None:
+                        trace.record(
+                            "skip", req.cache_request_handle, reason="earlier_blocked"
+                        )
                     continue
 
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                if trace is not None:
+                    trace.record("skip", req.cache_request_handle, reason="lora")
                 continue
 
             running_bs = len(running_batch.reqs)
@@ -5044,6 +5127,10 @@ class Scheduler(
                 new_rows = sum(not r.kv.holds_kv for r in adder.can_run_list)
                 if new_rows >= self.req_to_token_pool.available_size():
                     fresh_blocked = True
+                    if trace is not None:
+                        trace.record(
+                            "skip", req.cache_request_handle, reason="request_slots"
+                        )
                     continue
             else:
                 num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
@@ -5060,6 +5147,8 @@ class Scheduler(
                         not self.enable_priority_preemption
                         or not adder.preempt_to_schedule(req)
                     ):
+                        if trace is not None:
+                            trace.reject(req, "request_slots")
                         break
 
             if self.enable_hicache_storage or self.enable_lmcache:
@@ -5069,6 +5158,10 @@ class Scheduler(
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
+                    if trace is not None:
+                        trace.record(
+                            "skip", req.cache_request_handle, reason="prefetch_pending"
+                        )
                     continue
                 # Pop the L3-loaded span. Unified cache exposes its absolute
                 # start so cache-mode L2/L3 attribution survives L3-tail eviction.
@@ -5088,7 +5181,17 @@ class Scheduler(
                     req.storage_kv_end_hint = kv_end
 
             req.init_next_round_input(self.tree_cache)
+            if trace is not None:
+                trace.record(
+                    "match",
+                    req.cache_request_handle,
+                    req.prefix_len,
+                    req.host_hit_length,
+                    req.storage_hit_length,
+                )
             if adder.should_defer(req):
+                if trace is not None:
+                    trace.reject(req, "should_defer")
                 break
             if pp_full_chunk is not None:
                 chunked_prefill_size = self._pp_restore_full_chunk(
@@ -5098,24 +5201,38 @@ class Scheduler(
                 self._prefetch_after_device_hit_loss(req)
             ):
                 self._revert_unadmitted_mamba(req)
+                if trace is not None:
+                    trace.record(
+                        "skip", req.cache_request_handle, reason="prefetch_retry"
+                    )
                 continue
             if self.enable_hicache_storage and buffer_pipeline is not None:
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     self._revert_unadmitted_mamba(req)
+                    if trace is not None:
+                        trace.record(
+                            "skip", req.cache_request_handle, reason="stage_retry"
+                        )
                     continue
+            if trace is not None:
+                trace.stop = "queue_exhausted"
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
 
+            if trace is not None:
+                trace.decision(req, adder, res.name)
             if res == AddReqResult.WAIT_FOR_MM:
                 # Not admitted: its images are being preprocessed, or failed.
                 # Later candidates may still fit this batch.
                 self._revert_unadmitted_mamba(req)
                 self._await_demand_images(req, image_demand_failures)
+                if trace is not None:
+                    trace.record("skip", req.cache_request_handle, reason="wait_mm")
                 continue
 
             if self.enable_lora:
@@ -5135,12 +5252,20 @@ class Scheduler(
                     self._revert_unadmitted_mamba(req)
                 if round_robin_enabled and not added:
                     fresh_blocked |= res == AddReqResult.NO_TOKEN
+                    if trace is not None:
+                        trace.stop = "queue_exhausted"
                     continue
+                if trace is not None:
+                    trace.stop_after_adder(adder, res.name, added)
                 break
 
             if round_robin_enabled and adder.new_chunked_req is not None:
+                if trace is not None:
+                    trace.stop = "round_robin_chunk"
                 break
 
+        if trace is not None:
+            trace.finish_scan(adder, len(candidates))
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
         if image_demand_failures:
@@ -5357,6 +5482,8 @@ class Scheduler(
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
         batch.launch_ts = time.monotonic()
+        if cst.active is not None and batch.forward_mode.is_extend():
+            cst.active.launch(batch)
         batch.after_idle_gap = self._sched_idled
         self._sched_idled = False
 
@@ -5879,6 +6006,8 @@ class Scheduler(
                 self._pending_chunked_abort_req = self.chunked_req
 
         self._maybe_report_active_ranks()
+        if cst.active is not None and batch.forward_mode.is_extend():
+            cst.active.returned(batch)
 
         return ret
 

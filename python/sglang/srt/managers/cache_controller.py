@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.storage_page_group import batch_spans
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.observability.metrics_collector import (
     hicache_diagnostic_metrics_enabled,
 )
@@ -1245,6 +1246,8 @@ class HiCacheController:
             (id(self), "load"), completion.finish_event
         )
 
+        if cst.leader is not None:
+            cst.leader.record("h2d_submit", None, producer_id, len(op.host_indices))
         self.ack_load_queue.append(
             HiCacheAck(
                 start_event=completion.start_event,
@@ -1561,6 +1564,8 @@ class HiCacheController:
                             operation
                         )
                 except Exception:
+                    if cst.active is not None:
+                        cst.active.operation("query_error", operation, reason="query")
                     logger.exception(
                         "HiCache storage query failed for request %s",
                         operation.request_id,
@@ -1577,6 +1582,8 @@ class HiCacheController:
                     : (storage_hit_count // self.page_size)
                 ]
                 operation.storage_hit_count = storage_hit_count
+                if cst.active is not None:
+                    cst.active.operation("query_queued", operation, storage_hit_count)
                 self.prefetch_hit_queue.put(operation)
 
             except Empty:

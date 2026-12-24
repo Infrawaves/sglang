@@ -539,6 +539,9 @@ class Envs:
     # SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE (single combined trace) takes
     # precedence when both are set.
     SGLANG_GRAPH_BATCH_CAPTURE = EnvBool(False)
+    # A nonempty local directory enables the buffer-only prefill flight recorder.
+    SGLANG_DEBUG_CACHE_SCHEDULE_TRACE_DIR = EnvStr(None)
+    SGLANG_DEBUG_CACHE_SCHEDULE_TRACE_CAPACITY = EnvInt(16384)
     SGLANG_TORCH_PROFILER_DIR = EnvStr("/tmp")
     # Allocator-history buffer for /start_profile activities=["MEM"]; the
     # default truncates long windows (each entry is one alloc/free event).

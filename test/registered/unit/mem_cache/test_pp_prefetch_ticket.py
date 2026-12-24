@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=19, suite="base-a-test-cpu")
@@ -634,6 +635,44 @@ class TestPPPrefetchTicket(unittest.TestCase):
         self.assertFalse(result.operation.is_pp_broadcast)
         self.assertIs(c.prefetch_queue.get_nowait(), result.operation)
         c._storage_hit_query.assert_not_called()
+
+    def test_cache_trace_pp_allocation_precedes_consensus(self):
+        c = self.c
+        c.enable_diagnostic_metrics = False
+        c.mem_pool_host.available_size.return_value = 4
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = cst.Recorder(directory, capacity=32, tp=0, pp=0, dp=0, pp_size=4)
+            with patch.object(cst, "active", recorder):
+                op = self.submit(attempt_id=3).operation
+                self.run_commands()
+                self.assertIs(c.prefetch_buffer.get_nowait(), op)
+                self.assertEqual(op.storage_hit_count, 4)
+                self.sync_acks(
+                    PrefetchAck("hit", op, completed_tokens=4),
+                    PrefetchAck("hit", op, completed_req=True),
+                )
+                self.assertTrue(c.is_pp_prefetch_ready("hit"))
+            rows = [
+                cst.ROW.unpack_from(recorder.buf, cst.HEADER + i * cst.ROW.size)
+                for i in range(recorder.seqs[0])
+            ]
+            recorder.buf.close()
+            self.assertEqual(recorder.errors, 0)
+            self.assertEqual(
+                [r[2].rstrip(b"\0") for r in rows],
+                [
+                    b"prefetch_submit",
+                    b"pp_ticket",
+                    b"pp_alloc",
+                    b"hit_sync_start",
+                    b"hit_sync_done",
+                    b"io_queued",
+                    b"ack_sync_begin",
+                    b"ack_sync",
+                    b"ack_ready",
+                ],
+            )
+            self.assertTrue(all((r[4], r[5]) == (3, op.id) for r in rows))
 
     def test_pp_ticket_marks_operation_before_the_query(self):
         result = self.submit(attempt_id=3, assume_stored=True)

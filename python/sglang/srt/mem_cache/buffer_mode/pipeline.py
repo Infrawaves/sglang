@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupState,
     NodeId,
 )
+from sglang.srt.observability import cache_schedule_trace as cst
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -1311,15 +1312,25 @@ class BufferModePipeline:
             operation, hit_tokens
         )
         if host_indices is None:
+            if cst.leader is not None:
+                cst.leader.operation(
+                    "host_defer", operation, hit_tokens, reason="kv_capacity"
+                )
             return self._defer_prefetch_for_host_capacity(
                 operation.handle, max(alloc_len, aux_hit_tokens)
             )
         if not cache._alloc_prefetch_aux_staging(info, aux_hit_tokens):
+            if cst.leader is not None:
+                cst.leader.operation(
+                    "host_defer", operation, hit_tokens, reason="aux_capacity"
+                )
             # Same outcome as a KV shortfall: nothing stays staged.
             cc.append_host_mem_release(host_indices=host_indices)
             return self._defer_prefetch_for_host_capacity(
                 operation.handle, max(alloc_len, aux_hit_tokens)
             )
+        if cst.leader is not None:
+            cst.leader.operation("host_grant", operation, alloc_len)
         self._queue_prefetch(operation, info, hit_tokens, host_indices, alloc_len)
         return True
 
@@ -1329,6 +1340,8 @@ class BufferModePipeline:
         cache = self._cache
         if cache.cache_controller.can_fit_prefetch_host_buffers(operation, tokens):
             return False
+        if cst.leader is not None:
+            cst.leader.operation("oversize", operation, tokens)
         cache._prefetch_outcome_stats["declined_host_oversize"] += 1
         prefetch_logger.warning(
             "HiCache buffer prefetch declined req=%s: the Full/sidecar "
@@ -1387,6 +1400,8 @@ class BufferModePipeline:
             host_indices, operation.pool_transfers
         )
         cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
+        if cst.active is not None:
+            cst.active.operation("io_queued", operation, alloc_len)
         cc.prefetch_buffer.put(operation)
 
     def try_lock_anchor(
@@ -1705,6 +1720,14 @@ class BufferModePipeline:
             elif transfer.keys:
                 beliefs.pool(transfer.name).add(transfer.keys)
         self.staged_prefetches[request] = staged
+        if cst.leader is not None:
+            cst.leader.operation(
+                "staged",
+                operation,
+                staged.matched_len,
+                staged.num_tokens,
+                cc.prefetch_tokens_occupied,
+            )
         cache.prefetch_loaded_tokens_by_reqid[request] = staged.num_tokens
         cache.prefetch_loaded_storage_start_by_reqid[request] = operation.storage_start
         if operation.query_storage_kv_end is not None:
@@ -1856,12 +1879,24 @@ class BufferModePipeline:
                     ),
                 )
 
+        if cst.leader is not None:
+            cst.leader.record(
+                "load_begin", request, plan.full_tokens, op=f.operation_id
+            )
         state, failure_pool = self._allocate_and_queue_load_back(
             req, f, plan, load_back_id, load_xfers
         )
         if state is None:
             # load() allocates all pools atomically before queueing H2D, so the
             # staged host buffers remain reusable after either pool is short.
+            if cst.leader is not None:
+                cst.leader.record(
+                    "load_defer",
+                    request,
+                    plan.full_tokens,
+                    op=f.operation_id,
+                    reason=failure_pool,
+                )
             return self.defer_staged_admission(req, failure_pool)
         device_indices = state.device_indices
         del self.staged_prefetches[request]
@@ -1977,6 +2012,10 @@ class BufferModePipeline:
             node_id=load_back_id,
             extra_pools=load_xfers or None,
         )
+        if cst.leader is not None and device_indices is not None:
+            cst.leader.record(
+                "h2d_queued", f.request, plan.full_tokens, op=f.operation_id
+            )
         for load_context in load_contexts:
             load_context.finalize_allocation(success=device_indices is not None)
         if device_indices is None:
@@ -2044,6 +2083,15 @@ class BufferModePipeline:
         self._free_completed_load_back_buffers(f)
 
         cc.prefetch_tokens_occupied -= f.occupied_tokens
+        if cst.leader is not None:
+            cst.leader.record(
+                "h2d_ack",
+                f.request,
+                f.num_tokens,
+                cc.prefetch_tokens_occupied,
+                self.anchor_locked_tokens_,
+                op=-ack_id - 1,
+            )
         logger.info(
             "HiCache prefetch fill committed req=%s filled=%d occupied=%d locked=%d",
             f.request.rid,
@@ -2078,6 +2126,14 @@ class BufferModePipeline:
         staged = self.staged_prefetches.pop(request, None)
         if staged is None:
             return False
+        if cst.leader is not None:
+            cst.leader.record(
+                "stage_release",
+                request,
+                staged.num_tokens,
+                op=staged.operation_id,
+                reason=reason,
+            )
         self._cache._finish_storage_prefetch(request, fulfilled_tokens=0, reason=reason)
         self._free_staging_now(staged.host_indices, staged.aux_xfers)
         self._cache.cache_controller.prefetch_tokens_occupied -= staged.occupied_tokens
