@@ -3481,19 +3481,28 @@ class KVCacheConfigurator:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
 
-        # DecodeHybridReqToTokenPool also allocates live/tracking slots and
-        # speculative scratch for rows receiving PD transfers. Charge those
-        # separately: they must not increase the running-request cap.
-        staging = (
-            get_exec().mamba.decode_state_free_radix
-            and get_exec().mamba.enable_mamba_extra_buffer
-        )
-        if staging:
+        # In-flight rows consume state and scratch without raising the running cap.
+        state_free = get_exec().mamba.decode_state_free_radix
+        slots_per_req = self._calculate_mamba_ratio() if state_free else 1
+        if state_free:
             extra_rows = get_disagg().disaggregation_decode_extra_slots or 0
-            row_bytes = self._calculate_mamba_ratio() * (stage_per_req + extra_per_slot)
+            extra_slots = extra_rows * slots_per_req
+            schedule = get_schedule()
+            if schedule.max_mamba_cache_size is not None:
+                capacity = schedule.max_mamba_cache_size // self.attn_dp_size
+                running = capacity // slots_per_req
+                if schedule.max_running_requests is not None:
+                    requested = max(1, schedule.max_running_requests // self.attn_dp_size)
+                    running = min(running, requested)
+                extra_slots = max(0, (running + extra_rows) * slots_per_req - capacity)
+            extra_bytes = extra_slots * (stage_per_req + extra_per_slot)
             if reserves_spec_state:
-                row_bytes += stage_per_req * get_spec().speculative_num_draft_tokens
-            total_rest_memory -= extra_rows * row_bytes / (1 << 30)
+                extra_bytes += (
+                    extra_rows * stage_per_req * get_spec().speculative_num_draft_tokens
+                )
+            if request_scoped:
+                extra_bytes += extra_rows * replayssm_ring_per_req
+            total_rest_memory -= extra_bytes / (1 << 30)
 
         if get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
@@ -3526,8 +3535,7 @@ class KVCacheConfigurator:
             requests = max(1, get_schedule().max_running_requests // self.attn_dp_size)
             get_context().override(
                 "mamba_pool.from_max_running_requests",
-                max_mamba_cache_size=requests
-                * (self._calculate_mamba_ratio() if staging else 1),
+                max_mamba_cache_size=requests * slots_per_req,
             )
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm and on PD prefill.
