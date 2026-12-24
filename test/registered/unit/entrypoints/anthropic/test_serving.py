@@ -31,6 +31,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class _FakeOpenAIServingChat:
+    is_kimi_k31 = False
     native_reasoning_history = False
 
     def __init__(self, stream_lines=None, chat_template=None):
@@ -65,6 +66,7 @@ class _FakeNonStreamingErrorOpenAI:
     """Returns an error response or raises an exception from the OpenAI handler."""
 
     supports_inline_system = False
+    is_kimi_k31 = False
 
     def __init__(self, status_code=400, body=None, content=None, exception=None):
         self._status_code = status_code

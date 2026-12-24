@@ -33,7 +33,7 @@ pub(crate) async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    let converted = match parse(&body, false) {
+    let converted = match parse(&body, false, ctx.tool_policy()) {
         Ok(c) => c,
         Err(e) => return adapt(e.into_response(), None).await,
     };
@@ -46,11 +46,12 @@ pub(crate) async fn messages(
 }
 
 /// Counted with the model's chat encoder; image tokens are not included.
+/// Counts may estimate a partial history before all results arrive.
 pub(crate) async fn count_tokens(
     State(ctx): State<Arc<AppContext>>,
     body: Bytes,
 ) -> Response<Body> {
-    let mut converted = match parse(&body, true) {
+    let mut converted = match parse(&body, true, ctx.tool_policy()) {
         Ok(c) => c,
         Err(e) => return adapt(e.into_response(), None).await,
     };
@@ -78,10 +79,14 @@ pub(crate) async fn count_tokens(
     }
 }
 
-fn parse(body: &Bytes, count_only: bool) -> Result<anthropic::Converted, ApiError> {
+fn parse(
+    body: &Bytes,
+    count_only: bool,
+    policy: crate::tokenizer::ToolPolicy,
+) -> Result<anthropic::Converted, ApiError> {
     let req: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("request body is not valid JSON: {e}")))?;
-    anthropic::to_chat(req, count_only).map_err(ApiError::BadRequest)
+    anthropic::to_chat(req, count_only, policy).map_err(ApiError::BadRequest)
 }
 
 /// `echo` is `Some((echo, streaming))`, `None` on the error paths.
