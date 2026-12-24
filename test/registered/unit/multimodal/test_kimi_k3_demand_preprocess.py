@@ -8,9 +8,12 @@ full path's items for the images it is asked for.
 
 import asyncio
 import base64
+import hashlib
 import io
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
@@ -237,7 +240,7 @@ def test_metadata_only_matches_full_path_even_without_preprocess_cache(processor
     # PD decode worker launched with --mm-preprocess-cache-size-mb 0; the
     # metadata-only output must still match the cached full path (including
     # cache_accounting_artifact_key) used on prefill.
-    processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
+    processor.mm_preprocess_cache = SimpleNamespace(enabled=False, clear=lambda: None)
     processor.processor_fingerprint = None
 
     # Demand path still requires the preprocess cache for later materialization.
@@ -381,3 +384,133 @@ def test_failure_blocks_only_admissions_that_need_the_image():
     assert not state.failed(30) and not state.blocks(30)
     # The first error is the one the client sees.
     assert (state.error_msg, state.status_code) == ("Could not decode image: bad", 400)
+
+
+@pytest.mark.parametrize("source_kind", ["_source_bytes", "raw_video_source"])
+@pytest.mark.parametrize("payload_type", [bytes, bytearray])
+def test_compute_video_content_digest_runs_on_io_executor(source_kind, payload_type):
+    payload = payload_type(b"kimi-k3-video-payload-bytes" * 32)
+    expected_digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    real_sha256 = hashlib.sha256
+    observed: list[tuple[int, object]] = []
+
+    def spy_sha256(data):
+        observed.append((threading.get_ident(), data))
+        return real_sha256(data)
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        worker_tid = executor.submit(threading.get_ident).result()
+        proc = object.__new__(KimiK3ImageProcessor)
+        proc.io_executor = executor
+        if source_kind == "_source_bytes":
+            video = SimpleNamespace(_source_bytes=payload)
+            raw_source = "https://example.invalid/clip.mp4"
+        else:
+            video = SimpleNamespace(_source_bytes=None)
+            raw_source = payload
+
+        async def run():
+            loop_tid = threading.get_ident()
+            with patch(
+                "sglang.srt.multimodal.processors.kimi_k3.hashlib.sha256",
+                side_effect=spy_sha256,
+            ):
+                digest = await proc._compute_video_content_digest_async(
+                    video, raw_source
+                )
+            return loop_tid, digest
+
+        loop_tid, digest = asyncio.run(run())
+    finally:
+        executor.shutdown(wait=True)
+
+    assert digest == expected_digest
+    assert len(observed) == 1
+    hash_tid, hashed_obj = observed[0]
+    assert hash_tid == worker_tid
+    assert hash_tid != loop_tid
+    assert hashed_obj is payload
+
+
+def test_process_mm_data_async_offloads_video_sha256_to_io_executor(processor):
+    payload = bytearray(b"fake-encoded-mp4-bytes" * 64)
+    expected_digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    real_sha256 = hashlib.sha256
+    observed_hashes: list[tuple[int, object]] = []
+    captured_split_digests: list[str] = []
+    closed = False
+
+    def spy_sha256(data):
+        observed_hashes.append((threading.get_ident(), data))
+        return real_sha256(data)
+
+    class _FakeVideo:
+        avg_fps = 2.0
+
+        def __init__(self, raw):
+            self._source_bytes = raw
+
+        def __len__(self):
+            return 4
+
+        def close(self):
+            nonlocal closed
+            closed = True
+
+    def fake_split(video, media_proc_cfg, source_index, *, content_digest=None):
+        captured_split_digests.append(content_digest)
+        return [SimpleNamespace(frames=(torch.zeros((3, 28, 28), dtype=torch.uint8),))]
+
+    request = _request()
+    request.rid = "vid-sha256-offload"
+    request.modalities = ["video"]
+    request.video_data = ["clip.mp4"]
+    fake_video = _FakeVideo(payload)
+
+    async def run():
+        loop_tid = threading.get_ident()
+        with (
+            patch.object(
+                processor,
+                "fast_load_mm_data",
+                AsyncMock(
+                    return_value=SimpleNamespace(
+                        images=[],
+                        videos=[fake_video],
+                        input_ids=[1, _IMAGE_TOKEN_ID, 2],
+                    )
+                ),
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.kimi_k3._split_k3_video",
+                side_effect=fake_split,
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.kimi_k3.hashlib.sha256",
+                side_effect=spy_sha256,
+            ),
+            patch.object(
+                processor, "_should_defer_gpu_preprocessing", return_value=False
+            ),
+            patch.object(
+                processor,
+                "process_and_combine_mm_data_async",
+                AsyncMock(
+                    return_value=([], torch.tensor([1, _IMAGE_TOKEN_ID, 2]), None)
+                ),
+            ),
+        ):
+            await processor.process_mm_data_async(
+                [], [1, _IMAGE_TOKEN_ID, 2], request
+            )
+        return loop_tid
+
+    loop_tid = asyncio.run(run())
+
+    assert closed is True
+    assert captured_split_digests == [expected_digest]
+    assert len(observed_hashes) == 1
+    hash_tid, hashed_obj = observed_hashes[0]
+    assert hash_tid != loop_tid
+    assert hashed_obj is payload

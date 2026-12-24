@@ -325,6 +325,8 @@ class ServerArgs:
         "MuseGlimmerForConditionalGeneration",
         "Cosmos3ForConditionalGeneration",
         "Cosmos3EdgeForConditionalGeneration",
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via
@@ -561,10 +563,9 @@ def resolve_encoder_transfer_backend(
 ) -> str:
     if backend != "auto":
         return backend
-    if (
-        model_arch
-        in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
-        and tp_size > 1
+    if model_arch in (
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
     ):
         return "zmq_to_tokenizer"
     return "zmq_to_scheduler"

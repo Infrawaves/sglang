@@ -1,5 +1,9 @@
 import asyncio
+import base64
+import contextlib
+import errno
 import itertools
+import json
 import logging
 import random
 import threading
@@ -8,11 +12,14 @@ import uuid
 import weakref
 from abc import ABC, abstractmethod
 from array import array
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from enum import IntEnum
+from functools import cached_property
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import aiohttp
 import numpy as np
@@ -25,9 +32,21 @@ from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse, Response
 from transformers import PretrainedConfig
 
+from sglang.srt.disaggregation.encoder import stage_metrics
+from sglang.srt.disaggregation.encoder.flow_control import (
+    OVERLOAD_HEADER,
+    DispatchBudget,
+    MediaWindow,
+    WindowFull,
+)
+from sglang.srt.disaggregation.encoder.wire import (
+    ENCODE_BIN_CONTENT_TYPE,
+    pack_encode_bin,
+)
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     EncoderDispatchErrorReq,
     GenerateReqInput,
     TokenizedGenerateReqInput,
@@ -60,6 +79,10 @@ from sglang.srt.utils.network import (
 )
 
 logger = logging.getLogger(__name__)
+
+_LEGACY_ATTEMPT_STATE: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "sglang_legacy_attempt_state", default=None
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -123,7 +146,15 @@ class EncoderBootstrapServer:
 
         self.host = host
         self.port = port
-        self._urls: List[str] = urls if urls is not None else []
+        if urls is not None:
+            for i in range(len(urls)):
+                urls[i] = self._normalize_url(urls[i])
+            self._urls: List[str] = urls
+        else:
+            self._urls = []
+        # Static URLs (e.g. from --encoder-urls) are never permanently dropped
+        # by _evicted_ttl so fixed-address encoders always revive on recovery.
+        self._static_urls: set[str] = set(self._urls)
         self._lock = threading.Lock()
         self._server: Optional[uvicorn.Server] = None  # set in _run_server
         self._health_check_interval = (
@@ -142,24 +173,28 @@ class EncoderBootstrapServer:
             else envs.SGLANG_ENCODER_BOOTSTRAP_EVICTED_TTL.get()
         )
         # Evict only after this many consecutive probe failures (a busy
-        # encoder can miss a single 2s probe under load), and keep probing
-        # evicted URLs so they re-register automatically once healthy.
+        # encoder can miss a single short-timeout probe under load), and keep
+        # probing evicted URLs so they re-register automatically once healthy.
         # Values are eviction timestamps; URLs older than ``_evicted_ttl``
         # (when > 0) are permanently dropped.
         self._health_fail_threshold = 3
         self._health_fail_counts: Dict[str, int] = {}
         self._evicted_urls: Dict[str, float] = {}
+        # Sliding-window request-level failure timestamps per encoder URL
+        # (excludes client 400/422).
+        self._req_fail_timestamps: Dict[str, deque] = {}
 
         @asynccontextmanager
         async def lifespan(fast_api_app: FastAPI):
-            task: Optional[asyncio.Task] = None
-            if self._health_check_interval > 0:
-                task = asyncio.create_task(self._health_check_loop())
+            tasks = [
+                asyncio.create_task(coro) for coro in self._background_coroutines()
+            ]
             try:
                 yield
             finally:
-                if task is not None:
+                for task in tasks:
                     task.cancel()
+                for task in tasks:
                     try:
                         await task
                     except (asyncio.CancelledError, Exception):
@@ -180,7 +215,10 @@ class EncoderBootstrapServer:
                 return ORJSONResponse(
                     {"error": "Missing or empty 'url' field"}, status_code=400
                 )
-            self.register(url)
+            heartbeat = (
+                bool(data.get("heartbeat", False)) if isinstance(data, dict) else False
+            )
+            self.register(url, heartbeat=heartbeat)
             return Response("OK")
 
         @self.app.delete("/unregister_encoder_url")
@@ -197,19 +235,53 @@ class EncoderBootstrapServer:
         async def _list():
             return {"encoder_urls": self.list_urls()}
 
+        self._install_routes(self.app)
+
         self.thread = threading.Thread(
             target=self._run_server, daemon=True, name="EncoderBootstrap"
         )
         self.thread.start()
 
+    def _background_coroutines(self) -> list:
+        """Coroutines run on the server's event loop for its lifetime."""
+        if self._health_check_interval > 0:
+            return [self._health_check_loop()]
+        return []
+
+    def _install_routes(self, app: FastAPI) -> None:
+        """Hook for subclasses to add routes before the server thread starts."""
+
     # ------------------------------------------------------------------ #
     # In-process API (thread-safe; safe to call from any thread)         #
     # ------------------------------------------------------------------ #
-    def register(self, url: str) -> bool:
-        """Add *url* if not already present.  Returns True if added."""
+    @staticmethod
+    def _normalize_url(url: str) -> str:
+        return url.rstrip("/")
+
+    def register(self, url: str, *, heartbeat: bool = False) -> bool:
+        """Add *url* if not already present.  Returns True if added.
+
+        When *heartbeat* is True (periodic keepalive from a running encoder),
+        an already health-evicted URL is NOT revived here — it must pass
+        the bootstrap server's ``/health`` probe loop first.  Unknown URLs
+        (e.g. after a P restart) are admitted normally.
+        """
+        url = self._normalize_url(url)
         with self._lock:
+            if heartbeat and url in self._evicted_urls:
+                logger.debug(
+                    f"Ignoring heartbeat registration for evicted encoder URL: {url}"
+                )
+                return False
+            if heartbeat and url in self._urls:
+                logger.debug(
+                    f"Heartbeat confirmed active encoder URL without resetting failures: {url}"
+                )
+                return False
             self._health_fail_counts.pop(url, None)
             self._evicted_urls.pop(url, None)
+            if hasattr(self, "_req_fail_timestamps"):
+                self._req_fail_timestamps.pop(url, None)
             if url not in self._urls:
                 self._urls.append(url)
                 logger.info(f"Registered encoder URL: {url}")
@@ -223,12 +295,17 @@ class EncoderBootstrapServer:
         An explicit unregister also drops the URL from the health-check
         revival set so it does not come back automatically.
         """
+        url = self._normalize_url(url)
         with self._lock:
             removed = url in self._urls or url in self._evicted_urls
             if url in self._urls:
                 self._urls.remove(url)
             self._evicted_urls.pop(url, None)
             self._health_fail_counts.pop(url, None)
+            if hasattr(self, "_static_urls"):
+                self._static_urls.discard(url)
+            if hasattr(self, "_req_fail_timestamps"):
+                self._req_fail_timestamps.pop(url, None)
             if removed:
                 logger.info(f"Unregistered encoder URL: {url}")
             return removed
@@ -237,6 +314,56 @@ class EncoderBootstrapServer:
         """Return a snapshot of all registered encoder URLs."""
         with self._lock:
             return list(self._urls)
+
+    def record_request_failure(
+        self, url: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Record a transport/5xx/timeout failure and evict ``url`` on threshold breach.
+
+        Returns True if this call evicted ``url`` from active rotation (the
+        existing health-check loop keeps probing ``_evicted_urls`` for revival).
+        When health checking is disabled (``_health_check_interval <= 0``),
+        never evict because nothing could revive the URL later.
+        """
+        url = self._normalize_url(url)
+        if getattr(self, "_health_check_interval", 1.0) <= 0:
+            return False
+        threshold = max(1, int(envs.SGLANG_ENCODER_FAIL_EVICT_THRESHOLD.get()))
+        window_s = max(0.0, float(envs.SGLANG_ENCODER_FAIL_EVICT_WINDOW_S.get()))
+        ts = time.monotonic() if now is None else float(now)
+        evicted = False
+        with self._lock:
+            if not hasattr(self, "_req_fail_timestamps"):
+                self._req_fail_timestamps = {}
+            if url not in self._urls:
+                return False
+            dq = self._req_fail_timestamps.setdefault(url, deque())
+            cutoff = ts - window_s
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            dq.append(ts)
+            if len(dq) >= threshold:
+                self._urls.remove(url)
+                self._evicted_urls[url] = ts
+                self._health_fail_counts.pop(url, None)
+                self._req_fail_timestamps.pop(url, None)
+                evicted = True
+        if evicted:
+            logger.warning(
+                "Circuit-breaker evicted encoder %s after %d request failures "
+                "within %.1fs (will revive via /health)",
+                url,
+                threshold,
+                window_s,
+            )
+        return evicted
+
+    def record_request_success(self, url: str) -> None:
+        """Clear sliding-window request failures after a healthy response."""
+        url = self._normalize_url(url)
+        with self._lock:
+            if hasattr(self, "_req_fail_timestamps"):
+                self._req_fail_timestamps.pop(url, None)
 
     # ------------------------------------------------------------------ #
     # Health check                                                       #
@@ -260,72 +387,105 @@ class EncoderBootstrapServer:
         """
 
         timeout = ClientTimeout(total=self._health_check_timeout)
-        while True:
-            try:
-                await asyncio.sleep(self._health_check_interval)
-                now = time.time()
-                with self._lock:
-                    expired = []
-                    if self._evicted_ttl > 0:
-                        expired = [
-                            url
-                            for url, ts in self._evicted_urls.items()
-                            if now - ts >= self._evicted_ttl
-                        ]
-                        for url in expired:
-                            self._evicted_urls.pop(url, None)
-                            self._health_fail_counts.pop(url, None)
-                    candidates = list(
-                        dict.fromkeys(self._urls + list(self._evicted_urls))
-                    )
-                if expired:
-                    logger.warning(
-                        f"Health check permanently dropped {len(expired)} "
-                        f"encoder(s) after {self._evicted_ttl}s unhealthy: "
-                        f"{expired}"
-                    )
-                if not candidates:
-                    continue
-                async with ClientSession(timeout=timeout) as session:
+        self._health_wake_loop = asyncio.get_running_loop()
+        self._health_wake = asyncio.Event()
+        # Stagger initial probes across P nodes so startup doesn't trigger a
+        # synchronized thundering herd of /health checks on the same millisecond.
+        first_delay = random.uniform(0.0, self._health_check_interval)
+        first_iteration = True
+        # Reuse one persistent ClientSession across probe intervals so TCP
+        # keep-alive connections to E /health are preserved instead of opening
+        # and closing fresh sockets every tick.
+        async with ClientSession(timeout=timeout) as session:
+            while True:
+                try:
+                    if first_iteration:
+                        first_iteration = False
+                        if first_delay > 0:
+                            with contextlib.suppress(asyncio.TimeoutError):
+                                await asyncio.wait_for(
+                                    self._health_wake.wait(), timeout=first_delay
+                                )
+                            self._health_wake.clear()
+                    else:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(
+                                self._health_wake.wait(),
+                                timeout=self._health_check_interval,
+                            )
+                        self._health_wake.clear()
+                    now = time.monotonic()
+                    with self._lock:
+                        expired = []
+                        if self._evicted_ttl > 0:
+                            static_urls = getattr(self, "_static_urls", ())
+                            k8s_urls = getattr(self, "_k8s_urls", ())
+                            expired = [
+                                url
+                                for url, ts in self._evicted_urls.items()
+                                if url not in static_urls
+                                and url not in k8s_urls
+                                and now - ts >= self._evicted_ttl
+                            ]
+                            for url in expired:
+                                self._evicted_urls.pop(url, None)
+                                self._health_fail_counts.pop(url, None)
+                                if hasattr(self, "_req_fail_timestamps"):
+                                    self._req_fail_timestamps.pop(url, None)
+                        candidates = list(
+                            dict.fromkeys(self._urls + list(self._evicted_urls))
+                        )
+                    if expired:
+                        logger.warning(
+                            f"Health check permanently dropped {len(expired)} "
+                            f"encoder(s) after {self._evicted_ttl}s unhealthy: "
+                            f"{expired}"
+                        )
+                    if not candidates:
+                        continue
                     results = await asyncio.gather(
                         *(self._probe(session, url) for url in candidates),
                         return_exceptions=True,
                     )
-                evicted, revived = [], []
-                with self._lock:
-                    for url, ok in zip(candidates, results):
-                        if ok is True:
-                            self._health_fail_counts.pop(url, None)
-                            if url in self._evicted_urls:
-                                self._evicted_urls.pop(url, None)
-                                if url not in self._urls:
-                                    self._urls.append(url)
-                                revived.append(url)
-                        else:
-                            if url in self._evicted_urls:
-                                continue
-                            count = self._health_fail_counts.get(url, 0) + 1
-                            self._health_fail_counts[url] = count
-                            if count >= self._health_fail_threshold:
-                                if url in self._urls:
-                                    self._urls.remove(url)
-                                self._evicted_urls[url] = now
+                    evicted, revived = [], []
+                    with self._lock:
+                        for url, ok in zip(candidates, results):
+                            if ok is True:
                                 self._health_fail_counts.pop(url, None)
-                                evicted.append(url)
-                if revived:
-                    logger.info(
-                        f"Health check revived {len(revived)} encoder(s): {revived}"
-                    )
-                if evicted:
-                    logger.warning(
-                        f"Health check evicted {len(evicted)} encoder(s) after "
-                        f"{self._health_fail_threshold} consecutive failures "
-                        f"(will re-add when healthy): {evicted}"
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.error(f"Health check loop error: {e}", exc_info=True)
+                                if url in self._evicted_urls:
+                                    self._evicted_urls.pop(url, None)
+                                    if hasattr(self, "_req_fail_timestamps"):
+                                        self._req_fail_timestamps.pop(url, None)
+                                    if url not in self._urls:
+                                        self._urls.append(url)
+                                    revived.append(url)
+                            else:
+                                if url in self._evicted_urls:
+                                    continue
+                                count = self._health_fail_counts.get(url, 0) + 1
+                                self._health_fail_counts[url] = count
+                                if count >= self._health_fail_threshold:
+                                    if url in self._urls:
+                                        self._urls.remove(url)
+                                    self._evicted_urls[url] = now
+                                    self._health_fail_counts.pop(url, None)
+                                    if hasattr(self, "_req_fail_timestamps"):
+                                        self._req_fail_timestamps.pop(url, None)
+                                    evicted.append(url)
+                    if revived:
+                        logger.info(
+                            f"Health check revived {len(revived)} encoder(s): {revived}"
+                        )
+                    if evicted:
+                        logger.warning(
+                            f"Health check evicted {len(evicted)} encoder(s) after "
+                            f"{self._health_fail_threshold} consecutive failures "
+                            f"(will re-add when healthy): {evicted}"
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Health check loop error: {e}", exc_info=True)
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                          #
@@ -439,6 +599,87 @@ async def _gather_blocking_grpc_calls(calls):
         if isinstance(result, Exception):
             raise result
     return results
+
+
+class EncoderItemError(Exception):
+    """Error raised while encoding one or more demand items on a remote encoder."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int = int(HTTPStatus.BAD_GATEWAY),
+        *,
+        is_local_transport_error: bool = False,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.status_code = int(status_code)
+        self.is_local_transport_error = bool(is_local_transport_error)
+
+
+def _release_exception_frames(err: BaseException) -> None:
+    """Drop traceback frames so failed uploads do not retain packed media."""
+    seen = set()
+    current: Optional[BaseException] = err
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
+
+
+class EncoderIngressFull(EncoderItemError):
+    """One busy endpoint: try another encoder without counting a failure."""
+
+    def __init__(self, message: str):
+        super().__init__(message, HTTPStatus.SERVICE_UNAVAILABLE)
+
+
+class EncoderOverloadedError(EncoderItemError):
+    """Raised when the control-plane router proactively sheds an item because
+    every healthy candidate encoder has reached ``max_inflight_patches``.
+
+    Callers with ``--epd-enable-local-fallback`` treat this as an immediate
+    overflow signal to materialize locally without retries or breaker eviction.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        min_load_patches: Optional[int] = None,
+        max_inflight_patches: Optional[int] = None,
+    ):
+        super().__init__(message, int(HTTPStatus.SERVICE_UNAVAILABLE))
+        self.min_load_patches = min_load_patches
+        self.max_inflight_patches = max_inflight_patches
+        self.fallback_reason = "router_overloaded"
+
+
+@dataclass
+class EncodeItemSpec:
+    """One logical media unit dispatched to an encoder via ``POST /encode_bin``."""
+
+    item_index: int
+    modality: Modality
+    payload: bytes
+    content_hash: Optional[str] = None
+    expected_grid_thw: Optional[Tuple[int, int, int]] = None
+    original_size: Optional[Tuple[int, int]] = None
+    patch_count: Optional[int] = None
+    preprocess_kwargs: Optional[Dict[str, Any]] = None
+    video_chunks: Optional[List[Dict[str, Any]]] = None
+
+
+@dataclass
+class EncodedItemResult:
+    """Result returned by ``MMReceiverHTTP.encode_and_recv_items`` for one item."""
+
+    item_index: int
+    embedding: torch.Tensor
+    grid_thw: Any
+    modality: Modality
+    # Per-item stage timings, set only with SGLANG_EPD_STAGE_METRICS=1.
+    stage: Optional[Dict[str, Any]] = None
 
 
 class EmbeddingData:
@@ -801,14 +1042,21 @@ def create_part_req_id(original_req_id: str, part_idx: int) -> str:
 
 
 def extract_original_req_id(part_req_id: str) -> str:
-    """Extract the original request ID from a part request ID."""
-    if "_local_part_" in part_req_id:
-        return part_req_id.rsplit("_local_part_", 1)[0]
+    """Extract the original request ID from a part or DP-split request ID."""
+    # Strip only terminal numeric wire suffixes, in reverse construction order.
+    # An external ID may itself contain either marker.
+    for marker in ("_dpitem_", "_local_part_"):
+        parent, sep, index = part_req_id.rpartition(marker)
+        if sep and index.isdecimal():
+            part_req_id = parent
     return part_req_id
 
 
 def _resolve_embedding_part_request_id(
-    embedding_data: object, expected_req_id: Optional[str] = None
+    embedding_data: object,
+    expected_req_id: Optional[str] = None,
+    *,
+    raw_id: bool = False,
 ) -> Optional[str]:
     """Validate and normalize an embedding part ID for safe routing."""
     expected = (
@@ -820,7 +1068,11 @@ def _resolve_embedding_part_request_id(
     if not isinstance(embedding_data.req_id, str):
         logger.warning("Dropping embedding data with a non-string req_id%s", expected)
         return None
-    original_req_id = extract_original_req_id(embedding_data.req_id)
+    original_req_id = (
+        embedding_data.req_id
+        if raw_id
+        else extract_original_req_id(embedding_data.req_id)
+    )
     if expected_req_id is not None and original_req_id != expected_req_id:
         logger.warning(
             "Dropping stale embedding data: expected rid=%s, got rid=%s "
@@ -833,15 +1085,6 @@ def _resolve_embedding_part_request_id(
     return original_req_id
 
 
-def _embedding_part_matches_request(
-    embedding_data: object, expected_req_id: str
-) -> bool:
-    """Normalize a matching part ID; reject stale data from a reused socket."""
-    return (
-        _resolve_embedding_part_request_id(embedding_data, expected_req_id) is not None
-    )
-
-
 def _encoder_media_item(mm_item: dict):
     """Keep per-media options aligned while preserving the legacy URL shape."""
     item = {
@@ -849,6 +1092,8 @@ def _encoder_media_item(mm_item: dict):
         for key, value in mm_item.items()
         if key != "modality" and value is not None
     }
+    if mm_item.get("modality") == Modality.IMAGE and isinstance(item.get("url"), bytes):
+        item["url"] = base64.b64encode(item["url"]).decode("ascii")
     return item["url"] if set(item) == {"url"} else item
 
 
@@ -881,6 +1126,8 @@ class WaitingMMRequestBase(ABC):
     failure handling (_fail_and_release), pool-slot lifetime, and the
     TP-consistent status. Subclasses bind the transport.
     """
+
+    _raw_embedding_ids = False
 
     def __init__(
         self,
@@ -1025,7 +1272,12 @@ class WaitingMMRequestBase(ABC):
 
     def _is_valid_embedding_part(self, recv_obj) -> bool:
         """Check for and drop stale or out-of-sync payloads; normalize the part req_id to the original rid."""
-        return _embedding_part_matches_request(recv_obj, self.recv_req.rid)
+        return (
+            _resolve_embedding_part_request_id(
+                recv_obj, self.recv_req.rid, raw_id=self._raw_embedding_ids
+            )
+            is not None
+        )
 
     @abstractmethod
     def _extract_embedding_from_buffer(self, recv_obj, parts) -> None:
@@ -1301,6 +1553,8 @@ class WaitingZmqRequest(WaitingMMRequestBase):
 
 
 class WaitingZmqRequestGrpc(WaitingZmqRequest):
+    _raw_embedding_ids = True
+
     def send_encode_request(self):
         async def send_embedding_port(req_id, receive_count, host_name, embedding_port):
             tasks = []
@@ -1609,43 +1863,59 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         self.embeddings_buffer = None
 
 
-async def _extract_encoder_error(responses, endpoint, context, encode_requests=None):
-    """Return the first ``(message, status)`` error, or None.
+_NON_BREAKER_STATUSES = (
+    HTTPStatus.BAD_REQUEST,
+    HTTPStatus.UNPROCESSABLE_ENTITY,
+    HTTPStatus.TOO_MANY_REQUESTS,
+    HTTPStatus.MISDIRECTED_REQUEST,
+)
 
-    Pure check — logs each error but has no other side effects; the caller
-    decides how to react. ``encode_requests`` optionally enriches each log
-    line with the matching request's encoder label.
-    """
+
+def _encoder_http_status(resp) -> int:
+    if isinstance(resp, asyncio.TimeoutError):
+        return int(HTTPStatus.GATEWAY_TIMEOUT)
+    if isinstance(resp, Exception):
+        return int(HTTPStatus.BAD_GATEWAY)
+    return int(resp.status)
+
+
+async def _encoder_error_message(resp, endpoint: str) -> str:
+    """Error bodies are diagnostic only; never lose a known HTTP status."""
+    if isinstance(resp, asyncio.TimeoutError):
+        return f"Encoder {endpoint} timeout ({envs.SGLANG_ENCODER_HTTP_TIMEOUT.get()}s)"
+    if isinstance(resp, Exception):
+        return str(resp) or type(resp).__name__
+    try:
+        error = await resp.json()
+        return str(error.get("message") or "Unknown error")
+    except Exception:
+        try:
+            return await resp.text() or "Unknown error"
+        except Exception:
+            return "Unreadable encoder error response"
+
+
+async def _extract_encoder_error(responses, endpoint, context, encode_requests=None):
+    """Return the first (message, status) error, or None."""
     for i, resp in enumerate(responses):
-        ctx = context
+        status = _encoder_http_status(resp)
+        if status == HTTPStatus.OK:
+            continue
         if encode_requests is not None:
             label = encode_requests[i].get(
                 "encoder_url", f"idx={encode_requests[i].get('encoder_idx')}"
             )
-            ctx = f"{context}, encoder={label}"
-        if isinstance(resp, asyncio.TimeoutError):
-            timeout_val = envs.SGLANG_ENCODER_HTTP_TIMEOUT.get()
-            logger.error(
-                f"Encoder {endpoint} timeout ({timeout_val}s) for {ctx} (request {i})"
-            )
-            return (
-                f"Encoder {endpoint} timeout ({timeout_val}s)",
-                int(HTTPStatus.GATEWAY_TIMEOUT),
-            )
-        if isinstance(resp, Exception):
-            logger.error(
-                f"Encoder {endpoint} failed for {ctx} (request {i}): {resp}",
-                exc_info=resp,
-            )
-            return str(resp), int(HTTPStatus.BAD_GATEWAY)
-        if resp.status != 200:
-            try:
-                err = await resp.json()
-                msg = err.get("message", "Unknown error")
-            except Exception:
-                msg = await resp.text()
-            logger.error(f"Encoder {endpoint} returned error {resp.status}: {msg}")
-            return msg, int(resp.status)
+            context = f"{context}, encoder={label}"
+        msg = await _encoder_error_message(resp, endpoint)
+        logger.error(
+            "Encoder %s failed for %s (request %d, status %d): %s",
+            endpoint,
+            context,
+            i,
+            status,
+            msg,
+        )
+        return msg, status
     return None
 
 
@@ -1868,6 +2138,8 @@ def _view_pool_buffer_by_modality(raw_buffer, embedding_data, dtype):
 
 
 class MMReceiverBase(ABC):
+    _raw_embedding_ids = False
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -1875,6 +2147,7 @@ class MMReceiverBase(ABC):
         hf_config: Optional[PretrainedConfig] = None,
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
+        bootstrap_server: Optional["EncoderBootstrapServer"] = None,
     ):
         self.context = zmq.asyncio.Context(20)
         # Scheduler-side receive is polled synchronously. Keep one regular ZMQ
@@ -1888,8 +2161,19 @@ class MMReceiverBase(ABC):
         # When None (e.g. in a scheduler subprocess that has no in-process
         # bootstrap), fall back to a snapshot of the static --encoder-urls.
         self.encode_urls: List[str] = (
-            encode_urls if encode_urls is not None else list(get_disagg().encoder_urls)
+            encode_urls
+            if encode_urls is not None
+            else [u.rstrip("/") for u in get_disagg().encoder_urls]
         )
+        self.bootstrap_server = bootstrap_server
+        # Persistent tokenizer-side ZMQ PULL channel (lazily started on the
+        # running event loop when zmq_to_tokenizer demand encoding runs).
+        self._tokenizer_recv_port: Optional[int] = None
+        self._tokenizer_recv_socket = None
+        self._tokenizer_recv_task: Optional[asyncio.Task] = None
+        self._active_parts: Dict[str, asyncio.Future] = {}
+        self._dropped_stale_embeddings: int = 0
+        self._http_session: Optional[aiohttp.ClientSession] = None
         self.recv_timeout = envs.SGLANG_ENCODER_RECV_TIMEOUT.get()
         self.host = get_local_ip_auto(get_serving().host)
         # A scheduler-side receiver works across its TP group; the tokenizer
@@ -2059,66 +2343,399 @@ class MMReceiverBase(ABC):
         encode_task = None
         recv_task = None
         send_time = time.monotonic()
-        try:
-            # ``self.encode_urls`` is shared by reference with the bootstrap
-            # server (when running) so it always reflects the current set.
-            # Snapshot once for the duration of this request to avoid races
-            # against concurrent register / unregister.
-            encode_urls = list(self.encode_urls)
 
-            if len(encode_urls) == 0 or not need_wait_for_mm_inputs:
+        def _status_int(raw_code) -> Optional[int]:
+            if raw_code is None:
                 return None
-            req_id = uuid.uuid4().hex
-            embedding_port, recv_socket = get_zmq_socket_on_host(
-                self.context, zmq.PULL, host=self.host
+            try:
+                return int(raw_code)
+            except (TypeError, ValueError):
+                return None
+
+        def _encode_error_status() -> Optional[int]:
+            if encode_task is None or not encode_task.done():
+                return None
+            if encode_task.cancelled() or encode_task.exception() is not None:
+                return None
+            return _status_int(getattr(encode_task.result(), "error_code", None))
+
+        def _encode_failed_url() -> Optional[str]:
+            if encode_task is None or not encode_task.done():
+                return None
+            if encode_task.cancelled() or encode_task.exception() is not None:
+                return None
+            url = getattr(encode_task.result(), "failed_url", None)
+            return str(url).rstrip("/") if url else None
+
+        try:
+            if not need_wait_for_mm_inputs:
+                return None
+            overall_deadline = send_time + float(
+                getattr(self, "recv_timeout", 60.0) or 60.0
             )
-            mm_data = self._extract_url_data(request_obj)
-            modalities = [m.get("modality") for m in mm_data]
-            logger.info(
-                f"[{req_id}] Sending encode request to E, "
-                f"modalities={modalities}, num_items={len(mm_data)}"
-            )
-            send_time = time.monotonic()
-            encode_task = asyncio.create_task(
-                self.encode(
-                    req_id,
-                    mm_data,
-                    embedding_port,
-                    "encode",
-                    encode_urls=encode_urls,
-                )
-            )
-            # Parts stream onto the socket while other parts are still
-            # encoding, so receive concurrently with the dispatch; the dispatch
-            # result only matters for failing fast when nothing will arrive.
-            recv_task = asyncio.create_task(
-                self._recv_mm_data(req_id, recv_socket, mm_processor, prompt)
-            )
-            done, _ = await asyncio.wait(
-                {encode_task, recv_task},
-                timeout=self.recv_timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if (
-                done
-                and recv_task not in done
-                and (
-                    encode_task.exception() is not None
-                    or encode_task.result() is not None
-                )
+            excluded_urls: set[str] = set()
+            mm_data = None
+            allocated_router_url = None
+            encode_urls: List[str] = []
+            attempt_state: Dict[str, Any]
+
+            def _record_local_outcome(url: str, outcome: str) -> None:
+                if not url:
+                    return
+                bootstrap = getattr(self, "bootstrap_server", None)
+                if outcome == "success":
+                    if bootstrap is not None and hasattr(
+                        bootstrap, "record_request_success"
+                    ):
+                        bootstrap.record_request_success(url)
+                    elif hasattr(self, "_record_local_url_success"):
+                        self._record_local_url_success(url)
+                else:
+                    if bootstrap is not None and hasattr(
+                        bootstrap, "record_request_failure"
+                    ):
+                        bootstrap.record_request_failure(url)
+                    elif hasattr(self, "_record_local_url_failure"):
+                        self._record_local_url_failure(url)
+
+            def _collect_failure_observations() -> (
+                List[Tuple[Optional[str], Optional[int]]]
             ):
-                logger.warning(
-                    f"[{req_id}] Encoder dispatch failed; skipping embedding wait"
-                )
+                if attempt_state["local_validation_error"]:
+                    return []
+                observations: List[Tuple[Optional[str], Optional[int]]] = []
+                part_urls: Dict[int, str] = attempt_state["part_urls"]
+                dispatched_urls: List[str] = attempt_state["dispatched_urls"]
+                http_statuses = attempt_state["http_statuses"]
+                for part_idx, status in http_statuses.items():
+                    if status != HTTPStatus.OK:
+                        observations.append((part_urls.get(part_idx), status))
+                zmq_error = attempt_state["zmq_error"]
+                if zmq_error is not None:
+                    z_part_idx, z_raw_code = zmq_error
+                    z_url: Optional[str] = None
+                    if z_part_idx is not None and z_part_idx in part_urls:
+                        z_url = part_urls[z_part_idx]
+                    elif len(dispatched_urls) == 1:
+                        z_url = dispatched_urls[0]
+                    elif allocated_router_url is not None:
+                        z_url = allocated_router_url
+                    elif len(encode_urls) == 1:
+                        z_url = encode_urls[0].rstrip("/")
+                    observations.append((z_url, _status_int(z_raw_code)))
+                if not http_statuses and encode_task is not None and encode_task.done():
+                    if not encode_task.cancelled():
+                        if encode_task.exception() is not None:
+                            if allocated_router_url is not None:
+                                observations.append((allocated_router_url, None))
+                            elif len(dispatched_urls) == 1:
+                                observations.append((dispatched_urls[0], None))
+                            elif len(encode_urls) == 1:
+                                observations.append((encode_urls[0].rstrip("/"), None))
+                        elif encode_task.result() is not None:
+                            enc_url = _encode_failed_url()
+                            if enc_url is None:
+                                if len(dispatched_urls) == 1:
+                                    enc_url = dispatched_urls[0]
+                                elif allocated_router_url is not None:
+                                    enc_url = allocated_router_url
+                                elif len(encode_urls) == 1:
+                                    enc_url = encode_urls[0].rstrip("/")
+                            observations.append((enc_url, _encode_error_status()))
+                return observations
+
+            def _find_421_url(
+                observations: List[Tuple[Optional[str], Optional[int]]]
+            ) -> Optional[str]:
+                for url, code in observations:
+                    if code != int(HTTPStatus.MISDIRECTED_REQUEST):
+                        continue
+                    candidate = (
+                        url
+                        or allocated_router_url
+                        or (
+                            attempt_state["dispatched_urls"][0]
+                            if len(attempt_state["dispatched_urls"]) == 1
+                            else (
+                                encode_urls[0].rstrip("/")
+                                if len(encode_urls) == 1
+                                else None
+                            )
+                        )
+                    )
+                    if candidate is not None:
+                        norm_candidate = candidate.rstrip("/")
+                        if norm_candidate not in excluded_urls:
+                            return norm_candidate
                 return None
-            result = await asyncio.wait_for(
-                recv_task,
-                timeout=self.recv_timeout - (time.monotonic() - send_time),
-            )
-            elapsed = time.monotonic() - send_time
-            logger.info(f"[{req_id}] Received embedding from E in {elapsed:.3f}s")
-            return result
+
+            def _report_attempt_outcome(
+                outcome: str,
+                *,
+                timed_out: bool = False,
+            ) -> Optional[str]:
+                """Settle this attempt once and return a possible 421 retry target."""
+                nonlocal outcome_reported
+                if outcome_reported:
+                    return None
+                outcome_reported = True
+                if outcome == "success":
+                    if allocated_router_url is not None:
+                        self._fire_and_forget_router_outcome(
+                            allocated_router_url, "success"
+                        )
+                        return None
+                    dispatched = list(attempt_state["dispatched_urls"])
+                    if not dispatched and len(encode_urls) == 1:
+                        dispatched = [encode_urls[0].rstrip("/")]
+                    for url in dispatched:
+                        _record_local_outcome(url, "success")
+                    return None
+
+                if attempt_state["local_validation_error"]:
+                    return None
+                observations = _collect_failure_observations()
+                retry_url = _find_421_url(observations)
+                breaker_obs = [
+                    (url, code)
+                    for url, code in observations
+                    if code not in _NON_BREAKER_STATUSES
+                ]
+                if not observations:
+                    if allocated_router_url is not None:
+                        breaker_obs = [
+                            (
+                                allocated_router_url,
+                                int(HTTPStatus.GATEWAY_TIMEOUT) if timed_out else None,
+                            )
+                        ]
+                    elif timed_out and attempt_state["part_urls"]:
+                        missing_urls = list(
+                            dict.fromkeys(
+                                url
+                                for part_idx, url in attempt_state["part_urls"].items()
+                                if part_idx not in attempt_state["received_parts"]
+                            )
+                        )
+                        if len(missing_urls) == 1:
+                            breaker_obs = [
+                                (missing_urls[0], int(HTTPStatus.GATEWAY_TIMEOUT))
+                            ]
+                        elif len(attempt_state["dispatched_urls"]) == 1:
+                            breaker_obs = [
+                                (
+                                    attempt_state["dispatched_urls"][0],
+                                    int(HTTPStatus.GATEWAY_TIMEOUT),
+                                )
+                            ]
+                    elif len(attempt_state["dispatched_urls"]) == 1:
+                        breaker_obs = [(attempt_state["dispatched_urls"][0], None)]
+                    elif len(encode_urls) == 1:
+                        breaker_obs = [(encode_urls[0].rstrip("/"), None)]
+                if not breaker_obs:
+                    return retry_url
+                if allocated_router_url is not None:
+                    self._fire_and_forget_router_outcome(
+                        allocated_router_url, "failure"
+                    )
+                    return retry_url
+                urls_to_penalize = list(
+                    dict.fromkeys(url for url, _code in breaker_obs if url)
+                )
+                for url in urls_to_penalize:
+                    _record_local_outcome(url, "failure")
+                return retry_url
+
+            async def _cleanup_attempt_resources() -> None:
+                nonlocal encode_task, recv_task, recv_socket
+                tasks = [task for task in (encode_task, recv_task) if task is not None]
+                encode_task = None
+                recv_task = None
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if recv_socket is not None:
+                    recv_socket.close(linger=0)
+                    recv_socket = None
+
+            while True:
+                req_id = None
+                allocated_router_url = None
+                outcome_reported = False
+                router_explicit_empty = False
+                allocation = None
+                encode_urls = []
+                attempt_state = {
+                    "part_urls": {},
+                    "dispatched_urls": [],
+                    "http_statuses": {},
+                    "mismatch": asyncio.get_running_loop().create_future(),
+                    "zmq_error": None,
+                    "received_parts": set(),
+                    "local_validation_error": False,
+                }
+                remaining_timeout = overall_deadline - time.monotonic()
+                if remaining_timeout <= 0.0:
+                    raise asyncio.TimeoutError()
+                if (
+                    getattr(self, "router_url", None)
+                    and hasattr(self, "_try_acquire_router_slot")
+                    and hasattr(self, "_router_allocate")
+                    and hasattr(self, "_remember_router_url")
+                    and hasattr(self, "_fire_and_forget_router_outcome")
+                ):
+                    req_id = uuid.uuid4().hex
+                    if mm_data is None:
+                        mm_data = self._extract_url_data(request_obj)
+                    use_router, is_probe = self._try_acquire_router_slot()
+                    if use_router:
+                        allocation = await self._router_allocate(
+                            req_id,
+                            max(1, len(mm_data)),
+                            remaining_timeout,
+                            tuple(sorted(excluded_urls)),
+                            is_probe=is_probe,
+                        )
+                        if allocation is not None and allocation.get("encoder_url"):
+                            allocated_router_url = allocation["encoder_url"].rstrip("/")
+                            if allocated_router_url not in excluded_urls:
+                                self._remember_router_url(allocated_router_url)
+                                encode_urls = [allocated_router_url]
+                            else:
+                                allocated_router_url = None
+                        elif allocation is not None:
+                            router_explicit_empty = True
+
+                if not encode_urls:
+                    has_local_pool = (
+                        getattr(self, "bootstrap_server", None) is not None
+                        or bool(getattr(self, "encode_urls", None))
+                    )
+                    if router_explicit_empty and not has_local_pool:
+                        known = getattr(self, "_router_known_urls", None)
+                        if (
+                            allocation is not None
+                            and int(allocation.get("healthy_count") or 0) == 0
+                            and isinstance(known, list)
+                        ):
+                            known.clear()
+                        encode_urls = []
+                    elif hasattr(self, "_list_healthy_urls"):
+                        encode_urls = [
+                            u
+                            for u in self._list_healthy_urls()
+                            if u.rstrip("/") not in excluded_urls
+                        ]
+                    else:
+                        # ``self.encode_urls`` is shared by reference with the bootstrap
+                        # server (when running) so it always reflects the current set.
+                        # Snapshot once for the duration of this request to avoid races
+                        # against concurrent register / unregister.
+                        bootstrap = getattr(self, "bootstrap_server", None)
+                        raw_urls = (
+                            bootstrap.list_urls()
+                            if bootstrap is not None and hasattr(bootstrap, "list_urls")
+                            else list(self.encode_urls)
+                        )
+                        encode_urls = [
+                            u for u in raw_urls if u.rstrip("/") not in excluded_urls
+                        ]
+
+                if len(encode_urls) == 0:
+                    return None
+                if req_id is None:
+                    req_id = uuid.uuid4().hex
+                embedding_port, recv_socket = get_zmq_socket_on_host(
+                    self.context, zmq.PULL, host=self.host
+                )
+                if mm_data is None:
+                    mm_data = self._extract_url_data(request_obj)
+                modalities = [m.get("modality") for m in mm_data]
+                logger.info(
+                    f"[{req_id}] Sending encode request to E, "
+                    f"modalities={modalities}, num_items={len(mm_data)}"
+                )
+                attempt_send_time = time.monotonic()
+                remaining_timeout = overall_deadline - attempt_send_time
+                if remaining_timeout <= 0.0:
+                    raise asyncio.TimeoutError()
+                # Bind per-attempt state across BOTH encode_task and recv_task so
+                # part_idx -> encoder_url attribution and actually-dispatched URLs
+                # are visible regardless of HTTP vs ZMQ completion order.
+                attempt_ctx_token = _LEGACY_ATTEMPT_STATE.set(attempt_state)
+                try:
+                    encode_task = asyncio.create_task(
+                        self.encode(
+                            req_id,
+                            mm_data,
+                            embedding_port,
+                            "encode",
+                            encode_urls=encode_urls,
+                        )
+                    )
+                    # Parts stream onto the socket while other parts are still
+                    # encoding, so receive concurrently with the dispatch; the dispatch
+                    # result only matters for failing fast when nothing will arrive.
+                    recv_task = asyncio.create_task(
+                        self._recv_mm_data(req_id, recv_socket, mm_processor, prompt)
+                    )
+                finally:
+                    _LEGACY_ATTEMPT_STATE.reset(attempt_ctx_token)
+                done, _ = await asyncio.wait(
+                    {encode_task, recv_task, attempt_state["mismatch"]},
+                    timeout=remaining_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if attempt_state["mismatch"] in done or (
+                    encode_task in done
+                    and recv_task not in done
+                    and (
+                        encode_task.exception() is not None
+                        or encode_task.result() is not None
+                    )
+                ):
+                    logger.warning(
+                        f"[{req_id}] Encoder dispatch failed; skipping embedding wait"
+                    )
+                    result = None
+                else:
+                    remaining_after_wait = overall_deadline - time.monotonic()
+                    if remaining_after_wait <= 0.0 and not recv_task.done():
+                        raise asyncio.TimeoutError()
+                    result = await asyncio.wait_for(
+                        recv_task,
+                        timeout=max(0.0, remaining_after_wait),
+                    )
+                # Settle this attempt once, regardless of whether HTTP or ZMQ
+                # finished first. A 421 must not hide a sibling encoder's 5xx.
+                if result is not None:
+                    _report_attempt_outcome("success")
+                else:
+                    retry_url = _report_attempt_outcome("failure")
+                    if (
+                        retry_url is not None
+                        and overall_deadline - time.monotonic() > 0.05
+                    ):
+                        excluded_urls.add(retry_url)
+                        logger.warning(
+                            "[%s] Encoder %s rejected transfer backend (421); "
+                            "retrying another healthy encoder",
+                            req_id,
+                            retry_url,
+                        )
+                        await _cleanup_attempt_resources()
+                        continue
+                if result is not None:
+                    logger.info(
+                        "[%s] Received embedding from E in %.3fs",
+                        req_id,
+                        time.monotonic() - send_time,
+                    )
+                return result
         except asyncio.TimeoutError:
+            _report_attempt_outcome("failure", timed_out=True)
             elapsed = time.monotonic() - send_time
             logger.warning(f"[{req_id}] Embedding recv timeout after {elapsed:.3f}s")
             return None
@@ -2147,12 +2764,25 @@ class MMReceiverBase(ABC):
                 if not parts:
                     continue
                 recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
-                if not _embedding_part_matches_request(recv_obj, req_id):
+                if (
+                    _resolve_embedding_part_request_id(
+                        recv_obj, req_id, raw_id=self._raw_embedding_ids
+                    )
+                    is None
+                ):
                     continue
                 if getattr(recv_obj, "error_msg", None) is not None:
+                    err_code = getattr(recv_obj, "error_code", None)
+                    part_idx = getattr(recv_obj, "part_idx", None)
+                    attempt_state = _LEGACY_ATTEMPT_STATE.get()
+                    if attempt_state is not None:
+                        attempt_state["zmq_error"] = (
+                            int(part_idx) if part_idx is not None else None,
+                            err_code,
+                        )
                     logger.warning(
                         f"Encoder error for req_id={req_id}: {recv_obj.error_msg} "
-                        f"error_code={getattr(recv_obj, 'error_code', None)}"
+                        f"error_code={err_code}"
                     )
                     return None
                 logger.debug("recv_obj=%s", recv_obj)
@@ -2172,13 +2802,28 @@ class MMReceiverBase(ABC):
                 recv_embedding_data = _aggregate_embedding_part(
                     recv_embedding_data, recv_obj, self.model_type
                 )
+                part_idx = getattr(recv_obj, "part_idx", None)
+                attempt_state = _LEGACY_ATTEMPT_STATE.get()
+                if attempt_state is not None and part_idx is not None:
+                    attempt_state["received_parts"].add(int(part_idx))
 
-            recv_embedding = recv_embedding_data.get_embedding(is_concat=True)
-            return mm_processor.get_validated_mm_data(
-                prompt,
-                recv_embedding,
-                **recv_embedding_data.get_mm_extra_meta(),
-            )
+            try:
+                recv_embedding = recv_embedding_data.get_embedding(is_concat=True)
+                return mm_processor.get_validated_mm_data(
+                    prompt,
+                    recv_embedding,
+                    **recv_embedding_data.get_mm_extra_meta(),
+                )
+            except Exception:
+                attempt_state = _LEGACY_ATTEMPT_STATE.get()
+                if attempt_state is not None:
+                    attempt_state["local_validation_error"] = True
+                    attempt_state["zmq_error"] = (None, int(HTTPStatus.BAD_REQUEST))
+                logger.exception(
+                    "Local multimodal validation failed after receiving embeddings for req_id=%s",
+                    req_id,
+                )
+                return None
         except Exception:
             logger.exception(
                 "Failed to receive encoder embeddings for req_id=%s", req_id
@@ -2206,7 +2851,12 @@ class MMReceiverBase(ABC):
         # ``self.encode_urls`` is the shared list maintained by the bootstrap
         # server (and pre-populated with --encoder-urls); take a snapshot for
         # the duration of this dispatch.
-        encode_urls = list(self.encode_urls)
+        bootstrap = getattr(self, "bootstrap_server", None)
+        encode_urls = (
+            bootstrap.list_urls()
+            if bootstrap is not None and hasattr(bootstrap, "list_urls")
+            else list(self.encode_urls)
+        )
 
         if mm_data and encode_urls:
             logger.info(
@@ -2300,7 +2950,9 @@ class MMReceiverBase(ABC):
                     error,
                 )
                 continue
-            rid = _resolve_embedding_part_request_id(recv_obj)
+            rid = _resolve_embedding_part_request_id(
+                recv_obj, raw_id=self._raw_embedding_ids
+            )
             if rid is None:
                 continue
             waiting_req = self.waiting_by_rid.get(rid)
@@ -2326,6 +2978,11 @@ class MMReceiverBase(ABC):
                     waiting_req._fail_and_release(
                         recv_req.error_msg, recv_req.error_code
                     )
+                continue
+
+            if isinstance(recv_req, AbortReq):
+                self.abort_waiting_requests(recv_req)
+                new_recv_reqs.append(recv_req)
                 continue
 
             if (
@@ -2521,7 +3178,7 @@ class MMReceiverBase(ABC):
         req = Req(
             recv_req.rid,
             recv_req.input_text,
-            recv_req.input_ids,
+            recv_req.input_ids if recv_req.input_ids is not None else array("q"),
             recv_req.sampling_params,
             return_logprob=recv_req.return_logprob,
             top_logprobs_num=recv_req.top_logprobs_num,
@@ -2674,6 +3331,16 @@ class MMReceiverBase(ABC):
 
 
 class MMReceiverHTTP(MMReceiverBase):
+    _closing = False
+
+    @cached_property
+    def _dispatch_workers(self) -> set[asyncio.Task]:
+        return set()
+
+    @cached_property
+    def _release_bg_tasks(self) -> set[asyncio.Task]:
+        return set()
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -2681,6 +3348,7 @@ class MMReceiverHTTP(MMReceiverBase):
         hf_config: Optional[PretrainedConfig] = None,
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
+        bootstrap_server: Optional["EncoderBootstrapServer"] = None,
     ):
         super().__init__(
             server_args,
@@ -2688,6 +3356,1154 @@ class MMReceiverHTTP(MMReceiverBase):
             hf_config=hf_config,
             scheduler=scheduler,
             encode_urls=encode_urls,
+            bootstrap_server=bootstrap_server,
+        )
+        router_url = get_disagg().encoder_router_url
+        # Control-plane encoder router (--encoder-router-url); None dials
+        # encode_urls directly. While the router breaker is open
+        # (_router_open_until in the future) items use encode_urls as well.
+        self.router_url: Optional[str] = router_url.rstrip("/") if router_url else None
+        self._router_failures = 0
+        self._router_open_until = 0.0
+        self._router_breaker_open = False
+        self._router_probe_inflight = False
+        # Local circuit-breaker + lazy /health revival for static fallback URLs
+        # when bootstrap_server is None (e.g. --encoder-router-url mode), plus
+        # last-known healthy URLs discovered via the router.
+        self._local_fail_timestamps: Dict[str, deque] = {}
+        self._local_evicted_urls: Dict[str, float] = {}
+        self._local_revival_task: Optional[asyncio.Task] = None
+        self._router_known_urls: List[str] = []
+
+    def _ensure_tokenizer_recv_loop(self) -> int:
+        """Bind a persistent ZMQ PULL socket on the tokenizer and start its router."""
+        if not hasattr(self, "_active_parts"):
+            self._active_parts = {}
+        if not hasattr(self, "_dropped_stale_embeddings"):
+            self._dropped_stale_embeddings = 0
+        if getattr(self, "_tokenizer_recv_socket", None) is None:
+            if getattr(self, "context", None) is None:
+                self.context = zmq.asyncio.Context.instance()
+            port, sock = get_zmq_socket_on_host(
+                self.context, zmq.PULL, host=self.host
+            )
+            self._tokenizer_recv_port = port
+            self._tokenizer_recv_socket = sock
+            logger.info(
+                "EPD tokenizer receiver bound persistent ZMQ PULL port %s on %s",
+                port,
+                self.host,
+            )
+        task = getattr(self, "_tokenizer_recv_task", None)
+        if task is None or task.done():
+            self._tokenizer_recv_task = asyncio.create_task(
+                self._tokenizer_recv_loop()
+            )
+        return self._tokenizer_recv_port
+
+    def _list_healthy_urls(self) -> List[str]:
+        """Thread-safe snapshot of currently active encoder URLs."""
+        bootstrap = getattr(self, "bootstrap_server", None)
+        if bootstrap is not None and hasattr(bootstrap, "list_urls"):
+            return [u.rstrip("/") for u in bootstrap.list_urls()]
+        evicted = getattr(self, "_local_evicted_urls", None) or {}
+        raw_urls = list(self.encode_urls) if self.encode_urls else list(
+            getattr(self, "_router_known_urls", ())
+        )
+        return [
+            norm
+            for norm in dict.fromkeys(u.rstrip("/") for u in raw_urls)
+            if norm not in evicted
+        ]
+
+    def _remember_router_url(self, url: str) -> None:
+        norm = url.rstrip("/")
+        known = getattr(self, "_router_known_urls", None)
+        if known is None:
+            known = []
+            self._router_known_urls = known
+        if norm in known:
+            known.remove(norm)
+        known.append(norm)
+        max_known = 256
+        if len(known) > max_known:
+            del known[: len(known) - max_known]
+
+    def _record_local_url_success(self, url: str) -> None:
+        norm = url.rstrip("/")
+        fail_ts = getattr(self, "_local_fail_timestamps", None)
+        if fail_ts is not None:
+            fail_ts.pop(norm, None)
+        evicted = getattr(self, "_local_evicted_urls", None)
+        if evicted is not None:
+            evicted.pop(norm, None)
+
+    def _record_local_url_failure(
+        self, url: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Sliding-window local breaker for static fallback when bootstrap_server is None."""
+        interval = float(envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL.get())
+        if interval <= 0:
+            return False
+        norm = url.rstrip("/")
+        fail_ts = getattr(self, "_local_fail_timestamps", None)
+        if fail_ts is None:
+            fail_ts = {}
+            self._local_fail_timestamps = fail_ts
+        evicted = getattr(self, "_local_evicted_urls", None)
+        if evicted is None:
+            evicted = {}
+            self._local_evicted_urls = evicted
+        if norm in evicted:
+            return False
+        threshold = max(1, int(envs.SGLANG_ENCODER_FAIL_EVICT_THRESHOLD.get()))
+        window_s = max(0.0, float(envs.SGLANG_ENCODER_FAIL_EVICT_WINDOW_S.get()))
+        ts = time.monotonic() if now is None else float(now)
+        dq = fail_ts.setdefault(norm, deque())
+        cutoff = ts - window_s
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        dq.append(ts)
+        if len(dq) < threshold:
+            return False
+        fail_ts.pop(norm, None)
+        evicted[norm] = ts
+        logger.warning(
+            "Local static-fallback breaker evicted encoder %s after %d failures "
+            "within %.1fs (will revive via /health)",
+            norm,
+            threshold,
+            window_s,
+        )
+        self._ensure_local_revival_loop()
+        return True
+
+    def _ensure_local_revival_loop(self) -> None:
+        task = getattr(self, "_local_revival_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._local_revival_task = loop.create_task(self._local_revival_loop())
+
+    async def _local_revival_loop(self) -> None:
+        """Probe locally-evicted static fallback encoders until all revive."""
+        while True:
+            evicted = getattr(self, "_local_evicted_urls", None)
+            if not evicted:
+                return
+            interval = float(envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL.get())
+            if interval <= 0:
+                return
+            await asyncio.sleep(interval)
+            urls = list(evicted.keys())
+            if not urls:
+                return
+            timeout_s = float(envs.SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT.get())
+            session = self._get_http_session()
+            timeout = aiohttp.ClientTimeout(total=timeout_s)
+
+            async def _probe_one(u: str) -> bool:
+                try:
+                    async with session.get(f"{u}/health", timeout=timeout) as resp:
+                        return resp.status == 200
+                except Exception:
+                    return False
+
+            results = await asyncio.gather(
+                *(_probe_one(u) for u in urls), return_exceptions=True
+            )
+            for u, ok in zip(urls, results):
+                if ok is True:
+                    evicted.pop(u, None)
+                    fail_ts = getattr(self, "_local_fail_timestamps", None)
+                    if fail_ts is not None:
+                        fail_ts.pop(u, None)
+                    logger.info(
+                        "Local static-fallback breaker revived encoder %s via /health",
+                        u,
+                    )
+
+    async def _tokenizer_recv_loop(self) -> None:
+        """Route incoming 2-frame ZMQ embeddings by exact part_req_id."""
+        sock = self._tokenizer_recv_socket
+        while True:
+            try:
+                parts = await sock.recv_multipart(copy=False)
+            except asyncio.CancelledError:
+                raise
+            except zmq.ZMQError as exc:
+                if exc.errno in (errno.EINTR, errno.EAGAIN, zmq.EAGAIN):
+                    continue
+                logger.warning("EPD tokenizer ZMQ recv stopped fatally: %s", exc)
+                err = EncoderItemError(
+                    f"Tokenizer ZMQ receiver socket failed: {exc}",
+                    int(HTTPStatus.BAD_GATEWAY),
+                    is_local_transport_error=True,
+                )
+                for fut in list(self._active_parts.values()):
+                    if not fut.done():
+                        fut.set_exception(err)
+                self._active_parts.clear()
+                if getattr(self, "_tokenizer_recv_socket", None) is sock:
+                    try:
+                        sock.close(linger=0)
+                    except Exception:
+                        pass
+                    self._tokenizer_recv_socket = None
+                    self._tokenizer_recv_port = None
+                return
+            except Exception:
+                logger.exception("EPD tokenizer ZMQ recv error")
+                continue
+
+            if not parts:
+                continue
+            try:
+                recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
+            except Exception as exc:
+                logger.warning("Dropping malformed tokenizer embedding frame: %s", exc)
+                continue
+            if not isinstance(recv_obj, EmbeddingData):
+                continue
+
+            fut = self._active_parts.get(recv_obj.req_id)
+            if fut is None or fut.done():
+                self._dropped_stale_embeddings += 1
+                logger.debug(
+                    "Dropping stale/late encoder embedding req_id=%s", recv_obj.req_id
+                )
+                continue
+
+            if getattr(recv_obj, "error_msg", None) is not None:
+                code = int(
+                    getattr(recv_obj, "error_code", None)
+                    or HTTPStatus.INTERNAL_SERVER_ERROR
+                )
+                fut.set_exception(EncoderItemError(recv_obj.error_msg, code))
+                continue
+
+            if len(parts) < 2:
+                fut.set_exception(
+                    EncoderItemError(
+                        f"zmq_to_tokenizer expected 2 frames, got {len(parts)}",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
+                )
+                continue
+
+            try:
+                materialize_start = time.perf_counter()
+                buffer = parts[1].buffer if hasattr(parts[1], "buffer") else parts[1]
+                # zmq.Frame.buffer is a writable memoryview whose refcount keeps
+                # the libzmq zmq_msg_t alive independently of the socket. Avoid a
+                # full CPU memcpy on the tokenizer event loop unless the backing
+                # buffer is read-only (e.g. plain bytes in tests).
+                embedding = torch.frombuffer(buffer, dtype=recv_obj.dtype).reshape(
+                    recv_obj.shape
+                )
+                if isinstance(buffer, bytes) or getattr(buffer, "readonly", False):
+                    embedding = embedding.clone()
+                recv_obj.embedding = embedding
+                recv_obj._epd_materialize_s = time.perf_counter() - materialize_start
+            except Exception as exc:
+                fut.set_exception(
+                    EncoderItemError(
+                        f"Failed to materialize embedding tensor for {recv_obj.req_id}: {exc}",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
+                )
+                continue
+
+            fut.set_result(recv_obj)
+
+    async def close_tokenizer_receiver(self) -> None:
+        self._closing = True
+        workers = tuple(self._dispatch_workers)
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        # Cancellation schedules /release. Keep the session alive for those posts.
+        if self._release_bg_tasks:
+            _, pending = await asyncio.wait(self._release_bg_tasks, timeout=1.0)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        task = getattr(self, "_tokenizer_recv_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._tokenizer_recv_task = None
+        sock = getattr(self, "_tokenizer_recv_socket", None)
+        if sock is not None:
+            sock.close(linger=0)
+            self._tokenizer_recv_socket = None
+        self._tokenizer_recv_port = None
+        for fut in list(getattr(self, "_active_parts", {}).values()):
+            if not fut.done():
+                fut.cancel()
+        if hasattr(self, "_active_parts"):
+            self._active_parts.clear()
+        revival_task = getattr(self, "_local_revival_task", None)
+        if revival_task is not None and not revival_task.done():
+            revival_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await revival_task
+        self._local_revival_task = None
+        session = getattr(self, "_http_session", None)
+        if session is not None and not session.closed:
+            await session.close()
+        self._http_session = None
+
+    def _get_http_session(self) -> aiohttp.ClientSession:
+        session = getattr(self, "_http_session", None)
+        if session is None or session.closed:
+            connector = aiohttp.TCPConnector(limit=0)
+            session = aiohttp.ClientSession(connector=connector)
+            self._http_session = session
+        return session
+
+    def _build_encode_bin_body(
+        self,
+        part_req_id: str,
+        spec: EncodeItemSpec,
+        embedding_port: int,
+        *,
+        timeout_s: Optional[float] = None,
+        media_proc_cfg_hash: Optional[str] = None,
+        time_stats_json: Optional[str] = None,
+    ) -> bytes:
+        item_meta: Dict[str, Any] = {}
+        if spec.content_hash is not None:
+            item_meta["content_hash"] = spec.content_hash
+        if spec.expected_grid_thw is not None:
+            item_meta["expected_grid_thw"] = [int(v) for v in spec.expected_grid_thw]
+        if spec.original_size is not None:
+            item_meta["original_size"] = [int(v) for v in spec.original_size]
+        if spec.preprocess_kwargs:
+            item_meta.update(spec.preprocess_kwargs)
+        if spec.video_chunks is not None:
+            item_meta["video_chunks"] = spec.video_chunks
+
+        patch_count = spec.patch_count
+        if patch_count is None and spec.expected_grid_thw is not None:
+            t, h, w = spec.expected_grid_thw
+            patch_count = int(t) * int(h) * int(w)
+
+        header: Dict[str, Any] = {
+            "req_id": part_req_id,
+            "modality": spec.modality.name,
+            "num_parts": 1,
+            "part_idx": 0,
+            "prefill_host": self.host,
+            "embedding_port": embedding_port,
+            "items": [item_meta],
+        }
+        if patch_count is not None:
+            header["patch_count"] = int(patch_count)
+        if timeout_s is not None:
+            header["timeout_s"] = float(timeout_s)
+        if media_proc_cfg_hash is not None:
+            header["media_proc_cfg_hash"] = media_proc_cfg_hash
+        if time_stats_json is not None:
+            header["time_stats_json"] = time_stats_json
+        return pack_encode_bin(header, [spec.payload])
+
+    async def _post_encode_bin_once(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        body: bytes,
+        part_req_id: str,
+        timeout_s: float,
+    ) -> Optional[Dict[str, Any]]:
+        """POST one item; returns E's stage record when stage metrics are on."""
+        client_timeout = aiohttp.ClientTimeout(total=timeout_s)
+        try:
+            async with session.post(
+                f"{url}/encode_bin",
+                data=body,
+                headers={"Content-Type": ENCODE_BIN_CONTENT_TYPE},
+                timeout=client_timeout,
+            ) as resp:
+                if resp.status == HTTPStatus.OK:
+                    payload = await resp.read()
+                    if stage_metrics.enabled() and payload:
+                        try:
+                            parsed = json.loads(payload)
+                        except ValueError:
+                            return None
+                        if isinstance(parsed, dict):
+                            return parsed.get("epd_stage")
+                    return None
+                if resp.status == HTTPStatus.TOO_MANY_REQUESTS or (
+                    resp.status == HTTPStatus.SERVICE_UNAVAILABLE
+                    and resp.headers.get(OVERLOAD_HEADER) == "1"
+                ):
+                    raise EncoderIngressFull(f"Encoder {url} is overloaded")
+                # Diagnostics must not turn a known rejection into a timeout.
+                msg = resp.reason or "Encoder rejected request"
+                if resp.content.is_eof():
+                    msg = await _encoder_error_message(resp, "/encode_bin")
+                raise EncoderItemError(
+                    f"Encoder {url} /encode_bin failed ({resp.status}): {msg}",
+                    int(resp.status),
+                )
+        except EncoderItemError:
+            raise
+        except asyncio.TimeoutError as exc:
+            raise EncoderItemError(
+                f"Encoder {url} /encode_bin timed out after {timeout_s:.2f}s for {part_req_id}",
+                int(HTTPStatus.GATEWAY_TIMEOUT),
+            ) from exc
+        except aiohttp.ClientError as exc:
+            raise EncoderItemError(
+                f"Encoder {url} /encode_bin connection error: {exc}",
+                int(HTTPStatus.BAD_GATEWAY),
+            ) from exc
+
+    async def _dispatch_and_wait_item(
+        self,
+        url: str,
+        part_req_id: str,
+        spec: EncodeItemSpec,
+        embedding_port: int,
+        timeout_s: float,
+        *,
+        media_proc_cfg_hash: Optional[str] = None,
+        time_stats_json: Optional[str] = None,
+    ) -> EncodedItemResult:
+        loop = asyncio.get_running_loop()
+        recv_fut: asyncio.Future = loop.create_future()
+        body = self._build_encode_bin_body(
+            part_req_id,
+            spec,
+            embedding_port,
+            timeout_s=timeout_s,
+            media_proc_cfg_hash=media_proc_cfg_hash,
+            time_stats_json=time_stats_json,
+        )
+        session = self._get_http_session()
+        track = stage_metrics.enabled()
+        post_start = time.perf_counter()
+        arrival: List[float] = []
+        if track:
+            recv_fut.add_done_callback(lambda _f: arrival.append(time.perf_counter()))
+        http_task = asyncio.create_task(
+            self._post_encode_bin_once(session, url, body, part_req_id, timeout_s)
+        )
+        self._active_parts[part_req_id] = recv_fut
+        deadline = time.monotonic() + timeout_s
+        try:
+            done, _ = await asyncio.wait(
+                {http_task, recv_fut},
+                timeout=timeout_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise EncoderItemError(
+                    f"Encoder {url} timed out after {timeout_s:.2f}s waiting for {part_req_id}",
+                    int(HTTPStatus.GATEWAY_TIMEOUT),
+                )
+            if http_task in done:
+                exc = http_task.exception()
+                if exc is not None:
+                    raise exc
+            if not recv_fut.done():
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    recv_obj: EmbeddingData = await asyncio.wait_for(
+                        recv_fut, timeout=remaining
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise EncoderItemError(
+                        f"Encoder {url} timed out waiting for ZMQ embedding {part_req_id}",
+                        int(HTTPStatus.GATEWAY_TIMEOUT),
+                    ) from exc
+            else:
+                recv_obj = recv_fut.result()
+            stage = None
+            if track:
+                e_stage = None
+                if (
+                    http_task.done()
+                    and not http_task.cancelled()
+                    and http_task.exception() is None
+                ):
+                    e_stage = http_task.result()
+                stage = {
+                    "url": url,
+                    "p_remote_wait_ms": stage_metrics.ms(
+                        (arrival[0] if arrival else time.perf_counter()) - post_start
+                    ),
+                    "p_upload_bytes": len(body),
+                    "p_embedding_bytes": int(recv_obj.embedding.nbytes),
+                    "e": e_stage,
+                }
+                materialize_s = getattr(recv_obj, "_epd_materialize_s", None)
+                if materialize_s is not None:
+                    stage["p_recv_materialize_ms"] = stage_metrics.ms(materialize_s)
+            return EncodedItemResult(
+                item_index=spec.item_index,
+                embedding=recv_obj.embedding,
+                grid_thw=recv_obj.get_grid(),
+                modality=recv_obj.modality,
+                stage=stage,
+            )
+        finally:
+            self._active_parts.pop(part_req_id, None)
+            if not http_task.done():
+                http_task.cancel()
+                # Collect the child's cancellation without swallowing our own.
+                await asyncio.gather(http_task, return_exceptions=True)
+
+    def _fire_and_forget_release(self, url: str, part_req_id: str) -> None:
+        """Best-effort ``POST {url}/release`` after timing out or cancelling an attempt."""
+        session = self._get_http_session()
+
+        async def _send_release() -> None:
+            try:
+                async with session.post(
+                    f"{url}/release",
+                    json={"req_id": part_req_id},
+                    timeout=aiohttp.ClientTimeout(total=1.0),
+                ):
+                    pass
+            except Exception:
+                logger.debug(
+                    "Best-effort /release failed for %s on %s", part_req_id, url
+                )
+
+        task = asyncio.create_task(_send_release())
+        self._release_bg_tasks.add(task)
+        task.add_done_callback(self._release_bg_tasks.discard)
+
+    def _resolve_item_timeout(self) -> float:
+        fixed_timeout = float(envs.SGLANG_ENCODER_ITEM_TIMEOUT_S.get())
+        recv_cap = getattr(self, "recv_timeout", None)
+        if recv_cap is not None and recv_cap > 0:
+            return min(float(recv_cap), max(0.05, fixed_timeout))
+        return max(0.05, fixed_timeout)
+
+    def _router_available(self) -> bool:
+        router_url = getattr(self, "router_url", None)
+        if not router_url:
+            return False
+        open_until = getattr(self, "_router_open_until", 0.0)
+        breaker_open = getattr(self, "_router_breaker_open", False) or open_until > 0.0
+        if not breaker_open:
+            return True
+        if time.monotonic() < open_until:
+            return False
+        return not getattr(self, "_router_probe_inflight", False)
+
+    def _try_acquire_router_slot(self) -> Tuple[bool, bool]:
+        """Return ``(use_router, is_half_open_probe)``.
+
+        After the circuit breaker cooldown expires, only one coroutine probes
+        ``/allocate`` (half-open); concurrent callers keep dialing
+        ``--encoder-urls`` directly so a hung router cannot stall the whole
+        request wave every cooldown interval.
+        """
+        router_url = getattr(self, "router_url", None)
+        if not router_url:
+            return False, False
+        open_until = getattr(self, "_router_open_until", 0.0)
+        breaker_open = getattr(self, "_router_breaker_open", False) or open_until > 0.0
+        if not breaker_open:
+            return True, False
+        if time.monotonic() < open_until:
+            return False, False
+        if getattr(self, "_router_probe_inflight", False):
+            return False, False
+        self._router_probe_inflight = True
+        return True, True
+
+    def _record_router_result(self, ok: bool, *, is_probe: bool = False) -> None:
+        if ok:
+            self._router_failures = 0
+            self._router_breaker_open = False
+            self._router_open_until = 0.0
+            return
+        cooldown_s = max(0.0, float(envs.SGLANG_ENCODER_ROUTER_COOLDOWN_S.get()))
+        if is_probe:
+            self._router_breaker_open = True
+            self._router_open_until = time.monotonic() + cooldown_s
+            self._router_failures = 0
+            logger.warning(
+                "Encoder router %s half-open probe failed; keeping direct "
+                "--encoder-urls fallback for %.1fs",
+                self.router_url,
+                cooldown_s,
+            )
+            return
+        self._router_failures = getattr(self, "_router_failures", 0) + 1
+        threshold = max(1, int(envs.SGLANG_ENCODER_ROUTER_FAIL_THRESHOLD.get()))
+        if self._router_failures >= threshold:
+            self._router_breaker_open = True
+            self._router_open_until = time.monotonic() + cooldown_s
+            self._router_failures = 0
+            logger.warning(
+                "Encoder router %s failed %d consecutive allocations; dialing "
+                "--encoder-urls directly for %.1fs",
+                self.router_url,
+                threshold,
+                cooldown_s,
+            )
+
+    async def _router_allocate(
+        self,
+        part_req_id: str,
+        patch_count: int,
+        timeout_s: float,
+        exclude_urls,
+        *,
+        is_probe: bool = False,
+        allow_overflow_reject: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """``POST /allocate`` on the router.
+
+        Returns the router's JSON body: ``{encoder_url, ...}`` on success,
+        ``{overloaded: True, ...}`` on proactive watermark shedding, or
+        ``{healthy_count}`` when it has no encoder to offer. Returns None when
+        the router itself failed (counted by the breaker).
+        """
+        session = self._get_http_session()
+        try:
+            try:
+                async with session.post(
+                    f"{self.router_url}/allocate",
+                    json={
+                        "req_id": part_req_id,
+                        "patch_count": int(patch_count),
+                        "timeout_s": float(timeout_s),
+                        "exclude_urls": sorted(exclude_urls),
+                        "allow_overflow_reject": bool(allow_overflow_reject),
+                    },
+                    timeout=aiohttp.ClientTimeout(
+                        total=float(envs.SGLANG_ENCODER_ROUTER_TIMEOUT_S.get())
+                    ),
+                ) as resp:
+                    body = await resp.json(content_type=None)
+                    status = resp.status
+            except asyncio.CancelledError:
+                if is_probe:
+                    cooldown_s = min(
+                        2.0, max(0.2, float(envs.SGLANG_ENCODER_ROUTER_COOLDOWN_S.get()) * 0.25)
+                    )
+                    self._router_breaker_open = True
+                    self._router_open_until = time.monotonic() + cooldown_s
+                    self._router_failures = 0
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Encoder router %s /allocate failed for %s: %s",
+                    self.router_url,
+                    part_req_id,
+                    exc,
+                )
+                self._record_router_result(False, is_probe=is_probe)
+                return None
+            if (
+                status == HTTPStatus.OK
+                and isinstance(body, dict)
+                and body.get("encoder_url")
+            ):
+                self._record_router_result(True, is_probe=is_probe)
+                return body
+            if (
+                status == HTTPStatus.SERVICE_UNAVAILABLE
+                and isinstance(body, dict)
+                and body.get("error") == "encoder_overloaded"
+            ):
+                self._record_router_result(True, is_probe=is_probe)
+                return {
+                    "overloaded": True,
+                    "healthy_count": int(body.get("healthy_count") or 0),
+                    "min_load_patches": body.get("min_load_patches"),
+                    "max_inflight_patches": body.get("max_inflight_patches"),
+                }
+            if (
+                status == HTTPStatus.SERVICE_UNAVAILABLE
+                and isinstance(body, dict)
+                and body.get("error") == "no_encoder_available"
+            ):
+                healthy_count = int(body.get("healthy_count") or 0)
+                if healthy_count == 0:
+                    known = getattr(self, "_router_known_urls", None)
+                    if isinstance(known, list):
+                        known.clear()
+                if healthy_count > 0:
+                    self._record_router_result(True, is_probe=is_probe)
+                elif is_probe:
+                    cooldown_s = max(
+                        0.0, float(envs.SGLANG_ENCODER_ROUTER_COOLDOWN_S.get())
+                    )
+                    self._router_breaker_open = True
+                    self._router_open_until = time.monotonic() + cooldown_s
+                    logger.warning(
+                        "Encoder router %s half-open probe returned no_encoder_available "
+                        "(healthy_count=%d); keeping direct --encoder-urls fallback for %.1fs",
+                        self.router_url,
+                        healthy_count,
+                        cooldown_s,
+                    )
+                return {"healthy_count": healthy_count}
+            logger.warning(
+                "Encoder router %s /allocate returned %s for %s: %s",
+                self.router_url,
+                status,
+                part_req_id,
+                body,
+            )
+            self._record_router_result(False, is_probe=is_probe)
+            return None
+        finally:
+            if is_probe:
+                self._router_probe_inflight = False
+
+    def _fire_and_forget_router_outcome(
+        self, encoder_url: str, outcome: str
+    ) -> None:
+        """Best-effort stateless ``POST /report_outcome`` to feed router breaker."""
+        session = self._get_http_session()
+        router_url = self.router_url
+        payload: Dict[str, Any] = {
+            "encoder_url": encoder_url,
+            "outcome": outcome,
+        }
+
+        async def _send_outcome() -> None:
+            try:
+                async with session.post(
+                    f"{router_url}/report_outcome",
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(
+                        total=float(envs.SGLANG_ENCODER_ROUTER_TIMEOUT_S.get())
+                    ),
+                ):
+                    pass
+            except Exception:
+                logger.debug(
+                    "Best-effort router /report_outcome failed for %s (%s)",
+                    encoder_url,
+                    outcome,
+                )
+
+        task = asyncio.create_task(_send_outcome())
+        self._release_bg_tasks.add(task)
+        task.add_done_callback(self._release_bg_tasks.discard)
+
+    @staticmethod
+    def _may_retry_same_encoder(last_error: Optional[EncoderItemError]) -> bool:
+        return (
+            last_error is not None
+            and not isinstance(last_error, EncoderIngressFull)
+            and int(last_error.status_code)
+            in (
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+                int(HTTPStatus.GATEWAY_TIMEOUT),
+            )
+        )
+
+    async def _pick_static_url(
+        self,
+        tried_failed: set,
+        last_error: Optional[EncoderItemError],
+    ) -> str:
+        """Least-inflight untried URL from the local list (bootstrap or --encoder-urls)."""
+        healthy_urls = self._list_healthy_urls()
+        if not healthy_urls:
+            raise last_error or EncoderItemError(
+                "No healthy encoder URLs available.",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+        untried = [u for u in healthy_urls if u not in tried_failed]
+        if untried:
+            inflight = self._inflight_patches_by_url
+            min_load = min(inflight.get(u, 0) for u in untried)
+            best = [u for u in untried if inflight.get(u, 0) == min_load]
+            return random.choice(best)
+        if len(healthy_urls) == 1 and self._may_retry_same_encoder(last_error):
+            await asyncio.sleep(random.uniform(0.05, 0.15))
+            return healthy_urls[0]
+        raise last_error or EncoderItemError(
+            "All healthy encoders failed for item.",
+            int(HTTPStatus.SERVICE_UNAVAILABLE),
+        )
+
+    async def _pick_encoder(
+        self,
+        part_req_id: str,
+        patch_weight: int,
+        timeout_s: float,
+        tried_failed: set,
+        last_error: Optional[EncoderItemError],
+        *,
+        allow_overflow_reject: bool = False,
+    ) -> Tuple[str, bool]:
+        """Return ``(encoder_url, from_router)`` for the next attempt.
+
+        With a reachable router the router chooses among encoders not yet
+        tried for this item. The local list is used when the router is
+        disabled, its breaker is open, it just failed, or it has no encoder
+        registered (e.g. right after a router restart, before discovery or
+        heartbeats populate the pool). Proactive overflow rejections raise
+        :class:`EncoderOverloadedError` immediately without falling back to
+        static encoder URLs.
+        """
+        use_router, is_probe = self._try_acquire_router_slot()
+        if use_router:
+            allocation = await self._router_allocate(
+                part_req_id,
+                patch_weight,
+                timeout_s,
+                tried_failed,
+                is_probe=is_probe,
+                allow_overflow_reject=allow_overflow_reject,
+            )
+            if (
+                allocation is not None
+                and not allocation.get("overloaded")
+                and not allocation.get("encoder_url")
+                and allocation.get("healthy_count") == 1
+                and tried_failed
+                and self._may_retry_same_encoder(last_error)
+            ):
+                # The only encoder already failed transiently: retry it.
+                await asyncio.sleep(random.uniform(0.05, 0.15))
+                allocation = await self._router_allocate(
+                    part_req_id,
+                    patch_weight,
+                    timeout_s,
+                    (),
+                    allow_overflow_reject=allow_overflow_reject,
+                )
+            if allocation is not None and allocation.get("overloaded"):
+                min_load = allocation.get("min_load_patches")
+                watermark = allocation.get("max_inflight_patches")
+                raise EncoderOverloadedError(
+                    f"All healthy encoders overloaded on router {self.router_url} "
+                    f"(min_load_patches={min_load}, max_inflight_patches={watermark})",
+                    min_load_patches=min_load,
+                    max_inflight_patches=watermark,
+                )
+            if allocation is not None and allocation.get("encoder_url"):
+                chosen_url = allocation["encoder_url"].rstrip("/")
+                self._remember_router_url(chosen_url)
+                return chosen_url, True
+            if allocation is not None and allocation.get("healthy_count", 0) > 0:
+                raise last_error or EncoderItemError(
+                    "All healthy encoders failed for item.",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                )
+            if allocation is not None:
+                has_local_pool = getattr(
+                    self, "bootstrap_server", None
+                ) is not None or bool(getattr(self, "encode_urls", None))
+                if not has_local_pool:
+                    known = getattr(self, "_router_known_urls", None)
+                    if int(allocation.get("healthy_count") or 0) == 0 and isinstance(
+                        known, list
+                    ):
+                        known.clear()
+                    raise last_error or EncoderItemError(
+                        "No healthy encoder URLs available.",
+                        int(HTTPStatus.SERVICE_UNAVAILABLE),
+                    )
+        url = await self._pick_static_url(tried_failed, last_error)
+        return url, False
+
+    @cached_property
+    def _upload_window(self) -> MediaWindow:
+        return MediaWindow.uploads()
+
+    async def _encode_one_with_retry(
+        self,
+        req_id: str,
+        spec: EncodeItemSpec,
+        embedding_port: int,
+        *,
+        budget: DispatchBudget,
+        media_proc_cfg_hash: Optional[str] = None,
+        time_stats_json: Optional[str] = None,
+        allow_overflow_reject: bool = False,
+        expected_embedding_dim: Optional[int] = None,
+    ) -> EncodedItemResult:
+        timeout_s = self._resolve_item_timeout()
+        tried_failed: set[str] = set()
+        last_error: Optional[EncoderItemError] = None
+        bootstrap = getattr(self, "bootstrap_server", None)
+        inflight = getattr(self, "_inflight_patches_by_url", None)
+        if inflight is None:
+            inflight = {}
+            self._inflight_patches_by_url = inflight
+        patch_weight = max(1, int(getattr(spec, "patch_count", 0) or 0))
+
+        attempt = 0
+
+        while True:
+            if last_error is not None and not budget.retry_possible():
+                raise last_error
+            budget.remaining()
+            async with self._upload_window.reserve(len(spec.payload), wait=True):
+                part_req_id = f"{req_id}:{spec.item_index}#a{attempt}"
+                attempt += 1
+                pick_start = time.perf_counter()
+                async with budget.reserve_retry(last_error):
+                    remaining = budget.remaining()
+                    url, from_router = await self._pick_encoder(
+                        part_req_id,
+                        patch_weight,
+                        min(timeout_s, remaining),
+                        tried_failed,
+                        last_error,
+                        allow_overflow_reject=allow_overflow_reject,
+                    )
+                attempt_timeout = min(timeout_s, budget.remaining())
+                pick_ms = stage_metrics.ms(time.perf_counter() - pick_start)
+                # Router outcome: "success" / "failure" feed its breaker; None skips
+                # reporting (client errors, cancellation, backpressure, local transport).
+                outcome: Optional[str] = None
+                inflight[url] = inflight.get(url, 0) + patch_weight
+                try:
+                    # Re-sync after awaiting _pick_encoder in case another item or
+                    # the recv loop rebound the local PULL socket meanwhile.
+                    current_port = getattr(self, "_tokenizer_recv_port", None)
+                    recv_task = getattr(self, "_tokenizer_recv_task", None)
+                    if hasattr(self, "_tokenizer_recv_port") and (
+                        current_port is None
+                        or (recv_task is not None and recv_task.done())
+                    ):
+                        embedding_port = self._ensure_tokenizer_recv_loop()
+                    elif current_port is not None and current_port != embedding_port:
+                        embedding_port = current_port
+                    result = await self._dispatch_and_wait_item(
+                        url,
+                        part_req_id,
+                        spec,
+                        embedding_port,
+                        attempt_timeout,
+                        media_proc_cfg_hash=media_proc_cfg_hash,
+                        time_stats_json=time_stats_json,
+                    )
+                    if expected_embedding_dim is not None:
+                        emb = result.embedding
+                        emb_shape = getattr(emb, "shape", None)
+                        actual_dim = int(emb_shape[-1]) if emb_shape else None
+                        if actual_dim != expected_embedding_dim:
+                            raise EncoderItemError(
+                                f"Encoder {url} returned embedding width {actual_dim} != "
+                                f"expected {expected_embedding_dim} for {part_req_id}",
+                                int(HTTPStatus.BAD_GATEWAY),
+                            )
+                    outcome = "success"
+                    if bootstrap is not None:
+                        bootstrap.record_request_success(url)
+                    elif not from_router:
+                        self._record_local_url_success(url)
+                    if result.stage is not None:
+                        result.stage["p_pick_ms"] = pick_ms
+                        result.stage["attempts"] = attempt
+                        result.stage["router"] = from_router
+                    return result
+                except asyncio.CancelledError:
+                    self._fire_and_forget_release(url, part_req_id)
+                    raise
+                except EncoderItemError as err:
+                    _release_exception_frames(err)
+                    if err.status_code == HTTPStatus.TOO_MANY_REQUESTS:
+                        err = EncoderIngressFull(err.message)
+                    status = int(err.status_code)
+                    # Client media / validation errors never retry and never evict E.
+                    if status in (
+                        int(HTTPStatus.BAD_REQUEST),
+                        int(HTTPStatus.UNPROCESSABLE_ENTITY),
+                    ):
+                        raise err
+                    if not (
+                        err.is_local_transport_error
+                        or isinstance(err, EncoderIngressFull)
+                        or status == HTTPStatus.MISDIRECTED_REQUEST
+                    ):
+                        outcome = "failure"
+                    last_error = err
+                    if status in (
+                        int(HTTPStatus.GATEWAY_TIMEOUT),
+                        int(HTTPStatus.BAD_GATEWAY),
+                    ):
+                        self._fire_and_forget_release(url, part_req_id)
+                    if not err.is_local_transport_error:
+                        tried_failed.add(url)
+                    if outcome == "failure":
+                        if bootstrap is not None:
+                            bootstrap.record_request_failure(url)
+                        elif not from_router:
+                            self._record_local_url_failure(url)
+                    logger.warning(
+                        "Encoder %s failed (%d) for %s: %s",
+                        url,
+                        status,
+                        part_req_id,
+                        err.message,
+                    )
+                finally:
+                    rem = inflight.get(url, 0) - patch_weight
+                    if rem > 0:
+                        inflight[url] = rem
+                    else:
+                        inflight.pop(url, None)
+                    if from_router and outcome in ("success", "failure"):
+                        self._fire_and_forget_router_outcome(url, outcome)
+
+    async def encode_and_recv_items(
+        self,
+        req_id: str,
+        specs: Sequence[EncodeItemSpec],
+        *,
+        media_proc_cfg_hash: Optional[str] = None,
+        time_stats_json: Optional[str] = None,
+        return_exceptions: bool = False,
+        allow_overflow_reject: bool = False,
+        on_item_error: Optional[Callable[[EncodeItemSpec, Exception], None]] = None,
+        expected_embedding_dim: Optional[int] = None,
+    ) -> List[Any]:
+        """Encode a demand subset of items via ``POST /encode_bin`` + persistent ZMQ PULL.
+
+        Bounded workers share one deadline and retry allowance. Completed
+        siblings retain their embeddings across retries.
+        When ``return_exceptions=True``, returns a mixed list of
+        ``EncodedItemResult`` and ``Exception`` (used by local fallback so
+        succeeded sibling items are retained and only failed items fall back).
+        When ``allow_overflow_reject=True``, the router may proactively shed
+        items with :class:`EncoderOverloadedError` when all encoders are above
+        its inflight patch watermark, and ``on_item_error`` (if provided) is
+        invoked as soon as an item fails so local fallback can overlap with
+        in-flight sibling remote encodings.
+        When ``return_exceptions=False``, any item failure cancels all
+        remaining in-flight sibling tasks so each accepted sibling immediately
+        fires ``POST /release`` instead of leaking encoder capacity.
+        """
+        if not specs:
+            return []
+        if self._closing:
+            raise EncoderItemError(
+                "Tokenizer receiver is closing", HTTPStatus.SERVICE_UNAVAILABLE
+            )
+        if not self._router_available() and not self._list_healthy_urls():
+            err = EncoderItemError(
+                "No healthy encoder URLs available.",
+                int(HTTPStatus.SERVICE_UNAVAILABLE),
+            )
+            if return_exceptions:
+                return [err for _ in specs]
+            raise err
+        embedding_port = self._ensure_tokenizer_recv_loop()
+        items_start = time.perf_counter()
+
+        budget = DispatchBudget(
+            deadline=asyncio.get_running_loop().time()
+            + envs.SGLANG_ENCODER_MATERIALIZE_TIMEOUT_S.get(),
+            retries_left=max(0, envs.SGLANG_ENCODER_MAX_RETRIES.get()),
+        )
+        pending = enumerate(specs)
+        results = [None] * len(specs)
+
+        async def run_item(spec: EncodeItemSpec) -> EncodedItemResult:
+            try:
+                async with asyncio.timeout_at(budget.deadline):
+                    return await self._encode_one_with_retry(
+                        req_id,
+                        spec,
+                        embedding_port,
+                        budget=budget,
+                        media_proc_cfg_hash=media_proc_cfg_hash,
+                        time_stats_json=time_stats_json,
+                        allow_overflow_reject=allow_overflow_reject,
+                        expected_embedding_dim=expected_embedding_dim,
+                    )
+            except TimeoutError as exc:
+                # Event-loop timers may fire one clock tick before deadline.
+                budget.deadline = 0.0
+                raise EncoderItemError(
+                    f"Encoder materialization timed out for {req_id}:{spec.item_index}",
+                    HTTPStatus.GATEWAY_TIMEOUT,
+                ) from exc
+            except WindowFull as exc:
+                raise EncoderItemError(
+                    "Media exceeds tokenizer upload capacity",
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                ) from exc
+
+        async def worker() -> None:
+            for index, spec in pending:
+                try:
+                    results[index] = await run_item(spec)
+                except Exception as exc:
+                    if on_item_error is not None:
+                        on_item_error(spec, exc)
+                    if not return_exceptions:
+                        raise
+                    _release_exception_frames(exc)
+                    results[index] = exc
+
+        count = min(len(specs), max(1, envs.SGLANG_ENCODER_DISPATCH_WINDOW.get()))
+        tasks = [asyncio.create_task(worker()) for _ in range(count)]
+        self._dispatch_workers.update(tasks)
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            self._dispatch_workers.difference_update(tasks)
+        self._emit_items_stage(req_id, specs, results, items_start)
+        return results
+
+    @staticmethod
+    def _emit_items_stage(req_id, specs, results, items_start: float) -> None:
+        """One EPD_STAGE record per request: wall time plus each item's stages."""
+        if not stage_metrics.enabled():
+            return
+        items = []
+        for spec, res in zip(specs, results):
+            stage = getattr(res, "stage", None)
+            items.append(
+                {
+                    "item": spec.item_index,
+                    "modality": spec.modality.name.lower(),
+                    "patches": spec.patch_count,
+                    "ok": stage is not None,
+                    **(stage or {}),
+                }
+            )
+            if stage is not None:
+                flat = {k: v for k, v in stage.items() if k.endswith("_ms")}
+                for k, v in (stage.get("e") or {}).items():
+                    if k.endswith("_ms"):
+                        flat[k] = v
+                stage_metrics.observe("p", flat, spec.modality.name.lower())
+        critical = max(
+            (it for it in items if it["ok"]),
+            key=lambda it: it.get("p_remote_wait_ms", 0.0),
+            default=None,
+        )
+        stage_metrics.emit(
+            "p",
+            {
+                "req_id": req_id,
+                "n_items": len(specs),
+                "p_items_wall_ms": stage_metrics.ms(time.perf_counter() - items_start),
+                "critical_item": critical["item"] if critical else None,
+                "items": items,
+            },
+            observe_fields=False,
         )
 
     # For zmq_to_scheduler and mooncake
@@ -2722,6 +4538,7 @@ class MMReceiverHTTP(MMReceiverBase):
             return
 
         effective_urls = encode_urls if encode_urls is not None else self.encode_urls
+        attempt_state = _LEGACY_ATTEMPT_STATE.get()
 
         # get unique modalities with order preserved
         modalities = [mm_item.get("modality") for mm_item in mm_data]
@@ -2741,6 +4558,12 @@ class MMReceiverHTTP(MMReceiverBase):
         part_idx_offset = 0
         for modality in modalities:
             num_items_assigned_modality = num_items_assigned.get(modality)
+            if len(num_items_assigned_modality) > len(effective_urls):
+                if attempt_state is not None:
+                    attempt_state["local_validation_error"] = True
+                return EncoderDispatchErrorReq(
+                    rid=req_id, error_msg="Invalid encoder assignment", error_code=400
+                )
             mm_data_modality = [
                 mm_item for mm_item in mm_data if mm_item.get("modality") == modality
             ]
@@ -2776,37 +4599,90 @@ class MMReceiverHTTP(MMReceiverBase):
                 cum_num_items += assigned_num
             part_idx_offset += num_parts
 
+        # Validate the whole fanout before any sibling reaches the network.
+        try:
+            payloads = [aiohttp.payload.JsonPayload(req) for req in encode_requests]
+        except (TypeError, ValueError, OverflowError) as exc:
+            if attempt_state is not None:
+                attempt_state["local_validation_error"] = True
+            return EncoderDispatchErrorReq(
+                rid=req_id, error_msg=str(exc), error_code=int(HTTPStatus.BAD_REQUEST)
+            )
+        if attempt_state is not None:
+            part_urls = attempt_state["part_urls"]
+            dispatched_urls = attempt_state["dispatched_urls"]
+            seen_urls = set(dispatched_urls)
+            for encode_request in encode_requests:
+                raw_url = encode_request.get("encoder_url")
+                if not raw_url:
+                    continue
+                norm_url = str(raw_url).rstrip("/")
+                part_idx = encode_request.get("part_idx")
+                if part_idx is not None:
+                    part_urls[int(part_idx)] = norm_url
+                if norm_url not in seen_urls:
+                    seen_urls.add(norm_url)
+                    dispatched_urls.append(norm_url)
+
+        async def _post_part(
+            session, req, payload
+        ) -> Optional[EncoderDispatchErrorReq]:
+            url = req["encoder_url"]
+            try:
+                resp = await session.post(f"{url}/{endpoint_encode}", data=payload)
+            except Exception as exc:
+                resp = exc
+
+            # Publish the status as soon as headers arrive. A sibling POST or
+            # even this response's error body may outlive the ZMQ deadline.
+            status = _encoder_http_status(resp)
+            if attempt_state is not None:
+                attempt_state["http_statuses"][req["part_idx"]] = status
+                mismatch = attempt_state["mismatch"]
+                if status == HTTPStatus.MISDIRECTED_REQUEST and not mismatch.done():
+                    mismatch.set_result(None)
+            if status == HTTPStatus.OK:
+                return None
+            msg = await _encoder_error_message(resp, endpoint_encode)
+            logger.error(
+                "Encoder %s failed for %s (encoder=%s, status=%d): %s",
+                endpoint_encode,
+                req["req_id"],
+                url,
+                status,
+                msg,
+            )
+            return EncoderDispatchErrorReq(
+                rid=req_id, error_msg=msg, error_code=status, failed_url=url.rstrip("/")
+            )
+
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=envs.SGLANG_ENCODER_HTTP_TIMEOUT.get())
         ) as session:
-            # Send encode requests
-
-            tasks = [
-                session.post(
-                    f"{effective_urls[encode_request['encoder_idx']]}/{endpoint_encode}",
-                    json=encode_request,
+            # Dispatch only: embeddings arrive separately via ZMQ or Mooncake.
+            results = await asyncio.gather(
+                *(
+                    _post_part(session, req, body)
+                    for req, body in zip(encode_requests, payloads)
                 )
-                for encode_request in encode_requests
-            ]
-
-            responses = await asyncio.gather(*tasks, return_exceptions=True)
-            # Dispatch only. The embedding never comes back through this call:
-            # zmq_to_tokenizer is pushed to our PULL socket during /encode,
-            # zmq_to_scheduler to the ports its ranks registered, and mooncake
-            # by RDMA once those ranks have pulled sizes and driven /send.
-            error = await _extract_encoder_error(
-                responses, "HTTP request", f"req_id={req_id}", encode_requests
             )
-            if error is None:
-                return None
-            return EncoderDispatchErrorReq(
-                rid=req_id,
-                error_msg=error[0],
-                error_code=error[1],
-            )
+        errors = [err for err in results if err is not None]
+        if not errors:
+            return None
+        # Keep backend failover ahead of breaker failures, then client errors.
+        for err in errors:
+            if err.error_code == HTTPStatus.MISDIRECTED_REQUEST:
+                return err
+        return next(
+            (err for err in errors if err.error_code not in _NON_BREAKER_STATUSES),
+            errors[0],
+        )
 
 
 class MMReceiverGrpc(MMReceiverBase):
+    # gRPC sends the external ID unmodified, even for multi-part requests.
+    _raw_embedding_ids = True
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -2898,6 +4774,22 @@ class MMReceiverGrpc(MMReceiverBase):
             cum_idx += 1
             cum_num_items += assigned_num
 
+        attempt_state = _LEGACY_ATTEMPT_STATE.get()
+        if attempt_state is not None:
+            part_urls = attempt_state["part_urls"]
+            dispatched_urls = attempt_state["dispatched_urls"]
+            seen_urls = set(dispatched_urls)
+            for encode_request in encode_requests:
+                norm_url = str(effective_urls[encode_request["encoder_idx"]]).rstrip(
+                    "/"
+                )
+                part_idx = encode_request.get("part_idx")
+                if part_idx is not None:
+                    part_urls[int(part_idx)] = norm_url
+                if norm_url not in seen_urls:
+                    seen_urls.add(norm_url)
+                    dispatched_urls.append(norm_url)
+
         grpc_tasks = [
             asyncio.to_thread(
                 _grpc_encode_request,
@@ -2942,6 +4834,7 @@ def create_mm_receiver(
     scheduler: Optional["Scheduler"] = None,
     transport_mode: Optional[str] = None,
     encode_urls: Optional[List[str]] = None,
+    bootstrap_server: Optional["EncoderBootstrapServer"] = None,
 ):
     if transport_mode is None:
         transport_mode = envs.SGLANG_ENCODER_MM_RECEIVER_MODE.get()
@@ -2953,10 +4846,12 @@ def create_mm_receiver(
     receiver_cls = _MM_RECEIVER_BY_MODE.get(transport_mode)
     if receiver_cls is None:
         raise ValueError(f"Unsupported transport_mode: {transport_mode}")
-    return receiver_cls(
-        server_args,
+    kwargs = dict(
         dtype=dtype,
         hf_config=hf_config,
         scheduler=scheduler,
         encode_urls=encode_urls,
     )
+    if receiver_cls is MMReceiverHTTP:
+        kwargs["bootstrap_server"] = bootstrap_server
+    return receiver_cls(server_args, **kwargs)

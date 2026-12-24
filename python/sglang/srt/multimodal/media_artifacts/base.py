@@ -44,6 +44,7 @@ from sglang.srt.multimodal.cache import (
     parse_content_hash,
     snapshot_media,
 )
+from sglang.srt.multimodal.media_budget import decoding_admitted_media
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.utils import load_image
 
@@ -174,7 +175,8 @@ class MediaArtifactCacheMixin:
         if isinstance(data, Image.Image):
             data.load()
             return data
-        image, _ = load_image(data, self.gpu_image_decode)
+        with decoding_admitted_media(data):
+            image, _ = load_image(data, self.gpu_image_decode)
         if isinstance(image, Image.Image):
             image.load()
         return image

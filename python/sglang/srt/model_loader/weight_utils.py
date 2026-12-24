@@ -759,6 +759,7 @@ def filter_duplicate_safetensors_files(
     hf_folder: str,
     index_file: str,
     allow_patterns: Optional[List[str]] = None,
+    required_weight_prefixes: Optional[Tuple[str, ...]] = None,
 ) -> List[str]:
     # model.safetensors.index.json is a mapping from keys in the
     # torch state_dict to safetensors file holding that weight.
@@ -779,8 +780,20 @@ def filter_duplicate_safetensors_files(
     with open(index_file_name) as f:
         weight_map = json.load(f)["weight_map"]
     weight_files_in_index = set()
-    for weight_name in weight_map:
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
+    if required_weight_prefixes:
+        for weight_name, shard_name in weight_map.items():
+            if weight_name.startswith(required_weight_prefixes):
+                weight_files_in_index.add(os.path.join(hf_folder, shard_name))
+        if not weight_files_in_index:
+            logger.warning(
+                "No safetensors index entries matched required_weight_prefixes=%s "
+                "in %s; falling back to all indexed shards.",
+                required_weight_prefixes,
+                index_file_name,
+            )
+    if not weight_files_in_index:
+        for weight_name in weight_map:
+            weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
     # Fail fast if the index references shard files that are not on disk (e.g. an
     # incomplete or interrupted download). For subfolder-scoped loads, only
     # validate the indexed shards that match the requested source patterns.

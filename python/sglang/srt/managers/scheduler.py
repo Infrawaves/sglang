@@ -93,6 +93,7 @@ from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
+from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
@@ -1410,6 +1411,10 @@ class Scheduler(
         self._image_demand_reqs: weakref.WeakValueDictionary[str, Req] = (
             weakref.WeakValueDictionary()
         )
+        # Per-ingest PP0 relay outcomes keyed by id(ImagesReadyReq):
+        # None = stale/ignored (omit from PP relay), or lightweight pp_ack_only
+        # ImagesReadyReq carrying PP0's authoritative ready/failed verdict.
+        self._pp_images_ready_relay: Dict[int, Optional[ImagesReadyReq]] = {}
         # The running decoding batch for continuous batching
         self.running_batch: ScheduleBatch = ScheduleBatch(reqs=[], batch_is_full=False)
         # Requests merged into a running batch, until they finish or a retract,
@@ -2544,6 +2549,9 @@ class Scheduler(
     def process_input_requests(self, recv_reqs: List):
         now = time.monotonic()
         self.session_controller.maybe_reap(now)
+        relay_outcomes = getattr(self, "_pp_images_ready_relay", None)
+        if relay_outcomes is not None:
+            relay_outcomes.clear()
 
         for recv_req in recv_reqs:
             # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -2653,7 +2661,7 @@ class Scheduler(
         for tokenized_req in tokenized_reqs:
             # The request broadcast makes this skip consistent across ranks.
             if tokenized_req.mm_inputs is None:
-                request_errors.append(None)
+                request_errors.append(tokenized_req.pp_mm_input_error)
                 continue
 
             local_error = None
@@ -2683,6 +2691,7 @@ class Scheduler(
                     for item in tokenized_req.mm_inputs.mm_items:
                         item.release_transport_proxies()
                 tokenized_req.mm_inputs = None
+                tokenized_req.pp_mm_input_error = error_msg
                 request_errors.append(error_msg)
             else:
                 request_errors.append(None)
@@ -2753,6 +2762,8 @@ class Scheduler(
                 )
             finally:
                 item.feature = None
+                if hasattr(item, "precomputed_embeddings"):
+                    item.precomputed_embeddings = None
 
     def _register_image_demand(self, req: Req, ticket: int) -> None:
         # One span per image item; prefix_len indexes the same origin_input_ids.
@@ -2770,16 +2781,63 @@ class Scheduler(
         req.mm_demand = ImageDemandState(ticket=ticket, offsets=offsets)
         self._image_demand_reqs[req.rid] = req
 
+    @staticmethod
+    def _pp_topology_safe() -> tuple[int, int]:
+        """Return ``(pp_size, pp_rank)``, defaulting to ``(1, 0)`` if parallel context is unpublished."""
+        try:
+            parallel = get_parallel()
+            pp_size = parallel.pp_size
+            if pp_size <= 1:
+                return pp_size, 0
+            return pp_size, parallel.pp_rank
+        except (ValueError, RuntimeError):
+            return 1, 0
+
+    def _record_pp_images_ready_relay(
+        self, recv_req: ImagesReadyReq, relay_req: Optional[ImagesReadyReq]
+    ) -> None:
+        pp_size, pp_rank = self._pp_topology_safe()
+        if pp_size <= 1 or pp_rank != 0:
+            return
+        relay_outcomes = getattr(self, "_pp_images_ready_relay", None)
+        if relay_outcomes is None:
+            relay_outcomes = {}
+            self._pp_images_ready_relay = relay_outcomes
+        relay_outcomes[id(recv_req)] = relay_req
+
     def handle_images_ready(self, recv_req: ImagesReadyReq) -> None:
         """Attach materialized image features, or record why they failed.
 
         Runs on every TP rank from the same broadcast; each rank's request
-        state advances identically. A reply for a request that is gone, or
-        for a round it no longer waits for, only has its features released.
+        state advances identically. Under pipeline parallelism, PP rank 0
+        validates and attaches the feature tensors and relays a lightweight
+        ``pp_ack_only`` verdict (``mm_inputs=None``) to later stages so they
+        stay in lockstep without pickling multimodal tensors across nodes.
+        A reply for a request that is gone, or for a round it no longer waits
+        for, only has its features released (and is omitted from PP relay).
         """
         items = recv_req.mm_inputs.mm_items if recv_req.mm_inputs is not None else []
         req = self._image_demand_reqs.get(recv_req.rid)
         demand = req.mm_demand if req is not None else None
+        if recv_req.pp_ack_only:
+            # Relayed authoritative verdict from PP rank 0: never requires
+            # mm_inputs and never relies on local pending state matching early
+            # preparation timing.
+            self._release_demand_items(items)
+            if (
+                demand is None
+                or req.finished()
+                or req.multimodal_inputs is None
+            ):
+                return
+            demand.apply_pp_ack(
+                recv_req.ticket,
+                recv_req.materialization_id,
+                recv_req.image_indices,
+                error_msg=recv_req.error_msg,
+                status_code=recv_req.status_code,
+            )
+            return
         if (
             demand is None
             or req.finished()
@@ -2789,58 +2847,135 @@ class Scheduler(
             )
         ):
             self._release_demand_items(items)
+            self._record_pp_images_ready_relay(recv_req, None)
             return
         indices = recv_req.image_indices
         error_msg = recv_req.error_msg
         status_code = recv_req.status_code or int(HTTPStatus.INTERNAL_SERVER_ERROR)
         if error_msg is None:
             error_msg = self._attach_demand_features(req, indices, items)
-            status_code = int(HTTPStatus.INTERNAL_SERVER_ERROR)
+            if error_msg is not None:
+                status_code = int(HTTPStatus.INTERNAL_SERVER_ERROR)
         if error_msg is not None:
             self._release_demand_items(items)
             demand.mark_failed(indices, error_msg, status_code)
+            self._record_pp_images_ready_relay(
+                recv_req,
+                ImagesReadyReq(
+                    rid=recv_req.rid,
+                    ticket=recv_req.ticket,
+                    materialization_id=recv_req.materialization_id,
+                    image_indices=list(indices),
+                    mm_inputs=None,
+                    error_msg=error_msg,
+                    status_code=status_code,
+                    pp_ack_only=True,
+                ),
+            )
             return
         demand.mark_ready(indices)
+        self._record_pp_images_ready_relay(
+            recv_req,
+            ImagesReadyReq(
+                rid=recv_req.rid,
+                ticket=recv_req.ticket,
+                materialization_id=recv_req.materialization_id,
+                image_indices=list(indices),
+                mm_inputs=None,
+                error_msg=None,
+                status_code=None,
+                pp_ack_only=True,
+            ),
+        )
 
     @staticmethod
     def _attach_demand_features(req: Req, indices, items) -> Optional[str]:
-        """Move each reply item's feature onto the request's item at its index."""
+        """Move each reply item's feature or precomputed embedding onto the request item."""
         targets = req.multimodal_inputs.mm_items
         if len(items) != len(indices):
             return "Demand image reply does not match the requested images"
         for index, item in zip(indices, items):
             target = targets[index]
+            has_feature = item.feature is not None
+            has_precomputed = getattr(item, "precomputed_embeddings", None) is not None
             if (
                 target.hash != item.hash
                 or target.pad_value != item.pad_value
                 or [tuple(span) for span in target.offsets]
                 != [tuple(span) for span in item.offsets]
-                or item.feature is None
+                or has_feature == has_precomputed
             ):
                 return f"Demand image {index} does not match its metadata item"
         for index, item in zip(indices, items):
             target = targets[index]
-            target.feature = item.feature
+            if item.feature is not None:
+                target.feature = item.feature
+                item.feature = None
+            else:
+                target.precomputed_embeddings = item.precomputed_embeddings
+                if hasattr(item, "keep_device_embedding"):
+                    target.keep_device_embedding = item.keep_device_embedding
+                item.precomputed_embeddings = None
             # Carries the transport flags of the real item, e.g. deferred
             # CUDA IPC reconstruction; the rest equals the metadata item's.
             target.model_specific_data.update(item.model_specific_data)
-            item.feature = None
         return None
 
-    def _prepare_demand_images(self, req: Req) -> None:
+    def _attn_cp_tp_broadcast_state(self) -> Tuple[bool, bool]:
+        """Return ``(needs_sync, is_leader)`` for the attn CP/TP group."""
+        if not torch.distributed.is_initialized():
+            return False, True
+        try:
+            parallel = get_parallel()
+            tp_group = parallel.attn_tp_group
+            cp_group = parallel.attn_cp_group
+            if tp_group is None or cp_group is None:
+                return False, True
+            if tp_group.world_size * cp_group.world_size <= 1:
+                return False, True
+            is_leader = (
+                parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
+            )
+            return True, is_leader
+        except (AttributeError, ValueError, RuntimeError):
+            return False, True
+
+    @staticmethod
+    def _is_demand_prep_eligible(req: Req) -> bool:
         demand = req.mm_demand
-        if (
+        return not (
             demand is None
             or not demand.has_unrequested()
             or req.finished()
             or req.to_finish is not None
             or req.multimodal_inputs is None
             or req.kv.holds_kv
-        ):
-            return
-        storage_prefix = self.tree_cache.get_prefetch_prefix_hint(
-            req.cache_request_handle
         )
+
+    def _prepare_demand_images(
+        self, req: Req, _synced_storage_hint: Any = ...
+    ) -> None:
+        if not self._is_demand_prep_eligible(req):
+            return
+        pp_size, pp_rank = self._pp_topology_safe()
+        if pp_size > 1 and pp_rank != 0:
+            return
+        demand = req.mm_demand
+        needs_sync, is_leader = self._attn_cp_tp_broadcast_state()
+        if _synced_storage_hint is ...:
+            if needs_sync:
+                local_hint = (
+                    self.tree_cache.get_prefetch_prefix_hint(req.cache_request_handle)
+                    if is_leader
+                    else None
+                )
+                storage_prefix = attn_cp_tp_broadcast_pyobj([local_hint])[0]
+            else:
+                storage_prefix = self.tree_cache.get_prefetch_prefix_hint(
+                    req.cache_request_handle
+                )
+        else:
+            storage_prefix = _synced_storage_hint
         if storage_prefix is None:
             return
         # Skip repeated radix matching once early preparation has already run
@@ -2854,6 +2989,40 @@ class Scheduler(
         ):
             return
         demand.prepared_storage_hint = storage_prefix
+        if pp_size > 1:
+            # Under PP, keep tree_cache LRU / split structure untouched during
+            # early preparation so PP stages never diverge if PP0's storage
+            # prefetch hint updates ahead of PP>0 (e.g. PP buffer-mode ticket).
+            # Read-only peek_prefix_len matches device+host without mutating
+            # LRU or splitting nodes; fall back to waiting for admission if the
+            # cache does not support read-only peeking.
+            from sglang.srt.mem_cache.common import _req_radix_key
+
+            if req.is_dllm():
+                req._init_fill_ids_for_dllm()
+            else:
+                req.refresh_fill_ids()
+            if req.positional_embed_overrides is not None:
+                prefix_len: Optional[int] = max(0, storage_prefix)
+            elif not needs_sync or is_leader:
+                token_ids = req.full_untruncated_fill_ids
+                max_prefix_len = req._compute_max_prefix_len(len(token_ids))
+                peeked = self.tree_cache.peek_prefix_len(
+                    _req_radix_key(self.tree_cache, req, token_ids, max_prefix_len)
+                )
+                prefix_len = (
+                    None
+                    if peeked is None
+                    else max(min(peeked, max_prefix_len), storage_prefix)
+                )
+            else:
+                prefix_len = None
+            if needs_sync and req.positional_embed_overrides is None:
+                prefix_len = attn_cp_tp_broadcast_pyobj([prefix_len])[0]
+            if prefix_len is None:
+                return
+            self._request_demand_images(req, prefix_len)
+            return
         # Early matching must not allocate a Mamba slot or queue load-back.
         req.init_next_round_input(self.tree_cache, cow_mamba=False)
         prefix_len = max(req.prefix_len + req.host_hit_length, storage_prefix)
@@ -2862,15 +3031,39 @@ class Scheduler(
     def _prepare_queued_demand_images(self) -> None:
         if not self._image_demand_reqs:
             return
+        pp_size, pp_rank = self._pp_topology_safe()
+        if pp_size > 1 and pp_rank != 0:
+            return
         queues = (
             self.disagg_prefill_bootstrap_queue.queue
             if self.disagg_prefill_bootstrap_queue is not None
             else (),
             self.waiting_queue,
         )
-        for queue in queues:
-            for req in queue:
-                self._prepare_demand_images(req)
+        eligible_reqs = [
+            req
+            for queue in queues
+            for req in queue
+            if self._is_demand_prep_eligible(req)
+        ]
+        if not eligible_reqs:
+            return
+        needs_sync, is_leader = self._attn_cp_tp_broadcast_state()
+        if needs_sync:
+            hints = (
+                [
+                    self.tree_cache.get_prefetch_prefix_hint(req.cache_request_handle)
+                    for req in eligible_reqs
+                ]
+                if is_leader
+                else [None] * len(eligible_reqs)
+            )
+            hints = attn_cp_tp_broadcast_pyobj(hints)
+            for req, hint in zip(eligible_reqs, hints):
+                self._prepare_demand_images(req, _synced_storage_hint=hint)
+            return
+        for req in eligible_reqs:
+            self._prepare_demand_images(req)
 
     def _await_demand_images(self, req: Req, failed: List[Req]) -> None:
         """Ask for the images an admission attempt found missing."""
@@ -3887,7 +4080,9 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
-            SessionController.adjust_mm_offsets(recv_req, req, image_inputs)
+            image_inputs = SessionController.with_session_mm_offsets(
+                recv_req, req, image_inputs
+            )
 
             # The following steps are already fast, execute locally on each rank.
             # Expand a single image token into multiple dummy tokens for receiving image embeddings.
@@ -6762,10 +6957,9 @@ class Scheduler(
                 self._retire_aborted_prefill_result(req, defer=False)
 
     def abort_request(self, recv_req: AbortReq):
-        # Abort requests still waiting for encoder embeddings (EPD language-only)
-        if self.mm_receiver is not None:
-            self.mm_receiver.abort_waiting_requests(recv_req)
-
+        # Encoder waiters were already aborted in arrival order by
+        # mm_receiver.process_waiting_requests; scanning them again here would
+        # also hit requests that arrived after this AbortReq.
         for request_list in self.request_lists().values():
             request_list.abort(recv_req)
 

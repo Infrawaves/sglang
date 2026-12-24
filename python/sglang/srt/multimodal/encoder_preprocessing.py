@@ -21,6 +21,7 @@ class EncoderMediaProcessorConfig:
     # The model hook runs in the preprocess executor and receives videos the
     # encoder already loaded in its IO executor.
     preprocess_off_event_loop: bool = False
+    discard_alpha_channel: bool = True
     audio_sample_rate: int | None = None
 
 

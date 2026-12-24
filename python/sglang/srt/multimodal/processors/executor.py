@@ -1,8 +1,10 @@
 import asyncio
-import concurrent.futures
 import copy
 import threading
+from contextvars import copy_context
 from typing import Any, Callable, TypeVar
+
+from sglang.srt.multimodal.media_budget import MediaThreadPool
 
 T = TypeVar("T")
 
@@ -23,7 +25,7 @@ class MultimodalProcessorExecutor:
         # Probe once, so a processor that cannot be cloned still falls back to
         # synchronous processing at startup instead of failing inside a worker.
         copy.deepcopy(resolve_processor())
-        self._executor = concurrent.futures.ThreadPoolExecutor(
+        self._executor = MediaThreadPool(
             max_workers=max_workers,
             thread_name_prefix="sglang-mm-processor",
         )
@@ -32,8 +34,9 @@ class MultimodalProcessorExecutor:
 
     async def run(self, function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         loop = asyncio.get_running_loop()
+        ctx = copy_context()
         return await loop.run_in_executor(
-            self._executor, self._run, function, args, kwargs
+            self._executor, ctx.run, self._run, function, args, kwargs
         )
 
     def _run(

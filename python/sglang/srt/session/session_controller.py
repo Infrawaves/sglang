@@ -17,7 +17,10 @@ import time
 import uuid
 from array import array
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional
+
+import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
@@ -26,7 +29,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.req_types import FINISH_ABORT, MultimodalInputs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.utils.common import log_info_on_rank0
 
@@ -495,16 +498,27 @@ class SessionController:
         return all(node.req.finished() for node in session.req_nodes.values())
 
     @staticmethod
-    def adjust_mm_offsets(recv_req: TokenizedGenerateReqInput, req: Req, image_inputs):
-        # For session requests, adjust mm_inputs offsets by the prefix length.
-        # Session.create_req prepends previous context to origin_input_ids,
-        # so offsets from the new prompt need to be shifted.
-        if len(recv_req.input_ids) >= len(req.origin_input_ids):
-            return
+    def with_session_mm_offsets(
+        recv_req: TokenizedGenerateReqInput, req: Req, image_inputs: MultimodalInputs
+    ) -> MultimodalInputs:
         prefix_len = len(req.origin_input_ids) - len(recv_req.input_ids)
-        for mm_item in image_inputs.mm_items:
-            if mm_item.offsets:
-                mm_item.offsets = [
-                    (start + prefix_len, end + prefix_len)
-                    for start, end in mm_item.offsets
-                ]
+        if prefix_len <= 0:
+            return image_inputs
+
+        # PP relays the incoming items after local admission. Keep their offsets
+        # relative to this turn so the next stage can apply its own session prefix.
+        return replace(
+            image_inputs,
+            mm_items=[
+                msgspec.structs.replace(
+                    item,
+                    offsets=[
+                        (start + prefix_len, end + prefix_len)
+                        for start, end in item.offsets
+                    ],
+                )
+                if item.offsets
+                else item
+                for item in image_inputs.mm_items
+            ],
+        )
