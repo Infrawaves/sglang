@@ -80,15 +80,24 @@ fn tied_least_loaded(workers: &[Arc<Worker>], scores: &[f32]) -> Option<Vec<usiz
         );
         band = (0..workers.len()).collect();
     }
-    let min_load = band
-        .iter()
-        .map(|&i| workers[i].router_inflight_load())
-        .min()?;
-    Some(
-        band.into_iter()
-            .filter(|&i| workers[i].router_inflight_load() == min_load)
-            .collect(),
-    )
+    Some(least_loaded(band, |i| workers[i].router_inflight_load()))
+}
+
+fn least_loaded(band: Vec<usize>, mut load: impl FnMut(usize) -> usize) -> Vec<usize> {
+    // Sample each worker once: a second read can lose every minimum under concurrent dispatch.
+    let mut min_load = usize::MAX;
+    let mut tied = Vec::new();
+    for i in band {
+        let current = load(i);
+        if current < min_load {
+            min_load = current;
+            tied.clear();
+        }
+        if current == min_load {
+            tied.push(i);
+        }
+    }
+    tied
 }
 
 #[cfg(test)]
@@ -117,6 +126,18 @@ mod tests {
         let tie = [1.0 - 5e-7, 1.0];
         assert_eq!(sel.pick(&ws, &tie), Some(0), "tie -> less load");
         assert_eq!(sel.pick(&[], &[]), None, "nothing to choose from");
+    }
+
+    #[test]
+    fn concurrent_dispatch_cannot_empty_the_tie_set() {
+        let mut loads = [5, 3, 3, 4];
+        let tied = least_loaded(vec![0, 1, 2, 3], |i| {
+            let observed = loads[i];
+            loads[i] += 1;
+            observed
+        });
+        assert_eq!(tied, vec![1, 2]);
+        assert_eq!(loads, [6, 4, 4, 5]);
     }
 
     #[test]
