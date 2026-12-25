@@ -193,6 +193,15 @@ def replayssm_ring_memory_charge(
     return 0, per_req_bytes
 
 
+def _needs_mamba_ping_pong() -> bool:
+    # State-free decode may drop an ambiguous checkpoint at request finish.
+    return not get_schedule().disable_overlap_schedule and not (
+        envs.SGLANG_ENABLE_DECODE_MAMBA_SINGLE_BUFFER.get()
+        and get_exec().mamba.decode_state_free_radix
+        and get_exec().mamba.enable_mamba_extra_buffer
+    )
+
+
 def _pd_prefill_skips_mamba_spec_state() -> bool:
     # Prefill never runs TARGET_VERIFY, so the plain hybrid req pool skips the
     # verify-only snapshots; role-switch and unified-memory pools still allocate them.
@@ -1618,7 +1627,7 @@ class KVCacheConfigurator:
             speculative_eagle_topk=get_spec().speculative_eagle_topk,
             enable_mamba_extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
             pre_alloc_size=pre_alloc_size,
-            enable_overlap_schedule=not get_schedule().disable_overlap_schedule,
+            enable_overlap_schedule=_needs_mamba_ping_pong(),
             mamba_size=get_schedule().max_mamba_cache_size,
             start_layer=self.layer_info.start_layer,
             **self._get_ple_req_pool_kwargs(),
@@ -3090,7 +3099,7 @@ class KVCacheConfigurator:
                 return 1
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=_needs_mamba_ping_pong(),
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
@@ -3315,7 +3324,7 @@ class KVCacheConfigurator:
                 radix_cache=not get_memory().disable_radix_cache,
                 decode_only=get_disagg().disaggregation_mode == "decode",
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
-                overlap=not schedule.disable_overlap_schedule,
+                overlap=_needs_mamba_ping_pong(),
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
                 skip_decode_lock=envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get(),
             ),

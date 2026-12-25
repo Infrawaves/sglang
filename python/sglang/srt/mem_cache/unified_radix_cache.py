@@ -127,6 +127,10 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_observability,
+    get_schedule,
+    get_spec,
+    mamba_track_grid,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align, get_device_module
@@ -2503,6 +2507,27 @@ class UnifiedRadixCache(BasePrefixCache):
             raise
         self.ongoing_backup[op_id] = _StagedCheckpoint(slot)
 
+    def _decode_checkpoint_may_be_overwritten(self, req, boundary: int) -> bool:
+        # The next forward can already have written the same slot while
+        # the CPU still names the previous boundary. Never hash that state.
+        if (
+            self.req_to_token_pool.mamba_ping_pong_track_buffer_size != 1
+            or get_schedule().disable_overlap_schedule
+        ):
+            return False
+        # Plain decode pre-commits the in-flight step at allocation.
+        upper = max(req.kv.kv_committed_len, req.seqlen - 1)
+        if get_spec().speculative_algorithm is not None:
+            # Spec commits on result processing. Bound one in-flight verify.
+            # Grammar may also trim the finishing verify after its GPU write.
+            width = max_speculative_num_draft_tokens()
+            if not width:
+                return True
+            upper += width
+            if req.grammar is not None:
+                upper += width
+        return upper >= boundary + mamba_track_grid(self.page_size)
+
     def _prepare_decode_checkpoint(self, req, node_id, length, pool):
         # A missing slot still needs a skip ticket to keep ranks in step.
         skip = (None, None, 0)
@@ -2515,6 +2540,7 @@ class UnifiedRadixCache(BasePrefixCache):
             or boundary % self.page_size
             or idx is None
             or req.kv.mamba_ping_pong_empty[idx]
+            or self._decode_checkpoint_may_be_overwritten(req, boundary)
         ):
             return skip
         # Reuse the canonical chain, including salts and matched KV. The

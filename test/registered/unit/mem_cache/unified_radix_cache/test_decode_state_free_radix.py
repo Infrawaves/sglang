@@ -208,6 +208,76 @@ class TestDecodeStateFreeRadix(CustomTestCase):
         cache._release_storage_backup(op.id)
         pool.free.assert_called_once_with(pool.alloc.return_value)
 
+    def test_single_slot_overlap_at_finish(self):
+        cache, allocator, table, cc, pool = self._writer()
+        req = _request(table, allocator, list(range(12)), "overlap")
+        req.kv.mamba_last_track_idx = 0
+        req.kv.mamba_last_track_seqlen = 8
+        module = "sglang.srt.mem_cache.unified_radix_cache"
+        with (
+            mock.patch.object(table, "mamba_ping_pong_track_buffer_size", 1),
+            mock.patch(module + ".get_schedule") as schedule,
+            mock.patch(module + ".get_spec") as spec,
+            mock.patch(module + ".mamba_track_grid", return_value=8),
+            mock.patch(module + ".max_speculative_num_draft_tokens", return_value=2),
+        ):
+            schedule.return_value.disable_overlap_schedule = False
+            spec.return_value.speculative_algorithm = None
+            guard = cache._decode_checkpoint_may_be_overwritten
+            self.assertFalse(guard(req, 8))
+            req.kv.kv_committed_len = 16
+            self.assertTrue(guard(req, 8))
+            req.kv.kv_committed_len = 12
+            spec.return_value.speculative_algorithm = "DFLASH"
+            self.assertFalse(guard(req, 8))
+            req.kv.kv_committed_len = 14
+            self.assertTrue(guard(req, 8))
+            req.kv.kv_committed_len = 12
+            req.grammar = mock.Mock()
+            self.assertTrue(guard(req, 8))
+            cache._stage_decode_checkpoint(req, 1, 12)
+            op = cc.backup_queue.get_nowait()
+            cache._release_storage_backup(op.id)
+            pool.alloc.assert_not_called()
+            cc.l2_transfer_engine.submit_device_to_host.assert_not_called()
+            schedule.return_value.disable_overlap_schedule = True
+            self.assertFalse(guard(req, 8))
+        release_kv_cache(req, cache, checkpoint=False)
+
+    def test_single_slot_stages_only_valid_boundary(self):
+        cache, allocator, table, cc, pool = self._writer()
+        req = _request(table, allocator, list(range(12)), "single")
+        req.kv.mamba_last_track_idx = 0
+        req.kv.mamba_prev_track_seqlen = 8
+        req.kv.mamba_last_track_seqlen = 16
+        module = "sglang.srt.mem_cache.unified_radix_cache"
+        with (
+            mock.patch.object(table, "mamba_ping_pong_track_buffer_size", 1),
+            mock.patch(module + ".get_schedule") as schedule,
+            mock.patch(module + ".get_spec") as spec,
+            mock.patch(module + ".mamba_track_grid", return_value=8),
+            mock.patch.object(cache, "get_prefix_hash_values", return_value=[]),
+            mock.patch.object(
+                cache.tree_core, "get_hash_values", return_value=list(range(12))
+            ),
+        ):
+            schedule.return_value.disable_overlap_schedule = False
+            spec.return_value.speculative_algorithm = None
+            cache._stage_decode_checkpoint(req, 1, 12)
+            op = cc.backup_queue.get_nowait()
+            self.assertEqual(op.pool_transfers, [])
+            cache._release_storage_backup(op.id)
+            pool.alloc.assert_not_called()
+
+            req.kv.mamba_last_track_seqlen = 8
+            cache._stage_decode_checkpoint(req, 1, 12)
+            op = cc.backup_queue.get_nowait()
+            self.assertEqual(op.start_page, 7)
+            self.assertEqual(op.hash_value, [7])
+            cache._release_storage_backup(op.id)
+            pool.free.assert_called_once()
+        release_kv_cache(req, cache, checkpoint=False)
+
     def test_missing_checkpoint_queues_skip_without_writing_kv(self):
         cache, allocator, table, cc, pool = self._writer()
         req = _request(table, allocator, list(range(12)), "skip")

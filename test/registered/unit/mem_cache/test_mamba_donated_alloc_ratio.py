@@ -682,14 +682,16 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         """In-flight rows need live state and draft scratch even without tracking."""
         from sglang.srt.environ import envs
 
-        for read_only, capacity, expected_cap, physical_slots in (
-            (False, None, 96, 288),
-            (True, None, 32, 96),
-            (True, 64, 64, 96),
-            (False, 300, 300, 300),
+        for single, read_only, capacity, expected_cap, physical_slots in (
+            (False, False, None, 96, 288),
+            (True, False, None, 64, 192),
+            (True, True, None, 32, 96),
+            (False, True, 64, 64, 96),
+            (True, False, 300, 300, 300),
         ):
             with (
-                self.subTest(read_only=read_only, capacity=capacity),
+                self.subTest(single=single, read_only=read_only, capacity=capacity),
+                envs.SGLANG_ENABLE_DECODE_MAMBA_SINGLE_BUFFER.override(single),
                 envs.SGLANG_DECODE_STATE_FREE_RADIX.override(True),
                 envs.SGLANG_DECODE_MOONCAKE_READ_ONLY.override(read_only),
             ):

@@ -2030,6 +2030,9 @@ class Envs:
     # extra_buffer, tracking slots export the last aligned checkpoint to L3
     # through a write-only host pool. Set 0 to keep tree states.
     SGLANG_DECODE_STATE_FREE_RADIX = EnvBool(True)
+    # State-free decode L3 writes: keep one tracking slot under overlap.
+    # Skip checkpoint export when an in-flight step could overwrite it.
+    SGLANG_ENABLE_DECODE_MAMBA_SINGLE_BUFFER = EnvBool(False)
     # Decode-only Mooncake reader: keep L1 -> L2 and L3 fetches, but skip
     # storage writes and state-free checkpoint tracking/staging.
     SGLANG_DECODE_MOONCAKE_READ_ONLY = EnvBool(False)
