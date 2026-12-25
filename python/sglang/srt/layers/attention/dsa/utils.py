@@ -25,7 +25,6 @@ from sglang.srt.runtime_context import (
     process_model_config,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa
-from sglang.srt.utils.common import ceil_div
 
 logger = logging.getLogger(__name__)
 
@@ -233,16 +232,11 @@ def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
 
 
 def can_dsa_prefill_cp_interleave(forward_batch: "ForwardBatch"):
-    if not forward_batch.forward_mode.is_context_parallel_extend():
-        return False
-    cp_size = get_parallel().attn_cp_size
-    seq_len = sum(forward_batch.extend_seq_lens_cpu)
-    return (
-        is_dsa_prefill_cp_interleave()
-        and seq_len > 0
-        and seq_len >= cp_size
-        and cp_size > 1
-    )
+    from sglang.srt.layers.cp.utils import is_cp_active
+
+    # Under DCP, short extensions can leave ranks empty even when their total
+    # reaches the CP size. Follow the batch decision used to build CP metadata.
+    return is_dsa_prefill_cp_interleave() and is_cp_active(forward_batch)
 
 
 def cal_padded_tokens(forward_batch: "ForwardBatch"):
@@ -257,7 +251,6 @@ def cal_padded_tokens(forward_batch: "ForwardBatch"):
         ]
 
     global_num_tokens = forward_batch.global_num_tokens_cpu.copy()
-    attn_cp_size = get_parallel().attn_cp_size
     # Non-CP forwards (including speculative forwards) use attention-TP padding
     # only, matching ForwardBatch.prepare_mlp_sync_batch.
     # Reuse the mode selected when the DP buffer was prepared.
@@ -270,8 +263,6 @@ def cal_padded_tokens(forward_batch: "ForwardBatch"):
         tokens = max(global_num_tokens)
     else:
         tokens = global_num_tokens[dp_slot_in(global_num_tokens)]
-    if can_dsa_prefill_cp_interleave(forward_batch):
-        tokens = ceil_div(tokens, attn_cp_size)
     return tokens
 
 
