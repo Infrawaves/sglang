@@ -2668,6 +2668,10 @@ class Envs:
     # dense GEMMs, the side-stream [f_a | b] TGV, and attention side streams up
     # to 288 rows (kimi_k3._k31_gb300_tuning). 0 restores the generic picks.
     SGLANG_K31_DECODE_GEMM_TACTICS = EnvBool(True)
+    # Opt in on K3.1 PD prefill with PCP + DCP. Keep one head shard per
+    # attention-CP rank and pull full DSA weights only for CP batches.
+    # Independent of shared-expert TP. Other server roles ignore this flag.
+    SGLANG_K31_DSA_DWDP = EnvBool(False)
     # Stream the TP-sharded shared-expert weights instead of the activations:
     # peers' shards are copied (copy engine, CUDA IPC, no NCCL) into a
     # full-width staging buffer and the shared MLP runs on local rows as in
