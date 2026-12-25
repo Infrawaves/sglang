@@ -108,6 +108,12 @@ class Memory(msgspec.Struct):
             choices=["cache", "buffer_only"],
         ),
     ] = "cache"
+    enable_hicache_async_prefetch: A[
+        bool,
+        "Experimental PP1 Mooncake prefill optimization for buffer_only. "
+        "Let the query worker dispatch zero-prefix reads from a bounded "
+        "host reservation before the next scheduler poll.",
+    ] = False
     hicache_ratio: A[
         Optional[float],
         "The ratio of the size of host KV cache memory pool to the size of device pool. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",

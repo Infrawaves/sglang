@@ -578,5 +578,6 @@ POSITIONAL_FIELD_ORDER = (
     "cache_gt_redis_url",
     "cache_gt_timeout",
     "cache_gt_header_wait_ms",
+    "enable_hicache_async_prefetch",
 )
 # fmt: on

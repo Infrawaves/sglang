@@ -17,10 +17,10 @@ match, evict, lock refs, cache actions) through the owning cache. All
 buffer-mode-only state lives here; the cache dispatches to this object at
 its mode branches.
 
-TP-lockstep contract: every mutation runs on the scheduler thread at
-rank-synchronized points (insert walks, rank-MIN-reduced drains, ack
-drains), so per-rank state never diverges. There is no runtime
-verification; a violation surfaces as an unexplained collective hang.
+The scheduler owns the host allocators and admission state. With PP1
+asynchronous prefetch, the query worker can bind an already reserved
+slice after a rank-MIN vote. A fallback fences later reads until the
+scheduler has resolved all older hits in FIFO order.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertResult,
     MatchPrefixParams,
 )
+from sglang.srt.mem_cache.buffer_mode.prefetch_ticket import LocalPrefetchWindow
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -323,6 +324,7 @@ class BufferModePipeline:
     # Arbitrary: a deferral means the admission budget and the allocator disagree
     # about free slots, which waiting on decode rarely fixes.
     max_staged_admission_defers: int = 32
+    local_prefetch: Optional[LocalPrefetchWindow] = None
     # Opt-in: a backup stores only the SWA window ending at its node, the one
     # a prefetch ending there restores, instead of the node's every SWA page.
     _swa_tail_only: bool = False
@@ -481,6 +483,9 @@ class BufferModePipeline:
 
     def is_idle(self) -> bool:
         """No queued, staged, or in-flight buffer-mode work or anchor pins."""
+        window = self.local_prefetch
+        if window is not None and (window.pending or window.inflight):
+            return False
         return not (
             self.pending_hit_allocs
             or self.staged_prefetches
@@ -1308,24 +1313,34 @@ class BufferModePipeline:
         cc = cache.cache_controller
         if self._reject_oversized_prefetch(operation, hit_tokens):
             return True
-        host_indices, alloc_len = self._allocate_prefetch_host_indices(
-            operation, hit_tokens
+        limited = self.local_prefetch is not None and cc.prefetch_rate_limited()
+        host_indices, alloc_len = (
+            (None, hit_tokens)
+            if limited
+            else self._allocate_prefetch_host_indices(operation, hit_tokens)
         )
-        if host_indices is None:
+        ready = host_indices is not None and cache._alloc_prefetch_aux_staging(
+            info, aux_hit_tokens
+        )
+        if self.local_prefetch is not None and cache.tp_world_size > 1:
+            # Only the scheduler fallback needs a second decision. A rank
+            # that voted zero at query time may still lack KV/Mamba space.
+            vote = torch.tensor([int(ready)], dtype=torch.int)
+            cache._all_reduce(vote, torch.distributed.ReduceOp.MIN)
+            ready = bool(vote.item())
+        if not ready:
+            reason = "rate_limit" if limited else "kv_capacity"
+            if host_indices is not None:
+                if self.local_prefetch is not None:
+                    # A peer may have no allocation at all. Roll back locally
+                    # without adding unmatched entries to the release FIFOs.
+                    cc.free_prefetch_host_buffers(operation, host_indices)
+                    reason = "fallback_capacity"
+                else:
+                    cc.append_host_mem_release(host_indices=host_indices)
+                    reason = "aux_capacity"
             if cst.leader is not None:
-                cst.leader.operation(
-                    "host_defer", operation, hit_tokens, reason="kv_capacity"
-                )
-            return self._defer_prefetch_for_host_capacity(
-                operation.handle, max(alloc_len, aux_hit_tokens)
-            )
-        if not cache._alloc_prefetch_aux_staging(info, aux_hit_tokens):
-            if cst.leader is not None:
-                cst.leader.operation(
-                    "host_defer", operation, hit_tokens, reason="aux_capacity"
-                )
-            # Same outcome as a KV shortfall: nothing stays staged.
-            cc.append_host_mem_release(host_indices=host_indices)
+                cst.leader.operation("host_defer", operation, hit_tokens, reason=reason)
             return self._defer_prefetch_for_host_capacity(
                 operation.handle, max(alloc_len, aux_hit_tokens)
             )
@@ -1402,6 +1417,8 @@ class BufferModePipeline:
         cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
         if cst.active is not None:
             cst.active.operation("io_queued", operation, alloc_len)
+        # The query worker fenced later fast reads before publishing this
+        # fallback. Dispatch without waiting behind unrelated queries.
         cc.prefetch_buffer.put(operation)
 
     def try_lock_anchor(
@@ -1746,8 +1763,13 @@ class BufferModePipeline:
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
     ) -> Optional[_StagedPrefetch]:
+        # A ticket binds KV aliases before IO. They carry no independent
+        # state when zero KV pages landed and the ACK returns the whole KV span.
         has_aux = any(
-            t.host_indices is not None and t.host_indices.numel() > 0 for t in aux_xfers
+            t.indices_from_pool is None
+            and t.host_indices is not None
+            and t.host_indices.numel() > 0
+            for t in aux_xfers
         )
         if (num_tokens == 0 and not has_aux) or prefix_tokens is None:
             return None

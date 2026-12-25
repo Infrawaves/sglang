@@ -1546,6 +1546,11 @@ class HiCacheController:
         keeping the work out of the scheduler thread.
         """
 
+    def _publish_prefetch_hit(self, operation: PrefetchOperation) -> None:
+        if cst.active is not None:
+            cst.active.operation("query_queued", operation, operation.storage_hit_count)
+        self.prefetch_hit_queue.put(operation)
+
     def prefetch_thread_func(self):
         """
         Manage prefetching operations from storage backend to host memory.
@@ -1576,15 +1581,12 @@ class HiCacheController:
                     operation, storage_hit_count
                 )
 
-                # Record the TP-synced hit count; the scheduler thread decides
-                # at drain time whether to revoke (below threshold) or allocate.
+                # Publish only the rank-agreed, restorable boundary.
                 operation.hash_value = hash_value[
                     : (storage_hit_count // self.page_size)
                 ]
                 operation.storage_hit_count = storage_hit_count
-                if cst.active is not None:
-                    cst.active.operation("query_queued", operation, storage_hit_count)
-                self.prefetch_hit_queue.put(operation)
+                self._publish_prefetch_hit(operation)
 
             except Empty:
                 continue

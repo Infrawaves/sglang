@@ -55,6 +55,7 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     validate_buffer_only_stack,
 )
+from sglang.srt.mem_cache.buffer_mode.prefetch_ticket import LocalPrefetchWindow
 from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     PoolBeliefPolicy,
     StorageExistenceCache,
@@ -639,6 +640,12 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         # State initialization
         if self.buffer_pipeline is not None:
+            if get_memory().enable_hicache_async_prefetch:
+                window = LocalPrefetchWindow(
+                    self.cache_controller, self.buffer_pipeline
+                )
+                self.buffer_pipeline.local_prefetch = window
+                self.cache_controller.local_prefetch = window
             self.cache_controller.host_write_staged_tokens_fn = lambda: (
                 self.buffer_pipeline.write_staged_tokens_
             )
@@ -2671,8 +2678,8 @@ class UnifiedRadixCache(BasePrefixCache):
         for ct in self.tree_components:
             if ct == BASE_COMPONENT_TYPE:
                 continue
-            # Size the component's staging now; it is allocated at hit time,
-            # next to the KV staging, so the query holds no host memory.
+            # Size the component alongside KV. Only opt-in PP1 tickets
+            # reserve host slots before the query result arrives.
             prep = self.components[ct].prepare_prefetch(
                 last_host_node_id, prefetch_tokens=len(prefetch_key)
             )
@@ -2949,7 +2956,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._mark_prefetch_deadline_expired(operation)
 
         self.cache_controller.terminate_prefetch(operation)
-        if operation.host_indices is None:
+        if self.ongoing_prefetch[request].host_indices is None:
             if operation.deadline_expired:
                 self._finish_storage_prefetch(request, 0, reason="deadline")
             else:
@@ -3403,7 +3410,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         info = self.ongoing_prefetch[request]
-        if info.operation.host_indices is None:
+        if info.host_indices is None:
             self.cache_controller.terminate_prefetch(info.operation)
             self.revoke_pending_prefetch(request)
             return
@@ -3552,6 +3559,10 @@ class UnifiedRadixCache(BasePrefixCache):
                         self.storage_metrics_collector.log_prefetch_aux_alloc_failed_tokens(
                             num_tokens
                         )
+                    if getattr(cc, "local_prefetch", None) is not None:
+                        # The scheduler rolls back the entire tentative grant
+                        # locally after the TP vote, including partial sidecars.
+                        return False
                     cc.append_host_mem_release(extra_pools=taken)
                     for t in taken:
                         t.host_indices = None
@@ -3612,6 +3623,15 @@ class UnifiedRadixCache(BasePrefixCache):
         info = self.ongoing_prefetch.get(request)
         if info is None:
             return
+        if (
+            self.host_memory_mode == "buffer_only"
+            and getattr(info.operation, "local_ticket", None) is not None
+        ):
+            # A worker may already be filling the ticket. Only the synced
+            # hit drain knows whether to expect an ACK and who owns the slots.
+            assert info.host_indices is None
+            self._retire_ongoing_prefetch(request, None, None)
+            return
         if cst.leader is not None:
             cst.leader.operation(
                 "prefetch_retired",
@@ -3638,6 +3658,7 @@ class UnifiedRadixCache(BasePrefixCache):
         n_release: Optional[int],
         extra_release_counts: Optional[dict[PoolName, int]],
         log_metrics: bool,
+        retry_parked: bool = True,
     ) -> None:
         cc = self.cache_controller
 
@@ -3662,6 +3683,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     yield item
 
         buffer_mode = self.host_memory_mode == "buffer_only"
+        window = getattr(cc, "local_prefetch", None) if buffer_mode else None
 
         def _try_alloc_storage_hit(operation) -> bool:
             """Allocate the hit-sized bounce and launch the transfer.
@@ -3676,7 +3698,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.revoke_pending_prefetch(request)
                 return True
 
-            if buffer_mode and cc.prefetch_rate_limited():
+            # The asynchronous path votes on the entire fallback grant,
+            # including the rate limit, before any rank dispatches the IO.
+            if buffer_mode and window is None and cc.prefetch_rate_limited():
                 if cst.leader is not None:
                     cst.leader.operation(
                         "host_defer", operation, hit_tokens, reason="rate_limit"
@@ -3792,14 +3816,33 @@ class UnifiedRadixCache(BasePrefixCache):
             return True
 
         def _drain_and_alloc_storage_hit():
+            hits = _drain_queue(cc.prefetch_hit_queue, n_storage_hit)
+            if window is not None:
+                # Return unused reservations from this snapshot before an
+                # older parked read competes with the younger tickets.
+                hits = list(hits)
+                for operation in hits:
+                    window.last_consumed = operation.id
+                    if operation.local_ticket is not None:
+                        window.consume(operation)
+
             # Parked hits first (FIFO fairness with retries; buffer only).
-            if buffer_mode:
+            if buffer_mode and retry_parked:
                 parked = self.buffer_pipeline.pending_hit_allocs
                 while parked:
                     if not _try_alloc_storage_hit(parked[0]):
                         break
                     parked.popleft()
-            for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
+            for operation in hits:
+                granted = False
+                if window is not None:
+                    granted = operation.local_ticket is not None
+                    info = self.ongoing_prefetch.get(operation.handle)
+                    if info is None or info.operation is not operation:
+                        # A retry can already be using this same handle.
+                        if operation.host_indices is None:
+                            cc._finish_op_trace(operation)
+                        continue
                 if cst.leader is not None:
                     cst.leader.operation(
                         "hit_consumed", operation, operation.storage_hit_count
@@ -3862,6 +3905,16 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.revoke_pending_prefetch(request)
                     continue
                 self._account_prefetch_outcome(operation, revoked=False)
+                if granted:
+                    # The worker committed the whole grant. No second charge,
+                    # anchor trim, or IO submission. A zero-prefix read is
+                    # re-matched against live device coverage at admission.
+                    assert len(operation.host_indices) == hit_tokens
+                    operation.buffer_host_occupied_units = hit_tokens
+                    self.ongoing_prefetch[request] = info._replace(
+                        host_indices=operation.host_indices
+                    )
+                    continue
                 # A parked hit keeps its turn: a newer hit must not take the
                 # staging or anchor budget the parked head is waiting for.
                 parked_ahead = buffer_mode and bool(
@@ -3875,6 +3928,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
                     self.buffer_pipeline.pending_hit_allocs.append(operation)
+
+            if window is not None and not self.buffer_pipeline.pending_hit_allocs:
+                # Advance only AFTER all fallback IO puts, including retries.
+                window.resolved_through = window.last_consumed
 
         def _drain_ack_prefetch():
             for ack in _drain_queue(cc.ack_prefetch_queue, n_ack_prefetch):
@@ -3892,6 +3949,8 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
                         operation.pool_transfers_done = True
                 if ack.completed_req:
+                    if window is not None and operation.local_ticket is not None:
+                        window.finish(operation)
                     if cst.leader is not None:
                         cst.leader.operation(
                             "ack_consumed",
@@ -3973,13 +4032,52 @@ class UnifiedRadixCache(BasePrefixCache):
         _drain_release()
         _drain_extra_release()
 
+    @staticmethod
+    def _prefetch_queue_sizes(cc) -> tuple[int, int]:
+        if getattr(cc, "local_prefetch", None) is None:
+            return cc.prefetch_hit_queue.qsize(), cc.ack_prefetch_queue.qsize()
+        # Worker publishes hit -> IO -> ACK. Sample in reverse order so even
+        # an instantaneous read cannot retire before its hit is adopted.
+        acks = cc.ack_prefetch_queue.qsize()
+        return cc.prefetch_hit_queue.qsize(), acks
+
+    def drain_prefetch_before_admission(self) -> None:
+        """PP1 only. Pick up late hits and ACKs once, before choosing the batch.
+
+        Never branch on local queue availability before the TP vote. Take
+        both counts so an ACK for a newly published hit can be consumed safely.
+        Leave backups, releases, parked retries and policy clocks to the normal poll.
+        """
+        cc = self.cache_controller
+        # ongoing_prefetch is scheduler-owned and TP-synchronous. Idle
+        # polling and retired requests need no extra collective.
+        if cc is None or cc.local_prefetch is None or not self.ongoing_prefetch:
+            return
+        counts = torch.tensor(self._prefetch_queue_sizes(cc), dtype=torch.int)
+        self._all_reduce(counts, torch.distributed.ReduceOp.MIN)
+        hits, acks = counts.tolist()
+        if not (hits or acks):
+            return
+        if cst.leader is not None:
+            cst.leader.record(
+                "drain_counts", None, hits, acks, 0, 0, reason="admission"
+            )
+        self._drain_storage_control_queues_impl(
+            n_storage_hit=hits,
+            n_ack_prefetch=acks,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=True,
+            retry_parked=False,
+        )
+
     def drain_storage_control_queues(self) -> None:
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
         extra_pool_names = list(extra_release_queues)
         local_qsize_list = [
-            cc.prefetch_hit_queue.qsize(),
-            cc.ack_prefetch_queue.qsize(),
+            *self._prefetch_queue_sizes(cc),
             cc.ack_backup_queue.qsize(),
             cc.host_mem_release_queue.qsize(),
             *[
@@ -4029,6 +4127,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 name: None for name in cc.extra_host_mem_release_queues
             },
             log_metrics=False,
+            retry_parked=getattr(cc, "local_prefetch", None) is None,
         )
 
     # ---- HiCache: Storage backend lifecycle (delegated) ----
@@ -4107,8 +4206,7 @@ class UnifiedRadixCache(BasePrefixCache):
             load_acks = self._count_ready_acks(cc.ack_load_queue)
             storage_queue_sizes = (
                 (
-                    cc.prefetch_hit_queue.qsize(),
-                    cc.ack_prefetch_queue.qsize(),
+                    *self._prefetch_queue_sizes(cc),
                     cc.ack_backup_queue.qsize(),
                     cc.host_mem_release_queue.qsize(),
                     *(extra_release_queues[name].qsize() for name in extra_pool_names),

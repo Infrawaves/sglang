@@ -20,6 +20,20 @@ def handle_hicache(server_args: Any):
     2) Storage <-> layout compatibility (may rewrite layout).
     """
     cfg = resolving_view(server_args)
+    if cfg.enable_hicache_async_prefetch and not (
+        cfg.enable_hierarchical_cache
+        and cfg.hicache_host_memory_mode == "buffer_only"
+        and cfg.hicache_storage_backend == "mooncake"
+        and cfg.pp_size == 1
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.attn_dp_size == 1
+        and not cfg.enable_dp_attention
+        and not cfg.enable_unified_cache_external_linker
+    ):
+        raise ValueError(
+            "--enable-hicache-async-prefetch requires PP1 disaggregated prefill "
+            "with buffer_only Mooncake HiCache, without DP attention or an external linker."
+        )
     config = cfg.unified_cache_external_linker_config
     if config is not None and not isinstance(config, dict):
         raise ValueError(
