@@ -15,6 +15,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention.dsa import dsa_prefill_cuda_graph as graph_split
+from sglang.srt.layers.attention.dsa import utils as dsa_utils
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp import interleave
 from sglang.srt.layers.cp import padding as cp_padding
@@ -387,6 +388,27 @@ class TestCpGateUnderDcp(CustomTestCase):
             return InterleaveCPStrategy(cp_size=N).can_apply(
                 sum(e for _, e in requests), batch
             )
+
+    def test_dsa_interleave_respects_short_tail_ownership(self):
+        with (
+            _topology(rank=0),
+            patch.object(
+                cp_utils, "get_cp_strategy", return_value=InterleaveCPStrategy(cp_size=N)
+            ),
+            patch.object(dsa_utils, "is_dsa_prefill_cp_interleave", return_value=True),
+            patch.object(dsa_utils, "get_parallel", interleave.get_parallel),
+        ):
+            # Same four tokens, but only staggered prefixes cover all four ranks.
+            for second_prefix, expected in [(0, False), (2, True)]:
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    input_ids=torch.arange(4),
+                    extend_seq_lens_cpu=[2, 2],
+                    seq_lens_cpu=torch.tensor([2, second_prefix + 2]),
+                )
+                self.assertEqual(
+                    dsa_utils.can_dsa_prefill_cp_interleave(batch), expected
+                )
 
     def test_batch_missing_a_rank_runs_without_cp(self):
         # Positions 0..1 twice cover ranks 0..1 only; 63..64 covers ranks 3 and 0.
