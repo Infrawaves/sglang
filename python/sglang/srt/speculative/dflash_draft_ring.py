@@ -118,6 +118,8 @@ class DFlashDraftKVRing:
         with torch.cuda.use_mem_pool(mem_pool) if mem_pool else nullcontext():
             self.min_pos = torch.zeros(req_pool_rows, dtype=torch.int32, device=device)
         self._floor_rids: Dict[int, str] = {}
+        # The prefill worker reads only the rows the ring keeps.
+        self.tail_only = False
         self._fused_block_locs = envs.SGLANG_OPT_DFLASH_RING_LOCS_FUSED.get()
 
     def locs(

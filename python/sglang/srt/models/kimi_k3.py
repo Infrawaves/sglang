@@ -6,6 +6,7 @@
 #   - MLA output gate (mla_use_output_gate)
 #   - Full-rank KDA gate (use_full_rank_gate)
 
+import functools
 import logging
 import math
 import os
@@ -34,6 +35,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import zero_copy_context
+from sglang.srt.layers.attention.linear import kda_cp_fast
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
 from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
 from sglang.srt.layers.aux_hidden_states import (
@@ -141,6 +143,7 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods
     AttnForwardMethod,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, MoEGate
+from sglang.srt.models.kimi_k3_expert_placement import load_expert_placement
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3MultiModalProjector,
     KimiK3VisionTower,
@@ -820,6 +823,8 @@ class KimiK3MoE(nn.Module):
                 )
                 else None
             )
+            # Set by post-load quantization (SGLANG_K3_LATENT_DOWN_FP8).
+            self.latent_down_fp8 = False
             self.routed_expert_down_proj = ReplicatedLinear(
                 hidden_size,
                 self.moe_hidden_size,
@@ -893,7 +898,12 @@ class KimiK3MoE(nn.Module):
                 self.gate,
                 self.routed_expert_down_proj,
             ]
-        elif envs.SGLANG_K3_FUSED_FRONT.get():
+        elif (
+            envs.SGLANG_K3_FUSED_FRONT.get()
+            # The merged front is one bf16 GEMM; an MXFP8 down-projection leaves
+            # it and shares its quantized input with the shared experts instead.
+            and not envs.SGLANG_K3_LATENT_DOWN_FP8.get()
+        ):
             # Merge the router gate into the latent down-proj so one GEMM reads
             # hidden_states once: the 896-row gate alone is too few to use the
             # machine well; folded into the 3584-row down-proj it is near-free.
@@ -1020,6 +1030,7 @@ class KimiK3MoE(nn.Module):
         topk_output,
         *,
         valid_token_count: Optional[torch.Tensor] = None,
+        join_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """Routed experts via deep_gemm MegaMoE: fused a2a dispatch + grouped
         GEMMs + SiTU + combine over the EP-group symmetric buffer. Semantically
@@ -1101,6 +1112,10 @@ class KimiK3MoE(nn.Module):
             dtype=torch.bfloat16,
             device=routed_input.device,
         )
+        if join_event is not None:
+            # MegaMoE holds nearly every SM until it ends. Letting the shared MLP
+            # finish first keeps its activation off the few reserved SMs.
+            torch.cuda.current_stream().wait_event(join_event)
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             deep_gemm.fp8_fp4_mega_moe(
                 y,
@@ -1513,7 +1528,7 @@ class KimiK3MoE(nn.Module):
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_output = weight_stream.forward(
-                        self.shared_experts, hidden_states
+                        self.shared_experts, hidden_states, fp8_input
                     )
                     shared_event = self.alt_stream.record_event()
             elif self._shared_experts_side_comm:
@@ -1552,7 +1567,15 @@ class KimiK3MoE(nn.Module):
                 wait_shared_gather()
                 expert_output = (
                     self._forward_mega_experts(
-                        expert_input, topk_output, valid_token_count=valid_token_count
+                        expert_input,
+                        topk_output,
+                        valid_token_count=valid_token_count,
+                        join_event=(
+                            shared_event
+                            if weight_stream is not None
+                            and envs.SGLANG_K3_SHARED_EXPERTS_BEFORE_MEGA_MOE.get()
+                            else None
+                        ),
                     )
                     if self._use_mega_moe
                     else self.experts(expert_input, topk_output)
@@ -1637,6 +1660,11 @@ class KimiK3MoE(nn.Module):
             # fp32 logits reach the radix router from moe_fused_gate.
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
+        # One MXFP8 copy of the input for the down-projection and the shared
+        # experts; the tail join on shared_event outlives it.
+        fp8_input = None
+        if routed_input is None and self.latent_down_fp8 and hidden_states.shape[0] > 0:
+            fp8_input = kda_cp_fast.quant_mxfp8(hidden_states.contiguous())
         if not (_is_npu and self._sbo_shared_overlap):
             issue_shared()
 
@@ -1663,6 +1691,10 @@ class KimiK3MoE(nn.Module):
                 # quantized matmul does not accept an empty activation, so
                 # materialize its shape-only result without launching GEMM.
                 routed_input = hidden_states.new_empty((0, self.moe_hidden_size))
+            elif fp8_input is not None:
+                routed_input = kda_cp_fast.matmul_mxfp8(
+                    fp8_input, self.routed_expert_down_proj
+                )
             else:
                 routed_input, _ = self.routed_expert_down_proj(hidden_states)
         expert_output = run_experts(routed_input, topk_output)
@@ -3092,8 +3124,16 @@ def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
         and _uses_latent_moe(config)
         and not (is_dp_attention_enabled() and not _uses_ep_a2a())
         # A prefill-CP extend gathers the MoE input over attention CP, so
-        # its output rows are not this rank's residual rows.
-        and get_parallel().attn_cp_size == 1
+        # its output rows are not this rank's residual rows; with an EP
+        # all-to-all under CP-TP group sharing it keeps the CP rows.
+        and (
+            get_parallel().attn_cp_size == 1
+            or (
+                envs.SGLANG_K3_CP_MOE_WRITES_STREAM.get()
+                and get_parallel().enable_cp_tp_group_sharing
+                and _uses_ep_a2a()
+            )
+        )
     )
 
 
@@ -3250,6 +3290,8 @@ class KimiK3DecoderLayer(nn.Module):
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
             )
+        # kda_cp_fast.DenseMlpRows of a dense layer, built after weight loading.
+        self.mlp_rows = None
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -3403,14 +3445,42 @@ class KimiK3DecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture_gathered=capture_gathered
-        )
-        hidden_states = self._run_self_attn(
-            hidden_states, positions, forward_batch, zero_allocator
-        )
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        cp_fast = getattr(self.self_attn, "cp_fast", None)
+        mlp_rows = self.mlp_rows if is_interleave_extend(forward_batch) else None
+        ffn_gather = kda_cp_fast.skip("gather") if mlp_rows else nullcontext()
+        if (
+            cp_fast is not None
+            and capture_gathered is None
+            and is_interleave_extend(forward_batch)
+            and forward_batch.attn_cp_metadata.total_seq_lens
+            >= envs.SGLANG_K3_KDA_CP_FAST_MIN_TOKENS.get()
+        ):
+            with kda_cp_fast.skip("gather"):
+                hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = cp_fast.forward(
+                hidden_states,
+                forward_batch,
+                on_gathered=functools.partial(
+                    self._prefetch_shared_weights, num_rows=hidden_states.shape[0]
+                ),
+            )
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+            with kda_cp_fast.skip("reduce_scatter"), ffn_gather:
+                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        else:
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states, forward_batch, capture_gathered=capture_gathered
+            )
+            hidden_states = self._run_self_attn(
+                hidden_states, positions, forward_batch, zero_allocator
+            )
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+            with ffn_gather:
+                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if mlp_rows:
+            hidden_states = mlp_rows(hidden_states)
+            with kda_cp_fast.skip("ffn_exit"):
+                return self.ffn_boundary.finish(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -3942,8 +4012,11 @@ class KimiK3LinearForCausalLM(nn.Module):
         ), "ckpt expert names diverged from _EXPERT_WEIGHT_NAME; no expert would load"
 
         num_hidden_layers = self.config.num_hidden_layers
+        placement = load_expert_placement(self.config)
         for args in weights:
             name, loaded_weight = args[:2]
+            if placement is not None:
+                name, loaded_weight = placement.apply(name, loaded_weight)
             kwargs = args[2] if len(args) > 2 else {}
             if name.endswith(".weight_scale") and loaded_weight.ndim == 4:
                 loaded_weight = loaded_weight[:, 0, :, 0]
@@ -4203,9 +4276,40 @@ class KimiK3LinearForCausalLM(nn.Module):
                 bias = layer.mlp.gate.e_score_correction_bias
                 if bias.dtype != torch.float32:
                     bias.data = bias.data.to(torch.float32)
+                up_proj = layer.mlp.routed_expert_up_proj
+                if (
+                    envs.SGLANG_K3_LATENT_UP_FP8.get()
+                    and up_proj is not None
+                    and up_proj.weight.dtype == torch.bfloat16
+                ):
+                    kda_cp_fast.quantize_linears(up_proj)
+                    layer.mlp._gemm_ag_up_eligible = False
+                down_proj = layer.mlp.routed_expert_down_proj
+                if (
+                    envs.SGLANG_K3_LATENT_DOWN_FP8.get()
+                    and down_proj is not None
+                    and down_proj.weight.dtype == torch.bfloat16
+                ):
+                    assert layer.mlp._front_w is None, "still merged with the gate"
+                    kda_cp_fast.quantize_linears(down_proj)
+                    layer.mlp.latent_down_fp8 = True
+            elif (
+                envs.SGLANG_K3_DENSE_MLP_CP_FP8.get()
+                and get_parallel().enable_cp_tp_group_sharing
+            ):
+                layer.mlp_rows = kda_cp_fast.DenseMlpRows(layer.mlp)
             if isinstance(layer.self_attn, KimiK3DeltaAttention):
                 layer.self_attn._merge_bfa_weights()
+                layer.self_attn.cp_fast = kda_cp_fast.maybe_build(layer.self_attn)
                 layer.self_attn._prepare_fused_decode()
+            if (
+                isinstance(layer.self_attn, KimiK3MLAAttention)
+                and envs.SGLANG_K3_MLA_CP_FP8.get()
+                and layer.self_attn.use_output_gate
+            ):
+                kda_cp_fast.quantize_linears(
+                    layer.self_attn.o_proj, layer.self_attn.g_proj
+                )
             if (
                 isinstance(layer.self_attn, KimiK3MLAAttention)
                 and layer.self_attn.indexer is not None

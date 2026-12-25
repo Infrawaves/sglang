@@ -24,6 +24,7 @@ from sglang.srt.distributed import (
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.layers.attention.linear import kda_cp_fast
 from sglang.srt.layers.cp.interleave import (
     attn_cp_interleave_gather,
 )
@@ -568,6 +569,8 @@ def _then_attn_cp_gather(
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
+    if kda_cp_fast.skips("gather"):
+        return hidden_states, residual
     return attn_cp_interleave_gather(hidden_states), residual
 
 

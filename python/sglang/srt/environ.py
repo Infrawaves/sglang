@@ -1879,6 +1879,9 @@ class Envs:
     # window + verify-block rows instead of one row per target slot. On by default;
     # resolved at startup to off for drafts or backends it does not fit.
     SGLANG_DFLASH_DRAFT_KV_RING = EnvBool(True)
+    # With the ring and prefill CP + DCP: gather and project only the last positions
+    # of each request the ring keeps, not every prefilled row.
+    SGLANG_DFLASH_PREFILL_TAIL_GATHER = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
@@ -2067,6 +2070,10 @@ class Envs:
     # Sequences a captured KDA extend bucket accepts; a larger prefill batch on
     # any dp rank runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
+    # Same bound for buckets above 2048 tokens, which then run FlashInfer KDA's
+    # two-kernel route, the faster one for long sequences (0: neither). Only
+    # with prefill context parallelism.
+    SGLANG_KDA_PREFILL_GRAPH_LARGE_BUCKET_MAX_SEQS = EnvInt(0)
     # Experimental: breakable prefill CUDA graphs capture the Triton GDN extend
     # instead of breaking at every GDN layer (layers/attention/linear/
     # gdn_prefill_graph.py).
@@ -2430,9 +2437,16 @@ class Envs:
     # with one per-forward row plan instead of per-request loops; every rank
     # sends the same collective either way.
     SGLANG_OPT_DSA_DCP_BATCHED_GATHER = EnvBool(False)
+    # PCP+DCP prefill: gather a DSA layer's KV on a side stream while the indexer
+    # scores, instead of after it, and use the row plan above in graph breaks too.
+    SGLANG_DSA_DCP_EARLY_KV_GATHER = EnvBool(False)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
+    # Fixed budget for the same scratch, in place of the fraction of whatever is
+    # free at the first large prefill (0 = use the fraction). The chunk count sets
+    # the cost: at 3.3 GiB of logits, 6 chunks take 1.6x the time of 2.
+    SGLANG_DSA_MQA_LOGITS_BUDGET_MB = EnvInt(0)
     # Requires a DeepGEMM paged-MQA scheduler supporting batches > SM count
     # (0.2.3 does); set to 0 for an older DeepGEMM.
     SGLANG_DSA_FULL_BATCH_MQA = EnvBool(True)
@@ -2602,6 +2616,45 @@ class Envs:
     # the weight bytes are fixed per layer while the activation bytes scale
     # with rows, so re-tune from a prefill-length sweep.
     SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS = EnvInt(1024)
+    # Kimi-K3.1 KDA under prefill CP with CP-TP group sharing (eager extends):
+    # replace o_proj's full-width reduce-scatter by an all-to-all of the
+    # attention output and one full-weight o_proj on this rank's rows. Keeps a
+    # full o_proj weight per rank. See layers/attention/linear/kda_cp_fast.py.
+    SGLANG_K3_KDA_CP_FAST = EnvBool(False)
+    # On top of it, run [q,k,v,g] and o_proj in MXFP8 and gather the attention
+    # input as fp8 + scales. Changes numerics.
+    SGLANG_K3_KDA_CP_FP8 = EnvBool(False)
+    # On top of both, project the gathered rows as they arrive and let the causal
+    # conv read them in sequence order, instead of a reordering copy. Same results;
+    # needs the captured KDA extend.
+    SGLANG_K3_KDA_CP_ROWS_CONV = EnvBool(False)
+    # Shared-expert weight streaming in MXFP8 (1x32 blocks): half the bytes per
+    # layer and FP8 GEMMs. The bf16 shards stay for batches below MIN_ROWS.
+    # Changes numerics.
+    SGLANG_K3_SHARED_EXPERTS_STREAM_FP8 = EnvBool(False)
+    # JSON file with "physical_to_logical_map" (layers x experts): load the experts in
+    # this order and permute the router to match, to even the MegaMoE rank load.
+    SGLANG_K3_EXPERT_PLACEMENT = EnvStr(None)
+    # MXFP8 o_proj and output gate in the MLA layers, quantized from bf16 at load.
+    SGLANG_K3_MLA_CP_FP8 = EnvBool(False)
+    # MXFP8 latent up-projection of the MoE layers, quantized from bf16 at load.
+    SGLANG_K3_LATENT_UP_FP8 = EnvBool(False)
+    # Same for the latent down-projection; its quantized input is shared with the
+    # streamed or resident MXFP8 shared experts.
+    SGLANG_K3_LATENT_DOWN_FP8 = EnvBool(False)
+    # Under CP-TP group sharing with an EP all-to-all, let the MoE write the residual
+    # stream in its tail add (one 3-way add for two). Same results.
+    SGLANG_K3_CP_MOE_WRITES_STREAM = EnvBool(False)
+    # Keep the full MXFP8 shared experts of every layer on each GPU instead of
+    # streaming them (needs STREAM_FP8): about 9 GB more per GPU, no copies.
+    SGLANG_K3_SHARED_EXPERTS_RESIDENT = EnvBool(False)
+    # Finish the weight-streamed shared experts before MegaMoE takes the SMs.
+    SGLANG_K3_SHARED_EXPERTS_BEFORE_MEGA_MOE = EnvBool(False)
+    # Dense FFN layers under CP-TP group sharing: run on this rank's CP rows with
+    # full-width MXFP8 weights instead of gathering all rows for a TP shard.
+    SGLANG_K3_DENSE_MLP_CP_FP8 = EnvBool(False)
+    # Fewer new tokens than this keep the default KDA path.
+    SGLANG_K3_KDA_CP_FAST_MIN_TOKENS = EnvInt(2049)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)

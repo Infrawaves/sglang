@@ -1,5 +1,7 @@
 """Fixed-capacity FlashInfer KDA plans for breakable prefill graphs."""
 
+from contextlib import contextmanager, nullcontext
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -7,8 +9,30 @@ import torch.nn.functional as F
 from sglang.kernels.ops.attention.kda_input_pack import contiguous_kda_inputs
 
 
+@contextmanager
+def _two_kernel_route():
+    """FlashInfer picks its faster two-kernel route from the number of sequence
+    slots. In a graph most slots are empty, so that rule sees a crowd that is not
+    there; compile with the route fixed instead."""
+    from flashinfer.kda_kernels import kda_chunked_bt16
+
+    compile_auto = kda_chunked_bt16.compile
+    kda_chunked_bt16.compile = lambda **kw: compile_auto(**{**kw, "mode": "decomp"})
+    try:
+        yield
+    finally:
+        kda_chunked_bt16.compile = compile_auto
+
+
 class FlashInferKDAPrefillGraph:
-    def __init__(self, *, wrapper_cls, num_tokens, max_seqs, track, device):
+    # Scratch of the two-kernel route (~150 MB at 16K tokens). Layers run one after
+    # another on one stream, so all plans share the largest one.
+    _scratch = None
+
+    def __init__(
+        self, *, wrapper_cls, num_tokens, max_seqs, track, device, two_kernel=False
+    ):
+        self.route = _two_kernel_route if two_kernel else nullcontext
         self.wrapper_cls = wrapper_cls
         # A workspace can be captured only once: each layer owns its plan.
         self.wrappers = {}
@@ -23,8 +47,8 @@ class FlashInferKDAPrefillGraph:
 
     def fill(self, meta, extend_seq_lens, track_rows):
         self.cu_seqlens.copy_(meta.cu_seqlens)
-        # Empty padded sequences may read their initial state, but do not write
-        # it. FlashInfer does not accept Triton's negative state-slot sentinel.
+        # FlashInfer does not accept Triton's negative state-slot sentinel. Empty
+        # padded sequences read and rewrite slot 0, which the allocator reserves.
         self.cache_indices.copy_(meta.cache_indices.clamp_min(0))
         if self.track:
             counts = np.asarray(extend_seq_lens, dtype=np.int64) // 64
@@ -44,8 +68,6 @@ class FlashInferKDAPrefillGraph:
             self.checkpoint_indices.copy_(
                 torch.from_numpy(indices).pin_memory(), non_blocking=True
             )
-        for wrapper in self.wrappers.values():
-            wrapper.plan(self.cu_seqlens)
 
     def run(self, *, layer, q, k, v, g, beta, ssm_states, h_track):
         num_tokens = q.shape[1]
@@ -61,7 +83,14 @@ class FlashInferKDAPrefillGraph:
         if wrapper is None:
             wrapper = self.wrapper_cls(q.device)
             wrapper.plan(self.cu_seqlens)
+            # Every layer reads this bucket's one offsets buffer, so fill()
+            # refreshes all plans with a single copy.
+            wrapper._impl.cu_seqlens_buf = self.cu_seqlens
             self.wrappers[layer.layer_id] = wrapper
+            if FlashInferKDAPrefillGraph._scratch is not None:
+                wrapper._impl.workspace.__dict__["_cute_dsl_workspace"] = (
+                    FlashInferKDAPrefillGraph._scratch
+                )
         checkpoints = {}
         if self.track:
             checkpoints = dict(
@@ -71,21 +100,27 @@ class FlashInferKDAPrefillGraph:
                 checkpoint_every_n_tokens=64,
             )
         q, k, v, g, beta = contiguous_kda_inputs(q, k, v, g, beta)
-        return wrapper.run(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            A_log=layer.A_log.reshape(-1).float().contiguous(),
-            dt_bias=layer.dt_bias.reshape(-1).float().contiguous(),
-            initial_state=ssm_states,
-            ssm_state_indices=self.cache_indices,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            lower_bound=layer.lower_bound,
-            beta_is_logit=True,
-            output=torch.empty_like(q),
-            **checkpoints,
-        )[0][:, :num_tokens]
+        with self.route():
+            out = wrapper.run(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                A_log=layer.A_log.reshape(-1).float().contiguous(),
+                dt_bias=layer.dt_bias.reshape(-1).float().contiguous(),
+                initial_state=ssm_states,
+                ssm_state_indices=self.cache_indices,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                lower_bound=layer.lower_bound,
+                beta_is_logit=True,
+                output=torch.empty_like(q),
+                **checkpoints,
+            )[0][:, :num_tokens]
+        scratch = wrapper._impl.workspace.__dict__.get("_cute_dsl_workspace")
+        shared = FlashInferKDAPrefillGraph._scratch
+        if scratch is not None and (shared is None or scratch.numel() > shared.numel()):
+            FlashInferKDAPrefillGraph._scratch = scratch
+        return out

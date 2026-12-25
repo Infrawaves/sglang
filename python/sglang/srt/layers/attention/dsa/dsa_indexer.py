@@ -306,6 +306,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _MQA_LOGITS_MAX_BYTES_ROCM = MQA_LOGITS_MAX_BYTES_ROCM
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
+    # Set per forward by CpAttentionOverlap for start_early_kv_gather: this rank's
+    # new (k_nope, k_rope) rows, and the attention layer that owns the KV.
+    early_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    early_kv_layer: tuple = ()
 
     @staticmethod
     def _mqa_logits_free_mem_fraction() -> float:
@@ -1736,13 +1740,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     indexer_seq_lens_cpu,
                 )
             # Graph segments recompute from their own (static) inputs.
-            in_graph = _is_in_piecewise_or_breakable_cuda_graph()
+            in_graph = (
+                _is_in_piecewise_or_breakable_cuda_graph()
+                and not envs.SGLANG_DSA_DCP_EARLY_KV_GATHER.get()
+            )
             k_fp8, k_scale = self._dcp_gather_index_k(
                 layer_id,
                 *whole_batch,
                 local=None if in_graph else metadata.get_dcp_index_k_local(),
                 row_plan=None if in_graph else metadata.get_dcp_row_plan(),
             )
+            early_kv, self.early_kv = self.early_kv, None
+            if early_kv is not None:
+                backend = get_attn_backend()
+                getattr(backend, "full_attn_backend", backend).start_early_kv_gather(
+                    self.early_kv_layer[0], forward_batch, *early_kv
+                )
         else:
             seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
             max_seq_len = torch.max(indexer_seq_lens_cpu).item()
@@ -1848,6 +1861,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
             max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
             max_rows = min(max_rows, q_offset)
+            if _is_cuda and envs.SGLANG_DSA_MQA_LOGITS_BUDGET_MB.get():
+                # DeepGEMM deals blocks of 128 / heads query rows to the SMs in
+                # turn, so a chunk that is not whole turns pays for a partial one.
+                sms = self.sm_count - int(self.logits_with_pp_recv)
+                turn = sms * (128 // max(q_fp8.shape[1], 32))
+                max_rows -= max_rows % turn if max_rows > turn else 0
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
@@ -2462,6 +2481,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 topk_result=topk_result,
                 x_s=x_parts[1] if len(x_parts) > 1 else None,
                 x_bf16=x_parts[2] if len(x_parts) > 2 else None,
+                kv_nope=self.early_kv[0] if self.early_kv is not None else None,
+                kv_rope=self.early_kv[1] if self.early_kv is not None else None,
             )
             result = _broadcast_indexer_topk_from_rank0(
                 topk_result if return_indices else None

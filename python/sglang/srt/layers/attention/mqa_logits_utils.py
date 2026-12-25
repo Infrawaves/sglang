@@ -43,6 +43,8 @@ def mqa_logits_row_bytes(num_cols: int) -> int:
 
 def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
     """Budget from configuration alone (no device query); safe during graph capture."""
+    if fixed_mb := envs.SGLANG_DSA_MQA_LOGITS_BUDGET_MB.get():
+        return fixed_mb << 20
     total_mem = get_device_module().get_device_properties(device_index).total_memory
     total_mem_budget = int(total_mem * MQA_LOGITS_TOTAL_MEM_FRACTION)
     mem_fraction_static = get_schedule().mem_fraction_static
@@ -58,9 +60,11 @@ def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
 
 def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
     """Static budget capped by current free memory; mem_get_info syncs, so
-    callers pass allow_sync=False under CUDA graph capture."""
+    callers pass allow_sync=False under CUDA graph capture. A fixed budget
+    (SGLANG_DSA_MQA_LOGITS_BUDGET_MB) is taken as is."""
     budget = mqa_logits_static_budget_bytes(device_index=device_index)
-    if allow_sync and not is_xpu():
+    fixed = envs.SGLANG_DSA_MQA_LOGITS_BUDGET_MB.get() > 0
+    if allow_sync and not fixed and not is_xpu():
         free_mem, _ = torch.cuda.mem_get_info(device_index)
         budget = min(int(free_mem * mqa_logits_free_mem_fraction()), budget)
     if is_hip():

@@ -683,10 +683,37 @@ class DSAInterleaveCPIndexerOverlap:
             and not backend.use_mha
         )
 
+    def _can_gather_early(self):
+        from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        backend = get_attn_backend()
+        # KDA models wrap the DSA backend in a hybrid one.
+        backend = getattr(backend, "full_attn_backend", backend)
+        return (
+            getattr(backend, "dcp_early_kv_gather", False)
+            and writes_owned_kv_only(self.forward_batch)
+            and self.attention.rotary_emb is None
+            and uses_raw_fp8_dsa_kv_layout(getattr(backend, "dsa_prefill_impl", None))
+            and not backend.use_mha
+        )
+
     def run_indexer(self, *, k_nope, latent_cache, **indexer_args):
         attention = self.attention
         if not self._can_overlap():
-            return attention.indexer(**indexer_args)
+            if not self._can_gather_early():
+                return attention.indexer(**indexer_args)
+            indexer = attention.indexer
+            # A tuple, so the module is not registered under the indexer.
+            indexer.early_kv_layer = (attention.attn_mqa,)
+            indexer.early_kv = (
+                k_nope.reshape(-1, attention.kv_lora_rank),
+                latent_cache[..., attention.kv_lora_rank :],
+            )
+            try:
+                return indexer(**indexer_args)
+            finally:
+                indexer.early_kv = None
         if attention.rotary_emb is not None:
             self._deferred = indexer_args
             return None

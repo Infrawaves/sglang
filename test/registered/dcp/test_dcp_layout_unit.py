@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.dsa.dcp_row_plan import (
     build_dcp_row_plan,
     dcp_gather_index_k_planned,
     dcp_gather_kv_rows_planned,
+    dcp_kv_gather_buffers,
 )
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.dcp import layout as dcp_layout
@@ -218,8 +219,13 @@ class TestDcpRowPlanGather(CustomTestCase):
 
     def test_kv_gather_restores_position_order_and_zero_pads_pages(self):
         page, width = 64, 656
-        for case, (lens, dcp_size) in enumerate(self.CASES):
-            with self.subTest(lens=lens, dcp_size=dcp_size):
+        cases = [
+            (case, *lens_and_size, given)
+            for case, lens_and_size in enumerate(self.CASES)
+            for given in (False, True)
+        ]
+        for case, lens, dcp_size, given in cases:
+            with self.subTest(lens=lens, dcp_size=dcp_size, given_buffers=given):
                 cache = torch.randint(
                     0,
                     256,
@@ -237,7 +243,14 @@ class TestDcpRowPlanGather(CustomTestCase):
                         dcp_rank=rank,
                         device=torch.device("cpu"),
                     )
-                    return dcp_gather_kv_rows_planned(cache, plan, page_size=page)
+                    buffers = None
+                    if given:  # reused memory: every byte must be overwritten
+                        buffers = dcp_kv_gather_buffers(cache, plan, page_size=page)
+                        for buffer in buffers:
+                            buffer.fill_(0xAB)
+                    return dcp_gather_kv_rows_planned(
+                        cache, plan, page_size=page, buffers=buffers
+                    )
 
                 expected = cache[cache_rows]
                 pad = -expected.shape[0] % page

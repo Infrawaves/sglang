@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -31,6 +32,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_schedule,
     get_spec,
+    get_stream,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,6 +88,7 @@ from sglang.srt.layers.attention.dsa.dcp_row_plan import (
     DcpRowPlan,
     build_dcp_row_plan,
     dcp_gather_kv_rows_planned,
+    dcp_kv_gather_buffers,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
@@ -844,7 +847,12 @@ class DeepseekSparseAttnBackend(
         self.attn_dcp_size = get_parallel().attn_dcp_size if sharded_dcp else 1
         self.attn_dcp_rank = get_parallel().attn_dcp_rank if sharded_dcp else 0
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
-        self.dcp_batched_gather = envs.SGLANG_OPT_DSA_DCP_BATCHED_GATHER.get()
+        self.dcp_early_kv_gather = envs.SGLANG_DSA_DCP_EARLY_KV_GATHER.get()
+        self.dcp_batched_gather = (
+            envs.SGLANG_OPT_DSA_DCP_BATCHED_GATHER.get() or self.dcp_early_kv_gather
+        )
+        # (layer id, gathered KV, its buffers) from start_early_kv_gather to the attention
+        self._early_kv: Optional[Tuple[int, torch.Tensor, Optional[tuple]]] = None
         self.real_page_span = self.physical_page_size * self.attn_dcp_size
         if self.attn_dcp_size > 1 and self.dsa_index_kpool > 1:
             raise ValueError("DSA index kpool does not support --dcp-size > 1.")
@@ -1505,8 +1513,56 @@ class DeepseekSparseAttnBackend(
             return metadata.page_table_1.shape[1]
         return self.req_to_token.shape[1]
 
+    def _dcp_row_plan_in_breaks(self) -> bool:
+        # A breakable graph's breaks run eagerly on the live batch, and the replay
+        # rebuilds this metadata from it, so its plan holds there as well.
+        return self.dcp_early_kv_gather or not self._is_in_breakable_cuda_graph()
+
+    def start_early_kv_gather(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        k: torch.Tensor,
+        k_rope: torch.Tensor,
+    ) -> None:
+        """Write this rank's new KV rows and gather the batch's KV on a side
+        stream. The indexer calls it right after its index-K gather, which must
+        stay first on the shared communicator: scoring waits for that one."""
+        main = torch.cuda.current_stream()
+        side = get_stream("dsa_cp_kv")
+        key = self.kv_layers.read(layer.layer_id).key()
+        # Memory from the main stream's pool, held until the main stream has joined
+        # the side one: it can be reused right after. Side-stream memory would stay
+        # taken until the GPU gets there, a new set for every layer queued ahead.
+        plan = self.forward_metadata.dcp_row_plan
+        buffers = plan and dcp_kv_gather_buffers(
+            key.view(torch.uint8).view(-1, self.kv_cache_dim),
+            plan,
+            page_size=self.physical_page_size,
+        )
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            cache_loc, k, k_rope = owned_kv_write(forward_batch, k, k_rope)
+            self.kv_layers.layer(layer.layer_id).store_mla(layer, cache_loc, k, k_rope)
+            kv = self.dcp_gather_kv_cache(
+                key, forward_batch, self.forward_metadata, buffers=buffers
+            )
+        self._early_kv = (layer.layer_id, kv, buffers)
+
+    def _take_early_kv(self, layer_id: int) -> Optional[torch.Tensor]:
+        early, self._early_kv = self._early_kv, None
+        if early is None:
+            return None
+        assert early[0] == layer_id, (early[0], layer_id)
+        torch.cuda.current_stream().wait_stream(get_stream("dsa_cp_kv"))
+        return early[1]
+
     def dcp_gather_kv_cache(
-        self, kv_cache: torch.Tensor, forward_batch: ForwardBatch, metadata: DSAMetadata
+        self,
+        kv_cache: torch.Tensor,
+        forward_batch: ForwardBatch,
+        metadata: DSAMetadata,
+        buffers: Optional[tuple] = None,
     ) -> torch.Tensor:
         # DCP prefill: the batch's KV rows from all ranks, request after request
         # in position order, padded to whole pages (the ragged top-k layout)
@@ -1515,10 +1571,13 @@ class DeepseekSparseAttnBackend(
             metadata.dcp_row_plan is not None
             # Graph segments keep the per-request path over their static inputs.
             and not self._is_in_tc_piecewise_cuda_graph()
-            and not self._is_in_breakable_cuda_graph()
+            and self._dcp_row_plan_in_breaks()
         ):
             return dcp_gather_kv_rows_planned(
-                rows, metadata.dcp_row_plan, page_size=self.physical_page_size
+                rows,
+                metadata.dcp_row_plan,
+                page_size=self.physical_page_size,
+                buffers=buffers,
             ).view(kv_cache.dtype)
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
@@ -1898,7 +1957,7 @@ class DeepseekSparseAttnBackend(
             and not kv_shard_extend
             # Graph segments gather from their static inputs and drop both plans.
             and not self._is_in_tc_piecewise_cuda_graph()
-            and not self._is_in_breakable_cuda_graph()
+            and self._dcp_row_plan_in_breaks()
         )
         dcp_row_plan = (
             self._build_dcp_row_plan(forward_batch.seq_lens_cpu, dcp_local_kv_rows)
@@ -4815,7 +4874,8 @@ class DeepseekSparseAttnBackend(
             merge_query = False
 
             # Save KV cache if requested
-        if save_kv_cache:
+        early_kv = self._take_early_kv(layer.layer_id)
+        if save_kv_cache and early_kv is None:
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
@@ -4830,9 +4890,12 @@ class DeepseekSparseAttnBackend(
                 cache_loc, k, k_rope = owned_kv_write(forward_batch, k, k_rope)
             self.kv_layers.layer(layer.layer_id).store_mla(layer, cache_loc, k, k_rope)
 
-        k_cache = self.kv_layers.read(layer.layer_id).key()
-        if sharded_dcp and not dcp_partial:
-            k_cache = self.dcp_gather_kv_cache(k_cache, forward_batch, metadata)
+        if early_kv is not None:
+            k_cache = early_kv
+        else:
+            k_cache = self.kv_layers.read(layer.layer_id).key()
+            if sharded_dcp and not dcp_partial:
+                k_cache = self.dcp_gather_kv_cache(k_cache, forward_batch, metadata)
         kv_cache = k_cache.view(
             -1, self.physical_page_size, self.kv_cache_dim
         ).unsqueeze(1)
@@ -4944,6 +5007,7 @@ class DeepseekSparseAttnBackend(
                 partial=self.dcp_size > 1 or dcp_partial,
                 clamp_lengths=not dcp_partial,
                 row_plan=row_plan,
+                graph_output=forward_batch._attn_output if is_prefill else None,
             )
 
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
@@ -5028,9 +5092,22 @@ class DeepseekSparseAttnBackend(
         partial: bool,
         clamp_lengths: bool,
         row_plan: _RowPlan,
+        graph_output: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         assert self._prims_ts is not None
         rows = q_all.shape[0]
+        if graph_output is not None:
+            # The prefill graph's own buffer: the kernel writes it directly, so the
+            # caller has nothing to copy.
+            shape = (rows, q_all.shape[1], layer.v_head_dim)
+            if (
+                row_plan.q_pad_rows
+                or graph_output.dtype != torch.bfloat16
+                or graph_output.numel() != math.prod(shape)
+            ):
+                graph_output = None
+            else:
+                graph_output = graph_output.view(shape)
         assert q_all.shape[1] == layer.tp_q_head_num
         lengths = metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
         if is_prefill:
@@ -5046,6 +5123,7 @@ class DeepseekSparseAttnBackend(
             lengths=lengths,
             sm_scale=layer.scaling,
             kv_scale=k_scale,
+            out=graph_output,
         )
         out = _restore_live_rows(out, row_plan)
         if not partial:

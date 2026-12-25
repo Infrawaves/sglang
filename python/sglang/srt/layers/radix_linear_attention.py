@@ -206,6 +206,15 @@ def _linear_attention_with_output_impl(
     output[:, real_num_tokens:].zero_()
 
 
+def linear_extend_reads_row_index() -> bool:
+    """Whether this extend is captured on static tables, the one path that takes
+    mixed_qkv in rank-major order (kda_cp_fast.qkv_row_index)."""
+    if not (is_in_breakable_cuda_graph() and _linear_extend_in_graph()):
+        return False
+    meta = get_attn_backend().linear_attn_backend.prefill_graph_metadata
+    return getattr(meta, "flashinfer", None) is not None
+
+
 def _linear_extend_in_graph() -> bool:
     """Whether the backend runs this breakable prefill capture's linear extend
     on static tables inside the graph (no eager break at the layer)."""

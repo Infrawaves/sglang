@@ -23,6 +23,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,66 @@ def slot_copy_plan(
     return ops
 
 
+_GATE_UP_SCALE = "gate_up_scale"
+_DOWN_SCALE = "down_scale"
+
+
+def fp8_slot_copy_plan(
+    *, slot: int, rank: int, world_size: int, shard: int, hidden: int
+) -> List[CopyOp]:
+    """slot_copy_plan for MXFP8 weights. All units are bytes.
+
+    A pool slot is [gate_up fp8 | down fp8 | gate_up scales | down scales].
+    Scales are DeepGEMM's MN-major packed ue8m0: int32 [K / 128, N] in memory,
+    so gate_up's (sharded in N) interleave per K group and down's (sharded in K)
+    are one contiguous block per rank."""
+    block = shard * hidden
+    groups = hidden // 128
+    gate_scale = groups * 2 * shard * 4
+    down_scale = (shard // 128) * hidden * 4
+    base = slot * (3 * block + gate_scale + down_scale)
+    full = shard * world_size
+    ops = []
+    for step in range(1, world_size + 1):
+        r = (rank + step) % world_size
+        for dst, dst_offset, dst_pitch, src_offset, src_pitch, width, height in (
+            (_GATE_UP, r * block, full * hidden, 0, block, block, 2),
+            (_DOWN, r * shard, full, 2 * block, shard, shard, hidden),
+            # [groups, 2 * full] int32: gate columns then up columns.
+            (
+                _GATE_UP_SCALE,
+                r * shard * 4,
+                full * 4,
+                3 * block,
+                shard * 4,
+                shard * 4,
+                2 * groups,
+            ),
+            (
+                _DOWN_SCALE,
+                r * down_scale,
+                down_scale,
+                3 * block + gate_scale,
+                down_scale,
+                down_scale,
+                1,
+            ),
+        ):
+            ops.append(
+                CopyOp(
+                    dst=dst,
+                    dst_offset=dst_offset,
+                    dst_pitch=dst_pitch,
+                    src_rank=r,
+                    src_offset=base + src_offset,
+                    src_pitch=src_pitch,
+                    width=width,
+                    height=height,
+                )
+            )
+    return ops
+
+
 class _DeviceBuffer:
     """Exposes a raw cudaMalloc pointer to torch.as_tensor."""
 
@@ -177,14 +238,23 @@ class SharedWeightStream:
 
         self._lib = CudaRTLibrary()
         block = shard * hidden
-        elem = torch.empty((), dtype=dtype).element_size()
-        nbytes = 3 * block * len(mlps) * elem
+        self._fp8 = envs.SGLANG_K3_SHARED_EXPERTS_STREAM_FP8.get()
+        # FP8 plans count bytes; bf16 plans count elements.
+        elem = 1 if self._fp8 else torch.empty((), dtype=dtype).element_size()
+        slot_size = 3 * block
+        if self._fp8:
+            assert hidden % 128 == 0 and shard % 128 == 0, (hidden, shard)
+            slot_size += (hidden // 128) * 2 * shard * 4 + (shard // 128) * hidden * 4
+        nbytes = slot_size * len(mlps) * elem
         pool_ptr = self._lib.cudaMalloc(nbytes)
         pool = torch.as_tensor(_DeviceBuffer(pool_ptr.value, nbytes), device=device)
-        pool = pool.view(dtype)
+        pool = pool.view(torch.uint8 if self._fp8 else dtype)
         # The pool replaces the module parameters, so the activation path and
         # weight reloads keep working on the same storage.
         for slot, mlp in enumerate(mlps):
+            if self._fp8:
+                self._fill_fp8_slot(pool[slot * slot_size :][:slot_size], mlp)
+                continue
             base = slot * 3 * block
             gate_up = pool[base : base + 2 * block].view(2 * shard, hidden)
             down = pool[base + 2 * block : base + 3 * block].view(hidden, shard)
@@ -204,13 +274,35 @@ class SharedWeightStream:
         ]
 
         full = shard * world_size
-        staging = {
-            _GATE_UP: torch.empty((2 * full, hidden), dtype=dtype, device=device),
-            _DOWN: torch.empty((hidden, full), dtype=dtype, device=device),
-        }
-        # Stand-ins for the linear layers: quant_method.apply only reads .weight.
-        self._gate_up = SimpleNamespace(weight=staging[_GATE_UP])
-        self._down = SimpleNamespace(weight=staging[_DOWN])
+        self._resident = self._fp8 and envs.SGLANG_K3_SHARED_EXPERTS_RESIDENT.get()
+
+        def fp8_staging():
+            fp8 = torch.float8_e4m3fn
+            return {
+                _GATE_UP: torch.empty((2 * full, hidden), dtype=fp8, device=device),
+                _DOWN: torch.empty((hidden, full), dtype=fp8, device=device),
+                _GATE_UP_SCALE: torch.empty(
+                    (hidden // 128, 2 * full), dtype=torch.int32, device=device
+                ),
+                _DOWN_SCALE: torch.empty(
+                    (full // 128, hidden), dtype=torch.int32, device=device
+                ),
+            }
+
+        # One staging copy that the layers share, or one per layer when resident.
+        if self._fp8:
+            stagings = [fp8_staging() for _ in (mlps if self._resident else mlps[:1])]
+        else:
+            stagings = [
+                {
+                    _GATE_UP: torch.empty(
+                        (2 * full, hidden), dtype=dtype, device=device
+                    ),
+                    _DOWN: torch.empty((hidden, full), dtype=dtype, device=device),
+                }
+            ]
+        self._stagings = stagings
+        self._use_staging(0)
         self._copy_stream = torch.cuda.Stream()
         # Prebuilt cudaMemcpy2DAsync arguments per slot. Every pointer and the
         # stream are fixed for the process lifetime, so CUDA graphs can bake them.
@@ -218,7 +310,8 @@ class SharedWeightStream:
         self._plans = [
             [
                 (
-                    staging[op.dst].data_ptr() + op.dst_offset * elem,
+                    stagings[slot % len(stagings)][op.dst].data_ptr()
+                    + op.dst_offset * elem,
                     op.dst_pitch * elem,
                     pool_ptrs[op.src_rank] + op.src_offset * elem,
                     op.src_pitch * elem,
@@ -227,7 +320,7 @@ class SharedWeightStream:
                     _CUDA_MEMCPY_DEFAULT,
                     stream_handle,
                 )
-                for op in slot_copy_plan(
+                for op in (fp8_slot_copy_plan if self._fp8 else slot_copy_plan)(
                     slot=slot,
                     rank=rank,
                     world_size=world_size,
@@ -250,6 +343,14 @@ class SharedWeightStream:
         # and whether it was queued by graph replay (joined via _ready_event).
         self._pending_slot: Optional[int] = None
         self._pending_replayed = False
+        if self._resident:
+            self._fill_resident(cpu_group, pool_ptrs, rank)
+            logger.info(
+                "K3 shared experts resident in MXFP8: %d layers, %.2f GiB",
+                len(mlps),
+                sum(t.nbytes for s in stagings for t in s.values()) / 2**30,
+            )
+            return
         self._slot_graphs = self._capture_slot_graphs()
         logger.info(
             "K3 shared-expert weight streaming: %d layers, pool %.2f GiB, "
@@ -260,10 +361,72 @@ class SharedWeightStream:
             "on" if self._slot_graphs is not None else "off",
         )
 
+    def _use_staging(self, slot: int) -> None:
+        staging = self._stagings[slot % len(self._stagings)]
+        # Stand-ins for the linear layers: quant_method.apply only reads .weight.
+        self._gate_up = SimpleNamespace(weight=staging[_GATE_UP])
+        self._down = SimpleNamespace(weight=staging[_DOWN])
+        if self._fp8:
+            self._scales = (staging[_GATE_UP_SCALE].t(), staging[_DOWN_SCALE].t())
+
+    def _fill_resident(self, cpu_group, pool_ptrs: List[int], rank: int) -> None:
+        """Pull every layer once, then give the IPC pool back."""
+        dist.barrier(group=cpu_group)
+        for plan in self._plans:
+            self._launch_raw(plan)
+        torch.cuda.synchronize()
+        dist.barrier(group=cpu_group)
+        for r, ptr in enumerate(pool_ptrs):
+            if r != rank:
+                self._lib.cudaIpcCloseMemHandle(ctypes.c_void_p(ptr))
+        dist.barrier(group=cpu_group)
+        self._lib.cudaFree(ctypes.c_void_p(pool_ptrs[rank]))
+        self._plans = []
+
+    @staticmethod
+    def _quant(x: torch.Tensor):
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
+        )
+
+        return sglang_per_token_group_quant_fp8(
+            x.contiguous(),
+            32,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+        )
+
+    def _fp8_gemm(self, x, weight, scale, quantized=None):
+        from sglang.kernels.ops.gemm.fp8_kernel import w8a8_mxfp8_matmul_deepgemm
+
+        xq, xs = quantized if quantized is not None else self._quant(x)
+        return w8a8_mxfp8_matmul_deepgemm(
+            xq, weight, xs, scale, output_dtype=torch.bfloat16
+        )
+
+    def _fill_fp8_slot(self, slot: torch.Tensor, mlp: torch.nn.Module) -> None:
+        """Quantize one layer's shard into [gate_up | down | scales...]. A 1x32
+        block never crosses a shard, so this equals quantizing the full weight."""
+        offset = 0
+        quantized = [
+            self._quant(p.weight.data) for p in (mlp.gate_up_proj, mlp.down_proj)
+        ]
+        for part in (
+            quantized[0][0],
+            quantized[1][0],
+            quantized[0][1].t(),
+            quantized[1][1].t(),
+        ):
+            data = part.contiguous().view(torch.uint8).view(-1)
+            slot[offset : offset + data.numel()].copy_(data)
+            offset += data.numel()
+        assert offset == slot.numel(), (offset, slot.numel())
+
     def prefetch(self, slot: Optional[int]) -> None:
         """Queue the copy of ``slot`` after all work on the current stream, which
         must already have joined every reader of the staging weights."""
-        if slot is None or slot == self._pending_slot:
+        if slot is None or slot == self._pending_slot or self._resident:
             return
         current = torch.cuda.current_stream()
         if self._slot_graphs is None or self._is_capturing(current):
@@ -286,6 +449,9 @@ class SharedWeightStream:
         on the current stream so a breakable-CUDA-graph segment boundary
         between prefetch and acquire is covered by the segment-end join.
         prefetch and acquire of a slot run under the same capture state."""
+        if self._resident:
+            self._use_staging(slot)
+            return
         self.prefetch(slot)
         current = torch.cuda.current_stream()
         if self._pending_replayed:
@@ -343,8 +509,16 @@ class SharedWeightStream:
         torch.cuda.synchronize()
         return graphs
 
-    def forward(self, mlp: torch.nn.Module, hidden_states: torch.Tensor):
-        """Full-width shared MLP on the staged weights (call after acquire)."""
+    def forward(
+        self, mlp: torch.nn.Module, hidden_states: torch.Tensor, quantized=None
+    ):
+        """Full-width shared MLP on the staged weights (call after acquire).
+        quantized: the MXFP8 (rows, scales) of hidden_states, if at hand."""
+        if self._fp8:
+            x = self._fp8_gemm(
+                hidden_states, self._gate_up.weight, self._scales[0], quantized
+            )
+            return self._fp8_gemm(mlp.act_fn(x), self._down.weight, self._scales[1])
         gate_up = mlp.gate_up_proj.quant_method.apply(
             layer=self._gate_up, x=hidden_states
         )

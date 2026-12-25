@@ -134,8 +134,25 @@ def _all_gather_rank_major(send: torch.Tensor) -> torch.Tensor:
     return gathered
 
 
-def dcp_gather_kv_rows_planned(
+def dcp_kv_gather_buffers(
     rows: torch.Tensor, plan: DcpRowPlan, *, page_size: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The (send, gathered, out) memory of one dcp_gather_kv_rows_planned call,
+    from the current stream's pool."""
+    width, pad = rows.shape[1], -plan.out_rows % page_size
+    return (
+        rows.new_empty((plan.padded_rows, width)),
+        rows.new_empty((plan.padded_rows * get_parallel().dcp_size, width)),
+        rows.new_empty((plan.out_rows + pad, width)),
+    )
+
+
+def dcp_gather_kv_rows_planned(
+    rows: torch.Tensor,
+    plan: DcpRowPlan,
+    *,
+    page_size: int,
+    buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """``rows``: [cache rows, width] uint8 KV cache. Returns [out_rows + pad,
     width] uint8, request after request in position order, zero-padded to
@@ -145,17 +162,23 @@ def dcp_gather_kv_rows_planned(
         return rows.new_empty((0, width))
     word = _word_dtype(width)
     pack_word = word if _word_view_ok(rows, word) else None
-    send = _as_words(rows, pack_word).index_select(0, plan.kv_pack_src)
-    gathered = _all_gather_rank_major(send.view(torch.uint8))
-    pad = -plan.out_rows % page_size
-    out = gathered.new_empty((plan.out_rows + pad, width))
+    if buffers is None:
+        buffers = dcp_kv_gather_buffers(rows, plan, page_size=page_size)
+    send, gathered, out = buffers
+    torch.index_select(
+        _as_words(rows, pack_word),
+        0,
+        plan.kv_pack_src,
+        out=_as_words(send, pack_word),
+    )
+    get_parallel().dcp_group.all_gather_into_tensor(gathered, send)
     torch.index_select(
         _as_words(gathered, word),
         0,
         plan.unpack_idx,
         out=_as_words(out[: plan.out_rows], word),
     )
-    if pad:
+    if out.shape[0] > plan.out_rows:
         out[plan.out_rows :].zero_()
     return out
 

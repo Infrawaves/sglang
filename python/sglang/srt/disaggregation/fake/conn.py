@@ -38,6 +38,9 @@ class FakeKVManager(BaseKVManager):
 
 
 class FakeKVSender(BaseKVSender):
+    # Nothing reads the indices, so they may still be in flight.
+    supports_host_tensor_indices = True
+
     def __init__(
         self,
         mgr: BaseKVManager,
@@ -129,11 +132,10 @@ class FakeKVSender(BaseKVSender):
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
+        indices_event: Optional[object] = None,
     ):
         self.has_sent = True
-        logger.debug(
-            f"FakeKVSender send with kv_indices: {kv_indices}, state_indices: {state_indices}"
-        )
+        logger.debug("FakeKVSender send of %d pages", len(kv_indices))
 
     def failure_exception(self):
         raise Exception("Fake KVSender Exception")

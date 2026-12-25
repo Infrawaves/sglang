@@ -3506,6 +3506,9 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            if self.draft_kv_ring is not None:
+                # The anchor publisher reads every row.
+                self.draft_kv_ring.tail_only = self.lilicorr is None
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -3577,18 +3580,29 @@ class DFlashWorkerV2(BaseSpecWorker):
             else:
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
+            target_hidden = logits_output.hidden_states
+            swa_cache_loc = self._draft_write_ids(
+                iteration_ids, IdSpaceKind.SLIDING_WINDOW
+            )
+            rows = logits_output.hidden_states_token_indices
+            if rows is not None:
+                # Only the rows the ring keeps were gathered (cp_gather_tail).
+                target_hidden = target_hidden.index_select(0, rows)
+                draft_cache_loc = draft_cache_loc.index_select(0, rows)
+                positions = positions.index_select(0, rows)
+                if swa_cache_loc is not None:
+                    swa_cache_loc = swa_cache_loc.index_select(0, rows)
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
+                target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
-                swa_cache_loc=self._draft_write_ids(
-                    iteration_ids, IdSpaceKind.SLIDING_WINDOW
-                ),
+                swa_cache_loc=swa_cache_loc,
                 positions=positions,
                 extend_lens=ctx_lens,
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            logits_output.hidden_states_token_indices = None
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,

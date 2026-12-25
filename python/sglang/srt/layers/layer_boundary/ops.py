@@ -28,6 +28,7 @@ from sglang.srt.distributed import (
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.layers.attention.linear import kda_cp_fast
 from sglang.srt.layers.cp.utils import (
     cp_gather_full_sequence_states,
     cp_shard_hidden_states,
@@ -156,6 +157,8 @@ def attn_tp_reduce_scatter(
 
 def attn_cp_interleave_reduce_scatter(hidden_states: torch.Tensor):
     """Sum rank-major output onto each rank's equal, padded interleave shard."""
+    if kda_cp_fast.skips("reduce_scatter"):
+        return hidden_states
     cp_size = get_parallel().attn_cp_size
     cp_rank = get_parallel().attn_cp_rank
     input_hidden_states = hidden_states

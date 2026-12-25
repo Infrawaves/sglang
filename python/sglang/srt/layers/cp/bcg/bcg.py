@@ -176,12 +176,20 @@ class PrefillCPBCGInput:
         )
         if required_local_tokens is None:
             return None
-        return self.select_replay_bucket(
+        bucket = self.select_replay_bucket(
             num_tokens=num_tokens,
             required_local_tokens=required_local_tokens,
             capture_num_tokens=capture_num_tokens,
             max_padding_factor=max_padding_factor,
         )
+        if bucket is None:
+            return None
+        from sglang.srt.layers.attention.linear.kda_prefill_graph import (
+            bucket_max_seqs,
+        )
+
+        num_seqs = len(extend_seq_lens)
+        return bucket if num_seqs <= bucket_max_seqs(bucket, num_seqs) else None
 
     def prepare(
         self,
@@ -321,6 +329,27 @@ def execute_prefill_cp_bcg(
             hidden_states, aux_hidden_states = local_output
         else:
             hidden_states = local_output
+
+        if torch.is_tensor(aux_hidden_states) and torch.is_tensor(hidden_states):
+            from sglang.srt.layers.cp.tail_gather import cp_gather_tail
+
+            tail = cp_gather_tail(
+                [hidden_states, aux_hidden_states],
+                static_forward_batch,
+                model.logits_processor,
+                extend_lens=forward_batch.extend_seq_lens_cpu,
+            )
+            if tail is not None:
+                (hidden_states, aux_hidden_states), rows = tail
+                output = model.logits_processor(
+                    forward_batch.input_ids,
+                    hidden_states,
+                    model.lm_head,
+                    forward_batch,
+                    aux_hidden_states,
+                )
+                output.hidden_states_token_indices = rows
+                return output
 
         hidden_states = cp_gather_after_forward(
             hidden_states,

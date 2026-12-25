@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.linear import kda_prefill_graph
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     KDAKernelDispatcher,
@@ -354,6 +355,38 @@ class TestFlashInferKDAPrefillGraph(TestKDAPrefillGraph):
                         track={0: 70} if lens == [128] else None,
                         seed=400 + num_tokens,
                     )
+
+    def test_nan_past_the_batch(self):
+        """The conv leaves rows past the batch unwritten, so they can hold NaN bit
+        patterns, and FlashInfer reads whole 16-token blocks."""
+        conv = kda_prefill_graph.causal_conv1d_fn
+        rows = torch.arange(BUCKET, device="cuda")
+
+        def conv_with_nan_tail(*args, **kwargs):
+            past = rows >= kwargs["query_start_loc"][-1]
+            return conv(*args, **kwargs).masked_fill_(past[None, :, None], torch.nan)
+
+        with patch.object(kda_prefill_graph, "causal_conv1d_fn", conv_with_nan_tail):
+            meta, graph, out = self._capture()
+        cases = [
+            [37, 100, 5, 191],
+            [17],
+            [33, 2],
+            [BUCKET - 16],
+            [BUCKET - 3],
+            [BUCKET],
+        ]
+        for i, lens in enumerate(cases):
+            with self.subTest(lens=lens):
+                self._check_replay(
+                    meta,
+                    graph,
+                    out,
+                    lens=lens,
+                    prefixes=[0] * len(lens),
+                    track=None,
+                    seed=500 + i,
+                )
 
     @classmethod
     def setUpClass(cls):

@@ -15,6 +15,8 @@ Every tracked row (mode 1 or 2) also snapshots its conv window: the
 ``STATE_LEN`` raw pre-conv input rows ending at the tracked boundary.
 """
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
@@ -38,6 +40,7 @@ def _kda_track_conv_window_kernel(
     dim,
     STATE_LEN: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    row_index=None,  # [tokens] int64, sequence row -> row of x
 ):
     r = tl.program_id(0)
     mode = tl.load(track_mode + r)
@@ -51,6 +54,8 @@ def _kda_track_conv_window_kernel(
     for j in tl.static_range(STATE_LEN):
         # Same clamp as the eager index list: clamp(0, total - 1).
         t = tl.minimum(tl.maximum(start + j, 0), total - 1).to(tl.int64)
+        if row_index is not None:
+            t = tl.load(row_index + t).to(tl.int64)
         val = tl.load(x + t * stride_x_token + offs, mask=mask)
         tl.store(
             conv_pool + dst * stride_pool_slot + j * stride_pool_row + offs,
@@ -99,9 +104,11 @@ def kda_track_conv_window(
     track_conv_start: torch.Tensor,
     track_dst: torch.Tensor,
     num_tokens: torch.Tensor,
+    row_index: Optional[torch.Tensor] = None,
 ) -> None:
     """``conv_pool[track_dst[r]] = x[clamp(start[r] + arange(STATE_LEN))]`` for
-    every tracked row ``r``; the grid depends only on the row bound."""
+    every tracked row ``r``; the grid depends only on the row bound. With
+    ``row_index``, sequence row ``t`` is ``x[row_index[t]]``."""
     rows = track_mode.shape[0]
     state_len, dim = conv_pool.shape[-2], conv_pool.shape[-1]
     assert x.shape[-1] == dim and x.stride(-1) == 1 and conv_pool.stride(-1) == 1
@@ -119,6 +126,7 @@ def kda_track_conv_window(
         dim,
         STATE_LEN=state_len,
         BLOCK_D=block_d,
+        row_index=row_index,
     )
 
 

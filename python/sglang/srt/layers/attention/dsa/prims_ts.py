@@ -117,13 +117,15 @@ class PrimsTSSparseMLA:
         lengths: torch.Tensor,
         sm_scale: float,
         kv_scale: float,
+        out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """q [rows, H, 576] E4M3; kv_cache raw rows viewable as [N, 576] E4M3;
         indices [rows, K] int32 cache rows (-1 holes); lengths [rows] int32 <= K.
-        Returns BF16 [rows, H, 512] and natural-log LSE [rows, H] (-inf, zero
-        output for a row with no keys)."""
+        Returns BF16 [rows, H, 512] (``out`` when given) and natural-log LSE
+        [rows, H] (-inf, zero output for a row with no keys)."""
         rows, heads, head_dim = q.shape
-        out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
+        if out is None:
+            out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
         lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
         if rows == 0:
             return out, lse

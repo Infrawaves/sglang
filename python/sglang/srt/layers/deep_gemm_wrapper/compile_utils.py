@@ -7,7 +7,7 @@ from contextlib import contextmanager, nullcontext
 from enum import IntEnum, auto
 from functools import partial
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from tqdm import tqdm
@@ -152,7 +152,10 @@ def _maybe_compile_deep_gemm_one_type_all(
     n: int,
     k: int,
     num_groups: int,
+    max_m: Optional[int] = None,
 ) -> None:
+    """max_m: the largest M this weight will ever see, when it is known to be
+    smaller than what the generic list covers."""
     global _INITIALIZATION_DICT
     global _BUILTIN_M_LIST
 
@@ -188,8 +191,16 @@ def _maybe_compile_deep_gemm_one_type_all(
                 n=n,
                 k=k,
                 num_groups=num_groups,
-                m_list=_BUILTIN_M_LIST,
+                m_list=[m for m in _BUILTIN_M_LIST if max_m is None or m <= max_m],
             )
+
+
+def precompile_mxfp8_gemm(n: int, k: int, max_m: int) -> None:
+    """Pre-compile one MXFP8 weight's kernels up front for M <= max_m. Wide
+    weights take minutes over the generic M list."""
+    _maybe_compile_deep_gemm_one_type_all(
+        DeepGemmKernelType.GEMM_NT_F8F8BF16, n, k, 1, max_m=max_m
+    )
 
 
 # NOTE(alcanderian): get_num_sms should be change when 2-batch-overlap is introduced

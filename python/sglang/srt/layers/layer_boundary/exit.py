@@ -23,6 +23,7 @@ import torch
 
 from sglang.srt.distributed import GroupCoordinator
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.linear import kda_cp_fast
 from sglang.srt.layers.dp_attention import (
     can_use_dp_reduce_scatter,
     is_dp_attention_enabled,
@@ -284,6 +285,23 @@ class ExitPolicy:
     ) -> ExitDecision:
         """Decide once, before the FFN runs, what completes its output's sum:
         the next layer's input, or this layer's postprocess step."""
+        if kda_cp_fast.skips("ffn_exit"):
+            return ExitDecision(
+                defer_moe_finalize=False,
+                sum_in_reduce_scatter=False,
+                complete=partial(
+                    self._complete_now,
+                    forward_batch=forward_batch,
+                    dp_step=None,
+                    steps=steps,
+                    output_move=lambda hidden_states, residual, forward_batch: (
+                        hidden_states,
+                        residual,
+                    ),
+                    owes_sum=False,
+                    update=update,
+                ),
+            )
         dp_step = self._dp_reduce_scatter_step(forward_batch, steps)
         sum_in_reduce_scatter = self._sum_in_reduce_scatter(steps, dp_step)
         complete_now = partial(

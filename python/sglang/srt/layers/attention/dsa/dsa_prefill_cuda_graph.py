@@ -51,6 +51,8 @@ def pcg_dsa_indexer_prefill_split(
     topk_result: torch.Tensor,
     x_s: Optional[torch.Tensor] = None,
     x_bf16: Optional[torch.Tensor] = None,
+    kv_nope: Optional[torch.Tensor] = None,
+    kv_rope: Optional[torch.Tensor] = None,
 ) -> None:
     # In-graph prefill indexer (also interleave CP under BCG): runs the indexer
     # (q/k proj, head gate, k-cache store, topk) as one eager split op. PCG calls
@@ -77,6 +79,7 @@ def pcg_dsa_indexer_prefill_split(
     forward_context = get_tc_piecewise_forward_context()
     forward_batch = forward_context.forward_batch
     indexer = forward_context.dsa_indexers[layer_id]
+    indexer.early_kv = None if kv_nope is None else (kv_nope, kv_rope)
     metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
 
     extend_num_tokens = forward_batch.extend_num_tokens

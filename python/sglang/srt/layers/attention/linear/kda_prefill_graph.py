@@ -44,12 +44,16 @@ from sglang.kernels.ops.mamba.kda_prefill_track import (
     kda_track_conv_window,
     kda_track_ssm_state,
 )
+from sglang.kernels.ops.mamba.kda_rows_conv import kda_rows_conv, zero_rows_after
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.linear import kda_cp_fast
 from sglang.srt.layers.attention.linear.kda_flashinfer_prefill_graph import (
     FlashInferKDAPrefillGraph,
 )
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
     build_prefill_track_plan,
 )
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
@@ -57,9 +61,24 @@ if TYPE_CHECKING:
 
 # Delta-rule chunk size of chunk_kda (fla/kda.py, fla/chunk_delta_h.py).
 KDA_CHUNK_SIZE = 64
+FLASHINFER_BLOCK_TOKENS = 16
 # Chunk index of padded chunk_indices rows: past the end of any sequence, so
 # every varlen chunk kernel returns on its `i_t * BT >= T` guard.
 _PAD_CHUNK = 1 << 20
+
+
+def _is_large_bucket(num_tokens: int) -> bool:
+    # Only the CP bucket selection (layers/cp/bcg/bcg.py) enforces the lower bound.
+    limit = envs.SGLANG_KDA_PREFILL_GRAPH_LARGE_BUCKET_MAX_SEQS.get()
+    return limit > 0 and num_tokens > 2048 and get_parallel().attn_cp_size > 1
+
+
+def bucket_max_seqs(num_tokens: int, cap: int) -> int:
+    """Sequences a bucket is captured for. Large buckets hold few sequences, and
+    every slot, used or not, costs the two-kernel route a CTA per head and half."""
+    if _is_large_bucket(num_tokens):
+        return min(cap, envs.SGLANG_KDA_PREFILL_GRAPH_LARGE_BUCKET_MAX_SEQS.get())
+    return cap
 
 
 class KDAPrefillTrackRows(msgspec.Struct, frozen=True):
@@ -117,7 +136,7 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
         device: torch.device,
         flashinfer_wrapper_cls=None,
     ) -> KDAPrefillGraphMetadata:
-        max_seqs = max(1, min(num_tokens, max_seqs_cap))
+        max_seqs = max(1, min(num_tokens, bucket_max_seqs(num_tokens, max_seqs_cap)))
         max_chunks = triton.cdiv(num_tokens, KDA_CHUNK_SIZE) + max_seqs
         max_conv_blocks = triton.cdiv(num_tokens, CAUSAL_CONV1D_FWD_BLOCK_M) + max_seqs
         sizes = [
@@ -161,6 +180,7 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
                     max_seqs=max_seqs,
                     track=track,
                     device=device,
+                    two_kernel=_is_large_bucket(num_tokens),
                 )
                 if flashinfer_wrapper_cls is not None
                 else None
@@ -338,6 +358,7 @@ def kda_extend_in_graph(
             track_conv_start=meta.track_conv_start,
             track_dst=meta.track_dst,
             num_tokens=meta.num_logical_tokens,
+            row_index=kda_cp_fast.qkv_row_index,
         )
 
     split_size = (
@@ -345,19 +366,40 @@ def kda_extend_in_graph(
         if meta.flashinfer is not None and layer.q_dim == layer.k_dim == layer.v_dim
         else 0
     )
-    conv_output = causal_conv1d_fn(
-        mixed_qkv.transpose(0, 1),
-        layer.conv_weights,
-        layer.bias,
-        activation="silu",
-        conv_states=conv_pool.transpose(-1, -2),
-        has_initial_state=meta.has_initial_state,
-        cache_indices=meta.cache_indices,
-        query_start_loc=meta.cu_seqlens,
-        seq_lens_cpu=None,
-        block_table=meta.conv_block_table,
-        output_split_size=split_size,
-    )
+    if kda_cp_fast.qkv_row_index is not None:
+        assert split_size and layer.bias is None
+        conv_output = kda_rows_conv(
+            x=mixed_qkv,
+            row_index=kda_cp_fast.qkv_row_index,
+            weight=layer.conv_weights,
+            conv_pool=conv_pool,
+            cache_indices=meta.cache_indices,
+            has_initial_state=meta.has_initial_state,
+            cu_seqlens=meta.cu_seqlens,
+            block_table=meta.conv_block_table,
+            plane=split_size,
+            block_n=512,
+        )
+    else:
+        conv_output = causal_conv1d_fn(
+            mixed_qkv.transpose(0, 1),
+            layer.conv_weights,
+            layer.bias,
+            activation="silu",
+            conv_states=conv_pool.transpose(-1, -2),
+            has_initial_state=meta.has_initial_state,
+            cache_indices=meta.cache_indices,
+            query_start_loc=meta.cu_seqlens,
+            seq_lens_cpu=None,
+            block_table=meta.conv_block_table,
+            output_split_size=split_size,
+        )
+    if split_size:
+        # FlashInfer reads whole 16-token blocks. Its two-kernel route does not mask
+        # V past a sequence's end: the weights there are zero, but the rows after
+        # the batch are unwritten memory, and 0 * NaN would spoil the last block and
+        # the state it leaves.
+        zero_rows_after(conv_output, meta.num_logical_tokens, FLASHINFER_BLOCK_TOKENS)
     q, k, v = (
         conv_output.unbind(0)
         if split_size
@@ -425,7 +467,9 @@ def kda_extend_in_graph(
 
     # Rows past the batch belong to no sequence and were never written; keep the
     # layer's padded output finite for the MoE and the collectives.
-    core_attn_out.masked_fill_(
-        (meta.token_index >= meta.num_logical_tokens).view(1, -1, 1, 1), 0
-    )
+    tail = meta.token_index >= meta.num_logical_tokens
+    if kda_cp_fast.skips("tail_fill"):
+        kda_cp_fast.tail_mask = tail
+        return core_attn_out
+    core_attn_out.masked_fill_(tail.view(1, -1, 1, 1), 0)
     return core_attn_out
