@@ -45,7 +45,6 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
-from sglang.srt.model_loader.weight_mem_pool import weight_mem_pool_requested
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     UndrainedWeightRead,
@@ -63,6 +62,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     weight_layouts_match,
     weight_transfer_layout,
 )
+from sglang.srt.model_loader.weight_mem_pool import weight_mem_pool_requested
 from sglang.srt.runtime_context import (
     get_exec,
     get_model,
@@ -3355,7 +3355,16 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             self.remote_instance_transfer_engine_weight_info = None
             staging = None
             registered_blocks = None
-            release_reader = _should_release_reader_registration(engine_protocol)
+            # Direct writes bypass checkpoint loaders. A shard that moves
+            # into a peer pool at post-load must first release its reader MR.
+            shard_callbacks = [
+                p._remote_instance_loaded
+                for p in model.parameters()
+                if hasattr(p, "_remote_instance_loaded")
+            ]
+            release_reader = _should_release_reader_registration(
+                engine_protocol
+            ) or bool(shard_callbacks)
             success = False
             try:
                 if engine is None:
@@ -3455,6 +3464,9 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     model_config=model_config,
                     device_config=device_config,
                 )
+            # Only acknowledge the writes after both world votes succeeded.
+            for mark_loaded in shard_callbacks:
+                mark_loaded()
             # K3 exchanges IPC handles in a subgroup here. Propagate errors
             # to the worker supervisor: a world vote could deadlock against
             # peers still inside that subgroup.
@@ -3652,7 +3664,17 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             seed_ptr, seed_numel, seed_element_size = weight_info[:3]
             seed_layout = weight_info[3] if len(weight_info) == 4 else None
             try:
-                local_layout = weight_transfer_layout(name, tensor)
+                # Shared down and DSA O are packed as dense transposes by
+                # the seed. Match their physical order on the same storage
+                # using only the locally known shape, never a peer stride.
+                target = tensor
+                if (
+                    seed_layout is not None
+                    and getattr(tensor, "_remote_instance_packed_transpose", False)
+                    and tensor.is_contiguous()
+                ):
+                    target = tensor.detach().view(tensor.size(1), tensor.size(0)).t()
+                local_layout = weight_transfer_layout(name, target)
             except UnsupportedWeightLayout as exc:
                 logger.warning("Cannot transfer weights from the seed. %s", exc)
                 return False
@@ -3677,6 +3699,8 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             if not isinstance(seed_ptr, int) or seed_ptr <= 0:
                 logger.error("Invalid seed address for nonempty weight %s.", name)
                 return False
+            if target is not tensor:
+                tensor.data = target
             seed_ptr_list.append(seed_ptr)
             if staging is not None:
                 # Match the physical bytes used by the direct path, including

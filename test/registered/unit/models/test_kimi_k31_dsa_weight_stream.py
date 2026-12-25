@@ -1,5 +1,6 @@
 """K3.1 prefill-only DWDP. Exercise real model loading and CP batch switching."""
 
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -7,11 +8,16 @@ from unittest.mock import Mock, call, patch
 import torch
 from torch import nn
 
+from sglang.srt.configs.device_config import DeviceConfig
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.communication import k31_dsa_weight_stream as dwdp
 from sglang.srt.layers.cp import cp_decode_attn_tp as cp
 from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.model_loader import loader
+from sglang.srt.model_loader import remote_instance_weight_loader_utils as remote
 from sglang.srt.models import kimi_k3
 from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -63,13 +69,33 @@ class TestDsaWeightStreamPolicy(CustomTestCase):
                 stream = self._create(shared_experts_tp_size=4 if shared else None)
                 self.assertEqual(stream.group.world_size, 8)
 
+    def test_transfer_engine_reader_and_seed(self):
+        for fmt, seed in (
+            ("auto", True),
+            ("remote_instance", True),
+            ("remote_instance", False),
+        ):
+            stream = self._create(
+                load_format=fmt,
+                remote_instance_weight_loader_backend="transfer_engine",
+                remote_instance_weight_loader_start_seed_via_transfer_engine=seed,
+            )
+            self.assertEqual(stream.group.world_size, 8)
+
     def test_invalid_prefill_settings_fail_before_weight_loading(self):
         for fields in (
             dict(dcp_size=1),
             dict(enable_prefill_cp=False),
             dict(enable_cp_decode_attn_tp=False),
             dict(cp_strategy="zigzag"),
-            dict(load_format="remote_instance"),
+            dict(
+                load_format="remote_instance",
+                remote_instance_weight_loader_backend="nccl",
+            ),
+            dict(
+                load_format="remote_instance",
+                remote_instance_weight_loader_backend="modelexpress",
+            ),
             dict(startup_weight_load_mode="overlap"),
             dict(weight_cache_mode="daemon"),
             dict(enable_memory_saver=True),
@@ -345,6 +371,184 @@ class TestDsaWeightStream(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "q_b_proj"):
             stream.shard_layer(attn)
+
+
+def _byte_view(tensors, ptr, size):
+    for t in tensors:
+        offset = ptr - t.data_ptr()
+        if 0 <= offset and offset + size <= t.nbytes:
+            raw = t.detach().as_strided((t.numel(),), (1,)).view(torch.uint8)
+            return raw.narrow(0, offset, size)
+    raise AssertionError("Transfer outside the test tensors")
+
+
+class TestDsaRemoteInstance(CustomTestCase):
+    """Use the real manifest, reader, CP binding and KV absorption on CPU."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(nn.Parameter, "is_cuda", True))
+        self.enterContext(patch.object(dwdp, "_PeerPool", _CpuPool))
+        self.enterContext(
+            patch.object(
+                dwdp, "WeightCopyStream", side_effect=lambda **kw: SimpleNamespace(**kw)
+            )
+        )
+        self.enterContext(
+            patch.object(torch.cuda.memory, "memory_snapshot", return_value=[])
+        )
+        self.enterContext(
+            patch.object(loader, "_get_quantization_config", return_value=None)
+        )
+        self.enterContext(patch.object(loader, "_process_weights_after_loading"))
+        self.enterContext(envs.SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE.override(True))
+
+    def _seed(self, rank, world, gate):
+        group = SimpleNamespace(rank_in_group=rank, world_size=world)
+        stream = dwdp.DsaWeightStream(group, dummy=False)
+        with patch.object(cp, "_global_cp_decode_attn_tp_ctx", _ctx(rank, world)):
+            model = _make_model(stream, gate=gate)
+            model.load_weights(_checkpoint(gate).items())
+        for buf in stream._staging.values():
+            buf.fill_(float("nan"))
+        # Physical layout of one shared-expert down projection in the IPC pool.
+        model.down = nn.Parameter(
+            torch.arange(48, dtype=torch.bfloat16).view(3, 16).t(), requires_grad=False
+        )
+        return model
+
+    def _receive(self, seed, rank, world, gate, *, staged, peer_failed=False):
+        ctx = _ctx(rank, world)
+        stream = dwdp.DsaWeightStream(
+            SimpleNamespace(rank_in_group=rank, world_size=world), dummy=False
+        )
+        dest = _make_model(stream, gate=gate)
+        dest.down = nn.Parameter(
+            torch.empty(16, 3, dtype=torch.bfloat16), requires_grad=False
+        )
+        dest.down._remote_instance_packed_transpose = True
+        seed_engine = Mock()
+        seed_engine.register_memory.return_value = 0
+        manifest, blocks = remote.register_memory_region_v2(
+            seed, seed_engine, protocol="rdma"
+        )
+        self.assertEqual(
+            len(
+                {
+                    manifest[f"model.layers.{i}.self_attn.q_b_proj.weight"][0]
+                    for i in _LAYERS
+                }
+            ),
+            len(_LAYERS),
+        )
+        info = remote.SeedTransferEngineInfo(
+            session_id="seed:1234",
+            protocol="rdma",
+            weights_info_dict=json.loads(json.dumps(manifest)),
+        )
+        sources = [t for _, t in remote._iter_manifest_parameters(seed)]
+        targets = list(dest.parameters())
+        engine = Mock()
+        engine.register_memory.return_value = (
+            engine.batch_unregister_memory.return_value
+        ) = 0
+
+        def scatter(session, addresses, sizes, pointers, *args):
+            for dst, src, size in zip(addresses, pointers, sizes, strict=True):
+                self.assertTrue(
+                    any(base <= src and src + size <= base + n for base, n in blocks)
+                )
+                _byte_view(targets, dst, size).copy_(_byte_view(sources, src, size))
+            return SimpleNamespace(
+                drained=True, status=SimpleNamespace(name="COMPLETED")
+            )
+
+        engine.scatter_transfer_sync_read_with_ticket.side_effect = scatter
+        register = remote.try_register_rdma_staging_buffer
+
+        def register_staging(model, engine):
+            buffer = register(model, engine)
+            targets.append(buffer)
+            return buffer
+
+        cfg = LoadConfig(
+            load_format="remote_instance",
+            tp_rank=rank,
+            remote_instance_weight_loader_backend="transfer_engine",
+            remote_instance_weight_loader_start_seed_via_transfer_engine=True,
+            remote_instance_weight_loader_transfer_engine_protocol="rdma",
+            remote_instance_weight_loader_transfer_engine=engine,
+        )
+        reader = loader.RemoteInstanceModelLoader(cfg)
+        group = Mock(world_size=world)
+        group.all_gather_object.side_effect = lambda ok: [ok] * world
+        if peer_failed:
+            group.all_gather_object.side_effect = [[True, False], [True, True]]
+        with (
+            get_parallel().override(
+                world_group=group, tp_size=world, tp_rank=rank, pp_rank=0
+            ),
+            envs.SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING.override(staged),
+            patch.object(cp, "_global_cp_decode_attn_tp_ctx", ctx),
+            patch.object(loader, "_initialize_model", return_value=dest),
+            patch.object(
+                loader, "try_register_rdma_staging_buffer", side_effect=register_staging
+            ),
+            patch.object(
+                loader,
+                "get_remote_instance_transfer_engine_info_per_rank",
+                return_value=info,
+            ),
+            patch.object(reader, "_fallback_to_disk") as disk,
+        ):
+            result = reader.load_model(
+                model_config=Mock(spec=ModelConfig, dtype=torch.bfloat16),
+                device_config=DeviceConfig("cuda"),
+            )
+        engine.batch_unregister_memory.assert_called_once()
+        if peer_failed:
+            self.assertIs(result, disk.return_value)
+            self.assertTrue(stream._missing)
+            dest._setup_shared_weight_stream.assert_not_called()
+            return
+        disk.assert_not_called()
+        self.assertIs(result, dest)
+        self.assertFalse(stream._missing)
+        dest._setup_shared_weight_stream.assert_called_once()
+        self.assertTrue(torch.equal(dest.down, seed.down))
+        self.assertEqual(dest.down.stride(), seed.down.stride())
+        for buf in stream._staging.values():
+            buf.fill_(float("nan"))
+        return dest, stream
+
+    def test_same_rank_shards_then_republish(self):
+        for world, gate in ((2, False), (4, True), (8, True)):
+            weights = _checkpoint(gate)
+            for rank in range(world):
+                with self.subTest(rank=rank, world=world):
+                    seed = self._seed(rank, world, gate)
+                    relay, first = self._receive(seed, rank, world, gate, staged=True)
+                    _, second = self._receive(relay, rank, world, gate, staged=False)
+                    # Compare the per-layer O transposes and both absorbed K/V matrices.
+                    for stream in (first, second):
+                        self.assertTrue(
+                            torch.equal(
+                                seed.model._dsa_weight_stream._pool.storage,
+                                stream._pool.storage,
+                            )
+                        )
+                    for name, tensor in remote._iter_manifest_parameters(relay):
+                        if name in weights:
+                            dim = int(name.endswith("o_proj.weight"))
+                            self.assertTrue(
+                                torch.equal(
+                                    tensor, weights[name].chunk(world, dim)[rank]
+                                )
+                            )
+
+    def test_failed_vote_does_not_commit_reader_shards(self):
+        seed = self._seed(0, 2, True)
+        self._receive(seed, 0, 2, True, staged=False, peer_failed=True)
 
 
 if __name__ == "__main__":

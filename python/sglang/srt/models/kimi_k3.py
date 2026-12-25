@@ -169,6 +169,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_model,
     get_parallel,
     get_platform,
     get_spec,
@@ -816,6 +817,15 @@ class KimiK3MoE(nn.Module):
         # weight_stream_policy); None keeps the activation AG/RS path.
         self._shared_weight_stream: Optional[SharedWeightStream] = None
         self._shared_weight_slot: Optional[int] = None
+        if (
+            get_model().load_format == "remote_instance"
+            and get_disagg().disaggregation_mode == "prefill"
+            and self._can_stream_shared_weights()
+        ):
+            # TransferEngine sees the seed's packed down transpose before
+            # the reader builds its own shared-expert IPC pool.
+            down = self.shared_experts.down_proj.weight
+            down._remote_instance_packed_transpose = True
         self._shared_weight_stream_min_rows = (
             envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS.get()
         )

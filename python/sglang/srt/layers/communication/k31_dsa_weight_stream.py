@@ -11,6 +11,7 @@ import logging
 import os
 import weakref
 from contextlib import ExitStack
+from functools import partial
 
 import torch
 import torch.distributed as dist
@@ -28,8 +29,8 @@ from sglang.srt.runtime_context import (
 logger = logging.getLogger(__name__)
 
 _FLAG = "SGLANG_K31_DSA_DWDP"
-# Only loaders that deliver full checkpoint tensors to the model's weight
-# loaders, or initialize the local Parameters directly (dummy).
+# Checkpoint loaders feed full tensors to the per-parameter loader. TransferEngine
+# writes the local shards directly and acknowledges them after all ranks succeed.
 _LOAD_FORMATS = {
     "auto",
     "safetensors",
@@ -67,14 +68,13 @@ def create_dsa_weight_stream(config) -> DsaWeightStream | None:
             "(TP == CP == DCP > 1) and --enable-cp-decode-attn-tp"
         )
     model, execution = get_model(), get_exec()
-    if (
-        model.load_format not in _LOAD_FORMATS
-        or model.remote_instance_weight_loader_start_seed_via_transfer_engine
-    ):
-        raise ValueError(
-            f"{_FLAG} requires a full checkpoint or dummy load, without remote "
-            f"weight serving (got {model.load_format!r})"
-        )
+    if model.load_format == "remote_instance":
+        if model.remote_instance_weight_loader_backend != "transfer_engine":
+            raise ValueError(
+                f"{_FLAG} only supports remote weights via transfer_engine"
+            )
+    elif model.load_format not in _LOAD_FORMATS:
+        raise ValueError(f"{_FLAG} does not support load_format={model.load_format!r}")
     if model.is_startup_weight_load_overlap or model.weight_cache_mode != "off":
         raise ValueError(
             f"{_FLAG} requires serial weight loading and --weight-cache-mode off"
@@ -99,13 +99,19 @@ class _PeerPool:
 
         self.group = group
         self.device_id = device_id
-        gran = vmm.get_device_granularity(device_id)
+        # A seed exposes this allocation directly to the NIC. Query granularity
+        # with the same flags as cuMemCreate, including the FABRIC handle.
+        seed = get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+        prop = vmm.make_device_allocation_prop(
+            device_id, gpu_direct_rdma=seed and vmm.supports_vmm_rdma(device_id)
+        )
+        gran = vmm.get_allocation_granularity(prop)
         self.size = vmm.align_up(nbytes, gran)
         self._resources = ExitStack()
         self._close = weakref.finalize(self, self._resources.close)
         local = vmm.VmmReservation(
             self.size,
-            vmm.make_device_allocation_prop(device_id),
+            prop,
             device_id,
             alignment=gran,
         )
@@ -220,10 +226,9 @@ class DsaWeightStream:
         if attn.use_output_gate:
             axes["g_proj"] = 0
         for name, dim in axes.items():
-            linear = getattr(attn, name, None)
+            linear = getattr(attn, name)
             if (
-                type(getattr(linear, "quant_method", None))
-                is not UnquantizedLinearMethod
+                type(linear.quant_method) is not UnquantizedLinearMethod
                 or linear.weight.dtype not in (torch.bfloat16, torch.float16)
                 or not linear.weight.is_cuda
                 or not linear.weight.is_contiguous()
@@ -255,6 +260,9 @@ class DsaWeightStream:
             self._missing.discard(key)
 
         param.weight_loader = load_shard
+        param._remote_instance_loaded = partial(self._missing.discard, key)
+        if dim == 1:
+            param._remote_instance_packed_transpose = True
 
     def check_reload(self) -> None:
         if self._copies is not None:
@@ -332,11 +340,15 @@ class DsaWeightStream:
                 local.copy_(packed)
                 offset += packed.numel()
                 full = _logical_view(name, self._staging[name])
+                shard = _logical_view(name, local)
                 if attr == "weight":
+                    # The background seed thread can run while CP swaps .data.
+                    # Publish this immutable layer slice, never the staging slot.
+                    obj.weight._remote_instance_source = shard
                     obj.weight.data = full
                 else:
                     setattr(obj, attr, full)
-                ctx.register_local_shard(obj, attr, dim, _logical_view(name, local))
+                ctx.register_local_shard(obj, attr, dim, shard)
             attn._dsa_weight_stream = self
             attn._dsa_weight_slot = slot
 
