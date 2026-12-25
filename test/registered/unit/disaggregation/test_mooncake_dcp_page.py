@@ -84,6 +84,30 @@ class TestMooncakeDcpPage(CustomTestCase):
         manager._transfer_data = transport
         return manager, sources, destinations, transport
 
+    def test_same_dcp_pp_checks_only_mapped_kv_entries(self):
+        manager, *_ = self._case(draft=True)
+        manager.pp_size = 2
+        manager.kv_args.draft_rows_dcp_collapsed = True
+        first, second, draft = manager.kv_args.kv_item_lens
+        peer = SimpleNamespace(
+            dcp_kv_layout="token",
+            dst_kv_layer_ids=[3, 17, 7, 11, self.draft_layer_id],
+            dst_kv_item_lens=[64, second, 64, first, draft],
+            dst_draft_rows_dcp_collapsed=True,
+        )
+        manager._validate_same_dcp_page_layout(peer)
+
+        for i in (1, 3, 4):
+            with self.subTest(entry=i):
+                peer.dst_kv_item_lens[i] += 1
+                with self.assertRaisesRegex(RuntimeError, "geometry differs"):
+                    manager._validate_same_dcp_page_layout(peer)
+                peer.dst_kv_item_lens[i] -= 1
+
+        peer.dst_kv_layer_ids[1] = 18
+        with self.assertRaisesRegex(RuntimeError, "missing a transfer entry"):
+            manager._validate_same_dcp_page_layout(peer)
+
     def _send(self, manager, destinations, *, executor=None, **kwargs):
         layer_ids = manager.kv_args.kv_layer_ids
         widths = list(self.widths) + [self.draft_width] * (len(layer_ids) - 2)

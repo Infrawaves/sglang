@@ -3662,10 +3662,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"{info.dcp_kv_layout}"
             )
         src_lens = list(self.kv_args.kv_item_lens)
-        if src_lens and info.dst_kv_item_lens != src_lens:
+        dst_lens = info.dst_kv_item_lens
+        if self.pp_size > 1 and (self.kv_args.kv_layer_ids or info.dst_kv_layer_ids):
+            # A PP stage owns only a subset of the decode pool. Compare the
+            # same layer occurrences (including draft) as _send_kvcache_generic.
+            pairs = build_transfer_entry_pairs(
+                self.kv_args.kv_layer_ids,
+                info.dst_kv_layer_ids,
+                len(src_lens),
+                len(dst_lens),
+            )
+            dst_lens = [dst_lens[j] for _, j in pairs]
+        if src_lens and dst_lens != src_lens:
             raise RuntimeError(
                 "Same-DCP PD KV page geometry differs: "
-                f"prefill item_lens={src_lens}, decode={info.dst_kv_item_lens}"
+                f"prefill item_lens={src_lens}, decode={dst_lens}"
             )
         src_collapsed = self.kv_args.draft_rows_dcp_collapsed
         if (
