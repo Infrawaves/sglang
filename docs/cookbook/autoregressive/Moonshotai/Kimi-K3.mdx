@@ -195,6 +195,8 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+`video_url` also takes the URL as a plain string.
+
 ## 2. Configuration Tips
 
 **Memory: two pools, one flag.** K3 splits static memory into a worst-case-reserved **KDA state pool** (it sets the concurrency ceiling) and a paged **MLA KV pool**, divided by `--mamba-full-memory-ratio`. The command panel pins that flag to the [calculator](#mamba-ratio-calculator)'s output — set your average request length there; every other calculator input follows the panels. (On the Ascend NPU recipes there is no calculator and no ratio flag: the Ascend path sizes the KDA state pool itself — the A3 Series pins `--max-mamba-cache-size`, and the A5 recipe caps the paged KV pool with `--max-total-tokens` and runs the radix cache off.) After boot, read back `max_total_num_tokens` (the KV side) and the admitted-request cap (the state side).
