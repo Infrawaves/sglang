@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.mla_host_node_leader import (
         KDANodeAggregateContext,
+        MLADCPNodeAggregateContext,
         NodeLeaderMLABroadcast,
     )
 
@@ -231,6 +232,10 @@ class StorageOperation(BaseStorageOperation):
         )
         self.pool_transfers = pool_transfers
         self.pool_storage_result = PoolTransferResult.empty()
+        # [node_size, pages] host page starts of every node rank, from the
+        # op's node exchange (--enable-mla-hicache-dcp-node-aggregate).
+        self.dcp_node_page_starts: Optional[torch.Tensor] = None
+        self.dcp_node_aborted: bool = False
 
 
 class PrefetchOperation(StorageOperation):
@@ -367,6 +372,21 @@ def _storage_trace_extra(operation: Any, include_request_id: bool = True) -> dic
 _NODE_SKIP_TICKET = (-1, 0)
 
 
+class _DCPNodeExchange(Enum):
+    READY = auto()
+    SKIP = auto()
+    OUT_OF_STEP = auto()
+    GROUP_FAILED = auto()
+
+
+def _keys_fingerprint(keys: List[str]) -> int:
+    """Names an op's key chain across node ranks. Each page key hashes its
+    predecessor, so the count and the end keys fix the whole chain."""
+    chain = f"{len(keys)}:{keys[0] if keys else ''}:{keys[-1] if keys else ''}"
+    digest = hashlib.blake2b(chain.encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little", signed=True)
+
+
 def _find_pool_transfer(
     transfers: list[PoolTransfer], name: PoolName
 ) -> Optional[PoolTransfer]:
@@ -375,8 +395,10 @@ def _find_pool_transfer(
 
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
-    # Class default so controllers built without __init__ keep per-rank Mamba IO.
+    # Class defaults so controllers built without __init__ keep per-rank IO.
     kda_node_aggregate: Optional[KDANodeAggregateContext] = None
+    mla_dcp_node_aggregate: Optional[MLADCPNodeAggregateContext] = None
+    _dcp_prefetch_halted: bool = False
     # SGLANG_KDA_L3_STATS, read once at import: log each L3 Mamba hit query.
     _kda_l3_stats_enabled: bool = kda_l3_stats.enabled()
 
@@ -439,6 +461,10 @@ class HybridCacheController(BaseHiCacheController):
         self.kda_node_aggregate = getattr(
             getattr(mamba_entry, "host_pool", None), "node_aggregate", None
         )
+        self.mla_dcp_node_aggregate = getattr(
+            anchor_host_pool, "dcp_node_aggregate", None
+        )
+        self._dcp_prefetch_halted = False
         if self._kda_l3_stats_enabled:
             # Only node leaders put KDA objects, so they log the writes.
             kda_l3_stats.configure_node_aggregate(self.kda_node_aggregate)
@@ -578,7 +604,8 @@ class HybridCacheController(BaseHiCacheController):
                 model_name=model_name,
                 storage_backend_extra_config=storage_backend_extra_config,
             )
-            if self.mla_host_read_only:
+            node = self.mla_dcp_node_aggregate
+            if self.mla_host_read_only or (node is not None and not node.is_leader):
                 self.page_get_func = self._page_get_shared_by_leader
         except Exception:
             if self.pp_prefetch_command_group is not None:
@@ -586,8 +613,51 @@ class HybridCacheController(BaseHiCacheController):
                 self.pp_prefetch_command_group = None
             raise
 
+        reg_error: Optional[Exception] = None
+        kda_entry: Optional[PoolEntry] = None
+        kda_node_aggregate = None
         for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+            node_aggregate = (
+                getattr(entry.host_pool, "node_aggregate", None)
+                if entry.name == PoolName.MAMBA
+                else None
+            )
+            if node_aggregate is not None:
+                kda_entry = entry
+                kda_node_aggregate = node_aggregate
+                continue
+            if reg_error is None:
+                try:
+                    self.storage_backend.register_mem_host_pool_v2(
+                        entry.host_pool, entry.name
+                    )
+                except Exception as exc:
+                    reg_error = exc
+        sync_group = getattr(
+            getattr(kda_node_aggregate, "allocator", None),
+            "tp_cache_group",
+            None,
+        ) or getattr(
+            getattr(self.mla_dcp_node_aggregate, "allocator", None),
+            "tp_cache_group",
+            None,
+        )
+        if sync_group is not None:
+            from sglang.srt.mem_cache.mla_host_node_leader import (
+                synchronize_shared_host_error,
+            )
+
+            synchronize_shared_host_error(
+                sync_group,
+                reg_error,
+                operation="Mooncake buffer registration",
+            )
+        elif reg_error is not None:
+            raise reg_error
+        if kda_entry is not None:
+            self.storage_backend.register_mem_host_pool_v2(
+                kda_entry.host_pool, kda_entry.name
+            )
         self.storage_backend.on_host_pools_registered()
 
     def detach_storage_backend(self):
@@ -741,6 +811,7 @@ class HybridCacheController(BaseHiCacheController):
     def reset(self):
         self._stop_pp_prefetch_thread()
         super().reset()
+        self._dcp_prefetch_halted = False
         with self.pp_prefetch_state_lock:
             self.pp_prefetch_states.clear()
             self.pp_prefetch_decisions.clear()
@@ -1136,9 +1207,155 @@ class HybridCacheController(BaseHiCacheController):
     def _page_get_shared_by_leader(
         self, operation, hash_values, host_indices, extra_info=None
     ) -> int:
-        # The node leader reads these pages into the shared host buffer; the
-        # completed-token all_reduce(MIN) takes its count.
+        # The node leader reads these pages into the node-shared host buffer;
+        # the completed-token all_reduce(MIN) takes its count.
         return len(hash_values)
+
+    @property
+    def _writes_kv(self) -> bool:
+        """Whether this rank puts the primary KV objects: its shard's writer,
+        and under DCP node aggregation only the node leader."""
+        node = self.mla_dcp_node_aggregate
+        return not self.backup_skip and (node is None or node.is_leader)
+
+    def _exchange_dcp_node_pages(
+        self, group: torch.distributed.ProcessGroup, operation: StorageOperation
+    ) -> _DCPNodeExchange:
+        """Record every node rank's host page starts for ``operation``, or leave
+        them unset when any rank cannot supply its own.
+
+        Collective over ``group``: every node rank first exchanges a fixed-size
+        ``[valid, num_pages, fingerprint]`` header so mismatched page counts or
+        keys are caught before any variable-length collective runs, then
+        exchanges page starts only after every rank agrees. Never raises."""
+        try:
+            num_pages = len(operation.hash_value)
+            fp = _keys_fingerprint(operation.hash_value)
+        except Exception:
+            logger.exception("MLA DCP node aggregation: cannot read page hashes.")
+            num_pages = -1
+            fp = 0
+        starts: Optional[torch.Tensor] = None
+        if num_pages >= 0:
+            try:
+                expected_slots = num_pages * self.page_size
+                if num_pages == 0:
+                    if (
+                        operation.host_indices is not None
+                        and operation.host_indices.numel() != 0
+                    ):
+                        raise ValueError(
+                            f"{operation.host_indices.numel()} host slots for "
+                            "0 page keys"
+                        )
+                    starts = torch.empty(0, dtype=torch.int64)
+                    header = [1, num_pages, fp]
+                elif operation.host_indices is None:
+                    # No host allocation on this rank to leak or misalign: peers
+                    # can release their full page-aligned allocations cleanly.
+                    logger.error(
+                        "MLA DCP node aggregation: missing host_indices for %d page keys.",
+                        num_pages,
+                    )
+                    header = [0, num_pages, fp]
+                else:
+                    if operation.host_indices.numel() != expected_slots:
+                        raise ValueError(
+                            f"{operation.host_indices.numel()} host slots for "
+                            f"{num_pages} page keys (page_size={self.page_size})"
+                        )
+                    pages = operation.host_indices.to(
+                        device="cpu", dtype=torch.int64
+                    ).view(num_pages, self.page_size)
+                    starts = pages[:, 0].contiguous()
+                    offsets = torch.arange(self.page_size, dtype=torch.int64)
+                    if not torch.equal(pages, starts[:, None] + offsets) or bool(
+                        (starts % self.page_size != 0).any()
+                    ):
+                        raise ValueError(
+                            f"non-contiguous or unaligned host_indices for {num_pages} "
+                            f"page keys (page_size={self.page_size})"
+                        )
+                    header = [1, num_pages, fp]
+            except Exception:
+                # Truncated or non-contiguous host_indices cannot be safely
+                # reclaimed back into a page-aligned host pool; fail closed.
+                logger.exception("MLA DCP node aggregation: invalid host pages.")
+                header = [-1, num_pages, fp]
+        else:
+            header = [-1, -1, 0]
+
+        world_size = torch.distributed.get_world_size(group=group)
+        local_header = torch.tensor(header, dtype=torch.int64)
+        gathered_headers = [
+            torch.empty(3, dtype=torch.int64) for _ in range(world_size)
+        ]
+        try:
+            torch.distributed.all_gather(gathered_headers, local_header, group=group)
+        except Exception:
+            logger.exception("MLA DCP node aggregation: header exchange failed.")
+            self._stop_out_of_step_node(
+                "%s: header collective failed; stopping the server.",
+                "MLA DCP node aggregation",
+            )
+            return _DCPNodeExchange.GROUP_FAILED
+
+        headers = [tuple(int(x) for x in rank.tolist()) for rank in gathered_headers]
+        if not self._node_page_counts_agree(
+            [count for _, count, _ in headers], "MLA DCP node aggregation"
+        ):
+            return _DCPNodeExchange.OUT_OF_STEP
+        if not self._node_fingerprints_agree(
+            [rank_fp for _, _, rank_fp in headers], "MLA DCP node aggregation"
+        ):
+            return _DCPNodeExchange.OUT_OF_STEP
+        if any(valid < 0 for valid, _, _ in headers):
+            self._stop_out_of_step_node(
+                "%s: unrecoverable host_indices across node ranks (%s); "
+                "stopping the server.",
+                "MLA DCP node aggregation",
+                [valid for valid, _, _ in headers],
+            )
+            return _DCPNodeExchange.OUT_OF_STEP
+        if not all(valid > 0 for valid, _, _ in headers):
+            return _DCPNodeExchange.SKIP
+
+        assert starts is not None
+        if num_pages == 0:
+            operation.dcp_node_page_starts = torch.empty(
+                (world_size, 0), dtype=torch.int64
+            )
+            return _DCPNodeExchange.READY
+        gathered_starts = [
+            torch.empty(num_pages, dtype=torch.int64) for _ in range(world_size)
+        ]
+        try:
+            torch.distributed.all_gather(gathered_starts, starts, group=group)
+        except Exception:
+            logger.exception("MLA DCP node aggregation: host page exchange failed.")
+            self._stop_out_of_step_node(
+                "%s: host page collective failed; stopping the server.",
+                "MLA DCP node aggregation",
+            )
+            return _DCPNodeExchange.GROUP_FAILED
+        operation.dcp_node_page_starts = torch.stack(gathered_starts)
+        return _DCPNodeExchange.READY
+
+    def _dcp_node_batch_indices(
+        self, operation: StorageOperation, start_page: int, num_pages: int
+    ) -> Optional[list[torch.Tensor]]:
+        """Every node rank's host indices of ``num_pages`` pages from
+        ``start_page``, for the node leader's KV IO."""
+        node = self.mla_dcp_node_aggregate
+        if node is None or not node.is_leader:
+            return None
+        starts = getattr(operation, "dcp_node_page_starts", None)
+        if starts is None:
+            return None
+        offset = start_page - operation.start_page
+        starts = starts[:, offset : offset + num_pages]
+        rows = torch.arange(self.page_size, dtype=starts.dtype)
+        return [(rank_starts[:, None] + rows).flatten() for rank_starts in starts]
 
     def _l2_transfers(
         self,
@@ -1985,8 +2202,20 @@ class HybridCacheController(BaseHiCacheController):
         kv_derived_transfers: List[PoolTransfer],
     ) -> int:
         """Add hybrid request/caller metadata before the inherited KV read."""
+        if (
+            self.mla_dcp_node_aggregate is not None
+            and operation.dcp_node_page_starts is None
+        ):
+            operation.skip_reason = operation.skip_reason or "node_peer_skip"
+            return 0
         trace_extra = _storage_trace_extra(operation, include_request_id=True)
-        extra_info = replace(extra_info, extra_info=trace_extra or None)
+        extra_info = replace(
+            extra_info,
+            extra_info=trace_extra or None,
+            node_host_indices=self._dcp_node_batch_indices(
+                operation, extra_info.start_page, len(batch_hashes)
+            ),
+        )
         # A node-shared side pool is read into by the node leader only, like the
         # MLA anchor (_page_get_shared_by_leader); the cache-group MIN takes its
         # hits.
@@ -2008,25 +2237,85 @@ class HybridCacheController(BaseHiCacheController):
         return entry is not None and entry.host_pool.host_buffer_read_only
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
-        # KV pools and KV-derived pools first — determines actual completed page count
-        kv_completed_pages = super()._page_transfer(operation)
+        dcp_node = self.mla_dcp_node_aggregate
+        dcp_synced = False
+        if dcp_node is not None:
+            if self._dcp_prefetch_halted:
+                status = _DCPNodeExchange.OUT_OF_STEP
+            else:
+                status = self._exchange_dcp_node_pages(
+                    dcp_node.prefetch_group, operation
+                )
+            if status in (
+                _DCPNodeExchange.OUT_OF_STEP,
+                _DCPNodeExchange.GROUP_FAILED,
+            ):
+                # Node ranks disagreed or the prefetch group failed;
+                # _exchange_dcp_node_pages already signaled SIGQUIT. Return
+                # before emitting rank-local KV/sidecar ACKs (which could have
+                # mismatched batch counts/shapes in _reduce_prefetch_ack), and
+                # keep shared host pages pinned while the server stops.
+                self._dcp_prefetch_halted = True
+                operation.dcp_node_aborted = True
+                operation.ack_releases_incomplete_host_indices = False
+                operation.pool_transfers_done = False
+                operation.skip_reason = (
+                    "node_out_of_step"
+                    if status is _DCPNodeExchange.OUT_OF_STEP
+                    else "node_exchange_failed"
+                )
+                return
+            dcp_synced = True
+            if (
+                status is _DCPNodeExchange.SKIP
+                and operation.host_indices is None
+            ):
+                # Keep super()._page_transfer sliceable so every batch still
+                # emits a zero-token PrefetchAck to the sync collective.
+                operation.host_indices = torch.empty(0, dtype=torch.int64)
 
-        # Read non-KV derived sidecar pool, e.g. SWA, Mamba.
-        if operation.pool_transfers is None:
-            return
         try:
-            pool_hits = self._page_transfer_sidecar(operation, kv_completed_pages)
-        except Exception:
-            logger.exception(
-                "Prefetch sidecar read failed for request %s", operation.request_id
+            # KV pools and KV-derived pools first — determines actual completed page count
+            kv_completed_pages = super()._page_transfer(operation)
+
+            # Read non-KV derived sidecar pool, e.g. SWA, Mamba.
+            if operation.pool_transfers is None:
+                return
+            try:
+                pool_hits = self._page_transfer_sidecar(operation, kv_completed_pages)
+            except Exception:
+                logger.exception(
+                    "Prefetch sidecar read failed for request %s", operation.request_id
+                )
+                pool_hits = {}
+            # Every rank reduces the sidecar ACK, even if it read no usable pools.
+            self.prefetch_sync_queue.put(
+                PrefetchAck(
+                    rid=operation.request_id, operation=operation, pool_hits=pool_hits
+                )
             )
-            pool_hits = {}
-        # Every rank reduces the sidecar ACK, even if it read no usable pools.
-        self.prefetch_sync_queue.put(
-            PrefetchAck(
-                rid=operation.request_id, operation=operation, pool_hits=pool_hits
-            )
-        )
+        finally:
+            if dcp_synced:
+                # Hold every follower's prefetch_io_aux_func thread before its
+                # outer finally enqueues PrefetchAck(completed_req=True) (which
+                # frees host_indices[completed_tokens:] after a mid-batch
+                # cancellation) until the node leader's Mooncake batch_get_v1
+                # into the node-shared memfd exits. Keeping this fence on the
+                # IO thread preserves single-thread ownership of prefetch_group.
+                try:
+                    self._min_reduce_int(dcp_node.prefetch_group, 1)
+                except Exception:
+                    logger.exception(
+                        "MLA DCP node aggregation: post-prefetch fence failed."
+                    )
+                    self._dcp_prefetch_halted = True
+                    operation.dcp_node_aborted = True
+                    operation.ack_releases_incomplete_host_indices = False
+                    operation.pool_transfers_done = False
+                    self._stop_out_of_step_node(
+                        "%s: post-prefetch collective failed; stopping the server.",
+                        "MLA DCP node aggregation",
+                    )
 
     def _page_transfer_sidecar(
         self, operation: PrefetchOperation, kv_completed_pages: int
@@ -2038,7 +2327,7 @@ class HybridCacheController(BaseHiCacheController):
         if operation.is_terminated():
             operation.skip_reason = "terminated"
         elif kv_completed_pages != len(operation.hash_value):
-            operation.skip_reason = "kv_short"
+            operation.skip_reason = operation.skip_reason or "kv_short"
         node = self.kda_node_aggregate
         exchanged = False
         transfers_nonkv = []
@@ -2155,30 +2444,63 @@ class HybridCacheController(BaseHiCacheController):
         tickets = [tuple(value.tolist()) for value in gathered]
         if any(slot < 0 for slot, _ in tickets):
             return None
-        if any(fingerprint != ticket[1] for _, fingerprint in tickets):
-            # Writing under this key would mix other requests' state into it.
-            # Once out of step every later op mismatches too, and nothing in
-            # the storage threads can realign the node, so stop the server.
-            if not cls._node_out_of_step:
-                cls._node_out_of_step = True
-                logger.error(
-                    "KDA node aggregation: node ranks disagree on the checkpoint "
-                    "key (fingerprints %s); node-rank collectives are out of "
-                    "step. Stopping the server.",
-                    [fingerprint for _, fingerprint in tickets],
-                )
-                # Same path as a scheduler crash: the launcher kills the tree.
-                psutil.Process().parent().send_signal(signal.SIGQUIT)
+        if not cls._node_fingerprints_agree(
+            [fingerprint for _, fingerprint in tickets], "KDA node aggregation"
+        ):
             return None
         return [slot for slot, _ in tickets]
 
+    @classmethod
+    def _stop_out_of_step_node(cls, message: str, *args: Any) -> None:
+        """Log once and ask the launcher to stop the server when node ranks
+        disagree on which op a collective belongs to."""
+        if not cls._node_out_of_step:
+            cls._node_out_of_step = True
+            logger.error(message, *args)
+            # Same path as a scheduler crash: the launcher kills the tree.
+            psutil.Process().parent().send_signal(signal.SIGQUIT)
+
+    @classmethod
+    def _node_page_counts_agree(cls, counts: list[int], feature: str) -> bool:
+        """Whether every node rank reports the same non-negative page count;
+        stops the server if not."""
+        if counts and counts[0] >= 0 and all(count == counts[0] for count in counts):
+            return True
+        cls._stop_out_of_step_node(
+            "%s: node ranks disagree on the op's page count (counts %s); "
+            "node-rank collectives are out of step. Stopping the server.",
+            feature,
+            counts,
+        )
+        return False
+
+    @classmethod
+    def _node_fingerprints_agree(cls, fingerprints: list[int], feature: str) -> bool:
+        """Whether every node rank names the same op; stops the server if not."""
+        if all(fingerprint == fingerprints[0] for fingerprint in fingerprints):
+            return True
+        # Moving data under this op's keys would mix other requests' data in.
+        # Once out of step every later op mismatches too, and nothing in the
+        # storage threads can realign the node, so stop the server.
+        cls._stop_out_of_step_node(
+            "%s: node ranks disagree on the op's keys (fingerprints %s); "
+            "node-rank collectives are out of step. Stopping the server.",
+            feature,
+            fingerprints,
+        )
+        return False
+
     @staticmethod
-    def _min_reduce_flag(group: torch.distributed.ProcessGroup, flag: bool) -> bool:
-        packed = torch.tensor([int(flag)], dtype=torch.int32)
+    def _min_reduce_int(group: torch.distributed.ProcessGroup, value: int) -> int:
+        packed = torch.tensor([int(value)], dtype=torch.int64)
         torch.distributed.all_reduce(
             packed, op=torch.distributed.ReduceOp.MIN, group=group
         )
-        return bool(packed.item())
+        return int(packed.item())
+
+    @classmethod
+    def _min_reduce_flag(cls, group: torch.distributed.ProcessGroup, flag: bool) -> bool:
+        return bool(cls._min_reduce_int(group, int(flag)))
 
     def _get_node_aggregated_mamba(
         self,
@@ -2289,6 +2611,9 @@ class HybridCacheController(BaseHiCacheController):
                 prefix_keys=prefix_keys,
                 extra_info=trace_extra or None,
                 start_page=operation.start_page + start,
+                node_host_indices=self._dcp_node_batch_indices(
+                    operation, operation.start_page + start, len(batch_hashes)
+                ),
             )
             success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:
@@ -2301,104 +2626,166 @@ class HybridCacheController(BaseHiCacheController):
             operation.completed_tokens += self.page_size * len(batch_hashes)
 
     def _page_backup_with_stable_layout(self, operation):
-        # Write primary KV only on its selected shard writer. Rank-sharded
-        # sidecars can still need every TP rank.
-        backup_transfers = [
-            transfer
-            for transfer in operation.pool_transfers or []
-            if self.should_backup(transfer)
-        ]
-        # Own the Backup Req span lifecycle here so the thread span is built
-        # before any mooncake RPC (sidecar batch_set_v2, or the inherited MLA-KV
-        # write via super()) and ended after both. Init only when this rank has
-        # real backup work (sidecar RPCs OR not backup_skip, i.e. tp0): a non-tp0
-        # MLA rank with no sidecar issues zero RPCs and must not create an empty
-        # Backup span. super() runs only the KV core loop, so no double-init with
-        # base _page_backup.
-        needs_backup = bool(backup_transfers) or not self.backup_skip
-        if needs_backup:
-            _init_op_trace(operation, rid=operation.id, role="Backup")
+        dcp_node = self.mla_dcp_node_aggregate
+        dcp_status = _DCPNodeExchange.READY
+        if dcp_node is not None:
+            dcp_status = self._exchange_dcp_node_pages(
+                dcp_node.backup_group, operation
+            )
+        dcp_synced = (
+            dcp_node is not None
+            and dcp_status is not _DCPNodeExchange.GROUP_FAILED
+        )
+        dcp_fatal = dcp_status in (
+            _DCPNodeExchange.OUT_OF_STEP,
+            _DCPNodeExchange.GROUP_FAILED,
+        )
 
+        needs_backup = False
+        body_ok = False
         node = self.kda_node_aggregate
         mamba = None
         mamba_ok = False
         exchanged = synced = False
+        dcp_kv_completed_tokens: Optional[int] = None
+        backup_transfers: list[PoolTransfer] = []
         results = {}
         try:
-            if backup_transfers:
-                self._resolve_sidecar_kv_derived_pool_transfers(operation)
-                self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
-            storage_transfers = backup_transfers
-            if node is not None:
-                # Runs on every op, with or without Mamba: peers wait on it.
-                mamba = _find_pool_transfer(backup_transfers, PoolName.MAMBA)
-                ticket = self._node_mamba_ticket(mamba)
-                exchanged = True
-                slots = self._exchange_node_slots(node.backup_group, ticket)
-                synced = True
-                mamba_ok = self._set_node_aggregated_mamba(operation, mamba, slots)
-                storage_transfers = [t for t in backup_transfers if t is not mamba]
-            if backup_transfers:
-                # Sidecar backup also carries caller + trace ids so its mooncake
-                # spans correlate to the backup root; no request_id (per-node).
-                for extra_info, transfers in _trailing_chain_groups(
-                    operation.prefix_keys,
-                    operation.hash_value,
-                    storage_transfers,
-                    extra_info=_storage_trace_extra(operation, include_request_id=False)
-                    or None,
-                    start_page=operation.start_page,
-                    grouped=self.storage_page_group > 1,
-                ):
-                    results.update(
-                        self.storage_backend.batch_set_v2(
-                            transfers, extra_info=extra_info
+            try:
+                try:
+                    if not dcp_fatal:
+                        # Write primary KV only on its selected shard writer.
+                        # Rank-sharded sidecars can still need every TP rank.
+                        backup_transfers = [
+                            transfer
+                            for transfer in operation.pool_transfers or []
+                            if self.should_backup(transfer)
+                        ]
+                        # Init only when this rank has real backup work
+                        # (sidecar RPCs OR primary KV pages to write): a
+                        # non-writer MLA rank with no sidecar, or a 0-KV-page
+                        # sidecar-only op on a rank without sidecars, issues
+                        # zero RPCs and must not create an empty span.
+                        writes_kv = self._writes_kv and bool(operation.hash_value)
+                        needs_backup = bool(backup_transfers) or writes_kv
+                        if needs_backup:
+                            _init_op_trace(operation, rid=operation.id, role="Backup")
+                        if backup_transfers:
+                            self._resolve_sidecar_kv_derived_pool_transfers(operation)
+                            self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
+                        storage_transfers = backup_transfers
+                        if node is not None:
+                            # Runs on every op, with or without Mamba: peers wait on it.
+                            mamba = _find_pool_transfer(
+                                backup_transfers, PoolName.MAMBA
+                            )
+                            ticket = self._node_mamba_ticket(mamba)
+                            exchanged = True
+                            slots = self._exchange_node_slots(
+                                node.backup_group, ticket
+                            )
+                            synced = True
+                            mamba_ok = self._set_node_aggregated_mamba(
+                                operation, mamba, slots
+                            )
+                            storage_transfers = [
+                                t for t in backup_transfers if t is not mamba
+                            ]
+                        if storage_transfers:
+                            # Sidecar backup also carries caller + trace ids so its
+                            # mooncake spans correlate to the backup root; no
+                            # request_id (per-node).
+                            for extra_info, transfers in _trailing_chain_groups(
+                                operation.prefix_keys,
+                                operation.hash_value,
+                                storage_transfers,
+                                extra_info=_storage_trace_extra(
+                                    operation, include_request_id=False
+                                )
+                                or None,
+                                start_page=operation.start_page,
+                                grouped=self.storage_page_group > 1,
+                            ):
+                                results.update(
+                                    self.storage_backend.batch_set_v2(
+                                        transfers, extra_info=extra_info
+                                    )
+                                )
+                        if writes_kv and (
+                            dcp_node is None
+                            or operation.dcp_node_page_starts is not None
+                        ):
+                            self._page_backup_kv_with_trace(operation)
+                        body_ok = True
+                finally:
+                    if node is not None:
+                        if not exchanged:
+                            # A failed preparation still joins the exchange as a skip.
+                            self._exchange_node_slots(
+                                node.backup_group, _NODE_SKIP_TICKET
+                            )
+                            synced = True
+                        # Skipped when the exchange itself raised: the group is broken
+                        # and the MIN would only wait out another timeout.
+                        if synced:
+                            # After the KV write, so TP0's MLA write overlaps the
+                            # leader's KDA write. One flag per op whatever this rank
+                            # holds, so every rank reduces alike.
+                            mamba_ok = self._min_reduce_flag(
+                                node.backup_group, mamba_ok
+                            )
+            finally:
+                # Isolated from KDA cleanup so an error on node.backup_group
+                # cannot skip the DCP fence on dcp_node.backup_group.
+                if dcp_synced:
+                    # Hold every follower's node-shared KV/indexer pages until
+                    # the leader's KV write finishes, and share its token count.
+                    local_kv_tokens = (
+                        getattr(operation, "completed_tokens", 0)
+                        if dcp_node.is_leader
+                        else (
+                            int(operation.dcp_node_page_starts.shape[1])
+                            * self.page_size
+                            if body_ok and operation.dcp_node_page_starts is not None
+                            else 0
                         )
                     )
-            if not self.backup_skip:
-                self._page_backup_kv_with_trace(operation)
+                    dcp_kv_completed_tokens = self._min_reduce_int(
+                        dcp_node.backup_group, local_kv_tokens
+                    )
+                    if not self.backup_skip:
+                        operation.completed_tokens = dcp_kv_completed_tokens
+            if mamba is not None:
+                results[PoolName.MAMBA] = [mamba_ok] * len(mamba.keys or [])
+            if backup_transfers:
+                pool_hits = count_pool_hits(results)
+                operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
+
+            if self.backup_skip:
+                sidecar_ok = bool(backup_transfers)
+                if sidecar_ok:
+                    for transfer in backup_transfers:
+                        result = results.get(transfer.name)
+                        if result is None:
+                            result = results.get(transfer.name.value)
+                        expected = len(transfer.keys or [])
+                        if expected == 0 and transfer.host_indices is not None:
+                            expected = int(transfer.host_indices.numel())
+                        if (
+                            not isinstance(result, (list, tuple))
+                            or len(result) != expected
+                            or not all(bool(ok) for ok in result)
+                        ):
+                            sidecar_ok = False
+                            break
+                operation.completed_tokens = (
+                    len(operation.hash_value) * self.page_size if sidecar_ok else 0
+                )
+            elif dcp_kv_completed_tokens is not None:
+                operation.completed_tokens = dcp_kv_completed_tokens
         finally:
-            if node is not None:
-                if not exchanged:
-                    # A failed preparation still joins the exchange as a skip.
-                    self._exchange_node_slots(node.backup_group, _NODE_SKIP_TICKET)
-                    synced = True
-                # Skipped when the exchange itself raised: the group is broken
-                # and the MIN would only wait out another timeout.
-                if synced:
-                    # After the KV write, so TP0's MLA write overlaps the
-                    # leader's KDA write. One flag per op whatever this rank
-                    # holds, so every rank reduces alike.
-                    mamba_ok = self._min_reduce_flag(node.backup_group, mamba_ok)
-        if mamba is not None:
-            results[PoolName.MAMBA] = [mamba_ok] * len(mamba.keys or [])
-        if backup_transfers:
-            pool_hits = count_pool_hits(results)
-            operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
-
-        if self.backup_skip:
-            sidecar_ok = bool(backup_transfers)
-            if sidecar_ok:
-                for transfer in backup_transfers:
-                    result = results.get(transfer.name)
-                    if result is None:
-                        result = results.get(transfer.name.value)
-                    expected = len(transfer.keys or [])
-                    if expected == 0 and transfer.host_indices is not None:
-                        expected = int(transfer.host_indices.numel())
-                    if (
-                        not isinstance(result, (list, tuple))
-                        or len(result) != expected
-                        or not all(bool(ok) for ok in result)
-                    ):
-                        sidecar_ok = False
-                        break
-            operation.completed_tokens = (
-                len(operation.hash_value) * self.page_size if sidecar_ok else 0
-            )
-
-        if needs_backup:
-            _finish_op_trace(operation)
+            if needs_backup:
+                _finish_op_trace(operation)
 
     def should_backup(self, transfer: PoolTransfer) -> bool:
         # Checked before backup_skip: TP0 writes MLA but not a merged draft.
@@ -2581,6 +2968,11 @@ class HybridCacheController(BaseHiCacheController):
         return extra_pools
 
     def _reduce_prefetch_ack(self, ack: PrefetchAck) -> None:
+        if getattr(ack.operation, "dcp_node_aborted", False):
+            ack.operation.ack_releases_incomplete_host_indices = False
+            ack.operation.pool_transfers_done = False
+            return
+
         # Handle KV-derived pool.
         super()._reduce_prefetch_ack(ack)
 
@@ -2608,6 +3000,11 @@ class HybridCacheController(BaseHiCacheController):
                 if ack is None:
                     continue
                 self._reduce_prefetch_ack(ack)
+                if getattr(ack.operation, "dcp_node_aborted", False):
+                    # Unsynchronized completion ACK from prefetch_io_aux_func's
+                    # finally block: drop it so shared memfd pages stay pinned
+                    # while shutdown completes.
+                    continue
                 if not getattr(ack.operation, "is_pp_broadcast", False):
                     self.ack_prefetch_queue.put(ack)
                     continue

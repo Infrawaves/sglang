@@ -6593,6 +6593,7 @@ class Scheduler(
                 idle &= len(tc.ongoing_load_back) == 0
                 if tc.enable_storage:
                     idle &= len(tc.ongoing_prefetch) == 0
+                    idle &= not getattr(tc, "_inflight_prefetch_io_ops", None)
                     idle &= len(tc.ongoing_backup) == 0
                     if get_memory().hicache_host_memory_mode == "buffer_only":
                         # Queued writes, staged prefetches, and in-flight

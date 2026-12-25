@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.cuda_graph_hook import apply_cuda_graph_compatibility
 from sglang.srt.arg_groups.hicache_hook import (
     resolve_hicache_dcp_compatibility,
     validate_kda_hicache_node_aggregate,
+    validate_mla_hicache_dcp_node_aggregate,
 )
 from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
 from sglang.srt.arg_groups.model_overrides import kimi_k3 as kimi_k3_overrides
@@ -329,6 +330,43 @@ class TestKdaNodeAggregateWithPrefillCp(CustomTestCase):
     def test_cp_narrower_than_tp_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "CP-TP group sharing"):
             self._validate(attn_cp_size=4, dcp_size=4)
+
+
+class TestMlaDcpNodeAggregateWithPrefillCp(CustomTestCase):
+    """MLA DCP node aggregation runs before CP-TP group sharing resolves, so it
+    admits attn_cp == tp == dcp under --enable-prefill-cp and rejects narrower
+    or non-prefill-CP layouts."""
+
+    @staticmethod
+    def _validate(**fields):
+        args = _args(
+            nnodes=2,
+            page_size=64,
+            enable_hierarchical_cache=True,
+            hicache_storage_backend="mooncake",
+            hicache_mem_layout="page_first_direct",
+            hicache_write_policy="write_through",
+            hicache_storage_prefetch_policy="wait_complete",
+            enable_mla_hicache_dcp_node_aggregate=True,
+            **fields,
+        )
+        with patch(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store."
+            "MooncakeStoreConfig.load",
+            return_value=SimpleNamespace(standalone_storage=False),
+        ):
+            validate_mla_hicache_dcp_node_aggregate(args)
+
+    def test_cp_tp_group_sharing_is_admitted(self):
+        self._validate()
+
+    def test_cp_narrower_than_tp_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "CP-TP group sharing"):
+            self._validate(attn_cp_size=4)
+
+    def test_attn_cp_without_prefill_cp_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "CP-TP group sharing"):
+            self._validate(enable_prefill_cp=False)
 
 
 class TestPrefillCudaGraphWithPrefillCpAndDcp(CustomTestCase):

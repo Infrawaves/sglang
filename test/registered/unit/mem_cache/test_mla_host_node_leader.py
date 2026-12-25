@@ -1215,5 +1215,153 @@ class TestNodeLeaderStoragePolicies(CustomTestCase):
             self.assertFalse(controller.enable_storage)
 
 
+class TestDCPNodeAggregatedIndexerHostPool(CustomTestCase):
+    """The assembler gives a bundled DSA indexer the MLA KV's node allocator;
+    it is a full per-rank shard, never a per-node follower view."""
+
+    def _build(self, *, bundle):
+        from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
+
+        allocator = object()
+        with (
+            mock.patch.object(hybrid_pool_assembler, "DSAIndexerPoolHost") as host_cls,
+            mock.patch.object(
+                hybrid_pool_assembler,
+                "get_memory",
+                return_value=SimpleNamespace(hicache_storage_bundle_pools=bundle),
+            ),
+            mock.patch.object(
+                hybrid_pool_assembler, "_get_allocator_type", return_value="default"
+            ),
+        ):
+            hybrid_pool_assembler._build_sidecar_host_pool(
+                config=SimpleNamespace(
+                    buffer_info=SimpleNamespace(
+                        key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
+                    ),
+                    pool_name=PoolName.INDEXER,
+                    device_to_host_layer={0: 0},
+                ),
+                root=SimpleNamespace(
+                    layer_shard_enabled=False,
+                    layer_num=1,
+                    device="cpu",
+                    store_dtype=torch.uint8,
+                    start_layer=0,
+                    end_layer=1,
+                ),
+                root_host_pool=SimpleNamespace(
+                    page_num=4, page_size=2, layout="page_first", dcp_size=2, dcp_rank=0
+                ),
+                dcp_node_aggregate=SimpleNamespace(allocator=allocator),
+            )
+        return host_cls.call_args.kwargs, allocator
+
+    def test_bundled_indexer_uses_the_node_allocator(self):
+        kwargs, allocator = self._build(bundle=True)
+        self.assertIs(kwargs["host_allocator"], allocator)
+        self.assertFalse(kwargs["is_dummy"])
+        self.assertFalse(kwargs["host_buffer_read_only"])
+
+    def test_unbundled_indexer_keeps_its_own_buffers(self):
+        kwargs, _ = self._build(bundle=False)
+        self.assertIsNone(kwargs["host_allocator"])
+
+
+class TestNodeAggregateContextSingletonPolicy(CustomTestCase):
+    """MLA DCP node aggregation rejects 1-rank-per-host topologies instead of
+    silently falling back to unversioned per-rank suffixes; KDA keeps its
+    inactive-return behavior."""
+
+    def _run_singleton(self, fn, *, memory_flags):
+        fake_groups = [object(), object()]
+        created = iter(fake_groups)
+        destroyed = []
+        with (
+            mock.patch.object(
+                mla_host_node_leader,
+                "get_memory",
+                return_value=SimpleNamespace(**memory_flags),
+            ),
+            mock.patch.object(
+                mla_host_node_leader.torch.distributed,
+                "get_process_group_ranks",
+                return_value=[0, 1],
+            ),
+            mock.patch.object(
+                mla_host_node_leader,
+                "ranks_per_host",
+                return_value=1,
+            ),
+            mock.patch.object(
+                mla_host_node_leader.torch.distributed,
+                "get_rank",
+                return_value=0,
+            ),
+            mock.patch.object(
+                mla_host_node_leader,
+                "create_custom_parallel_group",
+                side_effect=lambda **kwargs: next(created),
+            ),
+            mock.patch.object(
+                mla_host_node_leader.torch.distributed,
+                "destroy_process_group",
+                side_effect=destroyed.append,
+            ),
+        ):
+            return fn(tp_cache_group=object()), fake_groups, destroyed
+
+    def test_mla_dcp_rejects_singleton_node_and_cleans_up_groups(self):
+        with self.assertRaisesRegex(ValueError, "requires at least 2 ranks per host"):
+            self._run_singleton(
+                mla_host_node_leader.maybe_create_mla_dcp_node_aggregate_context,
+                memory_flags={"enable_mla_hicache_dcp_node_aggregate": True},
+            )
+        # Verify both temporary Gloo groups were destroyed before raising.
+        destroyed = []
+        fake_groups = [object(), object()]
+        created = iter(fake_groups)
+        with (
+            mock.patch.object(
+                mla_host_node_leader,
+                "get_memory",
+                return_value=SimpleNamespace(enable_mla_hicache_dcp_node_aggregate=True),
+            ),
+            mock.patch.object(
+                mla_host_node_leader.torch.distributed,
+                "get_process_group_ranks",
+                return_value=[0, 1],
+            ),
+            mock.patch.object(mla_host_node_leader, "ranks_per_host", return_value=1),
+            mock.patch.object(
+                mla_host_node_leader.torch.distributed, "get_rank", return_value=0
+            ),
+            mock.patch.object(
+                mla_host_node_leader,
+                "create_custom_parallel_group",
+                side_effect=lambda **kwargs: next(created),
+            ),
+            mock.patch.object(
+                mla_host_node_leader.torch.distributed,
+                "destroy_process_group",
+                side_effect=destroyed.append,
+            ),
+            self.assertRaises(ValueError),
+        ):
+            mla_host_node_leader.maybe_create_mla_dcp_node_aggregate_context(
+                tp_cache_group=object()
+            )
+        self.assertEqual(set(destroyed), set(fake_groups))
+
+    def test_kda_keeps_inactive_none_on_singleton_node(self):
+        ctx, fake_groups, destroyed = self._run_singleton(
+            mla_host_node_leader.maybe_create_kda_node_aggregate_context,
+            memory_flags={"enable_kda_hicache_node_aggregate": True},
+        )
+        self.assertIsNone(ctx)
+        self.assertEqual(set(destroyed), set(fake_groups))
+
+
 if __name__ == "__main__":
     unittest.main()

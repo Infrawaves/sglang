@@ -1,5 +1,6 @@
 """Staged L3 prefetch lifecycle through the buffer pipeline; no GPU kernels."""
 
+import contextlib
 import signal
 import tempfile
 import threading
@@ -2237,6 +2238,2322 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         self.assertEqual(req.storage_kv_end_hint, 2624)
         self.assertNotIn(_REQ, cache.prefetch_storage_kv_end_by_reqid)
         self.assertNotIn(_REQ, pipeline.staged_prefetches)
+
+
+def _dcp_real_gloo_worker(rank, port, scenario, results):
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        group = dist.new_group([0, 1], backend="gloo")
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.page_size = 4
+        ctrl.mla_dcp_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 0), backup_group=group
+        )
+        if scenario == "count_mismatch":
+            pages = ["h0"] if rank == 0 else ["h0", "h1"]
+            host_indices = torch.arange(len(pages) * 4) + rank * 40
+        else:
+            pages = ["h0", "h1", "h2"]
+            host_indices = torch.arange((8 if rank == 0 else 20) * 4, (11 if rank == 0 else 23) * 4)
+        op = SimpleNamespace(
+            hash_value=pages,
+            host_indices=host_indices,
+            start_page=0,
+            dcp_node_page_starts=None,
+        )
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        with (
+            patch(f"{module}.psutil.Process") as process,
+            patch.object(HybridCacheController, "_node_out_of_step", False),
+        ):
+            status = ctrl._exchange_dcp_node_pages(group, op)
+            # Verify the Gloo group remains usable for the trailing backup MIN fence.
+            reduced = ctrl._min_reduce_int(
+                group, 0 if op.dcp_node_page_starts is None else 12
+            )
+            sigquit_calls = process.return_value.parent.return_value.send_signal.call_count
+        results.put(
+            (
+                rank,
+                status.name,
+                None
+                if op.dcp_node_page_starts is None
+                else op.dcp_node_page_starts.tolist(),
+                reduced,
+                sigquit_calls,
+            )
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def _dcp_kda_backup_gloo_worker(rank: int, port: int, scenario: str, results) -> None:
+    """Two real Gloo ranks with BOTH mla_dcp_node_aggregate and kda_node_aggregate
+    enabled: rank 0 is DCP KV leader / KDA follower, rank 1 is DCP KV follower /
+    KDA leader."""
+    import torch.distributed as dist
+    from sglang.srt.mem_cache.hicache_storage import PoolTransferResult
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        dcp_bg = dist.new_group([0, 1], backend="gloo")
+        kda_bg = dist.new_group([0, 1], backend="gloo")
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.page_size = 4
+        ctrl.storage_page_group = 1
+        ctrl.storage_config = SimpleNamespace(is_storage_writer=True)
+        ctrl.mla_dcp_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 0), backup_group=dcp_bg
+        )
+        ctrl.kda_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 1), backup_group=kda_bg
+        )
+        ctrl._resolve_sidecar_nonkv_derived_pool_transfers = lambda op: None
+        ctrl.mem_pool_host = SimpleNamespace(
+            layout_lease=contextlib.nullcontext,
+            entry_map={
+                PoolName.INDEXER: SimpleNamespace(
+                    host_pool=SimpleNamespace(host_buffer_read_only=False)
+                ),
+            },
+        )
+        ctrl._resolve_sidecar_kv_derived_pool_transfers = lambda op: None
+        ctrl._resolve_sidecar_nonkv_derived_pool_transfers = lambda op: None
+        ctrl.storage_backend = Mock()
+        ctrl.storage_backend.batch_set_v2.return_value = {}
+        ctrl.storage_backend.batch_io_node_aggregated_mamba.return_value = [True]
+        kv_writes = []
+        ctrl.page_set_func = lambda hashes, indices, extra_info=None: (
+            kv_writes.append((list(hashes), extra_info.node_host_indices)) or True
+        )
+        ctrl.should_backup = lambda transfer: True
+
+        def make_op(op_id: str):
+            return SimpleNamespace(
+                id=op_id,
+                pool_transfers=[
+                    PoolTransfer(
+                        name=PoolName.MAMBA,
+                        keys=["m0"],
+                        host_indices=torch.tensor([3 + rank]),
+                    )
+                ],
+                prefix_keys=None,
+                hash_value=["h0", "h1"],
+                host_indices=torch.arange((4 + rank * 10) * 4, (6 + rank * 10) * 4),
+                start_page=0,
+                completed_tokens=0,
+                dcp_node_page_starts=None,
+                pool_storage_result=PoolTransferResult.empty(),
+            )
+
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        op1 = make_op("op-fail")
+        fail_this_rank = (
+            (rank == 0 and scenario in ("rank0_init_trace", "rank0_should_backup"))
+            or (rank == 1 and scenario == "rank1_should_backup")
+        )
+        init_side_effect = (
+            RuntimeError("prep trace boom")
+            if fail_this_rank and scenario == "rank0_init_trace"
+            else None
+        )
+        if fail_this_rank and scenario in ("rank0_should_backup", "rank1_should_backup"):
+            ctrl.should_backup = Mock(side_effect=RuntimeError("prep policy boom"))
+
+        with (
+            patch(f"{module}._init_op_trace", side_effect=init_side_effect),
+            patch(f"{module}._finish_op_trace"),
+        ):
+            ctrl._page_backup_or_log(op1)
+
+        mamba_calls_after_op1 = (
+            ctrl.storage_backend.batch_io_node_aggregated_mamba.call_count
+        )
+        kv_calls_after_op1 = len(kv_writes)
+
+        # Restore clean hooks and verify both Gloo groups remain synchronized on op2.
+        ctrl.should_backup = lambda transfer: True
+        op2 = make_op("op-ok")
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace"),
+        ):
+            ctrl._page_backup_or_log(op2)
+
+        results.put(
+            (
+                rank,
+                op1.completed_tokens,
+                kv_calls_after_op1,
+                mamba_calls_after_op1,
+                op2.completed_tokens,
+                len(kv_writes),
+                ctrl.storage_backend.batch_io_node_aggregated_mamba.call_count,
+                op2.pool_storage_result.extra_pool_hit_pages.get(
+                    PoolName.MAMBA.value, 0
+                ),
+            )
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def _dcp_prefetch_gloo_worker(rank: int, port: int, scenario: str, results) -> None:
+    """Two real Gloo ranks running prefetch across the 128-page batch boundary
+    with Mamba sidecar through prefetch_io_aux_func's unconditional completion
+    ACK and prefetch_sync_thread_func."""
+    from array import array
+    from queue import Queue
+    import threading
+    import torch.distributed as dist
+
+    from sglang.srt.managers.cache_controller import PrefetchAck
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+        PrefetchOperation,
+    )
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+    from sglang.srt.mem_cache.unified_radix_cache import (
+        UnifiedRadixCache,
+        _OngoingPrefetch,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        dcp_pg = dist.new_group([0, 1], backend="gloo")
+        kda_pg = dist.new_group([0, 1], backend="gloo")
+        sync_pg = dist.new_group([0, 1], backend="gloo")
+
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.page_size = 4
+        ctrl.storage_page_group = 1
+        ctrl.storage_stop_event = threading.Event()
+        ctrl.prefetch_sync_queue = Queue()
+        ctrl.ack_prefetch_queue = Queue()
+        ctrl.prefetch_completion_sync_groups = [sync_pg]
+        ctrl.mla_dcp_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 0), prefetch_group=dcp_pg
+        )
+        ctrl.kda_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 1), prefetch_group=kda_pg
+        )
+        ctrl._resolve_sidecar_nonkv_derived_pool_transfers = lambda op: None
+        ctrl.mem_pool_host = SimpleNamespace(
+            layout_lease=contextlib.nullcontext,
+            entry_map={
+                PoolName.INDEXER: SimpleNamespace(
+                    host_pool=SimpleNamespace(host_buffer_read_only=False)
+                ),
+            },
+        )
+        ctrl._resolve_sidecar_nonkv_derived_pool_transfers = lambda op: None
+        ctrl.storage_backend = Mock()
+        ctrl.storage_backend.batch_get_v2.return_value = {}
+        ctrl.storage_backend.batch_io_node_aggregated_mamba.return_value = [True]
+        ctrl.page_get_func = lambda op, hashes, indices, extra_info=None: len(hashes)
+
+        def run_one_prefetch(op: PrefetchOperation) -> list[PrefetchAck]:
+            try:
+                ctrl._page_transfer(op)
+            finally:
+                ctrl.prefetch_sync_queue.put(
+                    PrefetchAck(
+                        rid=op.request_id, completed_req=True, operation=op
+                    )
+                )
+            while not ctrl.prefetch_sync_queue.empty():
+                ack = ctrl.prefetch_sync_queue.get_nowait()
+                ctrl._reduce_prefetch_ack(ack)
+                if getattr(ack.operation, "dcp_node_aborted", False):
+                    continue
+                ctrl.ack_prefetch_queue.put(ack)
+            published = []
+            while not ctrl.ack_prefetch_queue.empty():
+                published.append(ctrl.ack_prefetch_queue.get_nowait())
+            return published
+
+        def build_op(
+            rid: str,
+            num_pages: int,
+            *,
+            truncate_self: bool = False,
+            none_self: bool = False,
+        ):
+            mamba_xfer = PoolTransfer(
+                name=PoolName.MAMBA,
+                keys=[f"h{num_pages - 1}"],
+                host_indices=torch.tensor([2 + rank]),
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+            op = PrefetchOperation(
+                CacheRequestHandle(rid, 1),
+                list(range(num_pages * 4)),
+                pool_transfers=[mamba_xfer],
+            )
+            op.hash_value = [f"h{i}" for i in range(num_pages)]
+            if none_self:
+                op.host_indices = None
+            elif truncate_self:
+                op.host_indices = torch.arange(10)
+            else:
+                op.host_indices = torch.arange(
+                    rank * 1000, rank * 1000 + num_pages * 4
+                )
+            return op, mamba_xfer
+
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace"),
+            patch(f"{module}.psutil.Process") as process,
+            patch.object(HybridCacheController, "_node_out_of_step", False),
+        ):
+            if scenario in (
+                "count_mismatch_128_vs_129",
+                "header_error_128_vs_129",
+                "truncated_129_fails_closed",
+            ):
+                if scenario == "truncated_129_fails_closed":
+                    num_pages = 129
+                    op, mamba_xfer = build_op(
+                        "req-truncated", num_pages, truncate_self=(rank == 0)
+                    )
+                else:
+                    num_pages = 128 if rank == 0 else 129
+                    op, mamba_xfer = build_op("req-mismatch", num_pages)
+                orig_all_gather = dist.all_gather
+
+                def fail_header_gather(out, tensor, group=None):
+                    if group is dcp_pg:
+                        raise RuntimeError("gloo header timeout")
+                    return orig_all_gather(out, tensor, group=group)
+
+                gather_ctx = (
+                    patch("torch.distributed.all_gather", fail_header_gather)
+                    if scenario == "header_error_128_vs_129"
+                    else contextlib.nullcontext()
+                )
+                with gather_ctx:
+                    published = run_one_prefetch(op)
+
+                # Simulate scheduler-thread _abandon_attempt during shutdown and
+                # verify neither shared KV pages nor Mamba slots are released.
+                released = []
+                cc = SimpleNamespace(
+                    pp_prefetch_command_group=None,
+                    terminate_prefetch=lambda o: (o.completed_tokens, None),
+                    append_host_mem_release=lambda host_indices=None, extra_pools=None: released.append(
+                        (
+                            0 if host_indices is None else int(host_indices.numel()),
+                            extra_pools,
+                        )
+                    ),
+                    prefetch_tokens_occupied=num_pages * 4,
+                )
+                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                cache.host_memory_mode = "buffer_only"
+                cache.cache_controller = cc
+                cache.linker = None
+                cache.buffer_pipeline = SimpleNamespace(
+                    release_staged_hold=lambda req: False,
+                    pop_prefix_ctx=lambda req: None,
+                    release_anchor_lock=lambda req: None,
+                )
+                cache._storage_prefetch_wait = {}
+                cache.prefetch_loaded_tokens_by_reqid = {}
+                cache.prefetch_loaded_storage_start_by_reqid = {}
+                cache.prefetch_storage_kv_end_by_reqid = {}
+                cache.storage_prefetch_retries = Mock()
+                cache._storage_prefetch_hit_remaining_by_reqid = {}
+                cache.ongoing_prefetch = {
+                    op.handle: _OngoingPrefetch(
+                        0,
+                        RadixKey(array("q", range(num_pages * 4))),
+                        op.host_indices,
+                        op,
+                        None,
+                        {ComponentType.MAMBA: [mamba_xfer]},
+                    )
+                }
+                cache._abandon_attempt(op.handle)
+                sigquits = (
+                    process.return_value.parent.return_value.send_signal.call_count
+                )
+                results.put(
+                    (
+                        rank,
+                        sigquits,
+                        len(published),
+                        op.dcp_node_aborted,
+                        op.ack_releases_incomplete_host_indices,
+                        op.pool_transfers_done,
+                        op.skip_reason,
+                        released,
+                    )
+                )
+            else:
+                # Coordinated skip on 129 pages (host_indices=None on rank 0:
+                # 2 KV batches + Mamba), verify released slots remain page-aligned
+                # on both ranks (0 vs 516), followed by a clean 129-page prefetch.
+                op1, _ = build_op("req-skip", 129, none_self=(rank == 0))
+                published1 = run_one_prefetch(op1)
+                released_op1_slots = int(op1.host_indices[op1.completed_tokens :].numel())
+                op2, _ = build_op("req-ok", 129, none_self=False)
+                published2 = run_one_prefetch(op2)
+                sigquits = (
+                    process.return_value.parent.return_value.send_signal.call_count
+                )
+                results.put(
+                    (
+                        rank,
+                        sigquits,
+                        [
+                            (
+                                a.completed_tokens,
+                                None
+                                if a.pool_hits is None
+                                else a.pool_hits.get(PoolName.MAMBA.value, 0),
+                                a.completed_req,
+                            )
+                            for a in published1
+                        ],
+                        [
+                            (
+                                a.completed_tokens,
+                                None
+                                if a.pool_hits is None
+                                else a.pool_hits.get(PoolName.MAMBA.value, 0),
+                                a.completed_req,
+                            )
+                            for a in published2
+                        ],
+                        released_op1_slots,
+                    )
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def _dcp_buffer_only_cancel_gloo_worker(rank: int, port: int, results) -> None:
+    """Two real Gloo ranks running prefetch_io_aux_func and
+    prefetch_sync_thread_func concurrently across back-to-back operations under
+    buffer_only + MLA DCP node aggregation:
+    1) op1 (129 pages, 2 batches) is abandoned after batch 1 reduces while rank 0
+       (leader) is still blocked inside batch 2's Mooncake read; rank 1 (follower)
+       must not enqueue completed_req (which frees batch 2's shared memfd pages)
+       before rank 0's batch 2 read finishes.
+    2) op2 (3 pages) and op3 (0 KV pages, MAMBA-only) are already queued on
+       prefetch_buffer so prefetch_io_aux_func immediately dequeues them after
+       op1's completed_req is put onto prefetch_sync_queue, proving
+       prefetch_group never experiences cross-thread collective interleaving
+       with prefetch_sync_thread_func."""
+    from array import array
+    from queue import Queue
+    import threading
+    import time
+    import torch.distributed as dist
+
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+        PrefetchOperation,
+    )
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_radix_cache import (
+        UnifiedRadixCache,
+        _OngoingPrefetch,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        dcp_pg = dist.new_group([0, 1], backend="gloo")
+        sync_pg = dist.new_group([0, 1], backend="gloo")
+        gate_pg = dist.new_group([0, 1], backend="gloo")
+
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.host_memory_mode = "buffer_only"
+        ctrl.page_size = 4
+        ctrl.storage_page_group = 1
+        ctrl.storage_stop_event = threading.Event()
+        ctrl.prefetch_buffer = Queue()
+        ctrl.prefetch_sync_queue = Queue()
+        ctrl.ack_prefetch_queue = Queue()
+        ctrl.host_mem_release_queue = Queue()
+        ctrl.extra_host_mem_release_queues = {}
+        ctrl.prefetch_completion_sync_groups = [sync_pg]
+        ctrl.mla_dcp_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 0), prefetch_group=dcp_pg
+        )
+        ctrl.kda_node_aggregate = None
+        ctrl._register_thread_trace_info = lambda *a, **kw: None
+        ctrl._resolve_sidecar_nonkv_derived_pool_transfers = lambda op: None
+        ctrl.mem_pool_host = SimpleNamespace(
+            layout_lease=contextlib.nullcontext,
+            page_size=4,
+            entry_map={
+                PoolName.INDEXER: SimpleNamespace(
+                    is_primary_index_anchor=False,
+                    host_pool=SimpleNamespace(page_size=4, host_buffer_read_only=True),
+                ),
+            },
+        )
+        ctrl.storage_backend = Mock()
+        ctrl.storage_backend.batch_get_v2.return_value = {}
+
+        batch2_entered = threading.Event()
+        allow_batch2_exit = threading.Event()
+        op1_calls = 0
+
+        def leader_page_get(op, hashes, indices, extra_info=None):
+            nonlocal op1_calls
+            if op.request_id == "req-cancel":
+                op1_calls += 1
+                if op1_calls == 2:
+                    batch2_entered.set()
+                    assert allow_batch2_exit.wait(timeout=5)
+                    # Simulate Mooncake returning short after cancellation/timeout.
+                    return 0
+            return len(hashes)
+
+        ctrl.page_get_func = (
+            leader_page_get if rank == 0 else ctrl._page_get_shared_by_leader
+        )
+
+        num_pages1 = 129
+        op1 = PrefetchOperation(
+            CacheRequestHandle("req-cancel", 1),
+            list(range(num_pages1 * 4)),
+            # Bundled INDEXER is KV-derived (indices_from_pool=PoolName.KV), so
+            # real HybridCacheController.append_host_mem_release ignores it and
+            # releases only KV host pages into host_mem_release_queue.
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.INDEXER,
+                    indices_from_pool=PoolName.KV,
+                ),
+            ],
+        )
+        op1.hash_value = [f"h{i}" for i in range(num_pages1)]
+        op1.host_indices = torch.arange(rank * 1000, rank * 1000 + num_pages1 * 4)
+
+        num_pages2 = 3
+        op2 = PrefetchOperation(
+            CacheRequestHandle("req-follow", 1),
+            list(range(num_pages2 * 4)),
+            pool_transfers=None,
+        )
+        op2.hash_value = [f"g{i}" for i in range(num_pages2)]
+        op2.host_indices = torch.arange(
+            2000 + rank * 100, 2000 + rank * 100 + num_pages2 * 4
+        )
+
+        # 0-KV-page op (e.g. FULL head trimmed on device; pool_transfers=None so
+        # _check_hybrid_prefetch_result skips sidecar key checks).
+        op3 = PrefetchOperation(
+            CacheRequestHandle("req-zero-kv", 1),
+            [],
+            pool_transfers=None,
+        )
+        op3.hash_value = []
+        op3.host_indices = torch.empty(0, dtype=torch.int64)
+
+        ctrl.terminate_prefetch = lambda o: (
+            o.mark_terminate(),
+            (o.completed_tokens, None),
+        )[1]
+        ctrl.pp_prefetch_command_group = None
+        ctrl.prefetch_tokens_occupied = (num_pages1 + num_pages2) * 4
+        ctrl.prefetch_hit_queue = Queue()
+        ctrl.ack_backup_queue = Queue()
+
+        staged_calls = []
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.tree_core = SimpleNamespace(page_size=4)
+        cache.host_memory_mode = "buffer_only"
+        cache.enable_storage_metrics = False
+        cache.cache_controller = ctrl
+        cache.linker = None
+        cache.buffer_pipeline = SimpleNamespace(
+            release_staged_hold=lambda req: False,
+            pop_prefix_ctx=lambda req: None,
+            release_anchor_lock=lambda req: None,
+            pending_hit_allocs=[],
+            stage_completed_prefetch=lambda req, tokens, hashes: (
+                staged_calls.append((req.rid, tokens, list(hashes))),
+                cache.ongoing_prefetch.pop(req, None),
+                True,
+            )[-1],
+        )
+        cache._storage_prefetch_wait = {}
+        cache._check_hybrid_prefetch_result = lambda *a, **kw: True
+        cache.prefetch_loaded_tokens_by_reqid = {}
+        cache.prefetch_loaded_storage_start_by_reqid = {}
+        cache.prefetch_storage_kv_end_by_reqid = {}
+        cache.storage_prefetch_retries = Mock()
+        cache._storage_prefetch_hit_remaining_by_reqid = {}
+        cache.ongoing_prefetch = {
+            op1.handle: _OngoingPrefetch(
+                0,
+                RadixKey(array("q", range(num_pages1 * 4))),
+                op1.host_indices,
+                op1,
+                None,
+                {},
+            ),
+            op2.handle: _OngoingPrefetch(
+                0,
+                RadixKey(array("q", range(num_pages2 * 4))),
+                op2.host_indices,
+                op2,
+                None,
+                {},
+            ),
+            op3.handle: _OngoingPrefetch(
+                0,
+                RadixKey(array("q", [])),
+                op3.host_indices,
+                op3,
+                None,
+                {},
+            ),
+        }
+
+        # Queue all three ops back-to-back before starting the IO and sync threads.
+        ctrl.prefetch_buffer.put(op1)
+        ctrl.prefetch_buffer.put(op2)
+        ctrl.prefetch_buffer.put(op3)
+
+        sync_thread = threading.Thread(
+            target=ctrl.prefetch_sync_thread_func, daemon=True
+        )
+        io_thread = threading.Thread(target=ctrl.prefetch_io_aux_func, daemon=True)
+        sync_thread.start()
+        io_thread.start()
+
+        try:
+            # Wait for op1 batch 1's reduced progress ACK (512 tokens) on both ranks.
+            deadline = time.monotonic() + 5
+            while ctrl.ack_prefetch_queue.qsize() < 1:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            cache._drain_storage_control_queues_impl(
+                n_storage_hit=0,
+                n_ack_prefetch=1,
+                n_backup=0,
+                n_release=0,
+                extra_release_counts={},
+                log_metrics=False,
+            )
+            assert op1.completed_tokens == 512
+
+            # Ensure rank 0 is parked inside op1 batch 2's Mooncake read before abandon.
+            if rank == 0:
+                assert batch2_entered.wait(timeout=5)
+            dist.barrier(group=gate_pg)
+
+            # Abandon op1 while leader batch 2 IO is active; real
+            # append_host_mem_release splits 512 slots into 128 KV pages.
+            cache._abandon_attempt(op1.handle)
+            abandon_release_pages = ctrl.host_mem_release_queue.qsize()
+            abandon_release_slots = sum(
+                int(p.numel()) for p in list(ctrl.host_mem_release_queue.queue)
+            )
+
+            # Follower's IO thread is held at the post-prefetch fence in
+            # _page_transfer_with_stable_layout, so neither completed_req for op1
+            # nor any ACK for op2 can appear yet.
+            time.sleep(0.05)
+            ack_before_leader_done = any(
+                getattr(item, "completed_req", False)
+                or item.rid != "req-cancel"
+                for item in list(ctrl.ack_prefetch_queue.queue)
+            )
+            dist.barrier(group=gate_pg)
+
+            if rank == 0:
+                allow_batch2_exit.set()
+
+            # Expected remaining ACKs:
+            # - op1: batch 2 progress ACK + sidecar pool_hits ACK + completed_req ACK (3)
+            # - op2: batch 1 progress ACK (12 tokens) + completed_req ACK (2)
+            # - op3: completed_req ACK (1, 0 KV batches and no non-KV sidecar)
+            expected_acks = 6
+            deadline = time.monotonic() + 5
+            while ctrl.ack_prefetch_queue.qsize() < expected_acks:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            cache._drain_storage_control_queues_impl(
+                n_storage_hit=0,
+                n_ack_prefetch=expected_acks,
+                n_backup=0,
+                n_release=0,
+                extra_release_counts={},
+                log_metrics=False,
+            )
+
+            total_release_pages = ctrl.host_mem_release_queue.qsize()
+            total_release_slots = sum(
+                int(p.numel()) for p in list(ctrl.host_mem_release_queue.queue)
+            )
+            results.put(
+                (
+                    rank,
+                    ack_before_leader_done,
+                    (abandon_release_pages, abandon_release_slots),
+                    (
+                        total_release_pages - abandon_release_pages,
+                        total_release_slots - abandon_release_slots,
+                    ),
+                    staged_calls,
+                    op1.dcp_node_aborted or op2.dcp_node_aborted or op3.dcp_node_aborted,
+                )
+            )
+        finally:
+            ctrl.storage_stop_event.set()
+            ctrl.prefetch_buffer.put(None)
+            ctrl.prefetch_sync_queue.put(None)
+            io_thread.join(timeout=5)
+            sync_thread.join(timeout=5)
+    finally:
+        dist.destroy_process_group()
+
+
+def _dcp_buffer_only_mamba_short_read_gloo_worker(
+    rank: int, port: int, scenario: str, results
+) -> None:
+    """Two real Gloo ranks under buffer_only + MLA DCP + KDA node aggregation +
+    bundled INDEXER testing:
+    - leader short read on the last KV object (15/16 pages),
+    - best_effort early retirement while the leader is still reading,
+    - head-trimmed short read (trim_prefetch_full_head + 11/12 pages).
+    Verifies Mamba's trailing placeholder key is resolved before prefetch_buffer
+    enqueue on every rank, both ranks heal StorageExistenceCache identically,
+    and the next backup queues and executes identical op sequences without SIGQUIT."""
+    from array import array
+    from queue import Queue
+    import threading
+    import torch.distributed as dist
+
+    from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
+        StorageExistenceCache,
+    )
+    from sglang.srt.mem_cache.hicache_storage import PoolTransferResult
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+        PrefetchOperation,
+    )
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_radix_cache import (
+        UnifiedRadixCache,
+        _OngoingPrefetch,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        dcp_prefetch_pg = dist.new_group([0, 1], backend="gloo")
+        dcp_backup_pg = dist.new_group([0, 1], backend="gloo")
+        kda_prefetch_pg = dist.new_group([0, 1], backend="gloo")
+        kda_backup_pg = dist.new_group([0, 1], backend="gloo")
+        sync_pg = dist.new_group([0, 1], backend="gloo")
+        gate_pg = dist.new_group([0, 1], backend="gloo")
+
+        page_size = 4
+        total_pages = 16
+        all_hashes = [f"h{i}" for i in range(total_pages)]
+
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.host_memory_mode = "buffer_only"
+        ctrl.page_size = page_size
+        ctrl.storage_page_group = 1
+        ctrl.storage_config = SimpleNamespace(is_storage_writer=True)
+        ctrl.prefetch_buffer = Queue()
+        ctrl.prefetch_sync_queue = Queue()
+        ctrl.ack_prefetch_queue = Queue()
+        ctrl.prefetch_hit_queue = Queue()
+        ctrl.ack_backup_queue = Queue()
+        ctrl.host_mem_release_queue = Queue()
+        ctrl.extra_host_mem_release_queues = {}
+        ctrl.prefetch_tokens_occupied = 0
+        ctrl.prefetch_completion_sync_groups = [sync_pg]
+        ctrl.mla_dcp_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 0),
+            prefetch_group=dcp_prefetch_pg,
+            backup_group=dcp_backup_pg,
+        )
+        ctrl.kda_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 1),
+            prefetch_group=kda_prefetch_pg,
+            backup_group=kda_backup_pg,
+        )
+        ctrl._resolve_sidecar_nonkv_derived_pool_transfers = lambda op: None
+        ctrl.mem_pool_host = SimpleNamespace(
+            layout_lease=contextlib.nullcontext,
+            page_size=page_size,
+            anchor_entry=SimpleNamespace(
+                host_pool=SimpleNamespace(
+                    shared_allocation_domain=None,
+                    size_per_token=1,
+                    host_buffer_read_only=False,
+                )
+            ),
+            entry_map={
+                PoolName.INDEXER: SimpleNamespace(
+                    is_primary_index_anchor=False,
+                    host_pool=SimpleNamespace(
+                        page_size=page_size, host_buffer_read_only=False
+                    ),
+                ),
+                PoolName.MAMBA: SimpleNamespace(
+                    is_primary_index_anchor=False,
+                    host_pool=SimpleNamespace(
+                        page_size=1,
+                        logical_page_size=1,
+                        host_buffer_read_only=False,
+                    ),
+                ),
+            },
+        )
+        ctrl.storage_backend = Mock()
+        ctrl.storage_backend.batch_get_v2.return_value = {}
+        ctrl.storage_backend.batch_set_v2.return_value = {}
+        ctrl.storage_backend.batch_io_node_aggregated_mamba.return_value = [True]
+        ctrl.should_backup = lambda transfer: True
+        ctrl._page_backup_kv_with_trace = Mock(
+            side_effect=lambda op: setattr(
+                op, "completed_tokens", len(op.hash_value) * page_size
+            )
+        )
+
+        # Build UnifiedRadixCache + real BufferModePipeline + StorageExistenceCache.
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.tree_core = SimpleNamespace(page_size=page_size)
+        cache.components = {}
+        cache.host_memory_mode = "buffer_only"
+        cache.enable_storage_metrics = False
+        cache.enable_diagnostic_metrics = False
+        cache.storage_metrics_collector = None
+        cache.cache_controller = ctrl
+        cache.linker = None
+        cache._inflight_prefetch_io_ops = set()
+        cache._storage_prefetch_wait = {}
+        cache.prefetch_loaded_tokens_by_reqid = {}
+        cache.prefetch_loaded_storage_start_by_reqid = {}
+        cache.prefetch_storage_kv_end_by_reqid = {}
+        cache.storage_prefetch_retries = Mock()
+        cache._storage_prefetch_hit_remaining_by_reqid = {}
+        cache._resolve_storage_prefetch_tokens = lambda *a, **kw: None
+        cache._finish_storage_prefetch = lambda *a, **kw: None
+        cache.storage_existence_cache = StorageExistenceCache()
+        cache.storage_existence_cache.pool(PoolName.KV).add(all_hashes)
+        cache.storage_existence_cache.pool(PoolName.MAMBA).add([all_hashes[-1]])
+
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        pipeline._cache = cache
+        pipeline._swa_component = None
+        pipeline._auxiliary_swa_component = None
+        pipeline.reset()
+        cache.buffer_pipeline = pipeline
+
+        mamba_xfer = PoolTransfer(
+            name=PoolName.MAMBA,
+            keys=["__placeholder__"],
+            host_indices=torch.tensor([2 + rank]),
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        indexer_xfer = PoolTransfer(
+            name=PoolName.INDEXER,
+            indices_from_pool=PoolName.KV,
+        )
+        op = PrefetchOperation(
+            CacheRequestHandle(f"req-{scenario}", 1),
+            list(range(total_pages * page_size)),
+            pool_transfers=[indexer_xfer, mamba_xfer],
+        )
+        op.hash_value = list(all_hashes)
+        op.storage_hit_count = total_pages * page_size
+        if scenario == "head_trimmed_short_read":
+            ctrl.trim_prefetch_full_head(op, 4 * page_size)
+        alloc_pages = len(op.hash_value)
+        alloc_len = alloc_pages * page_size
+        host_indices = torch.arange(
+            rank * 1000, rank * 1000 + alloc_len, dtype=torch.int64
+        )
+        info = _OngoingPrefetch(
+            0,
+            RadixKey(array("q", range(alloc_len))),
+            None,
+            op,
+            None,
+            {ComponentType.MAMBA: [mamba_xfer]},
+        )
+        cache.ongoing_prefetch = {op.handle: info}
+
+        # Real BufferModePipeline._queue_prefetch must resolve trailing keys
+        # before putting op into prefetch_buffer.
+        pipeline._queue_prefetch(
+            op,
+            info,
+            hit_tokens=alloc_len,
+            host_indices=host_indices,
+            alloc_len=alloc_len,
+        )
+        keys_before_io = list(mamba_xfer.keys)
+        queued_op = ctrl.prefetch_buffer.get_nowait()
+        assert queued_op is op
+
+        # Configure leader KV read behavior for each scenario.
+        def leader_page_get(operation, hashes, indices, extra_info=None):
+            if scenario == "early_retire":
+                # Simulate best_effort retirement firing while leader is reading.
+                operation.mark_terminate()
+                return len(hashes)
+            # Leader short read: missing the last KV object.
+            return len(hashes) - 1
+
+        ctrl.page_get_func = (
+            leader_page_get if rank == 0 else ctrl._page_get_shared_by_leader
+        )
+
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace"),
+            patch(f"{module}.psutil.Process") as process,
+            patch.object(HybridCacheController, "_node_out_of_step", False),
+        ):
+            try:
+                ctrl._page_transfer(op)
+            finally:
+                ctrl.prefetch_sync_queue.put(
+                    PrefetchAck(
+                        rid=op.request_id, completed_req=True, operation=op
+                    )
+                )
+            while not ctrl.prefetch_sync_queue.empty():
+                ack = ctrl.prefetch_sync_queue.get_nowait()
+                ctrl._reduce_prefetch_ack(ack)
+                ctrl.ack_prefetch_queue.put(ack)
+            n_acks = ctrl.ack_prefetch_queue.qsize()
+            cache._drain_storage_control_queues_impl(
+                n_storage_hit=0,
+                n_ack_prefetch=n_acks,
+                n_backup=0,
+                n_release=0,
+                extra_release_counts={},
+                log_metrics=False,
+            )
+
+            mamba_still_believed = cache.storage_existence_cache.pool(
+                PoolName.MAMBA
+            ).contains(all_hashes[-1])
+            # Recompute + next backup planning: both ranks check the belief cache
+            # to decide which ops to submit (KV 16 pages + Mamba-only if not believed).
+            backup_ops = [
+                SimpleNamespace(
+                    id="backup-kv",
+                    pool_transfers=[
+                        PoolTransfer(
+                            name=PoolName.INDEXER,
+                            indices_from_pool=PoolName.KV,
+                        )
+                    ],
+                    prefix_keys=None,
+                    hash_value=list(all_hashes),
+                    host_indices=torch.arange(
+                        rank * 2000, rank * 2000 + total_pages * page_size
+                    ),
+                    start_page=0,
+                    completed_tokens=0,
+                    dcp_node_page_starts=None,
+                    pool_storage_result=PoolTransferResult.empty(),
+                )
+            ]
+            if not mamba_still_believed:
+                backup_ops.append(
+                    SimpleNamespace(
+                        id="backup-mamba",
+                        pool_transfers=[
+                            PoolTransfer(
+                                name=PoolName.MAMBA,
+                                keys=[all_hashes[-1]],
+                                host_indices=torch.tensor([4 + rank]),
+                            )
+                        ],
+                        prefix_keys=None,
+                        hash_value=[],
+                        host_indices=torch.empty(0, dtype=torch.int64),
+                        start_page=0,
+                        completed_tokens=0,
+                        dcp_node_page_starts=None,
+                        pool_storage_result=PoolTransferResult.empty(),
+                    )
+                )
+            backup_seq = [len(b.hash_value) for b in backup_ops]
+            dist.barrier(group=gate_pg)
+            for b_op in backup_ops:
+                ctrl._page_backup_with_stable_layout(b_op)
+            sigquits = process.return_value.parent.return_value.send_signal.call_count
+            results.put(
+                (
+                    rank,
+                    keys_before_io,
+                    list(mamba_xfer.keys),
+                    mamba_still_believed,
+                    backup_seq,
+                    [b.completed_tokens for b in backup_ops],
+                    sigquits,
+                )
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def _dcp_buffer_only_cancel_deferred_flush_gloo_worker(
+    rank: int, port: int, results
+) -> None:
+    """Two real Gloo ranks reproducing the cancel + deferred flush race:
+    1) Queue prefetches A and B via BufferModePipeline._queue_prefetch.
+    2) Cancel both A and B while rank 0 is still inside A's Mooncake read,
+       clearing ongoing_prefetch on both ranks.
+    3) Hold rank 1 between A's exit fence and its loop check while rank 0
+       enters B's _exchange_dcp_node_pages header collective.
+    4) Verify buffer_pipeline.is_idle() and Scheduler.is_fully_idle() stay
+       False until BOTH A and B drain their final completed_req ACKs, and
+       that stopping storage threads afterward exits cleanly with 0 SIGQUITs."""
+    from array import array
+    from queue import Queue
+    import threading
+    import time
+    import torch.distributed as dist
+
+    try:
+        from sglang.srt.managers.scheduler import Scheduler
+    except ModuleNotFoundError:
+        Scheduler = None
+    from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+        PrefetchOperation,
+    )
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_radix_cache import (
+        UnifiedRadixCache,
+        _OngoingPrefetch,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        dcp_pg = dist.new_group([0, 1], backend="gloo")
+        sync_pg = dist.new_group([0, 1], backend="gloo")
+        gate_pg = dist.new_group([0, 1], backend="gloo")
+
+        page_size = 4
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.host_memory_mode = "buffer_only"
+        ctrl.page_size = page_size
+        ctrl.storage_page_group = 1
+        ctrl.storage_stop_event = threading.Event()
+        ctrl.prefetch_buffer = Queue()
+        ctrl.prefetch_sync_queue = Queue()
+        ctrl.ack_prefetch_queue = Queue()
+        ctrl.prefetch_hit_queue = Queue()
+        ctrl.ack_backup_queue = Queue()
+        ctrl.host_mem_release_queue = Queue()
+        ctrl.extra_host_mem_release_queues = {}
+        ctrl.prefetch_tokens_occupied = 0
+        ctrl.pp_prefetch_command_group = None
+        ctrl.prefetch_completion_sync_groups = [sync_pg]
+        ctrl.mla_dcp_node_aggregate = SimpleNamespace(
+            is_leader=(rank == 0), prefetch_group=dcp_pg
+        )
+        ctrl.kda_node_aggregate = None
+        ctrl._register_thread_trace_info = lambda *a, **kw: None
+        ctrl._resolve_sidecar_nonkv_derived_pool_transfers = lambda op: None
+        ctrl.terminate_prefetch = lambda o: (
+            o.mark_terminate(),
+            (o.completed_tokens, None),
+        )[1]
+        ctrl.mem_pool_host = SimpleNamespace(
+            layout_lease=contextlib.nullcontext,
+            page_size=page_size,
+            anchor_entry=SimpleNamespace(
+                host_pool=SimpleNamespace(
+                    shared_allocation_domain=None,
+                    size_per_token=1,
+                    host_buffer_read_only=False,
+                )
+            ),
+            entry_map={},
+        )
+        ctrl.storage_backend = Mock()
+        ctrl.storage_backend.batch_get_v2.return_value = {}
+
+        a_in_read = threading.Event()
+        allow_a_exit = threading.Event()
+        rank0_entered_b_header = threading.Event()
+        rank1_paused_after_a = threading.Event()
+        allow_rank1_enter_b = threading.Event()
+
+        def leader_page_get(operation, hashes, indices, extra_info=None):
+            if operation.request_id == "req-A":
+                a_in_read.set()
+                assert allow_a_exit.wait(timeout=5)
+                return 0
+            return len(hashes)
+
+        ctrl.page_get_func = (
+            leader_page_get if rank == 0 else ctrl._page_get_shared_by_leader
+        )
+
+        orig_exchange = ctrl._exchange_dcp_node_pages
+        orig_transfer_stable = ctrl._page_transfer_with_stable_layout
+
+        def tracked_exchange(group, operation):
+            if rank == 0 and operation.request_id == "req-B":
+                rank0_entered_b_header.set()
+            return orig_exchange(group, operation)
+
+        def tracked_transfer_stable(operation):
+            try:
+                return orig_transfer_stable(operation)
+            finally:
+                if rank == 1 and operation.request_id == "req-A":
+                    # Pause rank 1 right after A's post-prefetch exit fence
+                    # and before returning to prefetch_io_aux_func's loop check.
+                    rank1_paused_after_a.set()
+                    assert allow_rank1_enter_b.wait(timeout=5)
+
+        ctrl._exchange_dcp_node_pages = tracked_exchange
+        ctrl._page_transfer_with_stable_layout = tracked_transfer_stable
+
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.tree_core = SimpleNamespace(page_size=page_size)
+        cache.host_memory_mode = "buffer_only"
+        cache.enable_storage = True
+        cache.enable_storage_metrics = False
+        cache.cache_controller = ctrl
+        cache.linker = None
+        cache.ongoing_write_through = {}
+        cache.ongoing_load_back = {}
+        cache.ongoing_backup = {}
+        cache.ongoing_prefetch = {}
+        cache._inflight_prefetch_io_ops = set()
+        cache._storage_prefetch_wait = {}
+        cache.prefetch_loaded_tokens_by_reqid = {}
+        cache.prefetch_loaded_storage_start_by_reqid = {}
+        cache.prefetch_storage_kv_end_by_reqid = {}
+        cache.storage_prefetch_retries = Mock()
+        cache._storage_prefetch_hit_remaining_by_reqid = {}
+        cache._resolve_storage_prefetch_tokens = lambda *a, **kw: None
+
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        pipeline._cache = cache
+        pipeline._swa_component = None
+        pipeline._auxiliary_swa_component = None
+        pipeline.reset()
+        cache.buffer_pipeline = pipeline
+
+        # Minimal Scheduler stub to exercise real Scheduler.is_fully_idle().
+        sched = SimpleNamespace(
+            waiting_queue=[],
+            running_batch=SimpleNamespace(is_empty=lambda: True),
+            cur_batch=None,
+            last_batch=None,
+            _pp_microbatches_drained=lambda: True,
+            disaggregation_mode=None,
+            disagg_prefill_bootstrap_queue=[],
+            disagg_prefill_inflight_queue=[],
+            disagg_decode_prealloc_queue=SimpleNamespace(queue=[]),
+            disagg_decode_transfer_queue=None,
+            request_receiver=SimpleNamespace(has_pending=lambda: False),
+            uocr_runtime=None,
+            decode_offload_manager=None,
+            enable_hierarchical_cache=True,
+            enable_lmcache=False,
+            tree_cache=cache,
+        )
+
+        def check_fully_idle() -> bool:
+            if Scheduler is None:
+                return (
+                    len(cache.ongoing_prefetch) == 0
+                    and not cache._inflight_prefetch_io_ops
+                    and pipeline.is_idle()
+                )
+            with patch(
+                "sglang.srt.managers.scheduler.get_memory",
+                return_value=SimpleNamespace(hicache_host_memory_mode="buffer_only"),
+            ):
+                return Scheduler.is_fully_idle(sched)
+
+        def queue_op(rid: str, base_slot: int) -> PrefetchOperation:
+            op = PrefetchOperation(
+                CacheRequestHandle(rid, 1),
+                list(range(2 * page_size)),
+                pool_transfers=None,
+            )
+            op.hash_value = [f"{rid}-p0", f"{rid}-p1"]
+            indices = torch.arange(
+                base_slot, base_slot + 2 * page_size, dtype=torch.int64
+            )
+            info = _OngoingPrefetch(
+                0,
+                RadixKey(array("q", range(2 * page_size))),
+                None,
+                op,
+                None,
+                {},
+            )
+            cache.ongoing_prefetch[op.handle] = info
+            pipeline._queue_prefetch(
+                op,
+                info,
+                hit_tokens=2 * page_size,
+                host_indices=indices,
+                alloc_len=2 * page_size,
+            )
+            return op
+
+        op_a = queue_op("req-A", rank * 1000)
+        op_b = queue_op("req-B", 2000 + rank * 1000)
+
+        io_thread = threading.Thread(target=ctrl.prefetch_io_aux_func, daemon=True)
+        sync_thread = threading.Thread(
+            target=ctrl.prefetch_sync_thread_func, daemon=True
+        )
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace"),
+            patch(f"{module}.psutil.Process") as process,
+            patch.object(HybridCacheController, "_node_out_of_step", False),
+        ):
+            sync_thread.start()
+            io_thread.start()
+            try:
+                if rank == 0:
+                    assert a_in_read.wait(timeout=5)
+                dist.barrier(group=gate_pg)
+
+                # Cancel BOTH A and B while A is still reading on rank 0.
+                cache._abandon_attempt(op_a.handle)
+                cache._abandon_attempt(op_b.handle)
+                assert len(cache.ongoing_prefetch) == 0
+                idle_after_cancel = (pipeline.is_idle(), check_fully_idle())
+
+                if rank == 0:
+                    allow_a_exit.set()
+                    assert rank0_entered_b_header.wait(timeout=5)
+                else:
+                    assert rank1_paused_after_a.wait(timeout=5)
+
+                # Rank 0 is now inside B's header collective while rank 1 is
+                # paused between A's exit fence and its loop check. Deferred
+                # flush must still see non-idle on both ranks!
+                dist.barrier(group=gate_pg)
+                idle_during_race_window = (pipeline.is_idle(), check_fully_idle())
+
+                if rank == 1:
+                    allow_rank1_enter_b.set()
+
+                # Wait for all ACKs from A (batch + completed_req = 2) and
+                # B (batch + completed_req = 2) -> 4 ACKs total.
+                deadline = time.monotonic() + 5
+                while ctrl.ack_prefetch_queue.qsize() < 2:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
+                cache._drain_storage_control_queues_impl(
+                    n_storage_hit=0,
+                    n_ack_prefetch=2,
+                    n_backup=0,
+                    n_release=0,
+                    extra_release_counts={},
+                    log_metrics=False,
+                )
+                # After draining A's completed_req ACK only, B is still in flight.
+                idle_after_a_ack = (pipeline.is_idle(), check_fully_idle())
+
+                deadline = time.monotonic() + 5
+                while ctrl.ack_prefetch_queue.qsize() < 2:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
+                cache._drain_storage_control_queues_impl(
+                    n_storage_hit=0,
+                    n_ack_prefetch=2,
+                    n_backup=0,
+                    n_release=0,
+                    extra_release_counts={},
+                    log_metrics=False,
+                )
+                idle_after_all_acks = (pipeline.is_idle(), check_fully_idle())
+                dist.barrier(group=gate_pg)
+            finally:
+                # Deferred flush now stops storage threads safely.
+                ctrl.storage_stop_event.set()
+                ctrl.prefetch_buffer.put(None)
+                ctrl.prefetch_sync_queue.put(None)
+                io_thread.join(timeout=5)
+                sync_thread.join(timeout=5)
+
+            sigquits = process.return_value.parent.return_value.send_signal.call_count
+            results.put(
+                (
+                    rank,
+                    idle_after_cancel,
+                    idle_during_race_window,
+                    idle_after_a_ack,
+                    idle_after_all_acks,
+                    io_thread.is_alive(),
+                    sync_thread.is_alive(),
+                    sigquits,
+                )
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+class _FakeDCPNodeCollectives:
+    """Two-phase DCP node collectives for rank 0 with a scripted peer rank 1:
+    phase 1 gathers 3-int64 ``[valid, num_pages, fingerprint]`` headers,
+    phase 2 gathers ``num_pages``-int64 page starts."""
+
+    def __init__(
+        self,
+        *,
+        peer_header=None,
+        peer_starts=None,
+        peer_flag=0,
+        header_error=None,
+        starts_error=None,
+    ):
+        self.peer_header = peer_header
+        self.peer_starts = peer_starts
+        self.peer_flag = peer_flag
+        self.header_error = header_error
+        self.starts_error = starts_error
+        self.calls = []
+        self._dcp_gather_count = 0
+
+    def all_gather(self, out, tensor, group):
+        self.calls.append(("gather", group, tensor.tolist()))
+        self._dcp_gather_count += 1
+        if self._dcp_gather_count == 1:
+            if self.header_error is not None:
+                raise self.header_error
+            out[0].copy_(tensor)
+            peer = (
+                [1, int(tensor[1]), int(tensor[2])]
+                if self.peer_header is None
+                else self.peer_header
+            )
+            out[1].copy_(torch.tensor(peer, dtype=tensor.dtype))
+            return
+        if self.starts_error is not None:
+            raise self.starts_error
+        out[0].copy_(tensor)
+        out[1].copy_(torch.tensor(self.peer_starts, dtype=tensor.dtype))
+
+    def all_reduce(self, tensor, op, group):
+        self.calls.append(("min", group, tensor.tolist()))
+        tensor.fill_(min(int(tensor.item()), self.peer_flag))
+
+    def __enter__(self):
+        self._patches = [
+            patch("torch.distributed.all_gather", self.all_gather),
+            patch("torch.distributed.all_reduce", self.all_reduce),
+            patch("torch.distributed.get_world_size", return_value=2),
+        ]
+        for p in self._patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in self._patches:
+            p.stop()
+
+
+class TestMLADCPNodeAggregatedPages(CustomTestCase):
+    """Node ranks allocate host pages on their own threads, so the leader's KV
+    IO must address each rank's share at that rank's own host pages."""
+
+    PAGE = 4  # logical tokens per HiCache page
+
+    def _setup(self, *, is_leader=True):
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.page_size = self.PAGE
+        ctrl.mla_dcp_node_aggregate = SimpleNamespace(is_leader=is_leader)
+        operation = SimpleNamespace(
+            hash_value=["h0", "h1", "h2"],
+            host_indices=torch.arange(8 * self.PAGE, 11 * self.PAGE),
+            start_page=6,
+            dcp_node_page_starts=None,
+        )
+        return ctrl, operation
+
+    def test_leader_addresses_every_rank_at_its_own_host_pages(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            _DCPNodeExchange,
+            _keys_fingerprint,
+        )
+
+        ctrl, operation = self._setup()
+        fp = _keys_fingerprint(operation.hash_value)
+        # Rank 1 holds the same op at host pages 20..22.
+        with _FakeDCPNodeCollectives(
+            peer_header=[1, 3, fp], peer_starts=[80, 84, 88]
+        ) as node:
+            status = ctrl._exchange_dcp_node_pages("bg", operation)
+        self.assertIs(status, _DCPNodeExchange.READY)
+        self.assertEqual([c[0] for c in node.calls], ["gather", "gather"])
+        self.assertEqual(node.calls[0][2], [1, 3, fp])
+        self.assertEqual(node.calls[1][2], [32, 36, 40])
+        self.assertEqual(
+            operation.dcp_node_page_starts.tolist(),
+            [[32, 36, 40], [80, 84, 88]],
+        )
+        rank0, rank1 = ctrl._dcp_node_batch_indices(operation, 7, 2)
+        self.assertEqual(rank0.tolist(), list(range(36, 44)))
+        self.assertEqual(rank1.tolist(), list(range(84, 92)))
+
+    def test_a_rank_without_valid_host_pages_skips_the_op_for_the_node(self):
+        """Missing host_indices (nothing allocated) skip cleanly after the header
+        exchange, whereas truncated, non-contiguous, or unaligned host_indices
+        fail closed (OUT_OF_STEP + SIGQUIT) so partial slots cannot corrupt the
+        host allocator."""
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            _DCPNodeExchange,
+            _keys_fingerprint,
+        )
+
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        for broken in ("self_none", "peer"):
+            with self.subTest(skip=broken):
+                ctrl, operation = self._setup()
+                fp = _keys_fingerprint(operation.hash_value)
+                peer_header = [1, 3, fp]
+                if broken == "self_none":
+                    operation.host_indices = None
+                else:
+                    peer_header = [0, 3, fp]
+                with (
+                    patch(f"{module}.psutil.Process") as process,
+                    _FakeDCPNodeCollectives(peer_header=peer_header) as node,
+                    self.assertLogs(level="ERROR")
+                    if broken == "self_none"
+                    else contextlib.nullcontext(),
+                ):
+                    status = ctrl._exchange_dcp_node_pages("bg", operation)
+                self.assertIs(status, _DCPNodeExchange.SKIP)
+                self.assertEqual(len(node.calls), 1)
+                self.assertIsNone(operation.dcp_node_page_starts)
+                process.return_value.parent.return_value.send_signal.assert_not_called()
+
+        for broken in (
+            "self_truncated",
+            "self_non_contiguous",
+            "self_unaligned_start",
+            "peer_corrupted",
+        ):
+            with self.subTest(fail_closed=broken):
+                ctrl, operation = self._setup()
+                fp = _keys_fingerprint(operation.hash_value)
+                peer_header = [1, 3, fp]
+                if broken == "self_truncated":
+                    # 10 slots for 3 pages of size 4 cannot be safely reclaimed.
+                    operation.host_indices = torch.arange(10)
+                elif broken == "self_non_contiguous":
+                    # Split page [8, 9, 516, 517] must never pass [::page_size].
+                    operation.host_indices = torch.tensor(
+                        [8, 9, 516, 517, 36, 37, 38, 39, 40, 41, 42, 43],
+                        dtype=torch.int64,
+                    )
+                elif broken == "self_unaligned_start":
+                    operation.host_indices = torch.arange(1, 1 + 3 * self.PAGE)
+                else:
+                    peer_header = [-1, 3, fp]
+                with (
+                    patch(f"{module}.psutil.Process") as process,
+                    patch.object(HybridCacheController, "_node_out_of_step", False),
+                    _FakeDCPNodeCollectives(peer_header=peer_header) as node,
+                    self.assertLogs(level="ERROR"),
+                ):
+                    status = ctrl._exchange_dcp_node_pages("bg", operation)
+                self.assertIs(status, _DCPNodeExchange.OUT_OF_STEP)
+                self.assertEqual(len(node.calls), 1)
+                self.assertIsNone(operation.dcp_node_page_starts)
+                process.return_value.parent.return_value.send_signal.assert_called_once_with(
+                    signal.SIGQUIT
+                )
+
+    def test_follower_and_default_off_pass_no_node_indices(self):
+        ctrl, operation = self._setup(is_leader=False)
+        operation.dcp_node_page_starts = torch.tensor([[32, 36, 40], [80, 84, 88]])
+        self.assertIsNone(ctrl._dcp_node_batch_indices(operation, 6, 3))
+
+        # Default-off controller must not read dcp_node_page_starts on legacy ops.
+        off_ctrl = object.__new__(HybridCacheController)
+        off_ctrl.page_size = self.PAGE
+        self.assertIsNone(off_ctrl.mla_dcp_node_aggregate)
+        self.assertIsNone(off_ctrl._dcp_node_batch_indices(SimpleNamespace(), 0, 1))
+
+    def test_ranks_disagreeing_on_count_or_fingerprint_stop_the_server(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            _DCPNodeExchange,
+        )
+
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        for case, peer_header in (
+            ("count_mismatch", [1, 2, 999]),
+            ("peer_unknown_count", [0, -1, 0]),
+            ("fingerprint_mismatch", [1, 3, 12345]),
+            ("peer_skip_fingerprint_mismatch", [0, 3, 12345]),
+        ):
+            with (
+                self.subTest(case=case),
+                patch(f"{module}.psutil.Process") as process,
+                patch.object(HybridCacheController, "_node_out_of_step", False),
+                _FakeDCPNodeCollectives(peer_header=peer_header) as node,
+                self.assertLogs(level="ERROR"),
+            ):
+                ctrl, operation = self._setup()
+                status = ctrl._exchange_dcp_node_pages("bg", operation)
+                self.assertIs(status, _DCPNodeExchange.OUT_OF_STEP)
+                # Neither mismatch enters the variable-size second all_gather.
+                self.assertEqual(len(node.calls), 1)
+                self.assertIsNone(operation.dcp_node_page_starts)
+                self.assertIsNone(ctrl._dcp_node_batch_indices(operation, 6, 3))
+                process.return_value.parent.return_value.send_signal.assert_called_once_with(
+                    signal.SIGQUIT
+                )
+
+    def test_real_gloo_processes_handle_count_mismatch_and_matching_pages(self):
+        """Reproduces two real Gloo ranks with 1 vs 2 pages (no SIGABRT/timeout)
+        and with matching 3-page ops at distinct host offsets."""
+        import socket
+        import torch.multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        for scenario in ("count_mismatch", "matched"):
+            with self.subTest(scenario=scenario):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                results = ctx.Queue()
+                mp.spawn(
+                    _dcp_real_gloo_worker,
+                    args=(port, scenario, results),
+                    nprocs=2,
+                    join=True,
+                )
+                by_rank = {
+                    row[0]: row for row in (results.get(timeout=5) for _ in range(2))
+                }
+                for rank in (0, 1):
+                    _, status_name, starts, reduced, sigquits = by_rank[rank]
+                    if scenario == "count_mismatch":
+                        self.assertEqual(status_name, "OUT_OF_STEP")
+                        self.assertIsNone(starts)
+                        self.assertEqual(reduced, 0)
+                        self.assertEqual(sigquits, 1)
+                    else:
+                        self.assertEqual(status_name, "READY")
+                        self.assertEqual(starts, [[32, 36, 40], [80, 84, 88]])
+                        self.assertEqual(reduced, 12)
+                        self.assertEqual(sigquits, 0)
+
+    def test_real_gloo_backup_prep_failure_with_both_dcp_and_kda_enabled(self):
+        """When BOTH MLA DCP and KDA node aggregation are enabled, a single-rank
+        failure in _init_op_trace or should_backup must still join KDA's skip
+        exchange + MIN before DCP's MIN fence, leaving both groups usable."""
+        import socket
+        import torch.multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        for scenario in (
+            "rank0_init_trace",
+            "rank0_should_backup",
+            "rank1_should_backup",
+        ):
+            with self.subTest(scenario=scenario):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                results = ctx.Queue()
+                mp.spawn(
+                    _dcp_kda_backup_gloo_worker,
+                    args=(port, scenario, results),
+                    nprocs=2,
+                    join=True,
+                )
+                by_rank = {
+                    row[0]: row for row in (results.get(timeout=5) for _ in range(2))
+                }
+                for rank in (0, 1):
+                    (
+                        _,
+                        op1_tokens,
+                        op1_kv_calls,
+                        op1_mamba_calls,
+                        op2_tokens,
+                        total_kv_calls,
+                        total_mamba_calls,
+                        op2_mamba_hits,
+                    ) = by_rank[rank]
+                    self.assertEqual(op1_tokens, 0)
+                    # On rank1_should_backup, rank 0 wrote KV before learning rank 1
+                    # failed at the post-KV MIN, which still reduces op1_tokens to 0.
+                    expected_op1_kv = (
+                        1 if (rank == 0 and scenario == "rank1_should_backup") else 0
+                    )
+                    self.assertEqual(op1_kv_calls, expected_op1_kv)
+                    self.assertEqual(op1_mamba_calls, 0)
+                    self.assertEqual(op2_tokens, 8)
+                    self.assertEqual(
+                        total_kv_calls - op1_kv_calls, 1 if rank == 0 else 0
+                    )
+                    self.assertEqual(total_mamba_calls, 1 if rank == 1 else 0)
+                    self.assertEqual(op2_mamba_hits, 1)
+
+    def test_real_gloo_prefetch_across_batch_boundary_handles_mismatch_and_skip(self):
+        """128 vs 129 pages with Mamba spans a different number of KV batches:
+        fatal mismatches/errors must abort before rank-local ACKs reach
+        _reduce_prefetch_ack and keep shared memfd pages pinned, while a
+        coordinated skip on 129 pages stays in step."""
+        import socket
+        import torch.multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        for scenario in (
+            "count_mismatch_128_vs_129",
+            "header_error_128_vs_129",
+            "truncated_129_fails_closed",
+            "coordinated_skip_129_then_matched_129",
+        ):
+            with self.subTest(scenario=scenario):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                results = ctx.Queue()
+                mp.spawn(
+                    _dcp_prefetch_gloo_worker,
+                    args=(port, scenario, results),
+                    nprocs=2,
+                    join=True,
+                )
+                by_rank = {
+                    row[0]: row for row in (results.get(timeout=5) for _ in range(2))
+                }
+                if scenario in (
+                    "count_mismatch_128_vs_129",
+                    "header_error_128_vs_129",
+                    "truncated_129_fails_closed",
+                ):
+                    expected_reason = (
+                        "node_exchange_failed"
+                        if scenario == "header_error_128_vs_129"
+                        else "node_out_of_step"
+                    )
+                    for rank in (0, 1):
+                        (
+                            _,
+                            sigquits,
+                            published_count,
+                            aborted,
+                            ack_releases,
+                            pool_done,
+                            reason,
+                            released,
+                        ) = by_rank[rank]
+                        self.assertEqual(sigquits, 1)
+                        self.assertEqual(published_count, 0)
+                        self.assertTrue(aborted)
+                        self.assertFalse(ack_releases)
+                        self.assertFalse(pool_done)
+                        self.assertEqual(reason, expected_reason)
+                        # _abandon_attempt released 0 KV slots and no sidecars.
+                        self.assertEqual(released, [(0, None)])
+                else:
+                    for rank in (0, 1):
+                        _, sigquits, pub1, pub2, released_op1_slots = by_rank[rank]
+                        self.assertEqual(sigquits, 0)
+                        # Clean SKIP (host_indices=None on rank 0): rank 0 frees
+                        # 0 slots and rank 1 frees all 516 page-aligned slots.
+                        self.assertEqual(released_op1_slots, 0 if rank == 0 else 516)
+                        self.assertEqual(released_op1_slots % self.PAGE, 0)
+                        self.assertEqual(
+                            pub1,
+                            [
+                                (0, None, None),
+                                (0, None, None),
+                                (None, 0, None),
+                                (None, None, True),
+                            ],
+                        )
+                        self.assertEqual(
+                            pub2,
+                            [
+                                (512, None, None),
+                                (516, None, None),
+                                (None, 1, None),
+                                (None, None, True),
+                            ],
+                        )
+
+    def test_zero_kv_page_op_exchanges_empty_starts_without_error(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            _DCPNodeExchange,
+            _keys_fingerprint,
+        )
+
+        ctrl, operation = self._setup()
+        operation.hash_value = []
+        operation.host_indices = None
+        peer_header = [1, 0, _keys_fingerprint([])]
+        with _FakeDCPNodeCollectives(peer_header=peer_header) as node:
+            status = ctrl._exchange_dcp_node_pages("bg", operation)
+        self.assertIs(status, _DCPNodeExchange.READY)
+        self.assertEqual(len(node.calls), 1)
+        self.assertEqual(list(operation.dcp_node_page_starts.shape), [2, 0])
+
+    def _make_backup_ctrl(self, *, is_leader: bool):
+        ctrl = object.__new__(HybridCacheController)
+        ctrl.page_size = self.PAGE
+        ctrl.storage_page_group = 1
+        ctrl.storage_config = SimpleNamespace(is_storage_writer=True)
+        ctrl.mla_dcp_node_aggregate = SimpleNamespace(
+            is_leader=is_leader, backup_group="dcp_bg"
+        )
+        ctrl.storage_backend = Mock()
+        ctrl.storage_backend.batch_set_v2.return_value = {}
+        ctrl.should_backup = lambda transfer: True
+        return ctrl
+
+    def test_backup_fences_followers_and_propagates_completed_tokens(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            _keys_fingerprint,
+        )
+
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        hashes = ["h0", "h1", "h2"]
+        fp = _keys_fingerprint(hashes)
+
+        with (
+            patch(f"{module}._init_op_trace") as init_trace,
+            patch(f"{module}._finish_op_trace") as finish_trace,
+        ):
+            # Leader writes KV before the post-KV MIN fence; partial write (8 tokens)
+            # propagates through the MIN.
+            leader = self._make_backup_ctrl(is_leader=True)
+            leader_op = SimpleNamespace(
+                id="b-leader",
+                pool_transfers=[],
+                prefix_keys=None,
+                hash_value=list(hashes),
+                host_indices=torch.arange(8 * self.PAGE, 11 * self.PAGE),
+                start_page=6,
+                completed_tokens=0,
+                dcp_node_page_starts=None,
+                pool_storage_result=Mock(),
+            )
+            with _FakeDCPNodeCollectives(
+                peer_header=[1, 3, fp], peer_starts=[80, 84, 88], peer_flag=12
+            ) as node:
+                leader._page_backup_kv_with_trace = Mock(
+                    side_effect=lambda op: (
+                        node.calls.append(("kv",)),
+                        setattr(op, "completed_tokens", 8),
+                    )
+                )
+                leader._page_backup_with_stable_layout(leader_op)
+            self.assertEqual(
+                [c[0] for c in node.calls], ["gather", "gather", "kv", "min"]
+            )
+            self.assertEqual(leader_op.completed_tokens, 8)
+            init_trace.assert_called_once()
+            finish_trace.assert_called_once()
+
+            # Follower skips KV write, waits at the MIN fence, and receives leader's count.
+            follower = self._make_backup_ctrl(is_leader=False)
+            follower._page_backup_kv_with_trace = Mock()
+            follower_op = SimpleNamespace(
+                id="b-follower",
+                pool_transfers=[],
+                prefix_keys=None,
+                hash_value=list(hashes),
+                host_indices=torch.arange(20 * self.PAGE, 23 * self.PAGE),
+                start_page=6,
+                completed_tokens=0,
+                dcp_node_page_starts=None,
+                pool_storage_result=Mock(),
+            )
+            with _FakeDCPNodeCollectives(
+                peer_header=[1, 3, fp], peer_starts=[32, 36, 40], peer_flag=8
+            ) as node:
+                follower._page_backup_with_stable_layout(follower_op)
+            follower._page_backup_kv_with_trace.assert_not_called()
+            self.assertEqual([c[0] for c in node.calls], ["gather", "gather", "min"])
+            self.assertEqual(follower_op.completed_tokens, 8)
+
+    def test_backup_skip_and_error_paths_keep_collectives_and_trace_clean(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            _keys_fingerprint,
+        )
+
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        hashes = ["h0", "h1", "h2"]
+        fp = _keys_fingerprint(hashes)
+
+        def make_op(pool_transfers=None):
+            return SimpleNamespace(
+                id="b-err",
+                pool_transfers=[] if pool_transfers is None else pool_transfers,
+                prefix_keys=None,
+                hash_value=list(hashes),
+                host_indices=torch.arange(8 * self.PAGE, 11 * self.PAGE),
+                start_page=6,
+                completed_tokens=0,
+                dcp_node_page_starts=None,
+                pool_storage_result=Mock(),
+            )
+
+        # 1) Peer skip: leader skips _page_backup_kv_with_trace cleanly and joins MIN.
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace") as finish_trace,
+            _FakeDCPNodeCollectives(peer_header=[0, 3, fp], peer_flag=0) as node,
+        ):
+            ctrl = self._make_backup_ctrl(is_leader=True)
+            ctrl._page_backup_kv_with_trace = Mock()
+            op = make_op()
+            ctrl._page_backup_with_stable_layout(op)
+        ctrl._page_backup_kv_with_trace.assert_not_called()
+        self.assertEqual([c[0] for c in node.calls], ["gather", "min"])
+        self.assertEqual(op.completed_tokens, 0)
+        finish_trace.assert_called_once()
+
+        # 2) Leader KV write raises: MIN still runs so followers unblock, and trace finishes.
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace") as finish_trace,
+            _FakeDCPNodeCollectives(
+                peer_header=[1, 3, fp], peer_starts=[80, 84, 88], peer_flag=12
+            ) as node,
+        ):
+            ctrl = self._make_backup_ctrl(is_leader=True)
+            ctrl._page_backup_kv_with_trace = Mock(side_effect=RuntimeError("kv"))
+            with self.assertRaisesRegex(RuntimeError, "kv"):
+                ctrl._page_backup_with_stable_layout(make_op())
+        self.assertEqual([c[0] for c in node.calls], ["gather", "gather", "min"])
+        finish_trace.assert_called_once()
+
+        # 3) Preparation failure (_init_op_trace or should_backup) after page exchange:
+        # leader still joins the post-KV MIN fence with 0 tokens so followers do not hang.
+        for prep_fail in ("init_trace", "should_backup"):
+            with (
+                self.subTest(prep_fail=prep_fail),
+                patch(
+                    f"{module}._init_op_trace",
+                    side_effect=(
+                        RuntimeError("trace boom") if prep_fail == "init_trace" else None
+                    ),
+                ),
+                patch(f"{module}._finish_op_trace") as finish_trace,
+                _FakeDCPNodeCollectives(
+                    peer_header=[1, 3, fp], peer_starts=[80, 84, 88], peer_flag=12
+                ) as node,
+            ):
+                ctrl = self._make_backup_ctrl(is_leader=True)
+                ctrl._page_backup_kv_with_trace = Mock()
+                if prep_fail == "should_backup":
+                    ctrl.should_backup = Mock(side_effect=RuntimeError("policy boom"))
+                op = make_op(
+                    pool_transfers=(
+                        [PoolTransfer(name=PoolName.SWA)]
+                        if prep_fail == "should_backup"
+                        else []
+                    )
+                )
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    ctrl._page_backup_with_stable_layout(op)
+            ctrl._page_backup_kv_with_trace.assert_not_called()
+            self.assertEqual([c[0] for c in node.calls], ["gather", "gather", "min"])
+            # Leader contributed 0 tokens to the MIN.
+            self.assertEqual(node.calls[-1][2], [0])
+            if prep_fail == "init_trace":
+                finish_trace.assert_called_once()
+            else:
+                finish_trace.assert_not_called()
+
+        # 4) Preceding KDA cleanup failure in finally cannot bypass the DCP MIN fence.
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace") as finish_trace,
+            _FakeDCPNodeCollectives(
+                peer_header=[1, 3, fp], peer_starts=[80, 84, 88], peer_flag=12
+            ) as node,
+        ):
+            ctrl = self._make_backup_ctrl(is_leader=True)
+            ctrl.kda_node_aggregate = SimpleNamespace(is_leader=False, backup_group="kda_bg")
+            ctrl._exchange_node_slots = Mock(side_effect=RuntimeError("kda gloo"))
+            ctrl._page_backup_kv_with_trace = Mock()
+            with self.assertRaisesRegex(RuntimeError, "kda gloo"):
+                ctrl._page_backup_with_stable_layout(make_op())
+        self.assertEqual([c[0] for c in node.calls], ["gather", "gather", "min"])
+        self.assertEqual(node.calls[-1][1], "dcp_bg")
+        finish_trace.assert_called_once()
+
+        # 5) Exchange itself fails (header or starts): stops server, skips writes
+        # and trailing MIN on the broken group.
+        for phase in ("header", "starts"):
+            with (
+                self.subTest(phase=phase),
+                patch(f"{module}._init_op_trace") as init_trace,
+                patch(f"{module}._finish_op_trace") as finish_trace,
+                patch(f"{module}.psutil.Process") as process,
+                patch.object(HybridCacheController, "_node_out_of_step", False),
+                _FakeDCPNodeCollectives(
+                    peer_header=[1, 3, fp],
+                    header_error=(
+                        RuntimeError("gloo header") if phase == "header" else None
+                    ),
+                    starts_error=(
+                        RuntimeError("gloo starts") if phase == "starts" else None
+                    ),
+                ) as node,
+                self.assertLogs(level="ERROR"),
+            ):
+                ctrl = self._make_backup_ctrl(is_leader=True)
+                ctrl._page_backup_kv_with_trace = Mock()
+                ctrl._page_backup_with_stable_layout(make_op())
+            ctrl._page_backup_kv_with_trace.assert_not_called()
+            expected_calls = ["gather"] if phase == "header" else ["gather", "gather"]
+            self.assertEqual([c[0] for c in node.calls], expected_calls)
+            init_trace.assert_not_called()
+            finish_trace.assert_not_called()
+            process.return_value.parent.return_value.send_signal.assert_called_once_with(
+                signal.SIGQUIT
+            )
+
+    def test_prefetch_skip_emits_zero_acks_without_backend_or_sidecar_error(self):
+        from queue import Queue
+
+        from sglang.srt.mem_cache.hybrid_cache import (
+            hybrid_cache_controller as hybrid_cc_module,
+        )
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            PrefetchOperation,
+            _keys_fingerprint,
+        )
+
+        hashes = ["h0", "h1", "h2"]
+        fp = _keys_fingerprint(hashes)
+        for broken in ("self", "peer"):
+            with self.subTest(broken=broken):
+                ctrl = object.__new__(HybridCacheController)
+                ctrl.page_size = self.PAGE
+                ctrl.storage_page_group = 1
+                ctrl.mla_dcp_node_aggregate = SimpleNamespace(
+                    is_leader=True, prefetch_group="dcp_pg"
+                )
+                ctrl.prefetch_sync_queue = Queue()
+                ctrl.page_get_func = Mock(side_effect=AssertionError("must not read"))
+                ctrl.storage_backend = Mock()
+                op = PrefetchOperation(
+                    CacheRequestHandle("req-skip", 1),
+                    list(range(len(hashes) * self.PAGE)),
+                    pool_transfers=[PoolTransfer(name=PoolName.SWA)],
+                    start_page=6,
+                )
+                op.hash_value = list(hashes)
+                op.host_indices = (
+                    None
+                    if broken == "self"
+                    else torch.arange(8 * self.PAGE, 11 * self.PAGE)
+                )
+                peer_header = [1, 3, fp] if broken == "self" else [0, 3, fp]
+                with (
+                    _FakeDCPNodeCollectives(peer_header=peer_header) as node,
+                    patch.object(hybrid_cc_module.logger, "error") as log_err,
+                ):
+                    ctrl._page_transfer_with_stable_layout(op)
+                # 1 header gather (SKIP) + 1 post-prefetch exit fence on prefetch_group.
+                self.assertEqual([c[0] for c in node.calls], ["gather", "min"])
+                ctrl.page_get_func.assert_not_called()
+                ctrl.storage_backend.batch_get_v2.assert_not_called()
+                self.assertEqual(op.skip_reason, "node_peer_skip")
+                if broken == "peer":
+                    log_err.assert_not_called()
+                else:
+                    log_err.assert_called_once_with(
+                        "MLA DCP node aggregation: missing host_indices for %d page keys.",
+                        3,
+                    )
+                acks = []
+                while not ctrl.prefetch_sync_queue.empty():
+                    acks.append(ctrl.prefetch_sync_queue.get_nowait())
+                # 1 KV batch ack (0 tokens) + 1 sidecar ack ({}).
+                self.assertEqual(len(acks), 2)
+                self.assertEqual(acks[0].completed_tokens, 0)
+                self.assertEqual(acks[1].pool_hits, {})
+
+    def test_buffer_only_alternating_kv_and_mamba_backups_stay_in_step(self):
+        """Buffer mode submits KV(+bundled INDEXER) ops and MAMBA-only ops
+        separately. With BOTH MLA DCP and KDA node aggregation enabled, every
+        op must join both node groups in the same order: KV ops exchange DCP
+        page starts and KDA skip tickets; MAMBA-only ops exchange 0 DCP pages
+        and KDA slots."""
+        import hashlib
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            _keys_fingerprint,
+        )
+
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        kv_hashes = ["h0", "h1"]
+        kv_fp = _keys_fingerprint(kv_hashes)
+        empty_fp = _keys_fingerprint([])
+        mamba_fp = int.from_bytes(
+            hashlib.blake2b(b"h1", digest_size=8).digest(),
+            "little",
+            signed=True,
+        )
+
+        with (
+            patch(f"{module}._init_op_trace"),
+            patch(f"{module}._finish_op_trace"),
+        ):
+            for rank in (0, 1):
+                with self.subTest(rank=rank):
+                    ctrl = self._make_backup_ctrl(is_leader=(rank == 0))
+                    ctrl.host_memory_mode = "buffer_only"
+                    ctrl.kda_node_aggregate = SimpleNamespace(
+                        is_leader=(rank == 1), backup_group="kda_bg"
+                    )
+                    ctrl.mem_pool_host = SimpleNamespace(
+                        entry_map={
+                            PoolName.INDEXER: SimpleNamespace(
+                                host_pool=SimpleNamespace(host_buffer_read_only=False)
+                            )
+                        }
+                    )
+                    ctrl._resolve_sidecar_kv_derived_pool_transfers = (
+                        lambda op: None
+                    )
+                    ctrl._resolve_sidecar_nonkv_derived_pool_transfers = (
+                        lambda op: None
+                    )
+                    ctrl.storage_backend.batch_io_node_aggregated_mamba.return_value = [
+                        True
+                    ]
+                    ctrl._page_backup_kv_with_trace = Mock(
+                        side_effect=lambda op: setattr(
+                            op, "completed_tokens", len(op.hash_value) * self.PAGE
+                        )
+                    )
+
+                    kv_op = SimpleNamespace(
+                        id="kv-1",
+                        pool_transfers=[
+                            PoolTransfer(
+                                name=PoolName.INDEXER,
+                                indices_from_pool=PoolName.KV,
+                            )
+                        ],
+                        prefix_keys=None,
+                        hash_value=list(kv_hashes),
+                        host_indices=torch.arange(
+                            (4 + rank * 10) * self.PAGE,
+                            (6 + rank * 10) * self.PAGE,
+                        ),
+                        start_page=0,
+                        completed_tokens=0,
+                        dcp_node_page_starts=None,
+                        pool_storage_result=Mock(),
+                    )
+                    mamba_op = SimpleNamespace(
+                        id="mamba-1",
+                        pool_transfers=[
+                            PoolTransfer(
+                                name=PoolName.MAMBA,
+                                keys=["h1"],
+                                host_indices=torch.tensor([4 + rank]),
+                            )
+                        ],
+                        prefix_keys=None,
+                        hash_value=[],
+                        host_indices=torch.empty(0, dtype=torch.int64),
+                        start_page=0,
+                        completed_tokens=0,
+                        dcp_node_page_starts=None,
+                        pool_storage_result=Mock(),
+                    )
+
+                    calls = []
+
+                    def fake_gather(out, tensor, group):
+                        calls.append(("gather", group, tensor.tolist()))
+                        out[rank].copy_(tensor)
+                        peer = 1 - rank
+                        if group == "dcp_bg":
+                            if tensor.numel() == 3:
+                                out[peer].copy_(tensor)
+                            else:
+                                peer_starts = [
+                                    (4 + peer * 10) * self.PAGE,
+                                    (5 + peer * 10) * self.PAGE,
+                                ]
+                                out[peer].copy_(
+                                    torch.tensor(peer_starts, dtype=tensor.dtype)
+                                )
+                        else:
+                            peer_slot = -1 if int(tensor[0]) < 0 else (4 + peer)
+                            out[peer].copy_(
+                                torch.tensor(
+                                    [peer_slot, int(tensor[1])], dtype=tensor.dtype
+                                )
+                            )
+
+                    def fake_reduce(tensor, op, group):
+                        val = int(tensor.item())
+                        calls.append(("min", group, val))
+                        if group == "dcp_bg":
+                            peer_val = 2 * self.PAGE if val > 0 else 0
+                        else:
+                            peer_val = 1 if mamba_active[0] else 0
+                        tensor.fill_(min(val, peer_val))
+
+                    mamba_active = [False]
+                    with (
+                        patch("torch.distributed.all_gather", fake_gather),
+                        patch("torch.distributed.all_reduce", fake_reduce),
+                        patch("torch.distributed.get_world_size", return_value=2),
+                    ):
+                        ctrl._page_backup_with_stable_layout(kv_op)
+                        mamba_active[0] = True
+                        ctrl._page_backup_with_stable_layout(mamba_op)
+
+                    self.assertEqual(
+                        [(c[0], c[1]) for c in calls],
+                        [
+                            # KV op: DCP header + starts, KDA skip gather + min, DCP min
+                            ("gather", "dcp_bg"),
+                            ("gather", "dcp_bg"),
+                            ("gather", "kda_bg"),
+                            ("min", "kda_bg"),
+                            ("min", "dcp_bg"),
+                            # MAMBA-only op: DCP 0-page header (no starts gather),
+                            # KDA slot gather + min, DCP 0-token min
+                            ("gather", "dcp_bg"),
+                            ("gather", "kda_bg"),
+                            ("min", "kda_bg"),
+                            ("min", "dcp_bg"),
+                        ],
+                    )
+                    self.assertEqual(calls[0][2], [1, 2, kv_fp])
+                    self.assertEqual(calls[2][2], [-1, 0])
+                    self.assertEqual(calls[5][2], [1, 0, empty_fp])
+                    self.assertEqual(calls[6][2], [4 + rank, mamba_fp])
+                    self.assertEqual(kv_op.completed_tokens, 2 * self.PAGE)
+                    self.assertEqual(mamba_op.completed_tokens, 0)
+                    if rank == 0:
+                        ctrl._page_backup_kv_with_trace.assert_called_once_with(kv_op)
+                        # KV op submits bundled INDEXER to batch_set_v2 (no-op in
+                        # Mooncake bundle mode); MAMBA-only op skips batch_set_v2.
+                        ctrl.storage_backend.batch_set_v2.assert_called_once()
+                        ctrl.storage_backend.batch_io_node_aggregated_mamba.assert_not_called()
+                    else:
+                        ctrl._page_backup_kv_with_trace.assert_not_called()
+                        ctrl.storage_backend.batch_set_v2.assert_called_once()
+                        ctrl.storage_backend.batch_io_node_aggregated_mamba.assert_called_once()
+
+    def test_buffer_only_abandoned_prefetch_fences_follower_kv_release_on_leader_io(
+        self,
+    ):
+        """In buffer_only mode, abandoning a multi-batch KV prefetch mid-flight
+        must keep the follower's untransferred KV/indexer shared memfd pages
+        unreleased until the leader's in-flight batch_get_v1 exits, and
+        back-to-back queued prefetches (op2 3-page + op3 0-KV-page) must run
+        cleanly without cross-thread collective interleaving on prefetch_group."""
+        import socket
+        import torch.multiprocessing as mp
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        ctx = mp.get_context("spawn")
+        results = ctx.Queue()
+        mp.spawn(
+            _dcp_buffer_only_cancel_gloo_worker,
+            args=(port, results),
+            nprocs=2,
+            join=True,
+        )
+        by_rank = {
+            row[0]: row for row in (results.get(timeout=5) for _ in range(2))
+        }
+        for rank in (0, 1):
+            (
+                _,
+                ack_before_leader_done,
+                abandon_released,
+                final_released,
+                staged_calls,
+                any_aborted,
+            ) = by_rank[rank]
+            self.assertFalse(ack_before_leader_done)
+            self.assertFalse(any_aborted)
+            # Real HybridCacheController.append_host_mem_release splits KV slots
+            # into 4-token pages and skips KV-derived bundled INDEXER transfers:
+            # 128 pages (512 slots) on _abandon_attempt, 1 page (4 slots) after
+            # leader batch 2 IO exited and op1's post-prefetch fence completed.
+            self.assertEqual(abandon_released, (128, 512))
+            self.assertEqual(final_released, (1, 4))
+            # Back-to-back op2 (12 tokens) and op3 (0 KV tokens) completed cleanly.
+            self.assertEqual(
+                staged_calls,
+                [
+                    ("req-follow", 12, ["g0", "g1", "g2"]),
+                    ("req-zero-kv", 0, []),
+                ],
+            )
+
+    def test_buffer_only_mamba_short_read_and_early_retire_keep_beliefs_and_next_backup_in_step(
+        self,
+    ):
+        """Under buffer_only + MLA DCP + KDA node aggregation + bundled indexer,
+        resolving trailing Mamba keys before prefetch_buffer enqueue ensures a
+        leader short read, best_effort early retirement, or head-trimmed short
+        read invalidates the exact same belief key on every rank so the next
+        backup stays in lockstep without SIGQUIT."""
+        import socket
+        import torch.multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        for scenario in (
+            "short_read",
+            "early_retire",
+            "head_trimmed_short_read",
+        ):
+            with self.subTest(scenario=scenario):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                results = ctx.Queue()
+                mp.spawn(
+                    _dcp_buffer_only_mamba_short_read_gloo_worker,
+                    args=(port, scenario, results),
+                    nprocs=2,
+                    join=True,
+                )
+                by_rank = {
+                    row[0]: row for row in (results.get(timeout=10) for _ in range(2))
+                }
+                for rank in (0, 1):
+                    (
+                        _,
+                        keys_before_io,
+                        keys_after_io,
+                        mamba_still_believed,
+                        backup_seq,
+                        backup_tokens,
+                        sigquits,
+                    ) = by_rank[rank]
+                    self.assertEqual(keys_before_io, ["h15"])
+                    self.assertEqual(keys_after_io, ["h15"])
+                    self.assertFalse(mamba_still_believed)
+                    self.assertEqual(backup_seq, [16, 0])
+                    self.assertEqual(backup_tokens, [64, 0])
+                    self.assertEqual(sigquits, 0)
+
+    def test_buffer_only_cancel_and_deferred_flush_waits_for_completed_req_acks(
+        self,
+    ):
+        """When two queued buffer_only prefetches are cancelled while op A is
+        reading, buffer_pipeline.is_idle() and Scheduler.is_fully_idle() must
+        stay False until both ops drain their final completed_req ACKs, so a
+        deferred flush cannot stop storage threads mid-collective."""
+        import socket
+        import torch.multiprocessing as mp
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        ctx = mp.get_context("spawn")
+        results = ctx.Queue()
+        mp.spawn(
+            _dcp_buffer_only_cancel_deferred_flush_gloo_worker,
+            args=(port, results),
+            nprocs=2,
+            join=True,
+        )
+        by_rank = {row[0]: row for row in (results.get(timeout=10) for _ in range(2))}
+        for rank in (0, 1):
+            (
+                _,
+                idle_after_cancel,
+                idle_during_race_window,
+                idle_after_a_ack,
+                idle_after_all_acks,
+                io_alive,
+                sync_alive,
+                sigquits,
+            ) = by_rank[rank]
+            self.assertEqual(idle_after_cancel, (False, False))
+            self.assertEqual(idle_during_race_window, (False, False))
+            self.assertEqual(idle_after_a_ack, (False, False))
+            self.assertEqual(idle_after_all_acks, (True, True))
+            self.assertFalse(io_alive)
+            self.assertFalse(sync_alive)
+            self.assertEqual(sigquits, 0)
 
 
 if __name__ == "__main__":
