@@ -35,6 +35,7 @@ from sglang.srt.managers.cache_controller import (
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache import kda_l3_stats
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.buffer_mode.prefetch_ticket import LocalPrefetchWindow
 from sglang.srt.mem_cache.hicache_draft_node_merge import (
     DraftNodeMerge,
     DraftNodeShareAllocator,
@@ -262,6 +263,8 @@ class PrefetchOperation(StorageOperation):
         # itself is fail-soft, so a wrong guess shortens the fetch.
         self.assume_stored = assume_stored
         self.is_pp_broadcast = False
+        self.local_ticket: Optional[PPPrefetchTicket] = None
+        self.agreed_ticket_capacity = 0
         super().__init__(
             None,
             token_ids,
@@ -376,6 +379,7 @@ def _find_pool_transfer(
 
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
+    local_prefetch: Optional[LocalPrefetchWindow] = None
     # Class default so controllers built without __init__ keep per-rank Mamba IO.
     kda_node_aggregate: Optional[KDANodeAggregateContext] = None
     # SGLANG_KDA_L3_STATS, read once at import: log each L3 Mamba hit query.
@@ -593,6 +597,8 @@ class HybridCacheController(BaseHiCacheController):
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
+        if self.local_prefetch is not None:
+            self.local_prefetch.after_stop()
         if self.pp_prefetch_command_group is not None:
             torch.distributed.destroy_process_group(self.pp_prefetch_command_group)
             self.pp_prefetch_command_group = None
@@ -742,6 +748,8 @@ class HybridCacheController(BaseHiCacheController):
     def reset(self):
         self._stop_pp_prefetch_thread()
         super().reset()
+        if self.local_prefetch is not None:
+            self.local_prefetch.reset()
         with self.pp_prefetch_state_lock:
             self.pp_prefetch_states.clear()
             self.pp_prefetch_decisions.clear()
@@ -1378,6 +1386,7 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]] = None,
         assume_stored: bool = False,
         start_page: int = 0,
+        local_candidate: bool = False,
     ) -> PrefetchOperation:
         operation = PrefetchOperation(
             handle,
@@ -1388,6 +1397,23 @@ class HybridCacheController(BaseHiCacheController):
             assume_stored=assume_stored,
             start_page=start_page,
         )
+        if (
+            local_candidate
+            and self.local_prefetch is not None
+            and self.local_prefetch.issue(operation)
+        ):
+            # Same pool contract as PP. The operation already owns its key,
+            # and no serialization or relay to another stage is needed.
+            operation.local_ticket = PPPrefetchTicket(
+                handle=handle,
+                prefetch_key=new_input_tokens,
+                last_hash=last_hash,
+                prefix_keys=prefix_keys,
+                matched_prefix_tokens=[],
+                pool_specs=tuple(
+                    PPPrefetchPoolSpec.from_transfer(t) for t in extra_pools or ()
+                ),
+            )
         if cst.active is not None:
             cst.active.operation(
                 "prefetch_submit",
@@ -1433,6 +1459,7 @@ class HybridCacheController(BaseHiCacheController):
                     # A grouped read follows the chain only a query can find.
                     assume_stored=assume_stored and self.storage_page_group == 1,
                     start_page=len(matched_prefix_tokens or []) // self.page_size,
+                    local_candidate=not matched_prefix_tokens,
                 )
             )
 
@@ -1488,6 +1515,7 @@ class HybridCacheController(BaseHiCacheController):
     def _allocate_pp_prefetch_buffers(
         self, ticket: PPPrefetchTicket, operation: PrefetchOperation
     ) -> bool:
+        window = self.local_prefetch if operation.local_ticket is not None else None
         allocated: list[tuple[PoolName, torch.Tensor]] = []
 
         def alloc(
@@ -1496,6 +1524,9 @@ class HybridCacheController(BaseHiCacheController):
             try:
                 if size == 0 and num_pages:
                     size = num_pages * self.mem_pool_host.get_pool(name).page_size
+                if window is not None:
+                    # No allocation or rollback on the shared pools here.
+                    return window.peek(operation, name, size)
                 indices = self.mem_pool_host.alloc(size, pool=name)
             except Exception:
                 for pool, owned in reversed(allocated):
@@ -1553,10 +1584,44 @@ class HybridCacheController(BaseHiCacheController):
             )
 
         operation.host_indices = host_indices
+        if window is not None:
+            # Keep the original component descriptors. Staging and H2D own
+            # these same objects, including the realigned trailing keys.
+            for transfer in transfers:
+                existing[transfer.name].host_indices = transfer.host_indices
+            return True
         operation.pool_transfers = transfers or None
         operation.pool_transfers_done = not bool(transfers)
         self.prefetch_tokens_occupied += len(host_indices)
         return True
+
+    def _publish_prefetch_hit(self, operation: PrefetchOperation) -> None:
+        window = self.local_prefetch
+        granted = False
+        if window is not None and operation.storage_hit_count >= self.prefetch_threshold:
+            # No local cancellation or allocation decision after the MIN.
+            # The reserved slots cannot be reclaimed until hit publication.
+            if operation.storage_hit_count <= operation.agreed_ticket_capacity:
+                ticket = operation.local_ticket
+                assert ticket is not None
+                granted = self._allocate_pp_prefetch_buffers(ticket, operation)
+                assert granted, "TP agreed on a complete reservation"
+            else:
+                # All earlier fast reads are already queued by this worker.
+                # Fence later ones before allowing direct scheduler dispatch.
+                window.last_fallback = operation.id
+        if granted and cst.active is not None:
+            cst.active.operation(
+                "host_grant", operation, operation.storage_hit_count, reason="local"
+            )
+        # Publish the query before IO can produce any progressive ACK.
+        super()._publish_prefetch_hit(operation)
+        if granted:
+            if cst.active is not None:
+                cst.active.operation(
+                    "io_queued", operation, operation.storage_hit_count, reason="local"
+                )
+            self.prefetch_buffer.put(operation)
 
     def _free_pp_prefetch_state(self, state: PPPrefetchState) -> None:
         operation = state.operation
@@ -1896,8 +1961,16 @@ class HybridCacheController(BaseHiCacheController):
         # [x, -x] under MIN also yields -max x: the cross-rank hit spread.
         # The flag is read once at init, so every rank packs the same shape.
         spread = [-storage_hit_count] if self.enable_diagnostic_metrics else []
+        # All PP1 ranks add the same field, even for a non-ticketed query.
+        # A missing sidecar or an undispatched older hit votes zero. Keep
+        # the storage verdict independent so fallback can read the full hit.
+        window = getattr(self, "local_prefetch", None)
+        capacity = [window.capacity(operation)] if window is not None else []
         packed = torch.tensor(
-            hits + [local.get(pool, _NO_POOL_VERDICT) for pool in pools] + spread,
+            hits
+            + [local.get(pool, _NO_POOL_VERDICT) for pool in pools]
+            + capacity
+            + spread,
             dtype=torch.int,
         )
         self._all_reduce(
@@ -1906,6 +1979,8 @@ class HybridCacheController(BaseHiCacheController):
             self.prefetch_hits_sync_groups,
         )
         reduced = packed.tolist()
+        if capacity:
+            operation.agreed_ticket_capacity = reduced[len(hits) + len(pools)]
         if len(hits) == 1:
             operation.agreed_restorable_pages = None
             storage_hit_count = int(reduced[0])

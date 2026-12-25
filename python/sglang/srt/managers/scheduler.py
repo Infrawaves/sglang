@@ -5006,6 +5006,10 @@ class Scheduler(
                 self.prefill_delayer, token_usage=max_pool_usage
             )
 
+        if self.enable_hicache_storage and get_memory().enable_hicache_async_prefetch:
+            # One TP-wide snapshot before any rank-local admission decisions.
+            self.tree_cache.drain_prefetch_before_admission()
+
         trace = cst.leader
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
