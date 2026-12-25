@@ -37,6 +37,27 @@ def _is_in_piecewise_or_breakable_cuda_graph() -> bool:
     return is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph()
 
 
+def _in_eager_replay_segment() -> bool:
+    # get_is_capture_mode() also covers replay. Only a live eager break
+    # between two replayed segments can launch the multicast collectives.
+    if not is_in_breakable_cuda_graph() or is_in_tc_piecewise_cuda_graph():
+        return False
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        breakable_cuda_graph as bcg,
+    )
+    from sglang.srt.model_executor.runner_utils import capture_mode
+
+    stream = bcg._current_stream_var.get()
+    return (
+        stream is not None
+        and stream == torch.cuda.current_stream()
+        and bcg._current_capture_var.get() is None
+        and not capture_mode.is_capture_mode
+        and not bcg._is_stream_capturing(stream)
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
 @register_custom_op(mutates_args=["topk_result"])
 @register_split_op()
 def pcg_dsa_indexer_prefill_split(
@@ -190,6 +211,28 @@ def pcg_dsa_indexer_prefill_split(
     )
     if not return_indices:
         return
+    if (
+        indexer.use_prefill_multicast
+        and not in_cp
+        and 0 < extend_num_tokens <= 2048
+        and min(len(topk_result), len(q_fp8), len(weights)) >= extend_num_tokens
+        and _in_eager_replay_segment()
+    ):
+        from sglang.srt.layers.attention.dsa.multicast_indexer import prepare_multicast
+
+        plan = prepare_multicast(
+            indexer, forward_batch, metadata, extend_num_tokens, q_fp8.device
+        )
+        if plan is not None:
+            plan.run(
+                indexer,
+                layer_id,
+                metadata.get_logical_page_table(),
+                q_fp8[:extend_num_tokens],
+                weights[:extend_num_tokens].squeeze(-1),
+                output=topk_result,
+            )
+            return
     indexer._get_topk_ragged(
         False,
         forward_batch,

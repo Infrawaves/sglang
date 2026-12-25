@@ -80,7 +80,10 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     init_dcp_candidate_all_gather,
     init_dcp_topk_merge,
 )
-from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+    DSAIndexerMetadata,
+    RaggedPrefillLayout,
+)
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
     DSAMetadataManagementMixin,
 )
@@ -443,6 +446,7 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+    ragged_prefill_layout: Optional[RaggedPrefillLayout] = None
 
 
 @torch.compile
@@ -1772,6 +1776,27 @@ class DeepseekSparseAttnBackend(
             real_page_table=self._transform_table_1_to_real(page_table),
             dsa_max_seqlen_q=1,
             topk_indices_offset=topk_indices_offset,
+            # Only plain ragged extends use cumulative KV bases. Never
+            # interpret a pooled, remapped or CP offset as an index to pack.
+            ragged_prefill_layout=(
+                RaggedPrefillLayout(
+                    indexer_k_start_end,
+                    topk_indices_offset,
+                    seqlens_expanded,
+                    cache_seqlens_int32,
+                )
+                if envs.SGLANG_K31_PREFILL_DSA_MULTICAST.get()
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and topk_transform_method == TopkTransformMethod.RAGGED
+                and self.attn_dcp_size == 8
+                and self.dcp_size == 1
+                and not use_kpool
+                and not kv_shard_extend
+                and bs_idx_cpu is None
+                and topk_indices_offset is not None
+                and indexer_k_start_end is not None
+                else None
+            ),
             dcp_local_kv_rows=(
                 filter_dcp_local_chunk_kv_indices(
                     page_table_1_flattened,

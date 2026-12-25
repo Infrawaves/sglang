@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -16,6 +16,21 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+
+
+@dataclass(frozen=True)
+class RaggedPrefillLayout:
+    """Original ragged KV coordinates and schedules for one forward pass.
+
+    A transformed view of DSAMetadata must not reuse the original offsets
+    or schedules. Keep the source tensors to check their identity.
+    """
+
+    bounds: Tuple[torch.Tensor, torch.Tensor]
+    offsets: torch.Tensor
+    visible: torch.Tensor
+    lengths: torch.Tensor
+    schedules: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 class BaseIndexerMetadata(ABC):

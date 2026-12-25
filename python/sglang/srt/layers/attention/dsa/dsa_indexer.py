@@ -468,25 +468,36 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.num_init_tokens = self.num_local_tokens = 0
         self.use_prefill_shard_q = False
         self.use_prefill_fast_index_k = False
+        self.use_prefill_multicast = False
         self.tp_split_min_rows: Optional[int] = None
         if config is not None and is_kimi_k31(config):
             self.tp_split_min_rows = _INDEXER_TP_SPLIT_MIN_ROWS
             shard_q = envs.SGLANG_K31_PREFILL_SHARD_Q.get()
             fast_index_k = envs.SGLANG_K31_PREFILL_FAST_INDEX_K.get()
+            multicast = envs.SGLANG_K31_PREFILL_DSA_MULTICAST.get()
             if (
                 _is_cuda
-                and (shard_q or fast_index_k)
+                and (shard_q or fast_index_k or multicast)
                 and self.head_dim == 128
                 and not self.dsa_enable_prefill_cp
                 and get_disagg().disaggregation_mode == "prefill"
             ):
                 self.use_prefill_fast_index_k = fast_index_k
-                self.use_prefill_shard_q = (
-                    shard_q
-                    and self.skip_rope
+                supports_local_quant = (
+                    self.skip_rope
                     and self.bf16_head_gate
                     and not self.apply_hadamard
                     and self.block_size == self.head_dim
+                )
+                self.use_prefill_shard_q = shard_q and supports_local_quant
+                self.use_prefill_multicast = (
+                    multicast
+                    and supports_local_quant
+                    and self.n_heads == 32
+                    and self.index_topk == 2048
+                    and get_platform().is_sm100
+                    and torch.cuda.get_device_capability() == (10, 0)
+                    and envs.SGLANG_ENABLE_DSA_CANONICAL_TOPK.get()
                 )
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
@@ -2228,6 +2239,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 get_token_to_kv_pool().page_size,
             )
         else:
+            if (
+                self.use_prefill_multicast
+                and topk_result is None
+                and not get_is_capture_mode()
+            ):
+                from sglang.srt.layers.attention.dsa.multicast_indexer import (
+                    visible_topk,
+                )
+
+                visible = visible_topk(forward_batch, metadata, seq_lens_expanded)
+                if visible is not None:
+                    return visible
             dummy_logits = torch.zeros(
                 seq_lens_expanded.shape[0],
                 self.index_topk,
@@ -2471,15 +2494,53 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
 
         shard_q_plan = None
+        multicast_plan = None
         if (
-            self.use_prefill_shard_q
+            (self.use_prefill_multicast or self.use_prefill_shard_q)
             and not in_piecewise_or_breakable_cuda_graph
             and not weights_proj_lora
             and return_indices
         ):
-            shard_q_plan = self._prefill_shard_q_plan(
-                x, q_lora, forward_batch, metadata
+            if (
+                self.use_prefill_multicast
+                and not get_is_capture_mode()
+                and isinstance(x, torch.Tensor)
+                and isinstance(q_lora, torch.Tensor)
+                and x.dtype == q_lora.dtype == torch.bfloat16
+                and x.ndim == q_lora.ndim == 2
+                and x.shape[0] == q_lora.shape[0]
+                and not getattr(self.wq_b, "set_lora", False)
+            ):
+                from sglang.srt.layers.attention.dsa.multicast_indexer import (
+                    prepare_multicast,
+                )
+
+                multicast_plan = prepare_multicast(
+                    self, forward_batch, metadata, x.shape[0], x.device
+                )
+            if multicast_plan is None and self.use_prefill_shard_q:
+                shard_q_plan = self._prefill_shard_q_plan(
+                    x, q_lora, forward_batch, metadata
+                )
+
+        if multicast_plan is not None:
+            # Preserve the full GEMM shapes. The multicast plan slices the
+            # quantization inputs, and already returns global, ordered TopK.
+            query, key, _ = self._get_q_k_bf16(
+                q_lora, x, positions, False, forward_batch=forward_batch
             )
+            gate = self._project_head_gates(x)
+            self._store_index_k_cache(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                key=key,
+                act_quant=act_quant,
+            )
+            topk_result = multicast_plan.run(
+                self, layer_id, metadata.get_logical_page_table(), query, gate
+            )
+            topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
+            return maybe_capture_indexer_topk(layer_id, topk_result)
 
         if shard_q_plan is not None:
             _, lo, hi, _ = shard_q_plan

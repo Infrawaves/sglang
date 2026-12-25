@@ -2608,6 +2608,9 @@ class Envs:
     # rows and skip per-request packing for aligned DCP index keys.
     SGLANG_K31_PREFILL_SHARD_Q = EnvBool(False)
     SGLANG_K31_PREFILL_FAST_INDEX_K = EnvBool(False)
+    # Same-host TP8/DCP8 with canonical TopK. This keeps the full Q GEMM
+    # and takes precedence over ShardQ for supported prefill batches.
+    SGLANG_K31_PREFILL_DSA_MULTICAST = EnvBool(False)
     # Hard cap on sampled frames for a Kimi-K3 request's video_url content, as
     # a safety net independent of the checkpoint's own sample_fps /
     # max_num_frames_each_video preprocessor config: summed across every

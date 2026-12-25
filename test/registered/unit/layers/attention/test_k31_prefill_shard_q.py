@@ -41,6 +41,7 @@ class _Indexer:
     _with_real_sm_count = staticmethod(contextlib.nullcontext)
     _pad_heads_for_deep_gemm = staticmethod(lambda q, w: (q, w, q.shape[1]))
     use_prefill_shard_q = True
+    use_prefill_multicast = False
     use_prefill_fast_index_k = False
     dsa_enable_prefill_cp = False
     use_gfx950_fused_indexer = False
@@ -220,6 +221,36 @@ class TestK31PrefillShardQ(unittest.TestCase):
         self.assertEqual(call.kwargs["shard_q_plan"], plan)
         self.assertIs(call.args[3], quant.return_value[0])
         self.assertIs(call.args[4], quant.return_value[1])
+
+    def test_multicast_preserves_projection_shape_when_both_paths_enabled(self):
+        from sglang.srt.layers.attention.dsa import multicast_indexer
+
+        self.ix.use_prefill_multicast = True
+        self.ix._should_skip_logits_computation = mock.Mock(return_value=False)
+        self.ix._prefill_shard_q_plan = mock.Mock(side_effect=AssertionError)
+        self.ix._get_q_k_bf16 = mock.Mock(return_value=(self.q, self.x, None))
+        self.ix._store_index_k_cache = mock.Mock()
+        backend = mock.Mock()
+        backend.get_indexer_metadata.return_value = self.meta
+        plan = mock.Mock()
+        with (
+            mock.patch.multiple(
+                dsa,
+                get_attn_backend=lambda: backend,
+                _is_in_piecewise_or_breakable_cuda_graph=lambda: False,
+                _broadcast_indexer_topk_from_rank0=lambda result: result,
+                maybe_capture_indexer_topk=lambda layer, result: result,
+            ),
+            mock.patch.object(
+                multicast_indexer, "prepare_multicast", return_value=plan
+            ),
+        ):
+            result = self.ix.forward_cuda(self.x, self.q, self.rows, self.fb, 3)
+        self.assertIs(result, plan.run.return_value)
+        self.assertIs(self.ix._get_q_k_bf16.call_args.args[0], self.q)
+        self.ix._store_index_k_cache.assert_called_once()
+        self.assertIs(plan.run.call_args.args[3], self.q)
+        self.assertTrue(torch.equal(plan.run.call_args.args[4], self.x))
 
     def test_local_logits_and_global_topk(self):
         self.meta.get_logical_page_table.return_value = [0, 1]
