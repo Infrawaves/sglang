@@ -633,29 +633,31 @@ class HybridCacheController(BaseHiCacheController):
                     )
                 except Exception as exc:
                     reg_error = exc
-        if kda_node_aggregate is not None:
-            sync_group = getattr(
-                getattr(kda_node_aggregate, "allocator", None),
-                "tp_cache_group",
-                None,
+        sync_group = getattr(
+            getattr(kda_node_aggregate, "allocator", None),
+            "tp_cache_group",
+            None,
+        ) or getattr(
+            getattr(self.mla_dcp_node_aggregate, "allocator", None),
+            "tp_cache_group",
+            None,
+        )
+        if sync_group is not None:
+            from sglang.srt.mem_cache.mla_host_node_leader import (
+                synchronize_shared_host_error,
             )
-            if sync_group is not None:
-                from sglang.srt.mem_cache.mla_host_node_leader import (
-                    synchronize_shared_host_error,
-                )
 
-                synchronize_shared_host_error(
-                    sync_group,
-                    reg_error,
-                    operation="Mooncake buffer registration",
-                )
-            elif reg_error is not None:
-                raise reg_error
-            self.storage_backend.register_mem_host_pool_v2(
-                kda_entry.host_pool, kda_entry.name
+            synchronize_shared_host_error(
+                sync_group,
+                reg_error,
+                operation="Mooncake buffer registration",
             )
         elif reg_error is not None:
             raise reg_error
+        if kda_entry is not None:
+            self.storage_backend.register_mem_host_pool_v2(
+                kda_entry.host_pool, kda_entry.name
+            )
         self.storage_backend.on_host_pools_registered()
 
     def detach_storage_backend(self):
@@ -1247,23 +1249,41 @@ class HybridCacheController(BaseHiCacheController):
                             "0 page keys"
                         )
                     starts = torch.empty(0, dtype=torch.int64)
+                    header = [1, num_pages, fp]
+                elif operation.host_indices is None:
+                    # No host allocation on this rank to leak or misalign: peers
+                    # can release their full page-aligned allocations cleanly.
+                    logger.error(
+                        "MLA DCP node aggregation: missing host_indices for %d page keys.",
+                        num_pages,
+                    )
+                    header = [0, num_pages, fp]
                 else:
                     if operation.host_indices.numel() != expected_slots:
                         raise ValueError(
                             f"{operation.host_indices.numel()} host slots for "
                             f"{num_pages} page keys (page_size={self.page_size})"
                         )
-                    starts = operation.host_indices[:: self.page_size].to(torch.int64)
-                    if starts.numel() != num_pages:
+                    pages = operation.host_indices.to(
+                        device="cpu", dtype=torch.int64
+                    ).view(num_pages, self.page_size)
+                    starts = pages[:, 0].contiguous()
+                    offsets = torch.arange(self.page_size, dtype=torch.int64)
+                    if not torch.equal(pages, starts[:, None] + offsets) or bool(
+                        (starts % self.page_size != 0).any()
+                    ):
                         raise ValueError(
-                            f"{starts.numel()} host pages for {num_pages} page keys"
+                            f"non-contiguous or unaligned host_indices for {num_pages} "
+                            f"page keys (page_size={self.page_size})"
                         )
-                header = [1, num_pages, fp]
+                    header = [1, num_pages, fp]
             except Exception:
-                logger.exception("MLA DCP node aggregation: cannot list host pages.")
-                header = [0, num_pages, fp]
+                # Truncated or non-contiguous host_indices cannot be safely
+                # reclaimed back into a page-aligned host pool; fail closed.
+                logger.exception("MLA DCP node aggregation: invalid host pages.")
+                header = [-1, num_pages, fp]
         else:
-            header = [0, -1, 0]
+            header = [-1, -1, 0]
 
         world_size = torch.distributed.get_world_size(group=group)
         local_header = torch.tensor(header, dtype=torch.int64)
@@ -1289,7 +1309,15 @@ class HybridCacheController(BaseHiCacheController):
             [rank_fp for _, _, rank_fp in headers], "MLA DCP node aggregation"
         ):
             return _DCPNodeExchange.OUT_OF_STEP
-        if not all(valid for valid, _, _ in headers):
+        if any(valid < 0 for valid, _, _ in headers):
+            self._stop_out_of_step_node(
+                "%s: unrecoverable host_indices across node ranks (%s); "
+                "stopping the server.",
+                "MLA DCP node aggregation",
+                [valid for valid, _, _ in headers],
+            )
+            return _DCPNodeExchange.OUT_OF_STEP
+        if not all(valid > 0 for valid, _, _ in headers):
             return _DCPNodeExchange.SKIP
 
         assert starts is not None

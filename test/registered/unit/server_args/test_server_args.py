@@ -2943,6 +2943,12 @@ class TestHiCacheArgs(CustomTestCase):
         }
         validate_mla_hicache_dcp_node_aggregate(self._make_args(**base))
         validate_mla_hicache_dcp_node_aggregate(
+            self._make_args(**{**base, "nnodes": 2})
+        )
+        validate_mla_hicache_dcp_node_aggregate(
+            self._make_args(**{**base, "nnodes": 4})
+        )
+        validate_mla_hicache_dcp_node_aggregate(
             self._make_args(**{**base, "hicache_storage_page_size": 512})
         )
         validate_mla_hicache_dcp_node_aggregate(
@@ -2993,12 +2999,15 @@ class TestHiCacheArgs(CustomTestCase):
         cases = (
             ({"dcp_size": 1}, "--dcp-size is 1"),
             ({"tp_size": 16}, "--tp-size differs"),
+            ({"nnodes": 8}, "fewer than 2 ranks per host"),
             ({"dcp_kv_layout": "page"}, "--dcp-kv-layout page"),
             ({"hicache_mem_layout": "layer_first"}, "hicache-mem-layout"),
             ({"hicache_storage_backend": "file"}, "not mooncake"),
             ({"enable_hierarchical_cache": False}, "hierarchical"),
             ({"disaggregation_mode": "decode"}, "PD decode"),
             ({"pp_size": 2}, "--pp-size"),
+            ({"attn_dp_size": 2}, "attention DP"),
+            ({"enable_dp_attention": True}, "attention DP"),
             ({"attn_cp_size": 8}, "--attn-cp-size > 1"),
             ({"enable_prefill_cp": True, "attn_cp_size": 4}, "--attn-cp-size > 1"),
             ({"enable_mla_hicache_per_node": True}, "per-node"),
@@ -3013,6 +3022,17 @@ class TestHiCacheArgs(CustomTestCase):
             with self.subTest(overrides=overrides):
                 args = self._make_args(**{**base, **overrides})
                 with self.assertRaisesRegex(ValueError, error):
+                    validate_mla_hicache_dcp_node_aggregate(args)
+        # Verify attention DP is still rejected after handle_deprecated_dp_attention
+        # clears enable_dp_attention into attn_dp_size.
+        for dp_overrides in (
+            {"attn_dp_size": 2},
+            {"dp_size": 2, "enable_dp_attention": True},
+        ):
+            with self.subTest(dp_normalized=dp_overrides):
+                args = self._make_args(**{**base, **dp_overrides})
+                parallel_hook.handle_deprecated_dp_attention(args)
+                with self.assertRaisesRegex(ValueError, "attention DP"):
                     validate_mla_hicache_dcp_node_aggregate(args)
 
     def test_mla_hicache_per_node_rejects_unsupported_deployments(self):

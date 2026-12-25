@@ -489,6 +489,7 @@ class BufferModePipeline:
             or self.ongoing_write_through
             or self.ongoing_backup
             or self.anchor_locks
+            or bool(getattr(self._cache, "_inflight_prefetch_io_ops", None))
         )
 
     # ---- backup pipeline (device -> staging -> storage) ----
@@ -1381,12 +1382,34 @@ class BufferModePipeline:
         operation.storage_hit_count = span_tokens
         operation.scheduler_prefix_hint = operation.storage_start + span_tokens
         operation.hash_value = operation.hash_value[: alloc_len // cache.page_size]
+        if operation.pool_transfers and hasattr(cc, "_sync_trailing_keys"):
+            # Resolve trailing sidecar keys before enqueue so a leader short
+            # read or early termination still heals the same belief keys on
+            # every rank when the ACK drains.
+            nonkv_transfers = [
+                transfer
+                for transfer in operation.pool_transfers
+                if transfer.indices_from_pool != PoolName.KV
+            ]
+            sidecar_hashes = (
+                operation.sidecar_hash_values
+                if operation.sidecar_hash_values is not None
+                else operation.hash_value
+            )
+            sidecar_hit_pages = (
+                operation.sidecar_hit_pages
+                if operation.sidecar_hash_values is not None
+                else len(operation.hash_value)
+            )
+            cc._sync_trailing_keys(nonkv_transfers, sidecar_hashes, sidecar_hit_pages)
         operation.host_indices = host_indices
         cache.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
         operation.buffer_host_occupied_units = self.host_allocation_units(
             host_indices, operation.pool_transfers
         )
         cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
+        if hasattr(cache, "_track_inflight_prefetch_io"):
+            cache._track_inflight_prefetch_io(operation)
         cc.prefetch_buffer.put(operation)
 
     def try_lock_anchor(

@@ -540,6 +540,7 @@ def _create_node_aggregate_context(
     *,
     tp_cache_group: torch.distributed.ProcessGroup,
     label: str,
+    allow_singleton: bool = True,
 ) -> Optional[NodeAggregateContext]:
     """WORLD-collective on every rank of the cache group."""
     group_ranks = torch.distributed.get_process_group_ranks(tp_cache_group)
@@ -559,6 +560,11 @@ def _create_node_aggregate_context(
         # Every rank returns here together, so each drops only its own handles.
         torch.distributed.destroy_process_group(prefetch_group)
         torch.distributed.destroy_process_group(backup_group)
+        if not allow_singleton:
+            raise ValueError(
+                f"{label} requires at least 2 ranks per host in the cache group "
+                f"(got node_groups={node_groups})."
+            )
         logger.info(
             "%s inactive: the smallest node in this cache group has one rank.", label
         )
@@ -604,12 +610,13 @@ def maybe_create_mla_dcp_node_aggregate_context(
     *, tp_cache_group: torch.distributed.ProcessGroup
 ) -> Optional[MLADCPNodeAggregateContext]:
     """Call on every WORLD rank before MLA host allocation;
-    it runs WORLD collectives when enabled. Launch validation pins TP == DCP,
-    so the cache group is the DCP group."""
+    it runs WORLD collectives when enabled. Launch validation pins TP == DCP
+    with at least 2 ranks per host, so the cache group is the DCP group."""
     if not get_memory().enable_mla_hicache_dcp_node_aggregate:
         return None
     return _create_node_aggregate_context(
         MLADCPNodeAggregateContext,
         tp_cache_group=tp_cache_group,
         label="MLA DCP HiCache node aggregation",
+        allow_singleton=False,
     )

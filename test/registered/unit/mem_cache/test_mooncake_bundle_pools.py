@@ -1096,42 +1096,53 @@ class TestMooncakeBundlePools(CustomTestCase):
                     self.assertEqual(unregister_count, expected_unregisters)
                     self.assertEqual(post_sync, 1)
 
-    def test_unbundled_indexer_registration_failure_notifies_kda_peers(self):
-        """With both DCP and KDA node aggregation enabled and bundle pools off,
-        a rank-0 failure while registering the unbundled indexer must be
-        synchronized before entering the KDA registration collective so rank 1
-        reports the same error instead of timing out."""
+    def test_unbundled_indexer_registration_failure_notifies_peers(self):
+        """With DCP node aggregation enabled and bundle pools off (both with
+        and without KDA node aggregation), a rank-0 failure while registering
+        the unbundled indexer must be synchronized across tp_cache_group so
+        rank 1 reports the same error instead of timing out or returning cleanly."""
         import socket
         import torch.multiprocessing as mp
 
         ctx = mp.get_context("spawn")
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        results = ctx.Queue()
-        mp.spawn(
-            _unbundled_indexer_kda_register_gloo_worker,
-            args=(port, results),
-            nprocs=2,
-            join=True,
-        )
-        by_rank = {
-            row[0]: row for row in (results.get(timeout=5) for _ in range(2))
-        }
-        self.assertEqual(by_rank[0][1], by_rank[1][1])
-        for rank in (0, 1):
-            _, err_msg, kda_register_called, post_sync = by_rank[rank]
-            self.assertIn(
-                "HiCache shared host Mooncake buffer registration failed",
-                err_msg,
-            )
-            self.assertIn("rank 0:", err_msg)
-            self.assertFalse(kda_register_called)
-            self.assertEqual(post_sync, 1)
+        for kda_enabled in (True, False):
+            with self.subTest(kda_enabled=kda_enabled):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                results = ctx.Queue()
+                mp.spawn(
+                    _unbundled_indexer_kda_register_gloo_worker,
+                    args=(port, kda_enabled, results),
+                    nprocs=2,
+                    join=True,
+                )
+                by_rank = {
+                    row[0]: row for row in (results.get(timeout=5) for _ in range(2))
+                }
+                self.assertEqual(by_rank[0][1], by_rank[1][1])
+                for rank in (0, 1):
+                    (
+                        _,
+                        err_msg,
+                        kda_register_called,
+                        on_registered_called,
+                        post_sync,
+                    ) = by_rank[rank]
+                    self.assertIn(
+                        "HiCache shared host Mooncake buffer registration failed",
+                        err_msg,
+                    )
+                    self.assertIn("rank 0:", err_msg)
+                    self.assertFalse(kda_register_called)
+                    self.assertFalse(on_registered_called)
+                    self.assertEqual(post_sync, 1)
 
 
-def _unbundled_indexer_kda_register_gloo_worker(rank: int, port: int, results) -> None:
+def _unbundled_indexer_kda_register_gloo_worker(
+    rank: int, port: int, kda_enabled: bool, results
+) -> None:
     import datetime
 
     import torch.distributed as dist
@@ -1158,7 +1169,7 @@ def _unbundled_indexer_kda_register_gloo_worker(rank: int, port: int, results) -
         tp_cache_group = dist.new_group([0, 1], backend="gloo")
         helper = TestMooncakeBundlePools()
         indexer = helper._indexer_host(2, rank, layout="page_first")
-        dcp_allocator = object()
+        dcp_allocator = types.SimpleNamespace(tp_cache_group=tp_cache_group)
         dcp_node_aggregate = MLADCPNodeAggregateContext(
             node_rank=rank,
             node_size=2,
@@ -1168,12 +1179,6 @@ def _unbundled_indexer_kda_register_gloo_worker(rank: int, port: int, results) -
             prefetch_group=None,
             allocator=dcp_allocator,
         )
-        kda_allocator = types.SimpleNamespace(tp_cache_group=tp_cache_group)
-        kda_node_aggregate = types.SimpleNamespace(
-            is_leader=(rank == 1),
-            allocator=kda_allocator,
-        )
-        mamba = types.SimpleNamespace(node_aggregate=kda_node_aggregate)
         host_pools = [
             PoolEntry(
                 name=PoolName.INDEXER,
@@ -1181,15 +1186,25 @@ def _unbundled_indexer_kda_register_gloo_worker(rank: int, port: int, results) -
                 device_pool=None,
                 layer_mapper=lambda layer: layer,
             ),
-            PoolEntry(
-                name=PoolName.MAMBA,
-                host_pool=mamba,
-                device_pool=None,
-                layer_mapper=lambda layer: layer,
-            ),
         ]
+        if kda_enabled:
+            kda_allocator = types.SimpleNamespace(tp_cache_group=tp_cache_group)
+            kda_node_aggregate = types.SimpleNamespace(
+                is_leader=(rank == 1),
+                allocator=kda_allocator,
+            )
+            mamba = types.SimpleNamespace(node_aggregate=kda_node_aggregate)
+            host_pools.append(
+                PoolEntry(
+                    name=PoolName.MAMBA,
+                    host_pool=mamba,
+                    device_pool=None,
+                    layer_mapper=lambda layer: layer,
+                )
+            )
 
         kda_register_called = False
+        on_registered_called = False
         backend = _ByteStore({})
         if rank == 0:
             backend.fail_register_at = 1
@@ -1207,7 +1222,12 @@ def _unbundled_indexer_kda_register_gloo_worker(rank: int, port: int, results) -
             kda_register_called = True
             return orig_register_node(node, **kwargs)
 
+        def _wrapped_on_registered():
+            nonlocal on_registered_called
+            on_registered_called = True
+
         store._register_node_aggregate_buffers = _wrapped_register_node
+        store.on_host_pools_registered = _wrapped_on_registered
 
         controller = HybridCacheController.__new__(HybridCacheController)
         controller.mem_pool_host = types.SimpleNamespace(entry_map={})
@@ -1238,6 +1258,7 @@ def _unbundled_indexer_kda_register_gloo_worker(rank: int, port: int, results) -
                 rank,
                 err_msg,
                 kda_register_called,
+                on_registered_called,
                 int(probe.item()),
             )
         )

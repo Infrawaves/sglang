@@ -493,6 +493,13 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             self.work_list.append(send_work)
 
+    def _track_inflight_prefetch_io(self, operation: PrefetchOperation) -> None:
+        inflight = getattr(self, "_inflight_prefetch_io_ops", None)
+        if inflight is None:
+            inflight = set()
+            self._inflight_prefetch_io_ops = inflight
+        inflight.add(getattr(operation, "id", id(operation)))
+
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
         self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
@@ -522,6 +529,11 @@ class UnifiedRadixCache(BasePrefixCache):
         # the hit was cut back to an earlier KDA state.
         self.prefetch_storage_kv_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
+        # Prefetch operations submitted to cache_controller.prefetch_buffer
+        # whose final completed_req ACK has not drained yet. Kept separate from
+        # ongoing_prefetch so an abandoned request cannot make is_fully_idle()
+        # stop storage threads while a peer's IO thread is still in collectives.
+        self._inflight_prefetch_io_ops: set[int] = set()
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
@@ -3737,8 +3749,28 @@ class UnifiedRadixCache(BasePrefixCache):
             operation.storage_hit_count = alloc_len
             operation.scheduler_prefix_hint = operation.storage_start + alloc_len
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
+            if operation.pool_transfers and hasattr(cc, "_sync_trailing_keys"):
+                nonkv_transfers = [
+                    transfer
+                    for transfer in operation.pool_transfers
+                    if transfer.indices_from_pool != PoolName.KV
+                ]
+                sidecar_hashes = (
+                    operation.sidecar_hash_values
+                    if operation.sidecar_hash_values is not None
+                    else operation.hash_value
+                )
+                sidecar_hit_pages = (
+                    operation.sidecar_hit_pages
+                    if operation.sidecar_hash_values is not None
+                    else len(operation.hash_value)
+                )
+                cc._sync_trailing_keys(
+                    nonkv_transfers, sidecar_hashes, sidecar_hit_pages
+                )
             operation.host_indices = host_indices
             self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+            self._track_inflight_prefetch_io(operation)
             cc.prefetch_buffer.put(operation)
             return True
 
@@ -3835,6 +3867,9 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
                         operation.pool_transfers_done = True
                 if ack.completed_req:
+                    inflight = getattr(self, "_inflight_prefetch_io_ops", None)
+                    if inflight is not None:
+                        inflight.discard(getattr(operation, "id", id(operation)))
                     if is_current:
                         # check_prefetch_progress() is not called for this rid yet.
                         # Let us insert the prefetch result into the radix tree.

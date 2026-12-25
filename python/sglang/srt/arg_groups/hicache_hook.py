@@ -251,8 +251,16 @@ def validate_kda_hicache_node_aggregate(server_args: Any):
 
 
 def validate_mla_hicache_dcp_node_aggregate(server_args: Any):
+    from sglang.srt.runtime_context import attn_dp_enabled_of, launch_world_size_of
+
     cfg = resolving_view(server_args)
     flag = "--enable-mla-hicache-dcp-node-aggregate"
+    ranks_on_host = max(launch_world_size_of(cfg) // max(cfg.nnodes, 1), 1)
+    smallest_node_ranks = (
+        cfg.tp_size % ranks_on_host
+        if cfg.tp_size % ranks_on_host != 0
+        else min(cfg.tp_size, ranks_on_host)
+    )
     unsupported = {
         "--enable-hierarchical-cache is off": not cfg.enable_hierarchical_cache,
         "--hicache-storage-backend is not mooncake": (
@@ -261,12 +269,21 @@ def validate_mla_hicache_dcp_node_aggregate(server_args: Any):
         "--dcp-size is 1": cfg.dcp_size <= 1,
         # Replica DCP groups would need one writer group and matching node cuts.
         "--tp-size differs from --dcp-size": cfg.tp_size != cfg.dcp_size,
+        # Reject single-rank-per-host topologies so DCP node aggregation never
+        # silently falls back to unversioned per-rank MLA suffixes.
+        "fewer than 2 ranks per host (requires >= 2 DCP ranks per node)": (
+            cfg.dcp_size > 1 and smallest_node_ranks <= 1
+        ),
         # The page-interleave host pool wraps the MLA pool; only token stripes.
         "--dcp-kv-layout page": cfg.dcp_kv_layout != "token",
         "--hicache-mem-layout outside page_first / page_first_direct": (
             cfg.hicache_mem_layout not in ("page_first", "page_first_direct")
         ),
-        "--enable-dp-attention": cfg.enable_dp_attention,
+        # handle_deprecated_dp_attention clears enable_dp_attention into
+        # attn_dp_size before handle_hicache runs, so check both.
+        "attention DP (--attn-dp-size > 1 / --enable-dp-attention)": (
+            attn_dp_enabled_of(cfg) or cfg.enable_dp_attention
+        ),
         # CP-TP group sharing (resolved later, in handle_context_parallelism)
         # with TP == DCP shards KV by DCP rank across the shared TP/CP/DCP group.
         "--attn-cp-size > 1 without CP-TP group sharing (--enable-prefill-cp with --attn-cp-size == --tp-size)": (
