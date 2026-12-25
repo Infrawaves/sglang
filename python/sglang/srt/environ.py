@@ -2604,6 +2604,10 @@ class Envs:
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)
     SGLANG_K31_FUSED_ROUTING = EnvBool(True)
+    # Kimi-K3.1 eager prefill: project only the attention-TP rank's query
+    # rows and skip per-request packing for aligned DCP index keys.
+    SGLANG_K31_PREFILL_SHARD_Q = EnvBool(False)
+    SGLANG_K31_PREFILL_FAST_INDEX_K = EnvBool(False)
     # Hard cap on sampled frames for a Kimi-K3 request's video_url content, as
     # a safety net independent of the checkpoint's own sample_fps /
     # max_num_frames_each_video preprocessor config: summed across every

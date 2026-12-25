@@ -75,6 +75,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_parallel,
     get_platform,
@@ -177,9 +178,11 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 
 if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
@@ -190,6 +193,8 @@ _MERGED_K_GATE_MAX_M = 16
 # Kimi-K3.1 prefill extends with at least this many rows split the indexer
 # (logits and top-k) across the attention-TP ranks and all-gather the top-k
 _INDEXER_TP_SPLIT_MIN_ROWS = 1024
+# Attention-TP group, local row bounds [lo, hi), and row counts for all-gatherv.
+_IndexerTPSplit = Tuple["GroupCoordinator", int, int, List[int]]
 
 
 if _is_cuda or _is_hip:
@@ -461,9 +466,28 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # [wk | weights_proj] rows for the merged GEMM, see prepare_merged_k_gate
         self._wk_gate_weight: Optional[torch.Tensor] = None
         self.num_init_tokens = self.num_local_tokens = 0
+        self.use_prefill_shard_q = False
+        self.use_prefill_fast_index_k = False
         self.tp_split_min_rows: Optional[int] = None
         if config is not None and is_kimi_k31(config):
             self.tp_split_min_rows = _INDEXER_TP_SPLIT_MIN_ROWS
+            shard_q = envs.SGLANG_K31_PREFILL_SHARD_Q.get()
+            fast_index_k = envs.SGLANG_K31_PREFILL_FAST_INDEX_K.get()
+            if (
+                _is_cuda
+                and (shard_q or fast_index_k)
+                and self.head_dim == 128
+                and not self.dsa_enable_prefill_cp
+                and get_disagg().disaggregation_mode == "prefill"
+            ):
+                self.use_prefill_fast_index_k = fast_index_k
+                self.use_prefill_shard_q = (
+                    shard_q
+                    and self.skip_rope
+                    and self.bf16_head_gate
+                    and not self.apply_hadamard
+                    and self.block_size == self.head_dim
+                )
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -1650,6 +1674,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
         topk_result: Optional[torch.Tensor] = None,
+        *,
+        shard_q_plan: Optional[_IndexerTPSplit] = None,
+        use_aligned_index_k: bool = False,
     ) -> torch.Tensor:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
@@ -1693,7 +1720,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
 
         batch_size = len(block_tables)
-        token_nums, _, _ = q_fp8.shape
+        token_nums = q_fp8.shape[0]
+        q_base = 0
+        if shard_q_plan is not None:
+            _, q_base, q_end, sizes = shard_q_plan
+            assert token_nums == weights.shape[0] == q_end - q_base
+            token_nums = sum(sizes)
         device = q_fp8.device
         device_index = device.index
         assert device_index is not None, "q_fp8 must be on an indexed CUDA device"
@@ -1712,7 +1744,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         max_seq_len = torch.max(indexer_seq_lens_cpu).item()
         if dsa_shards_index_k():
             k_fp8, k_scale = self._dcp_gather_index_k(
-                layer_id, metadata, block_tables, indexer_seq_lens_cpu
+                layer_id,
+                metadata,
+                block_tables,
+                indexer_seq_lens_cpu,
+                aligned=use_aligned_index_k,
             )
         else:
             k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
@@ -1752,9 +1788,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
         else:
             # TP row split: this rank computes rows [row_lo, row_hi) only.
-            tp_split = self._indexer_tp_split(
-                forward_batch=forward_batch, q_offset=q_offset
-            )
+            tp_split = shard_q_plan
+            if tp_split is None:
+                tp_split = self._indexer_tp_split(
+                    forward_batch=forward_batch, q_offset=q_offset
+                )
             row_lo, row_hi = (0, q_offset) if tp_split is None else tp_split[1:3]
         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
             num_rows=row_hi - row_lo,
@@ -1870,8 +1908,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         clean_logits=False,
                     )
                 else:
+                    # Only Q and its gates are compact. KV bounds, the TopK
+                    # destination and all_gatherv still use global row numbers.
+                    local = slice(start - q_base, end - q_base)
                     q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(
-                        q_fp8[start:end], weights[start:end]
+                        q_fp8[local], weights[local]
                     )
                     logits_chunk = resolve_fp8_mqa_logits_fn()(
                         q_padded,
@@ -1922,11 +1963,53 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return topk_result
 
     @staticmethod
+    def _gather_aligned_index_k(
+        k_bytes: torch.Tensor, s_bytes: torch.Tensor, seq_lens_cpu: torch.Tensor
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Deinterleave aligned DCP shards directly into the key and scale buffers."""
+        parallel = get_parallel()
+        world = parallel.dcp_size
+        if (
+            not parallel.dcp_enabled
+            or world != 8
+            or parallel.attn_dcp_size != world
+            or k_bytes.dtype != torch.uint8
+            or s_bytes.dtype != torch.uint8
+            or k_bytes.shape[1:] != (128,)
+            or s_bytes.shape[1:] != (4,)
+            or seq_lens_cpu.device.type != "cpu"
+            or seq_lens_cpu.ndim != 1
+            or seq_lens_cpu.dtype not in (torch.int32, torch.int64)
+        ):
+            return None
+        # Each request restarts on rank 0. The sum alone cannot establish
+        # alignment. Use only replicated CPU lengths to choose this path.
+        lengths = seq_lens_cpu.tolist()
+        if not lengths or any(n < 0 or n % world for n in lengths):
+            return None
+        total = sum(lengths)
+        if total == 0:
+            return None
+        rows = total // world
+        assert k_bytes.shape[0] == s_bytes.shape[0] == rows
+        packed = torch.cat((k_bytes, s_bytes), dim=1)
+        gathered = packed.new_empty((total, packed.shape[1]))
+        parallel.dcp_group.all_gather_into_tensor(gathered, packed)
+        # Transpose rank-major rows in 32-bit words without converting FP8
+        # keys or FP32 scales. Only materialize the two final outputs.
+        words = gathered.view(torch.int32).view(world, rows, -1).transpose(0, 1)
+        keys = words[..., :-1].contiguous().view(torch.uint8).flatten(0, 1)
+        scales = words[..., -1:].contiguous().view(torch.uint8).flatten(0, 1)
+        return keys, scales
+
+    @staticmethod
     def _dcp_gather_index_k(
         layer_id: int,
         metadata: BaseIndexerMetadata,
         block_tables: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
+        *,
+        aligned: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Prefill under DCP: every request's index-K from all ranks, in DCP1's
         # get_index_k_scale_buffer layout, so the ragged indexer runs unchanged.
@@ -1941,19 +2024,56 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             int(local_lens_cpu.sum()),
             max(int(local_lens_cpu.max()), 1),
         )
-        rows = k_fp8.shape[0]
-        k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
-        s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        k_bytes = k_fp8.view(torch.uint8).flatten(1)
+        s_bytes = k_scale.view(torch.uint8).flatten(1)
+        if aligned:
+            result = Indexer._gather_aligned_index_k(k_bytes, s_bytes, seq_lens_cpu)
+            if result is not None:
+                return result
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )
         k_fp8, k_scale = gathered.split([k_bytes.shape[1], s_bytes.shape[1]], dim=-1)
         return k_fp8.contiguous(), k_scale.contiguous()
 
+    def _prefill_shard_q_plan(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        forward_batch: ForwardBatch,
+        metadata: BaseIndexerMetadata,
+    ) -> Optional[_IndexerTPSplit]:
+        # Move the existing KV-cost-balanced split ahead of wq_b. The same
+        # bounds must be used for the query projection and the TopK gather.
+        if (
+            forward_batch.forward_mode != ForwardMode.EXTEND
+            or not isinstance(x, torch.Tensor)
+            or not isinstance(q_lora, torch.Tensor)
+            or x.dtype != torch.bfloat16
+            or q_lora.dtype != torch.bfloat16
+            or x.ndim != 2
+            or q_lora.ndim != 2
+            or x.shape[0] != q_lora.shape[0]
+            or getattr(self.wq_b, "set_lora", False)
+            or forward_batch.attn_cp_metadata is not None
+            or forward_batch.seq_lens_cpu is None
+            or forward_batch.extend_seq_lens_cpu is None
+        ):
+            return None
+
+        rows = q_lora.shape[0]
+        plan = self._indexer_tp_split(forward_batch, rows)
+        if plan is None or sum(forward_batch.extend_seq_lens_cpu) != rows:
+            return None
+        # Padded batches must retain the original physical output shape.
+        ks, ke = metadata.get_indexer_kvcache_range()
+        if ks.shape[0] != rows or ke.shape[0] != rows:
+            return None
+        return plan
+
     def _indexer_tp_split(
         self, forward_batch: ForwardBatch, q_offset: int
-    ) -> Optional[Tuple[Any, int, int, List[int]]]:
-        # (attn-TP group, lo, hi, rows per rank), or None for the replicated path.
+    ) -> Optional[_IndexerTPSplit]:
         # Every input here is identical on all ranks of the group (same batch and
         # mode), so all ranks take the same branch and the all-gather cannot diverge.
         if not _is_cuda or self.tp_split_min_rows is None:
@@ -2350,7 +2470,33 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.weights_proj, "set_lora", False
         )
 
+        shard_q_plan = None
         if (
+            self.use_prefill_shard_q
+            and not in_piecewise_or_breakable_cuda_graph
+            and not weights_proj_lora
+            and return_indices
+        ):
+            shard_q_plan = self._prefill_shard_q_plan(
+                x, q_lora, forward_batch, metadata
+            )
+
+        if shard_q_plan is not None:
+            _, lo, hi, _ = shard_q_plan
+            query, key, _ = self._get_q_k_bf16(
+                q_lora[lo:hi], x, positions, False, forward_batch=forward_batch
+            )
+            # Keep the gate GEMM shape and BF16 rounding. Fuse only the local
+            # quantization and scale folding with SGLang's native kernel.
+            gate = self._project_head_gates(x)[lo:hi]
+            q_fp8, weights = self._fused_q_quant(query, gate, positions)
+            self._store_index_k_cache(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                key=key,
+                act_quant=act_quant,
+            )
+        elif (
             self._aiter_fused_fp8_active(forward_batch)
             and not in_piecewise_or_breakable_cuda_graph
             and not weights_proj_lora
@@ -2587,6 +2733,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     q_fp8,
                     weights,
                     metadata,
+                    shard_q_plan=shard_q_plan,
+                    use_aligned_index_k=(
+                        self.use_prefill_fast_index_k
+                        and forward_batch.forward_mode == ForwardMode.EXTEND
+                        and forward_batch.attn_cp_metadata is None
+                        and not is_cp_active(forward_batch)
+                        and not get_is_capture_mode()
+                        and not torch.cuda.is_current_stream_capturing()
+                    ),
                 )
         else:
             raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")
