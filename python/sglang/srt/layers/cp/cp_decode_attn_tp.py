@@ -7,6 +7,7 @@ partition attention weights across CP ranks matching normal TP behavior.
 from __future__ import annotations
 
 import logging
+import weakref
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -167,6 +168,32 @@ class CpDecodeAttnTpContext:
         return shuffle_weight(self._slice(logical, 1), layout=(16, 16))
 
     # ==================== Unified activate/restore ====================
+
+    def register_local_shard(
+        self, obj, attr_name: str, dim: int, shard: torch.Tensor
+    ) -> None:
+        """Use a resident shard on ordinary batches when the full tensor is
+        scratch space shared by multiple layers. Slicing that buffer on first
+        activation could cache another layer's weights."""
+        tensor = getattr(obj, attr_name)
+        is_param = isinstance(tensor, torch.nn.Parameter)
+        full = tensor.data if is_param else tensor
+        shape = list(shard.shape)
+        if not self.is_enabled or dim not in (0, 1) or dim >= len(shape):
+            raise ValueError("CP decode attention TP requires a valid shard axis")
+        shape[dim] *= self.decode_tp_size
+        if (
+            full.shape != tuple(shape)
+            or full.device != shard.device
+            or full.dtype != shard.dtype
+        ):
+            raise ValueError(
+                f"Incompatible CP shard for {attr_name}: {shard.shape=}, {full.shape=}"
+            )
+        # The shard's non-owning storage expires with its module's VMM pool.
+        key = (id(obj), attr_name)
+        self._slice_cache[key] = (full, shard, is_param)
+        weakref.finalize(obj, self._slice_cache.pop, key, None)
 
     def _activate(self, obj, attr_name: str, dim: int):
         """Replace obj.attr_name with its TP-sliced version. No-op if attr is None."""

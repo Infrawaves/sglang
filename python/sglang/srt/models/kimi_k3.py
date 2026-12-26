@@ -52,6 +52,10 @@ from sglang.srt.layers.communication.k3_shared_weight_stream import (
     SharedWeightStream,
     weight_stream_policy,
 )
+from sglang.srt.layers.communication.k31_dsa_weight_stream import (
+    DsaWeightStream,
+    create_dsa_weight_stream,
+)
 from sglang.srt.layers.cp.cp_decode_attn_tp import (
     can_defer_cp_decode_attn_tp,
     configure_cp_decode_attn_tp,
@@ -165,6 +169,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_model,
     get_parallel,
     get_platform,
     get_spec,
@@ -575,6 +580,14 @@ def _uses_ep_a2a() -> bool:
     )
 
 
+def _shared_weight_policy(disaggregation_mode: str) -> str:
+    env = envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM
+    return weight_stream_policy(
+        disaggregation_mode=disaggregation_mode,
+        env_value=env.get() if env.is_set() else None,
+    )
+
+
 class KimiK3MoE(nn.Module):
     """K3 MoE with Latent MoE (experts run in moe_hidden_size space)."""
 
@@ -808,10 +821,12 @@ class KimiK3MoE(nn.Module):
                 (parallel.attn_tp_group, parallel.tp_group),
             )
         )
-        # Set after weight loading by KimiK3LinearForCausalLM on prefill (see
-        # weight_stream_policy); None keeps the activation AG/RS path.
+        # Set after weight loading by KimiK3LinearForCausalLM (see
+        # _shared_weight_policy); None keeps the activation AG/RS path.
         self._shared_weight_stream: Optional[SharedWeightStream] = None
         self._shared_weight_slot: Optional[int] = None
+        if get_model().load_format == "remote_instance":
+            self._mark_remote_shared_down()
         self._shared_weight_stream_min_rows = (
             envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS.get()
         )
@@ -1295,6 +1310,14 @@ class KimiK3MoE(nn.Module):
         with the SP RS/AG would see collectives from two streams."""
         return bool(eligible) and all(shared_group is not g for g in sp_groups)
 
+    def _mark_remote_shared_down(self) -> None:
+        # TransferEngine receives the seed's packed down transpose before the
+        # reader builds its own IPC pool. Both must use the same role policy.
+        policy = _shared_weight_policy(get_disagg().disaggregation_mode)
+        if policy != WEIGHT_STREAM_OFF and self._can_stream_shared_weights():
+            down = self.shared_experts.down_proj.weight
+            down._remote_instance_packed_transpose = True
+
     def _can_stream_shared_weights(self) -> bool:
         """Weight streaming replaces the shared AG/RS of a TP-sharded dense
         bf16 shared MLP that runs on the SBO side stream."""
@@ -1324,9 +1347,7 @@ class KimiK3MoE(nn.Module):
         ):
             self._shared_weight_stream.prefetch(self._shared_weight_slot)
 
-    def _gather_shared_expert_inputs(
-        self, hidden_states: torch.Tensor
-    ) -> torch.Tensor:
+    def _gather_shared_expert_inputs(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gathered_hidden_states = self._alloc_shared_gather_output(hidden_states)
         return self._gather_shared_expert_inputs_into(
             gathered_hidden_states, hidden_states
@@ -2822,6 +2843,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         split_gguf_kv_b = _uses_split_gguf_kv_b(quant_config)
         self.all_reduce_fusion = all_reduce_fusion
         self.use_output_gate = getattr(config, "mla_use_output_gate", False)
+        self._dsa_weight_stream: Optional[DsaWeightStream] = None
+        self._dsa_weight_slot = 0
         # The fused Ascend split+RMSNorm path is not numerically equivalent for
         # Kimi-K3. Other MLA models retain the existing fused fast path.
         self._disable_npu_fused_split_qk_norm = True
@@ -3011,6 +3034,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         method = super().dispatch_attn_forward_method(forward_batch)
         if getattr(self, "_kimi_split_gguf_kv_b", False):
             return AttnForwardMethod.MLA
+        if self._dsa_weight_stream is not None and method != AttnForwardMethod.MLA:
+            raise RuntimeError("K3.1 DSA DWDP only stages absorbed MLA weights")
         return method
 
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
@@ -3045,12 +3070,27 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         zero_allocator: BumpAllocator,
         **kwargs,
     ):
+        # The enclosing CP TP context has already selected local shards on
+        # ordinary batches. Only full-head CP attention needs a peer pull.
+        stream = self._dsa_weight_stream
+        if stream is not None and (
+            hidden_states.shape[0] == 0
+            or get_cp_decode_attn_tp_ctx().use_decode_attn_tp
+        ):
+            stream = None
+        if stream is not None:
+            stream.acquire(self._dsa_weight_slot)
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
             self._fork_output_gate(hidden_states)
-        return super().forward(
+        result = super().forward(
             positions, hidden_states, forward_batch, zero_allocator, **kwargs
         )
+        if stream is not None:
+            # The gate side stream has joined and o_proj is complete. Overlap
+            # the next DSA layer's transfer with this FFN and intervening KDA.
+            stream.prefetch_next(self._dsa_weight_slot)
+        return result
 
     def forward_pre_o_proj(
         self,
@@ -3683,16 +3723,24 @@ class KimiK3LinearModel(nn.Module):
             )
         else:
             self.norm = PPMissingLayer()
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: KimiK3DecoderLayer(
+        self._dsa_weight_stream = create_dsa_weight_stream(config)
+
+        def build_layer(idx: int, prefix: str):
+            layer = KimiK3DecoderLayer(
                 layer_idx=idx,
                 config=config,
                 quant_config=quant_config,
                 prefix=prefix,
                 alt_streams=self.alt_streams,
                 attn_bank=self.attn_bank,
-            ),
+            )
+            if self._dsa_weight_stream is not None and config.is_dsa_layer(idx):
+                self._dsa_weight_stream.shard_layer(layer.self_attn)
+            return layer
+
+        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+            config.num_hidden_layers,
+            build_layer,
             prefix=f"{prefix}.layers",
             final_read=self._final_read if self.pp_group.is_last_rank else None,
             stage_facts=lambda idx: _stage_facts(
@@ -3769,6 +3817,12 @@ class KimiK3LinearModel(nn.Module):
                         self.start_layer - 1, hidden_states, forward_batch
                     )
                 )
+        if (
+            self._dsa_weight_stream is not None
+            and hidden_states.shape[0] > 0
+            and is_interleave_extend(forward_batch)
+        ):
+            self._dsa_weight_stream.prefetch_first()
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 hidden_states = self.layers[i](
@@ -4044,6 +4098,8 @@ class KimiK3LinearForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        if self.model._dsa_weight_stream is not None:
+            self.model._dsa_weight_stream.check_reload()
         use_full_rank_gate = bool(
             (self.config.linear_attn_config or {}).get("use_full_rank_gate", False)
         )
@@ -4266,6 +4322,8 @@ class KimiK3LinearForCausalLM(nn.Module):
         # Also invoked by loader post-load hooks (DummyModelLoader,
         # ShardedStateLoader, remote-instance flows -- none of which call
         # load_weights), so e.g. dummy-weight benchmarks get the fused buffers.
+        if self.model._dsa_weight_stream is not None:
+            self.model._dsa_weight_stream.check_reload()
         # Post-load: absorb kv_b_proj into w_kc and w_vc for MLA layers
         for layer_id in self.config.full_attention_layer_ids:
             if layer_id >= len(self.model.layers):
@@ -4307,9 +4365,9 @@ class KimiK3LinearForCausalLM(nn.Module):
             if getattr(self_attn, "_dcp_v_weights", None) is not None:
                 # Decode slices w_vc per CP rank under prefill CP with DCP;
                 # a reload here would gather the unsliced heads.
-                assert (
-                    not self_attn.defer_cp_decode_attn_tp
-                ), "weight reload is not supported with CP decode attention TP"
+                assert not self_attn.defer_cp_decode_attn_tp, (
+                    "weight reload is not supported with CP decode attention TP"
+                )
                 self_attn._prepare_dcp_v_weights(get_parallel().dcp_group)
             kv_b_scale = getattr(self_attn.kv_b_proj, "weight_scale", None)
             if _is_hip and (
@@ -4372,6 +4430,8 @@ class KimiK3LinearForCausalLM(nn.Module):
             ):
                 layer.self_attn.indexer.prepare_merged_k_gate()
 
+        if self.model._dsa_weight_stream is not None:
+            self.model._dsa_weight_stream.finish_load()
         self._setup_shared_weight_stream()
 
         for layer in self.model.layers:
@@ -4404,10 +4464,7 @@ class KimiK3LinearForCausalLM(nn.Module):
         CUDA graph capture; idempotent across post-load calls."""
         env = envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM
         disaggregation_mode = get_disagg().disaggregation_mode
-        policy = weight_stream_policy(
-            disaggregation_mode=disaggregation_mode,
-            env_value=env.get() if env.is_set() else None,
-        )
+        policy = _shared_weight_policy(disaggregation_mode)
         if policy == WEIGHT_STREAM_OFF:
             if disaggregation_mode == "decode" and env.is_set() and env.get():
                 rank0_log(
