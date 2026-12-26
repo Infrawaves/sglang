@@ -145,7 +145,7 @@ class TestDenseWeightSeed(CustomTestCase):
             register_memory_region_v2(model, engine, protocol="nvlink_intra")
         engine.register_memory.assert_not_called()
 
-    def test_remote_instance_requires_transfer_engine(self):
+    def test_remote_instance_requires_shard_aware_backend(self):
         from sglang.srt.models import kimi_k3
 
         group = SimpleNamespace(world_size=2)
@@ -169,11 +169,13 @@ class TestDenseWeightSeed(CustomTestCase):
             ),
         ):
             expected = (frozenset({STAGE_ATTN}), group)
-            self.assertEqual(kimi_k3._resolve_dense_dwdp_config(), expected)
-            for backend in ("nccl", "modelexpress"):
+            for backend in ("nccl", "transfer_engine"):
                 config.remote_instance_weight_loader_backend = backend
-                with self.subTest(backend=backend), self.assertRaises(ValueError):
-                    kimi_k3._resolve_dense_dwdp_config()
+                with self.subTest(backend=backend):
+                    self.assertEqual(kimi_k3._resolve_dense_dwdp_config(), expected)
+            config.remote_instance_weight_loader_backend = "modelexpress"
+            with self.assertRaises(ValueError):
+                kimi_k3._resolve_dense_dwdp_config()
 
             config.load_format = "safetensors"
             config.remote_instance_weight_loader_backend = "transfer_engine"
@@ -341,6 +343,19 @@ class TestDenseWeightReader(CustomTestCase):
         self.reader.post_load_weights.assert_not_called()
         self.group.all_gather_into_tensor.assert_not_called()
 
+    def test_different_pp_stages_can_have_different_tp_plans(self):
+        self.group.world_size = 4
+        self.group.all_gather_object.side_effect = None
+        self.group.all_gather_object.return_value = [
+            (0, 2, b"first"),
+            (1, 2, b"first"),
+            (0, 2, b"last"),
+            (1, 2, b"last"),
+        ]
+        self.assertTrue(self.loader._all_ranks_succeeded(True))
+        self.group.all_gather_object.return_value[-1] = True
+        self.assertFalse(self.loader._all_ranks_succeeded(True))
+
 
 class TestDenseWeightFallback(CustomTestCase):
     def test_dummy_fallback_publishes_format_for_model_construction(self):
@@ -361,6 +376,144 @@ class TestDenseWeightFallback(CustomTestCase):
             )
             self.assertEqual(fmt, "dummy")
             self.assertEqual(get_model().load_format, "remote_instance")
+
+
+class TestDenseWeightBroadcast(CustomTestCase):
+    def test_kda_post_load_preserves_broadcast_order(self):
+        from sglang.srt.models import kimi_k3
+
+        attn = nn.Module()
+        attn.config = SimpleNamespace()
+        attn.use_full_rank_gate = True
+        attn._bfa_uses_block_fp8 = False
+        attn.fused_qkvg_proj = nn.Linear(4, 8, bias=False)
+        attn.b_proj = nn.Linear(4, 2, bias=False)
+        attn.f_a_proj = nn.Linear(4, 4, bias=False)
+        attn.f_b_proj = nn.Linear(4, 6, bias=False)
+        before = list(dict(attn.named_parameters()))
+        with mock.patch.object(kimi_k3, "_k31_gb300_tuning", return_value=False):
+            kimi_k3.KimiK3DeltaAttention._merge_bfa_weights(attn)
+        self.assertEqual(list(dict(attn.named_parameters())), before)
+        self.assertEqual(attn._bfa_f_b_w.data_ptr(), attn.f_b_proj.weight.data_ptr())
+
+    def test_nccl_materializes_full_weights_and_preserves_reader_rows(self):
+        import ctypes
+
+        from sglang.srt.model_executor.model_runner_components import weight_exporter
+
+        _, pool0, _ = _cpu_seed(rank=0)
+        seed, pool1, source = _cpu_seed(rank=1)
+        seed.model._raw_weight_export_error = "Transient staging"
+        source._pool = SimpleNamespace(pool_ptrs=[pool0.data_ptr(), pool1.data_ptr()])
+        reader, _, target = _cpu_seed(rank=1, loaded=False)
+        reader.model.norm.weight.data.zero_()
+        group = object()
+        payloads = []
+
+        def memcpy(dst, src, nbytes, kind, stream):
+            self.assertEqual(stream, 123)
+            self.assertEqual(kind, 4)
+            self.assertTrue(
+                any(
+                    base <= src and src + nbytes <= base + pool0.nbytes
+                    for base in source._pool.pool_ptrs
+                )
+            )
+            ctypes.memmove(dst, src, nbytes)
+            return 0
+
+        source._memcpy_1d = mock.Mock(side_effect=memcpy)
+        exporter = weight_exporter.WeightExporter(
+            tp_rank=1,
+            tp_size=2,
+            gpu_id=1,
+            get_model_path=lambda: "",
+            get_model=lambda: seed,
+            _weights_send_group={"seed_12001_1": group},
+        )
+        with self.assertRaisesRegex(RuntimeError, "Transient staging"):
+            exporter._check_weight_export_supported()
+
+        def send(tensor, *, src, group):
+            self.assertEqual(src, 0)
+            payloads.append(tensor.detach().clone())
+
+        def receive(tensor, *, src, group):
+            self.assertEqual(src, 0)
+            tensor.copy_(payloads.pop(0))
+
+        loader = loader_mod.RemoteInstanceModelLoader(
+            LoadConfig(
+                load_format=LoadFormat.REMOTE_INSTANCE,
+                remote_instance_weight_loader_backend="nccl",
+                remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
+                remote_instance_weight_loader_send_weights_group_ports=[12000, 12001],
+                tp_rank=1,
+            )
+        )
+        client = mock.Mock(_model_update_group=group)
+        world = mock.Mock(world_size=2)
+        world.all_gather_object.return_value = [True, True]
+
+        def post_load():
+            world.all_gather_object.assert_called_once_with(True)
+            target.check_loaded()
+
+        reader.post_load_weights = mock.Mock(side_effect=post_load)
+        with (
+            mock.patch.object(weight_exporter, "current_platform"),
+            mock.patch.object(loader_mod, "current_platform"),
+            mock.patch.object(
+                loader_mod.socket, "gethostbyname", return_value="127.0.0.1"
+            ),
+            mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+            mock.patch.object(
+                torch.distributed.distributed_c10d, "destroy_process_group"
+            ),
+            mock.patch.object(
+                torch.cuda,
+                "current_stream",
+                return_value=SimpleNamespace(cuda_stream=123),
+            ),
+            mock.patch.object(
+                torch.distributed, "broadcast", side_effect=send
+            ) as broadcast,
+            get_parallel().override(world_group=world),
+            mock.patch.object(
+                loader_mod, "_get_quantization_config", return_value=None
+            ),
+            mock.patch.object(loader_mod, "_initialize_model", return_value=reader),
+            mock.patch.object(loader_mod, "create_remote_connector") as connector,
+            mock.patch.object(
+                loader_mod,
+                "get_connector_type",
+                return_value=loader_mod.ConnectorType.INSTANCE,
+            ),
+        ):
+            ok, message = exporter.send_weights_to_remote_instance(
+                "127.0.0.1", "12000,12001", "seed"
+            )
+            self.assertTrue(ok, message)
+            self.assertEqual(len(payloads), 4)
+            self.assertEqual(source._memcpy_1d.call_count, 6)
+            for idx, layer in enumerate(seed.model.layers):
+                torch.testing.assert_close(payloads[idx], _projection(idx))
+                self.assertTrue((layer.self_attn.o_proj.weight == -1).all())
+            torch.testing.assert_close(payloads[-1], seed.model.norm.weight)
+
+            broadcast.side_effect = receive
+            connector.return_value.__enter__.return_value = client
+            loaded = loader.load_model(
+                model_config=SimpleNamespace(dtype=torch.bfloat16),
+                device_config=DeviceConfig("cpu"),
+            )
+
+        self.assertIs(loaded, reader)
+        reader.post_load_weights.assert_called_once()
+        self.assertFalse(payloads)
+        for (idx, _, _), shard in target._pool_slices.items():
+            torch.testing.assert_close(shard, _projection(idx)[4:])
+        torch.testing.assert_close(reader.model.norm.weight, seed.model.norm.weight)
 
 
 if __name__ == "__main__":

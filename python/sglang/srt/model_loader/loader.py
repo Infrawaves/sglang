@@ -3391,6 +3391,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     model_config=model_config,
                     device_config=device_config,
                 )
+            # DWDP exchanges pool handles in post-load. Enter only after the
+            # entire reader group has completed its broadcasts.
+            with set_default_torch_dtype(model_config.dtype):
+                post_load_weights(model)
         elif (
             load_config.remote_instance_weight_loader_backend
             == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE
@@ -3597,9 +3601,12 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 continue
             rank, size, digest = result
             checked_until = index + size
-            if rank != 0 or index % size or all_success[index:checked_until] != [
-                (r, size, digest) for r in range(size)
-            ]:
+            expected = [(r, size, digest) for r in range(size)]
+            if (
+                rank != 0
+                or index % size
+                or all_success[index:checked_until] != expected
+            ):
                 logger.warning("Inconsistent TP row shards. Falling back to disk.")
                 return False
         return True
@@ -3683,9 +3690,13 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     src=0,
                     group=client._model_update_group,
                 )
+                shard = getattr(tensor, "_remote_instance_row_shard", None)
+                if shard is not None:
+                    # Preserve this rank's rows before another broadcast can
+                    # overwrite the same staging slot.
+                    shard.tensor.copy_(tensor.data.chunk(shard.world_size)[shard.rank])
+                    shard.on_loaded()
             current_platform.synchronize()
-
-            post_load_weights(model)
         end_get_weights_tic = time.time()
         logger.debug(
             f"finish getting all weights from remote instance, time used: {(end_get_weights_tic - start_get_weights_tic):.4f}s"

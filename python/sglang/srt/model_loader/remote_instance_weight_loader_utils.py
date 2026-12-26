@@ -273,6 +273,7 @@ class RemoteInstanceRowShard(msgspec.Struct, frozen=True):
     rank: int
     world_size: int
     on_loaded: Callable[[], None]
+    materialize: Callable[[], Any]
 
     def metadata(self):
         rows, cols = self.tensor.shape

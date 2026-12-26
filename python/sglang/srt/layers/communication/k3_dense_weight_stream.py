@@ -754,8 +754,36 @@ class DenseWeightStream:
             self._loaded_ranges[key].append((0, shard.shape[0]))
 
         mod.weight._remote_instance_row_shard = RemoteInstanceRowShard(
-            shard, self._rank, self._world_size, on_loaded
+            tensor=shard,
+            rank=self._rank,
+            world_size=self._world_size,
+            on_loaded=on_loaded,
+            materialize=lambda: self._materialize_remote_weight(key),
         )
+
+    def _materialize_remote_weight(self, key) -> torch.Tensor:
+        """Assemble one NCCL payload without touching either inference slot."""
+        if not self._finalized:
+            raise RuntimeError("Cannot export Dense DWDP weights before finish_load")
+        shard = self._pool_slices[key]
+        full = shard.new_empty((self._world_size * shard.shape[0], shard.shape[1]))
+        offset = self._plan.pool_offsets[key]
+        # The seed already maps all peers. Enqueue on the caller's stream so
+        # broadcast waits for the copies without a collective on the serving TP.
+        stream = torch.cuda.current_stream(shard.device).cuda_stream
+        self._launch_raw(
+            [
+                (
+                    full.data_ptr() + rank * shard.nbytes,
+                    base + offset,
+                    shard.nbytes,
+                    _CUDA_MEMCPY_DEFAULT,
+                    stream,
+                )
+                for rank, base in enumerate(self._pool.pool_ptrs)
+            ]
+        )
+        return full
 
     def check_loaded(self) -> None:
         missing = []

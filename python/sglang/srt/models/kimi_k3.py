@@ -2422,7 +2422,7 @@ class KimiK3DeltaAttention(nn.Module):
         if _is_hip and self._merge_kda_inproj_weights_hip():
             # Split-path f_b GEMM still uses this when the fused in-proj
             # is above the token threshold.
-            self._bfa_f_b_w = self.f_b_proj.weight
+            self._bfa_f_b_w = self.f_b_proj.weight.detach()
             return
         mods = [self.f_a_proj, self.b_proj]
         if self._bfa_uses_block_fp8:
@@ -2442,7 +2442,9 @@ class KimiK3DeltaAttention(nn.Module):
             if _is_hip and not _is_unquantized_mergeable([mod.weight for mod in mods]):
                 return
             self._bfa_w, sizes = _merge_weights_as_views(mods, pad_rows_to=8)
-            self._bfa_f_b_w = self.f_b_proj.weight
+            # Keep the storage alias without registering a parent Parameter
+            # ahead of the children in the seed's NCCL broadcast order.
+            self._bfa_f_b_w = self.f_b_proj.weight.detach()
         self._bfa_fa_size, self._bfa_b_size = sizes
         from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
 
@@ -3737,17 +3739,20 @@ def _resolve_dense_dwdp_config():
         )
     load_format = _dense_dwdp_load_format()
     if load_format == "remote_instance":
-        if get_model().remote_instance_weight_loader_backend != "transfer_engine":
+        if get_model().remote_instance_weight_loader_backend not in (
+            "transfer_engine",
+            "nccl",
+        ):
             raise ValueError(
                 "SGLANG_K3_DENSE_DWDP requires --remote-instance-weight-loader-backend "
-                "transfer_engine for remote_instance loading."
+                "transfer_engine or nccl for remote_instance loading."
             )
     elif load_format not in _DENSE_DWDP_ALLOWED_LOAD_FORMATS:
         raise ValueError(
             f"SGLANG_K3_DENSE_DWDP does not support --load-format {load_format!r}; "
             "supported formats are "
             f"{sorted(_DENSE_DWDP_ALLOWED_LOAD_FORMATS)} or remote_instance "
-            "with transfer_engine."
+            "with transfer_engine or nccl."
         )
     if getattr(get_model(), "is_startup_weight_load_overlap", False) or (
         getattr(get_model(), "startup_weight_load_mode", "serial") == "overlap"
@@ -4029,12 +4034,11 @@ class KimiK3LinearModel(nn.Module):
                 gpu_direct_rdma=remote_instance_transfer_engine_enabled(),
             )
             self._dense_weight_stream = stream
-            # WeightExporter reads named_parameters/state_dict directly.
-            # TransferEngine has its own shard-aware registration path.
-            self._weight_export_error = (
-                "Dense DWDP uses transient full-weight views. Use a TransferEngine "
-                "seed for remote loading, or disable SGLANG_K3_DENSE_DWDP for "
-                "NCCL weight export and checkpoint saving."
+            # Both seed backends use the persistent shards. Checkpoint saves
+            # and direct queries still read named_parameters/state_dict as-is.
+            self._raw_weight_export_error = (
+                "Dense DWDP uses transient full-weight views. Disable "
+                "SGLANG_K3_DENSE_DWDP for checkpoint saving or direct weight queries."
             )
             self._derived_weight_cache_error = (
                 "Online weight updates are not supported while SGLANG_K3_DENSE_DWDP "

@@ -24,9 +24,13 @@ class WeightExporter:
     get_model: Callable[[], Any]
     _weights_send_group: dict = field(default_factory=dict)
 
-    def _weight_export_unsupported_reason(self) -> Optional[str]:
+    def _weight_export_unsupported_reason(
+        self, *, for_broadcast: bool = False
+    ) -> str | None:
         for module in self.get_model().modules():
             reason = getattr(module, "_weight_export_error", None)
+            if reason is None and not for_broadcast:
+                reason = getattr(module, "_raw_weight_export_error", None)
             if reason is not None:
                 return reason
         return None
@@ -47,7 +51,7 @@ class WeightExporter:
         group_name,
         backend="nccl",
     ):
-        reason = self._weight_export_unsupported_reason()
+        reason = self._weight_export_unsupported_reason(for_broadcast=True)
         if reason is not None:
             logger.error(reason)
             return False, reason
@@ -99,7 +103,7 @@ class WeightExporter:
         ports,
         group_name,
     ):
-        reason = self._weight_export_unsupported_reason()
+        reason = self._weight_export_unsupported_reason(for_broadcast=True)
         if reason is not None:
             logger.error(reason)
             return False, reason
@@ -128,8 +132,11 @@ class WeightExporter:
         message = ""
         try:
             for _, weights in self.get_model().named_parameters():
+                # NCCL readers expect the full, ordered parameter stream.
+                # A DWDP Parameter itself points into reusable staging.
+                shard = getattr(weights, "_remote_instance_row_shard", None)
                 torch.distributed.broadcast(
-                    weights,
+                    shard.materialize() if shard is not None else weights,
                     src=0,
                     group=send_group,
                 )
