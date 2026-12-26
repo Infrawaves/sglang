@@ -1675,7 +1675,7 @@ class ModelRunner:
                 load_format=draft_load_format,
             )
         try:
-            with self._load_format_scope(draft_load_format), self.model_context():
+            with self.model_context(), self._load_format_scope(draft_load_format):
                 loaded = load_model_with_memory_saver(
                     model_config=self.model_config,
                     load_config=self.load_config,
@@ -1907,7 +1907,9 @@ class ModelRunner:
 
     def model_context(self):
         """Select this runner's resolved entry and restore prior values on exit, even on error."""
-        return get_model().override(**entry_leaf_values(self._execution_config()))
+        return get_model().override(
+            **entry_leaf_values(self.model_role, self._execution_config())
+        )
 
     def weight_update_scope(self):
         """Select this runner's model values for weight restore, loading, and post-processing."""

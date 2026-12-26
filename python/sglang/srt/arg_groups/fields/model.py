@@ -47,6 +47,10 @@ class Model(msgspec.Struct):
         default=None,
     )
 
+    target_load_format = Derived(
+        doc="The live target checkpoint format while a draft scope selects its own.",
+        default=None,
+    )
     execution_configs = Derived(
         doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
         default=MappingProxyType({}),

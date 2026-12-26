@@ -294,8 +294,10 @@ def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:
     return get_model().execution_configs.get(role)
 
 
-def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
+def entry_leaf_values(role: ModelRole, entry: Optional[ModelExecutionConfig]) -> dict:
     """The ``get_model()`` leaves that select ``entry`` (None: no entry)."""
+    from sglang.srt.runtime_context import get_model
+
     values = {
         "linear_attn_backends": (
             entry.linear_attn_backends if entry is not None else None
@@ -303,8 +305,15 @@ def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
     }
     if entry is not None:
         values["quantization"] = entry.quantization
-        if entry.load_format is not None:
-            values["load_format"] = entry.load_format
+    # A disk reload permanently updates the target's load_format. Scoping its
+    # startup value would undo that update on exit and on the next forward.
+    model = get_model()
+    if role is ModelRole.DRAFT and entry is not None and entry.load_format is not None:
+        if model.target_load_format is None:
+            values["target_load_format"] = model.load_format
+        values["load_format"] = entry.load_format
+    elif role is ModelRole.TARGET and model.target_load_format is not None:
+        values["load_format"] = model.target_load_format
     if entry is not None and entry.shared_experts is not None:
         values["shared_experts"] = entry.shared_experts
     if entry is not None and entry.moe_backends is not None:
@@ -323,7 +332,7 @@ def model_role_scope(role: ModelRole):
     if entry is None:
         yield
         return
-    with get_model().override(**entry_leaf_values(entry)):
+    with get_model().override(**entry_leaf_values(role, entry)):
         yield
 
 

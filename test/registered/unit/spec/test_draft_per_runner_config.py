@@ -31,6 +31,7 @@ from sglang.srt.model_executor.model_runner_components.attention_backend_setup i
 from sglang.srt.runtime_context import (
     get_context,
     get_model,
+    get_parallel,
     install_model_execution_configs,
     remote_instance_transfer_engine_enabled,
 )
@@ -119,6 +120,74 @@ class TestDraftPerRunnerConfig(CustomTestCase):
                     _weight_addresses_published("target"),
                     seed or target == "remote_instance",
                 )
+
+    def test_disk_reload_keeps_the_new_target_format_across_model_scopes(self):
+        from sglang.srt.configs.model_execution import (
+            ModelExecutionConfig,
+            model_role_scope,
+        )
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        self._seed(load_format="auto", device="cpu")
+        install_model_execution_configs(
+            {
+                ModelRole.TARGET: ModelExecutionConfig(load_format="auto"),
+                ModelRole.DRAFT: ModelExecutionConfig(load_format="pt"),
+            }
+        )
+        runner = self._runner(is_draft_worker=False)
+        runner.model = torch.nn.Linear(2, 2, bias=False)
+        runner.model_config = SimpleNamespace(
+            model_path="old", dtype=torch.float32, revision=None, hf_config=None
+        )
+        runner.device, runner.gpu_id = "cpu", 0
+        with get_parallel().override(tp_rank=0):
+            runner.init_weight_updater()
+        loader = mock.Mock(spec=weight_updater.DefaultModelLoader)
+        loader._get_weights_iterator.return_value = iter(())
+        with model_role_scope(ModelRole.TARGET):
+            with (
+                mock.patch.object(
+                    weight_updater, "get_model_loader", return_value=loader
+                ),
+                mock.patch.object(
+                    weight_updater, "get_available_gpu_memory", return_value=1
+                ),
+                mock.patch.object(
+                    weight_updater, "get_pp_stage_load_group", return_value=None
+                ),
+            ):
+                ok, message = runner.weight_updater.update_weights_from_disk(
+                    "new", "safetensors"
+                )
+                self.assertTrue(ok, message)
+                loader._get_weights_iterator.side_effect = OSError(
+                    "unreadable checkpoint"
+                )
+                ok, message = runner.weight_updater.update_weights_from_disk(
+                    "bad", "pt"
+                )
+                self.assertFalse(ok)
+                self.assertIn("unreadable checkpoint", message)
+            loader.load_weights_and_postprocess.assert_called_once()
+            self.assertEqual(runner.load_config.load_format, "safetensors")
+            self.assertEqual(
+                get_context().resolved_server_args_dict()["load_format"], "safetensors"
+            )
+            self.assertEqual(get_model().model_path, "new")
+            self.assertEqual(get_model().load_format, "safetensors")
+            with model_role_scope(ModelRole.DRAFT):
+                self.assertEqual(get_model().load_format, "pt")
+                with (
+                    self.assertRaisesRegex(RuntimeError, "nested"),
+                    runner.model_context(),
+                ):
+                    self.assertEqual(get_model().load_format, "safetensors")
+                    raise RuntimeError("nested")
+                self.assertEqual(get_model().load_format, "pt")
+        self.assertEqual(get_model().load_format, "safetensors")
+        with runner.model_context():
+            self.assertEqual(get_model().load_format, "safetensors")
 
     def test_the_draft_format_is_published_while_the_draft_loads(self):
         """Model code reads the load format off the bag as it builds."""
