@@ -93,7 +93,8 @@ from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
 )
 from sglang.srt.runtime_context import get_disagg  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
-from sglang.srt.session.session_controller import Session, SessionController  # noqa: E402
+from sglang.srt.session.session_controller import Session  # noqa: E402
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -693,18 +694,31 @@ def test_pp_session_image_append_preserves_text_prefix_hit(materialized):
         envs.SGLANG_MM_DISABLE_REQUEST_CACHE_NAMESPACE.override(False),
     ):
         for rank, (session, stage) in enumerate(zip(sessions, stages)):
-            local = session.create_req(wire, None, 128)
+            stage.session_controller = {"session": session}
+            stage.enable_session_radix_cache = False
+            stage.model_config = SimpleNamespace(
+                hf_eos_token_id=None,
+                token_id_vocab_size=128,
+                requires_mm_token_modalities=False,
+            )
+            stage.metrics_reporter = SimpleNamespace(enable_metrics=False)
+            stage.kv_events_publisher = SimpleNamespace(
+                enable_kv_cache_events=False, storage_publishes_kv_events=False
+            )
+            stage.tokenizer = stage.dllm_config = stage.uocr_runtime = None
+            stage.spec_algorithm = SpeculativeAlgorithm.NONE
+            stage.tree_cache = caches[rank]
+            stage._mm_processor = stage._embedding_preserve_last_token_id = None
+            stage.enable_unified_cache_external_linker = False
+            stage.mm_prefix_page_size = 0
+            stage.max_req_input_len = 1024
+            stage.init_req_max_new_tokens = Mock()
+            stage._finish_generate_request = local_requests.append
+            with _stage_topology(rank, 2):
+                stage.handle_generate_request(wire)
+            local = local_requests[rank]
             assert local.to_finish is None
-            inputs = wire.mm_inputs
-            if isinstance(inputs, MultimodalProcessorOutput):
-                inputs = MultimodalInputs.from_processor_output(inputs)
-            prefix_len = len(local.origin_input_ids) - len(wire.input_ids)
-            inputs = SessionController.copy_mm_inputs_for_session(inputs)
-            assert stage._try_apply_padded_mm_input_ids(wire, local, inputs)
-            SessionController.adjust_mm_offsets(prefix_len, inputs, local.origin_input_ids)
-            assert inputs.mm_items[0].offsets == [(16, 23)]
-            local.extend_image_inputs(inputs)
-            local_requests.append(local)
+            assert list(local.origin_input_ids[16:]) == list(padded_ids)
             if rank == 0:
                 assert local.multimodal_inputs.mm_items[0].feature is feature
                 with _stage_topology(rank, 2):
