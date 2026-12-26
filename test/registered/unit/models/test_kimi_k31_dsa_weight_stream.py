@@ -403,6 +403,50 @@ class TestDsaRemoteInstance(CustomTestCase):
         self.enterContext(patch.object(loader, "_process_weights_after_loading"))
         self.enterContext(envs.SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE.override(True))
 
+    def _mark_shared_down(self, down, role, enabled, *, eligible=True):
+        moe = kimi_k3.KimiK3MoE.__new__(kimi_k3.KimiK3MoE)
+        nn.Module.__init__(moe)
+        moe._shared_experts_tp_comm = eligible
+        moe._sbo_shared_overlap = True
+        moe.shared_experts = SimpleNamespace(
+            gate_up_proj=SimpleNamespace(
+                weight=torch.empty(6, 16, dtype=torch.bfloat16),
+                quant_method=UnquantizedLinearMethod(),
+            ),
+            down_proj=SimpleNamespace(
+                weight=down, quant_method=UnquantizedLinearMethod()
+            ),
+        )
+        env = envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM
+        with (
+            env.override(enabled),
+            patch.object(
+                kimi_k3,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=role),
+            ),
+        ):
+            if enabled is None:
+                env.clear()
+            moe._mark_remote_shared_down()
+
+    def test_shared_down_receive_policy(self):
+        for role, enabled, eligible, expected in (
+            ("null", True, True, True),
+            ("null", None, True, False),
+            ("prefill", None, True, True),
+            ("prefill", True, True, True),
+            ("prefill", False, True, False),
+            ("decode", True, True, False),
+            ("null", True, False, False),
+        ):
+            with self.subTest(role=role, enabled=enabled, eligible=eligible):
+                down = nn.Parameter(torch.empty(16, 3, dtype=torch.bfloat16))
+                self._mark_shared_down(down, role, enabled, eligible=eligible)
+                self.assertEqual(
+                    getattr(down, "_remote_instance_packed_transpose", False), expected
+                )
+
     def _seed(self, rank, world, gate):
         group = SimpleNamespace(rank_in_group=rank, world_size=world)
         stream = dwdp.DsaWeightStream(group, dummy=False)
@@ -426,7 +470,7 @@ class TestDsaRemoteInstance(CustomTestCase):
         dest.down = nn.Parameter(
             torch.empty(16, 3, dtype=torch.bfloat16), requires_grad=False
         )
-        dest.down._remote_instance_packed_transpose = True
+        self._mark_shared_down(dest.down, "null", True)
         seed_engine = Mock()
         seed_engine.register_memory.return_value = 0
         manifest, blocks = remote.register_memory_region_v2(

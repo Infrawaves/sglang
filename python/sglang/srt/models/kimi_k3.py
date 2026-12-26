@@ -580,6 +580,14 @@ def _uses_ep_a2a() -> bool:
     )
 
 
+def _shared_weight_policy(disaggregation_mode: str) -> str:
+    env = envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM
+    return weight_stream_policy(
+        disaggregation_mode=disaggregation_mode,
+        env_value=env.get() if env.is_set() else None,
+    )
+
+
 class KimiK3MoE(nn.Module):
     """K3 MoE with Latent MoE (experts run in moe_hidden_size space)."""
 
@@ -813,19 +821,12 @@ class KimiK3MoE(nn.Module):
                 (parallel.attn_tp_group, parallel.tp_group),
             )
         )
-        # Set after weight loading by KimiK3LinearForCausalLM on prefill (see
-        # weight_stream_policy); None keeps the activation AG/RS path.
+        # Set after weight loading by KimiK3LinearForCausalLM (see
+        # _shared_weight_policy); None keeps the activation AG/RS path.
         self._shared_weight_stream: Optional[SharedWeightStream] = None
         self._shared_weight_slot: Optional[int] = None
-        if (
-            get_model().load_format == "remote_instance"
-            and get_disagg().disaggregation_mode == "prefill"
-            and self._can_stream_shared_weights()
-        ):
-            # TransferEngine sees the seed's packed down transpose before
-            # the reader builds its own shared-expert IPC pool.
-            down = self.shared_experts.down_proj.weight
-            down._remote_instance_packed_transpose = True
+        if get_model().load_format == "remote_instance":
+            self._mark_remote_shared_down()
         self._shared_weight_stream_min_rows = (
             envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS.get()
         )
@@ -1308,6 +1309,14 @@ class KimiK3MoE(nn.Module):
         """Side-stream Shared AG/RS needs its own communicator: one shared
         with the SP RS/AG would see collectives from two streams."""
         return bool(eligible) and all(shared_group is not g for g in sp_groups)
+
+    def _mark_remote_shared_down(self) -> None:
+        # TransferEngine receives the seed's packed down transpose before the
+        # reader builds its own IPC pool. Both must use the same role policy.
+        policy = _shared_weight_policy(get_disagg().disaggregation_mode)
+        if policy != WEIGHT_STREAM_OFF and self._can_stream_shared_weights():
+            down = self.shared_experts.down_proj.weight
+            down._remote_instance_packed_transpose = True
 
     def _can_stream_shared_weights(self) -> bool:
         """Weight streaming replaces the shared AG/RS of a TP-sharded dense
@@ -4455,10 +4464,7 @@ class KimiK3LinearForCausalLM(nn.Module):
         CUDA graph capture; idempotent across post-load calls."""
         env = envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM
         disaggregation_mode = get_disagg().disaggregation_mode
-        policy = weight_stream_policy(
-            disaggregation_mode=disaggregation_mode,
-            env_value=env.get() if env.is_set() else None,
-        )
+        policy = _shared_weight_policy(disaggregation_mode)
         if policy == WEIGHT_STREAM_OFF:
             if disaggregation_mode == "decode" and env.is_set() and env.get():
                 rank0_log(
