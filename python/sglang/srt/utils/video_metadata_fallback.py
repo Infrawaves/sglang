@@ -4,37 +4,34 @@ import io
 import json
 import math
 import operator
-import os
 import re
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
+from sglang.srt.environ import envs
 
-def _positive_setting(name, default):
-    value = type(default)(os.environ.get(name, default))
+
+def _positive_setting(field):
+    value = field.get()
     if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be finite and positive")
+        raise ValueError(f"{field.name} must be finite and positive")
     return value
 
 
 _DECODE_SLOTS = threading.BoundedSemaphore(
-    _positive_setting("SGLANG_VIDEO_FALLBACK_CONCURRENCY", 2)
+    _positive_setting(envs.SGLANG_VIDEO_FALLBACK_CONCURRENCY)
 )
 
 
 def is_nonfinite_fps_json_error(error):
     if not isinstance(error, json.JSONDecodeError):
         return False
-    if os.environ.get("SGLANG_VIDEO_METADATA_FALLBACK", "1").lower() in (
-        "0",
-        "false",
-        "off",
-    ):
+    if not envs.SGLANG_VIDEO_METADATA_FALLBACK.get():
         return False
     return bool(
         re.search(r'"averageFps(?:FromHeader)?"\s*:\s*$', error.doc[: error.pos])
@@ -58,15 +55,23 @@ class _FallbackLimits:
 
     @classmethod
     def from_env(cls):
-        defaults = cls()
         return cls(
-            **{
-                field.name: _positive_setting(
-                    f"SGLANG_VIDEO_FALLBACK_{field.name.upper()}",
-                    getattr(defaults, field.name),
-                )
-                for field in fields(cls)
-            }
+            max_input_bytes=_positive_setting(
+                envs.SGLANG_VIDEO_FALLBACK_MAX_INPUT_BYTES
+            ),
+            max_frames=_positive_setting(envs.SGLANG_VIDEO_FALLBACK_MAX_FRAMES),
+            max_frame_pixels=_positive_setting(
+                envs.SGLANG_VIDEO_FALLBACK_MAX_FRAME_PIXELS
+            ),
+            max_total_pixels=_positive_setting(
+                envs.SGLANG_VIDEO_FALLBACK_MAX_TOTAL_PIXELS
+            ),
+            max_output_bytes=_positive_setting(
+                envs.SGLANG_VIDEO_FALLBACK_MAX_OUTPUT_BYTES
+            ),
+            timeout_seconds=_positive_setting(
+                envs.SGLANG_VIDEO_FALLBACK_TIMEOUT_SECONDS
+            ),
         )
 
 

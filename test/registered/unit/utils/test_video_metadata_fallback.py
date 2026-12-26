@@ -176,15 +176,20 @@ class TestVideoMetadataFallback(unittest.TestCase):
             self.assertEqual(decoder[0].shape, (24, 32, 3))
             self.assertGreater(decoder.avg_fps, 0)
             self.assertEqual(decoder.source_bytes, self.bad_timestamps)
-            tensor = mock.Mock()
+            tensor = mock.Mock(is_cuda=False)
             torch_module = types.ModuleType("torch")
+            torch_module.version = types.SimpleNamespace(cuda="13.4", hip=None)
+            torch_module.cuda = mock.Mock()
+            torch_module.cuda.is_initialized.return_value = True
             torch_module.from_numpy = mock.Mock(return_value=tensor)
-            with mock.patch.dict(
-                sys.modules, {"torch": torch_module}
-            ), mock.patch.object(
-                decoder,
-                "_parallel_decode",
-                side_effect=AssertionError("Must remain serial"),
+            with (
+                mock.patch.dict(sys.modules, {"torch": torch_module}),
+                mock.patch.object(wrapper, "_is_cpu_engine", return_value=False),
+                mock.patch.object(
+                    decoder,
+                    "_parallel_decode",
+                    side_effect=AssertionError("Must remain serial"),
+                ),
             ):
                 result = decoder.get_frames_as_tensor([0, 11], num_threads=16)
                 self.assertIs(result, tensor.pin_memory.return_value)
@@ -194,7 +199,11 @@ class TestVideoMetadataFallback(unittest.TestCase):
         wrapper = self.wrapper(
             mock.Mock(side_effect=[RuntimeError("CUDA unavailable"), _fps_error()])
         )
-        with mock.patch.object(wrapper, "_try_cuda_backend", return_value=True):
+        with (
+            mock.patch.object(wrapper, "_try_cuda_backend", return_value=True),
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.current_device", return_value=1),
+        ):
             with wrapper.VideoDecoderWrapper(
                 self.bad_timestamps, device="cuda"
             ) as decoder:
@@ -204,6 +213,8 @@ class TestVideoMetadataFallback(unittest.TestCase):
     def test_healthy_torchcodec_unchanged(self):
         native = mock.Mock()
         native.metadata.average_fps = 30
+        native.metadata.height, native.metadata.width = 24, 32
+        native.get_frames_at.return_value.data.is_cuda = False
         native.get_frames_at.return_value.data.numpy.return_value = np.zeros(
             (1, 24, 32, 3), dtype=np.uint8
         )
@@ -230,17 +241,21 @@ class TestVideoMetadataFallback(unittest.TestCase):
                 self.assertEqual(wrapper._BACKEND, "torchcodec")
 
     def test_healthy_parallel_decode_unchanged(self):
-        wrapper = self.wrapper(mock.Mock(return_value=mock.Mock()))
+        native = mock.Mock()
+        native.metadata.height, native.metadata.width = 24, 32
+        wrapper = self.wrapper(mock.Mock(return_value=native))
+        frames = mock.Mock(is_cuda=False)
         with wrapper.VideoDecoderWrapper(self.good_video) as decoder:
-            with mock.patch.dict(
-                sys.modules, {"torch": types.ModuleType("torch")}
-            ), mock.patch.object(
-                decoder, "_parallel_decode", return_value="parallel-result"
-            ) as parallel:
-                self.assertEqual(
-                    decoder.get_frames_as_tensor([0, 1, 2, 3], num_threads=2),
-                    "parallel-result",
+            with (
+                mock.patch.object(wrapper, "_is_cpu_engine", return_value=True),
+                mock.patch.object(
+                    decoder, "_parallel_decode", return_value=frames
+                ) as parallel,
+            ):
+                self.assertIs(
+                    decoder.get_frames_as_tensor([0, 1, 2, 3], num_threads=2), frames
                 )
+                frames.pin_memory.assert_not_called()
                 parallel.assert_called_once_with([0, 1, 2, 3], 2)
 
     def test_decord_path_and_temp_cleanup_unchanged(self):
@@ -299,8 +314,11 @@ class TestVideoMetadataFallback(unittest.TestCase):
             "MAX_TOTAL_PIXELS": "1",
         }
         for setting, value in limits.items():
-            with self.subTest(setting=setting), mock.patch.dict(
-                os.environ, {f"SGLANG_VIDEO_FALLBACK_{setting}": value}
+            with (
+                self.subTest(setting=setting),
+                mock.patch.dict(
+                    os.environ, {f"SGLANG_VIDEO_FALLBACK_{setting}": value}
+                ),
             ):
                 with self.assertRaises(ValueError):
                     fallback.SequentialVideoDecoder(self.bad_timestamps)
@@ -322,8 +340,11 @@ class TestVideoMetadataFallback(unittest.TestCase):
 
     def test_slot_timeout_and_release_after_failure(self):
         semaphore = threading.BoundedSemaphore(1)
-        with mock.patch.object(fallback, "_DECODE_SLOTS", semaphore), mock.patch.dict(
-            os.environ, {"SGLANG_VIDEO_FALLBACK_TIMEOUT_SECONDS": "0.01"}
+        with (
+            mock.patch.object(fallback, "_DECODE_SLOTS", semaphore),
+            mock.patch.dict(
+                os.environ, {"SGLANG_VIDEO_FALLBACK_TIMEOUT_SECONDS": "0.01"}
+            ),
         ):
             semaphore.acquire()
             try:

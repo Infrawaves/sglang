@@ -88,6 +88,12 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "the native /generate handler refuses it on the raw body, reading a "
         "top-level `null` or `-1` as unset.",
     ),
+    # Derived by the Python request adapters. The Rust server refuses cache
+    # accounting at startup. These fields must never carry raw client identity.
+    "cache_user_id": (RustServer.IGNORED_BY_DESIGN, "Digest from the trusted gateway."),
+    "cache_ttl_seconds": (RustServer.IGNORED_BY_DESIGN, "Internal ledger TTL."),
+    "cache_mode": (RustServer.IGNORED_BY_DESIGN, "Internal ledger mode."),
+    "cache_required": (RustServer.IGNORED_BY_DESIGN, "Explicit accounting requested."),
     "conversation_id": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
     "decision_layout": (
         RustServer.REFUSED,

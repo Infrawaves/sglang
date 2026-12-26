@@ -1592,8 +1592,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._cache_store = RedisPageCacheStore(
                 cfg.cache_redis_url,
                 timeout_seconds=cfg.cache_timeout,
-                username=os.environ.get("SGLANG_CACHE_REDIS_USERNAME"),
-                password=os.environ.get("SGLANG_CACHE_REDIS_PASSWORD"),
+                username=envs.SGLANG_CACHE_REDIS_USERNAME.get(),
+                password=envs.SGLANG_CACHE_REDIS_PASSWORD.get(),
                 metrics=self._cache_metrics,
                 cluster=getattr(cfg, "cache_redis_cluster", False),
             )
@@ -1621,8 +1621,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             RedisGtStore(
                 cfg.cache_gt_redis_url,
                 timeout_seconds=cfg.cache_gt_timeout,
-                username=os.environ.get("SGLANG_CACHE_GT_REDIS_USERNAME"),
-                password=os.environ.get("SGLANG_CACHE_GT_REDIS_PASSWORD"),
+                username=envs.SGLANG_CACHE_GT_REDIS_USERNAME.get(),
+                password=envs.SGLANG_CACHE_GT_REDIS_PASSWORD.get(),
             ),
             wait_seconds=cfg.cache_gt_header_wait_ms / 1000,
             window_hours=window_hours,
