@@ -838,6 +838,8 @@ FIRST_TOKEN_LOGPROB_SLOT = 7
 FIRST_TOKEN_LOGPROB_UNKNOWN = 0
 FIRST_TOKEN_LOGPROB_WRITTEN = 1
 FIRST_TOKEN_LOGPROB_ABSENT = 2
+# Width plus one distinguishes an empty top row from an older sender (zero).
+FIRST_TOKEN_TOP_LOGPROBS_SLOT = 8
 
 
 class MetadataBuffers:
@@ -1207,10 +1209,10 @@ class MetadataBuffers:
         self.output_ids[req.metadata_buffer_index][0] = first_output_id
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts, slots 4-6 are reused for multimodal prompt token counts and
-        # slot 7 for the first-token logprob state (slots 8-15 remain spare).
+        # slots 7-8 describe the first-token logprob rows.
         # This avoids adding new RDMA buffers.
         # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video
-        # 7=first-token logprob state (FIRST_TOKEN_LOGPROB_*).
+        # 7=first-token logprob state 8=top row width + 1 (zero for legacy).
         self.cached_tokens[req.metadata_buffer_index][0] = req.cached_tokens
         self.cached_tokens[req.metadata_buffer_index][1] = req.cached_tokens_device
         self.cached_tokens[req.metadata_buffer_index][2] = req.cached_tokens_host
@@ -1231,7 +1233,10 @@ class MetadataBuffers:
             else FIRST_TOKEN_LOGPROB_ABSENT
         )
         if req.return_logprob:
-            if req.logprob.output_token_logprobs_val:  # not none or empty list
+            if req.logprob.output_token_logprobs_val:
+                self.cached_tokens[req.metadata_buffer_index][
+                    FIRST_TOKEN_TOP_LOGPROBS_SLOT
+                ] = req.logprob.top_logprobs_num + 1
                 self.output_token_logprobs_val[req.metadata_buffer_index][0] = (
                     req.logprob.output_token_logprobs_val[0]
                 )

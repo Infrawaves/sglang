@@ -326,6 +326,23 @@ class TestDecodeCommitsFirstTokenLogprob(CustomTestCase):
                 getattr(decode, name).copy_(value)
             return decode
 
+        # A router or mixed worker pair can disagree about the requested width.
+        # The selected logprob is valid, but no entry from the old owner is.
+        for width in (0, 1):
+            with self.subTest(written=width):
+                row = transfer(
+                    _prefill_req(
+                        return_logprob=True,
+                        logprob=-0.25,
+                        top_logprobs_num=width,
+                        top=([-0.25], [11]) if width else None,
+                    )
+                )
+                logprob = self._commit(row, self._req(top_logprobs_num=2))
+                self.assertEqual(logprob.output_token_logprobs_val, [-0.25])
+                self.assertEqual(logprob.output_top_logprobs_val, [[-0.25][:width]])
+                self.assertEqual(logprob.output_top_logprobs_idx, [[11][:width]])
+
         cases = {
             "prefill_computed_no_logprob": (
                 _prefill_req(return_logprob=False),

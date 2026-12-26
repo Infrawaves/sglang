@@ -73,6 +73,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     FIRST_TOKEN_LOGPROB_SLOT,
     FIRST_TOKEN_LOGPROB_WRITTEN,
+    FIRST_TOKEN_TOP_LOGPROBS_SLOT,
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
@@ -3771,6 +3772,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 top_logprobs_idx = []
             elif req.return_logprob:
                 top_logprobs_num = req.logprob.top_logprobs_num
+                if top_logprobs_num:
+                    # Never consume the preceding owner's tail if prefill wrote
+                    # fewer candidates. Older K31 senders leave the width unset.
+                    width = cached_tokens[FIRST_TOKEN_TOP_LOGPROBS_SLOT].item()
+                    if width:
+                        top_logprobs_num = min(top_logprobs_num, width - 1)
                 logprob_token_id = output_token_logprobs_idx[0].item()
                 logprob = output_token_logprobs_val[0].item()
                 top_logprobs_val = output_top_logprobs_val[:top_logprobs_num].tolist()
