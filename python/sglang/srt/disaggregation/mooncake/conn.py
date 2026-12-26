@@ -60,6 +60,7 @@ from sglang.srt.disaggregation.mooncake.draft_peer_gather import (
     gather_draft_rows_into_pack,
     init_draft_peer_gather,
 )
+from sglang.srt.disaggregation.mooncake.preregister import registerable_regions
 from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
     check_mooncake_custom_mem_pool_enabled,
@@ -304,6 +305,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         disaggregation_mode: DisaggregationMode,
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
+        *,
+        preregistration=None,
     ):
         enable_custom_mem_pool, custom_mem_pool_type = (
             check_mooncake_custom_mem_pool_enabled()
@@ -320,7 +323,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Orders the drained-abort check against admission; held only briefly.
         self._abort_drain_lock = threading.RLock()
         self.init_engine()
-        self.register_buffer_to_engine()
+        if preregistration is None:
+            self.register_buffer_to_engine()
+        else:
+            preregistration.finish(self.engine, self.kv_args)
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.max_transfer_batch_indices = (
             envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
@@ -464,36 +470,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         its KV and its mamba state component, and double registration fails in
         the engine.
         """
-        regions: List[Tuple[int, int]] = []
-        seen: Set[Tuple[int, int]] = set()
-
-        def add(ptrs: List[int], lens: List[int]) -> None:
-            for ptr, length in zip(ptrs or [], lens or []):
-                if length == 0:
-                    # DSA index-K elision gives every shared-topk layer a 0-row
-                    # buffer so the per-layer list stays layer-aligned. There is
-                    # nothing to register, and Mooncake rejects it outright:
-                    #   transfer_engine_impl.cpp: Transfer Engine does not
-                    #   support zero length memory region
-                    # kv_args keeps the entry, so peers still pair positionally.
-                    continue
-                if (ptr, length) not in seen:
-                    seen.add((ptr, length))
-                    regions.append((ptr, length))
-
-        add(self.kv_args.kv_data_ptrs, self.kv_args.kv_data_lens)
-        add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
-        for ptrs, lens in zip(
-            self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
-        ):
-            add(ptrs, lens)
-        return regions
+        return registerable_regions(self.kv_args)
 
     def register_buffer_to_engine(self):
         regions = self._registerable_regions()
         if regions:
             ptrs, lens = zip(*regions)
-            self.engine.batch_register(list(ptrs), list(lens))
+            started = time.perf_counter()
+            rc = self.engine.batch_register(list(ptrs), list(lens))
+            if envs.SGLANG_K31_SEED_PP2.get() or envs.SGLANG_K31_DUMMY_PP2.get():
+                if rc != 0:
+                    raise RuntimeError(f"Mooncake startup registration failed ({rc=})")
+                logger.info(
+                    "[seed-pp2] pd_sync pp=%d tp=%d regions=%d elapsed=%.4f",
+                    self.pp_rank,
+                    self.kv_args.engine_rank,
+                    len(regions),
+                    time.perf_counter() - started,
+                )
 
     def deregister_buffer_to_engine(self):
         regions = self._registerable_regions()

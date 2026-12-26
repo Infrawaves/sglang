@@ -8,6 +8,7 @@ import os
 import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import torch
 
@@ -49,6 +50,7 @@ _MAP_FAILED = ctypes.c_void_p(-1).value
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
 _MADV_DONTFORK = getattr(mmap, "MADV_DONTFORK", 10)
 _MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
+_MADV_NOHUGEPAGE = getattr(mmap, "MADV_NOHUGEPAGE", 15)
 _PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
 # Prefault chunks are THP-aligned so no huge page straddles two threads.
 _THP_SIZE = 2 * 1024 * 1024
@@ -96,7 +98,37 @@ def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
     return mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
 
 
-def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mmap.mmap:
+def _local_thp_headroom(alloc_bytes: int) -> bool:
+    """Avoid synchronous THP compaction on a rank's already depleted NUMA node.
+
+    Recheck per pool, after the other ranks' earlier allocations. This is
+    a hint only: no reclaim, CPU affinity or NUMA policy changes. Retain
+    5% of the node as a margin, and ignore file cache as immediately free
+    memory. If locality cannot be established, use normal pages.
+    """
+    try:
+        allowed = os.sched_getaffinity(0)
+        for node in Path("/sys/devices/system/node").glob("node[0-9]*"):
+            cpus = set()
+            for item in (node / "cpulist").read_text().strip().split(","):
+                bounds = item.split("-")
+                cpus.update(range(int(bounds[0]), int(bounds[-1]) + 1))
+            if not allowed.issubset(cpus):
+                continue
+            stats = {}
+            for line in (node / "meminfo").read_text().splitlines():
+                fields = line.split()
+                if fields[2] in ("MemTotal:", "MemFree:"):
+                    stats[fields[2]] = int(fields[3]) * 1024
+            return stats["MemFree:"] >= alloc_bytes + stats["MemTotal:"] // 20
+    except (AttributeError, IndexError, KeyError, ValueError, OSError):
+        pass
+    return False
+
+
+def _mmap_private_parallel_prefaulted(
+    alloc_bytes: int, num_threads: int, *, touch_pages: bool = False
+) -> mmap.mmap:
     """Private anonymous THP mapping, prefaulted by `num_threads` threads.
 
     Shared (shmem) faults plateau at a few GB/s; private THP faults scale with
@@ -107,6 +139,9 @@ def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mma
     """
     if _libc is None:
         raise OSError("libc unavailable")
+    if touch_pages:
+        import numpy as np
+
     mm = mmap.mmap(
         -1, alloc_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=_PROT_RW
     )
@@ -115,8 +150,18 @@ def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mma
         errno = ctypes.get_errno()
         mm.close()
         raise OSError(errno, "madvise(MADV_DONTFORK): " + os.strerror(errno))
-    # Best effort: still correct on 4 KB pages if THP is disabled.
-    _libc.madvise(base, alloc_bytes, _MADV_HUGEPAGE)
+    # Best effort: the prefault loop covers base pages in either mode.
+    hint = _MADV_HUGEPAGE
+    if touch_pages and (
+        envs.SGLANG_HICACHE_MOONCAKE_DISABLE_THP.get()
+        or not _local_thp_headroom(alloc_bytes)
+    ):
+        hint = _MADV_NOHUGEPAGE
+        logger.info(
+            "HiCache private prefault: base pages for %.2f GiB",
+            alloc_bytes / 2**30,
+        )
+    _libc.madvise(base, alloc_bytes, hint)
 
     chunk = max(_THP_SIZE, -(-alloc_bytes // max(num_threads, 1)))
     chunk = -(-chunk // _THP_SIZE) * _THP_SIZE
@@ -126,6 +171,16 @@ def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mma
 
     def _fault(rng):
         off, size = rng
+        if touch_pages:
+            # Fresh anonymous pages are already zeroed by the kernel. One
+            # write per base page faults in writable memory even on a THP
+            # miss. Do not use the huge-page stride for unaligned tails.
+            pages = np.frombuffer(mm, dtype=np.uint8, offset=off, count=size)
+            try:
+                pages[:: mmap.PAGESIZE].fill(0)
+            finally:
+                del pages
+            return
         # memset is faster than MADV_POPULATE_WRITE; ctypes releases the GIL.
         _libc.memset(base + off, 0, size)
 
@@ -160,12 +215,13 @@ def _alloc_hugepage(n_bytes: int, alloc_bytes: int, extra_flags: int) -> ctypes.
     return array
 
 
-def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
-    """Allocate a host tensor via anonymous mmap. Set SGLANG_HUGEPAGE_SIZE=2MB or 1GB for hugepages.
+def alloc_mmap(
+    dims: tuple, dtype: torch.dtype, *, private_threads: int | None = None
+) -> torch.Tensor:
+    """Allocate a prefaulted host tensor. Private mappings require MADV_DONTFORK.
 
-    MAP_SHARED + MAP_POPULATE are both required so cudaHostRegister pins real,
-    pre-faulted physical pages (otherwise pinning can race with COW or page
-    faults and the device ends up reading stale data).
+    A per-allocator thread count avoids changing the process-wide policy for
+    unrelated pools. Set SGLANG_HUGEPAGE_SIZE=2MB or 1GB for explicit hugepages.
 
     The tensor owns the mapping; munmap fires when the tensor is freed.
     """
@@ -215,10 +271,25 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     # Plain mmap path -- used directly when no hugepages requested, or as fallback.
     # torch.frombuffer keeps a reference to mm inside the tensor storage, so mm
     # stays alive until the tensor is freed and mmap.mmap.__del__ calls munmap.
-    num_threads = envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.get()
+    num_threads = (
+        envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.get()
+        if private_threads is None
+        else private_threads
+    )
     if num_threads > 0:
         try:
-            mm = _mmap_private_parallel_prefaulted(alloc_bytes, num_threads)
+            mm = None
+            if private_threads is not None and (
+                envs.SGLANG_HICACHE_PREFETCH_BYTES.get()
+                or envs.SGLANG_K31_SEED_RANK_BYTES.get()
+            ):
+                from .prefault import take_mapping
+
+                mm = take_mapping(alloc_bytes)
+            if mm is None:
+                mm = _mmap_private_parallel_prefaulted(
+                    alloc_bytes, num_threads, touch_pages=private_threads is not None
+                )
             return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(
                 dims
             )

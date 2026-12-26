@@ -93,7 +93,6 @@ from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
-from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
@@ -108,6 +107,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
+    prefill_preregistration,
 )
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
@@ -119,6 +119,7 @@ from sglang.srt.disaggregation.utils import (
     prepare_abort,
 )
 from sglang.srt.distributed import bootstrap
+from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import (
     abort_distributed_environment,
 )
@@ -620,12 +621,78 @@ class Scheduler(
         # so patching them afterwards is a no-op.
         maybe_revert_pr_fix()
 
+        self._pp2_startup_rank = None
+        self._pp2_host_plan = ()
+        seed_pp2 = envs.SGLANG_K31_SEED_PP2.get()
+        dummy_pp2 = envs.SGLANG_K31_DUMMY_PP2.get()
+        if seed_pp2 or dummy_pp2:
+            from sglang.srt.seed_pp2 import rank_plan, validate_reader
+
+            if seed_pp2 and dummy_pp2:
+                raise ValueError("Select only one of Seed or Dummy PP2 startup")
+            if envs.SGLANG_HICACHE_PREFETCH_BYTES.get():
+                raise ValueError("Use a per-rank allocation plan for PP2")
+            self._pp2_startup_rank = validate_reader(
+                get_model(),
+                get_parallel(),
+                get_disagg(),
+                torch.cuda.get_device_capability(),
+                dummy=dummy_pp2,
+            )
+            self._pp2_host_plan = rank_plan(
+                envs.SGLANG_K31_SEED_RANK_BYTES.get(), self._pp2_startup_rank
+            )
+            logger.info(
+                "[startup-timing] seed_pp2 rank=%d pp=%d tp=%d planned_pools=%d load_format=%s",
+                self._pp2_startup_rank,
+                get_parallel().pp_rank,
+                get_parallel().tp_rank,
+                len(self._pp2_host_plan),
+                get_model().load_format,
+            )
+
         # Launch a model worker and draft model worker if using speculative decoding
-        self.init_model_worker()
+        with ExitStack() as startup:
+            self.init_model_worker(startup)
 
-        if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
-            time.sleep(t)
+            if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
+                time.sleep(t)
 
+            # A resizable pool must wait until after capture. Fixed pools
+            # may already have registered before the first graph.
+            registration = (
+                nullcontext(self._early_pd)
+                if self._early_pd is not None
+                else self._maybe_preregister_pd()
+            )
+            with registration as preregistration:
+                if (
+                    preregistration is not None
+                    and self._early_pd is None
+                    and self._host_prefault_active
+                ):
+                    preregistration.wait_before_pinning()
+                self._init_cache_and_disaggregation(port_args, preregistration)
+        self._early_pd = None
+        self._init_scheduler_tail()
+
+    def _maybe_preregister_pd(self):
+        if (
+            envs.SGLANG_MOONCAKE_PREFILL_PREREGISTER.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_disagg().disaggregation_transfer_backend == "mooncake"
+            and self.enable_hierarchical_cache
+            and not self.enable_unified_memory
+            and not self.enable_hisparse
+            and (get_parallel().pp_size == 1 or self._pp2_startup_rank is not None)
+            and is_cuda()
+            and envs.MOONCAKE_PROTOCOL.get() == "rdma"
+            and not envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
+        ):
+            return prefill_preregistration(self, self._pd_draft_kv_pool())
+        return nullcontext()
+
+    def _init_cache_and_disaggregation(self, port_args, preregistration):
         # Init cache and memory pool
         self.init_kv_event_lora_names()
         result = kv_cache_builder.build_kv_cache(
@@ -756,7 +823,9 @@ class Scheduler(
         self.maybe_init_rust_server(port_args)
 
         # Init prefill-decodedisaggregation
-        self.init_disaggregation()
+        self.init_disaggregation(preregistration)
+
+    def _init_scheduler_tail(self):
         self.maybe_init_disaggregation_pin_source()
 
         # Init overlap schedule
@@ -820,6 +889,14 @@ class Scheduler(
 
         self.is_initializing = False
         self.init_startup_timing_summary()
+        if self._pp2_startup_rank is not None:
+            logger.info(
+                "[startup-timing] seed_pp2_scheduler_ready rank=%d tokens=%d "
+                "elapsed=%.3fs",
+                self._pp2_startup_rank,
+                self.max_total_num_tokens,
+                time.perf_counter() - self.scheduler_startup_begin,
+            )
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
@@ -1203,7 +1280,55 @@ class Scheduler(
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 
-    def init_model_worker(self):
+    def _maybe_prefault_host(self, startup):
+        self._host_prefault_active = False
+        plan = (
+            self._pp2_host_plan
+            if self._pp2_startup_rank is not None
+            else envs.SGLANG_HICACHE_PREFETCH_BYTES.get()
+        )
+        if not plan or not self.enable_hierarchical_cache or self.enable_unified_memory:
+            return
+        from mmap import PAGESIZE
+
+        from sglang.srt.mem_cache.pool_host.base import (
+            host_memory_budget_bytes,
+            host_memory_budget_scope,
+        )
+        from sglang.srt.mem_cache.pool_host.common import _mooncake_private_threads
+        from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
+            _mmap_private_parallel_prefaulted,
+        )
+        from sglang.srt.mem_cache.storage.mmap.prefault import prefault_scope
+
+        threads = _mooncake_private_threads()
+        if not threads or (
+            get_parallel().pp_size != 1 and self._pp2_startup_rank is None
+        ):
+            return
+        sizes = [int(s) for s in plan]
+        if any(s <= 0 for s in sizes):
+            raise ValueError("HiCache prefault sizes must be positive")
+        sizes = [(s + PAGESIZE - 1) // PAGESIZE * PAGESIZE for s in sizes]
+        budget = host_memory_budget_bytes(auto_size=True)
+        if sum(sizes) > budget:
+            logger.warning("HiCache prefault plan exceeds rank budget; skipping")
+            return
+        # Reserve against a single cgroup-aware snapshot. The consumers
+        # still book each actual pool size against this same budget.
+        startup.enter_context(host_memory_budget_scope(budget))
+        startup.enter_context(
+            prefault_scope(
+                sizes,
+                budget,
+                lambda n: _mmap_private_parallel_prefaulted(
+                    n, threads, touch_pages=True
+                ),
+            )
+        )
+        self._host_prefault_active = True
+
+    def init_model_worker(self, startup):
         # Load model weights.
         self.init_tp_model_worker()
         if get_model().is_startup_weight_load_overlap:
@@ -1220,9 +1345,19 @@ class Scheduler(
             # before graph capture and KV sizing account for its memory.
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
+        # Only fixed pools are safe to register before CUDA graph capture.
+        # Stage-local regions are verified again by the final KV manager.
+        self._early_pd = None
+        if (
+            self._pp2_startup_rank is not None
+            and not self.tp_worker.model_runner.token_to_kv_pool.post_capture_active
+        ):
+            self._early_pd = startup.enter_context(self._maybe_preregister_pd())
         self.init_all_attention_backends()
+        self._maybe_prefault_host(startup)
+        if self._early_pd is not None:
+            self._early_pd.wait_before_pinning()
         self.init_all_cuda_graphs()
-
         model_runner = self.tp_worker.model_runner
         if model_runner.token_to_kv_pool.post_capture_active:
             kv_cache_builder.prepare_hicache_staging(
@@ -1480,9 +1615,7 @@ class Scheduler(
             ListKind.PREFILL_SUSPENDED, abort=self._abort_round_robin
         )
         # Terminal cleanup actions waiting for outstanding GPU results.
-        self._pending_round_robin_actions = ActionReqList(
-            ListKind.PREFILL_RR_PENDING
-        )
+        self._pending_round_robin_actions = ActionReqList(ListKind.PREFILL_RR_PENDING)
         self._prefill_ready_seq = 0
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
@@ -1822,7 +1955,15 @@ class Scheduler(
         if envs.SGLANG_LOG_GC.get():
             configure_gc_logger()
 
-    def init_disaggregation(self):
+    def _pd_draft_kv_pool(self):
+        return (
+            self.draft_worker.primary_draft_kv_pool
+            if self.draft_worker is not None
+            and not (self.spec_algorithm.is_dflash() and draft_kv_ring_enabled())
+            else None
+        )
+
+    def init_disaggregation(self, preregistration=None):
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
         self.disagg_prefill_transfer_queue = IndexedReqList(
@@ -1853,12 +1994,7 @@ class Scheduler(
                 transfer_backend=self.transfer_backend,
             )
 
-        draft_token_to_kv_pool = (
-            self.draft_worker.primary_draft_kv_pool
-            if self.draft_worker is not None
-            and not (self.spec_algorithm.is_dflash() and draft_kv_ring_enabled())
-            else None
-        )
+        draft_token_to_kv_pool = self._pd_draft_kv_pool()
 
         if self.spec_algorithm.carries_draft_hidden_states():
             # Derive the rank-uniform PD wire schema from config because only the
@@ -1956,6 +2092,7 @@ class Scheduler(
                 scheduler=self,
                 scheduler_stage_metrics=self.scheduler_stage_metrics,
                 transfer_backend=self.transfer_backend,
+                preregistration=preregistration,
             )
             # Requests with a sent chunk that are not yet on the transfer queue.
             self.disagg_prefill_pending_chunk_rids: Set[str] = set()
@@ -2824,11 +2961,7 @@ class Scheduler(
             # mm_inputs and never relies on local pending state matching early
             # preparation timing.
             self._release_demand_items(items)
-            if (
-                demand is None
-                or req.finished()
-                or req.multimodal_inputs is None
-            ):
+            if demand is None or req.finished() or req.multimodal_inputs is None:
                 return
             demand.apply_pp_ack(
                 recv_req.ticket,
@@ -2933,9 +3066,7 @@ class Scheduler(
                 return False, True
             if tp_group.world_size * cp_group.world_size <= 1:
                 return False, True
-            is_leader = (
-                parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
-            )
+            is_leader = parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
             return True, is_leader
         except (AttributeError, ValueError, RuntimeError):
             return False, True
@@ -2952,9 +3083,7 @@ class Scheduler(
             or req.kv.holds_kv
         )
 
-    def _prepare_demand_images(
-        self, req: Req, _synced_storage_hint: Any = ...
-    ) -> None:
+    def _prepare_demand_images(self, req: Req, _synced_storage_hint: Any = ...) -> None:
         if not self._is_demand_prep_eligible(req):
             return
         pp_size, pp_rank = self._pp_topology_safe()

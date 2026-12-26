@@ -45,7 +45,6 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
-from sglang.srt.model_loader.weight_mem_pool import weight_mem_pool_requested
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     UndrainedWeightRead,
@@ -63,6 +62,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     weight_layouts_match,
     weight_transfer_layout,
 )
+from sglang.srt.model_loader.weight_mem_pool import weight_mem_pool_requested
 from sglang.srt.runtime_context import (
     get_exec,
     get_model,
@@ -3284,6 +3284,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         device_config: DeviceConfig,
     ) -> nn.Module:
         logger.info("Loading weights from remote instance ...")
+        read_start = time.monotonic()
         load_config = self.load_config
 
         assert load_config.load_format == LoadFormat.REMOTE_INSTANCE, (
@@ -3459,6 +3460,16 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             # to the worker supervisor: a world vote could deadlock against
             # peers still inside that subgroup.
             post_load_weights(model)
+            if envs.SGLANG_K31_SEED_PP2.get() and not model_config.is_draft_model:
+                parallel = get_parallel()
+                logger.info(
+                    "[seed-pp2] target_loaded rank=%d protocol=%s elapsed=%.3f",
+                    compute_global_rank(
+                        parallel.tp_size, parallel.pp_rank, load_config.tp_rank
+                    ),
+                    engine_protocol,
+                    time.monotonic() - read_start,
+                )
             if registered_blocks is not None:
                 self.remote_instance_transfer_engine_weight_info = reader_info
         elif (

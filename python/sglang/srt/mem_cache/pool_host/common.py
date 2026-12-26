@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import platform
 import resource
 import time
 import weakref
@@ -28,10 +29,11 @@ _HOST_LOCKED_RANGE_ATTR = "_sglang_host_locked_range"
 
 
 class HostTensorAllocator:
-    def __init__(self):
+    def __init__(self, *, private_threads: int | None = None):
         """Initialize the HostTensorAllocator."""
         self.dtype = None
         self.dims = None
+        self.private_threads = private_threads
 
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert device == "cpu", (
@@ -39,7 +41,9 @@ class HostTensorAllocator:
         )
         self.dtype = dtype
         self.dims = dims
-        return alloc_mmap(dims, dtype)
+        if self.private_threads is None:
+            return alloc_mmap(dims, dtype)
+        return alloc_mmap(dims, dtype, private_threads=self.private_threads)
 
 
 class ShmHostTensorAllocator(HostTensorAllocator):
@@ -79,8 +83,74 @@ class ShmHostTensorAllocator(HostTensorAllocator):
         self.fds = []
 
 
+def _mooncake_private_threads() -> int:
+    """Use private pages only with embedded clients and in-process buffers."""
+    threads = envs.SGLANG_HICACHE_MOONCAKE_PRIVATE_THREADS.get()
+    if threads <= 0:
+        return 0
+    # A standalone client must be able to import the memfd. An external
+    # config, explicit huge pages or SPDK may impose other mapping contracts.
+    if (
+        platform.system() != "Linux"
+        or platform.machine() != "x86_64"
+        or not torch.version.cuda
+        or envs.MOONCAKE_STANDALONE_STORAGE.get()
+        or envs.MOONCAKE_CLIENT.is_set()
+        or envs.SGLANG_HICACHE_MOONCAKE_CONFIG_PATH.is_set()
+        or envs.MOONCAKE_ENABLE_SSD_OFFLOAD.get()
+        or envs.MOONCAKE_PROTOCOL.get() != "rdma"
+        or envs.SGLANG_HUGEPAGE_SIZE.get()
+        or os.getenv("MC_STORE_USE_HUGEPAGE")
+        or os.getenv("MC_STORE_REGISTER_SPDK")
+        or os.getenv("MC_FORCE_TCP") == "1"
+    ):
+        return 0
+    from sglang.srt.runtime_context import get_disagg
+
+    memory = get_memory()
+    if (
+        get_disagg().disaggregation_mode != "prefill"
+        or memory.hicache_storage_backend != "mooncake"
+        or memory.hicache_host_memory_mode != "buffer_only"
+    ):
+        return 0
+    try:
+        cfg = json.loads(memory.hicache_storage_backend_extra_config or "{}")
+    except (TypeError, ValueError):
+        return 0
+    if (
+        not isinstance(cfg, dict)
+        or cfg.get("standalone_storage")
+        or cfg.get("client_server_address")
+        or cfg.get("enable_ssd_offload")
+    ):
+        return 0
+    # An isolated test can exercise real PD RDMA registration while the
+    # embedded L3 store uses loopback TCP. Never allow external TCP peers.
+    if cfg.get("protocol", "rdma") != "rdma":
+        master = cfg.get("master_server_address")
+        if not (
+            cfg.get("protocol") == "tcp"
+            and isinstance(master, str)
+            and master.startswith("127.0.0.1:")
+            and master.split(":", 1)[1].isdigit()
+            and cfg.get("metadata_server") == "P2PHANDSHAKE"
+            and envs.MOONCAKE_LOCAL_HOSTNAME.get() == "127.0.0.1"
+        ):
+            return 0
+    # New threads inherit the scheduler rank's CPU affinity and memory
+    # policy. Do not change the calling thread's policy or bind the process.
+    return min(threads, len(os.sched_getaffinity(0)), 8)
+
+
 def get_allocator_from_storage(allocator_type):
     if allocator_type == "mooncake":
+        threads = _mooncake_private_threads()
+        if threads:
+            logger.info(
+                "Mooncake embedded host pool: private prefault, threads=%d", threads
+            )
+            return HostTensorAllocator(private_threads=threads)
         try:
             from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
                 MooncakeHostTensorAllocator,
@@ -448,9 +518,27 @@ def alloc_with_host_register(
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
+    audit = envs.SGLANG_K31_SEED_PP2.get() or envs.SGLANG_K31_DUMMY_PP2.get()
+    if audit:
+        start = time.perf_counter()
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
+    if audit:
+        allocated = time.perf_counter()
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
+    if audit:
+        from sglang.srt.runtime_context import get_parallel
+
+        p = get_parallel()
+        logger.info(
+            "[seed-pp2] host rank=%d bytes=%d allocator=%s alloc_s=%.4f pin_s=%.4f locked=%d",
+            p.pp_rank * p.tp_size + p.tp_rank,
+            buffer.numel() * buffer.element_size(),
+            type(allocator).__name__,
+            allocated - start,
+            time.perf_counter() - allocated,
+            int(getattr(buffer, _HOST_LOCKED_RANGE_ATTR, None) is not None),
+        )
     return buffer
 
 

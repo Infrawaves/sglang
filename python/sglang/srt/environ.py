@@ -970,6 +970,16 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # Embedded Mooncake prefill only. 0 preserves the native memfd allocator.
+    SGLANG_HICACHE_MOONCAKE_PRIVATE_THREADS = EnvInt(0)
+    # Limit the page policy to the private Mooncake host mappings.
+    SGLANG_HICACHE_MOONCAKE_DISABLE_THP = EnvBool(False)
+    # Ordered byte sizes per rank from a matching startup. Empty disables.
+    SGLANG_HICACHE_PREFETCH_BYTES = EnvTuple(())
+    # Mutually exclusive PP2 reader and offline sizing modes.
+    SGLANG_K31_SEED_PP2 = EnvBool(False)
+    SGLANG_K31_DUMMY_PP2 = EnvBool(False)
+    SGLANG_K31_SEED_RANK_BYTES = EnvStr("")
     # HiCache host<->device transfers use the TMA staging kernel when the GPU
     # (sm_90+), row size and page size allow; set to 0 to force the register kernel.
     SGLANG_HICACHE_TMA_TRANSFER = EnvBool(True)
@@ -1019,6 +1029,8 @@ class Envs:
     # ===================================================================
     # KV-transfer staging and Mooncake transport
     # ===================================================================
+    # Opt-in: register fixed PD GPU buffers concurrently with prefill HiCache.
+    SGLANG_MOONCAKE_PREFILL_PREREGISTER = EnvBool(False)
     # Staging buffer for heterogeneous TP KV transfer
     SGLANG_DISAGG_STAGING_BUFFER = EnvBool(False)
     SGLANG_DISAGG_STAGING_POOL_SIZE_MB = EnvInt(4096)
