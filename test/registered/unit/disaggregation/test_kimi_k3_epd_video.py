@@ -1478,6 +1478,7 @@ def test_chat_video_epd_dispatch_and_local_fallback(partial, model_type):
 def test_chat_preserves_video_order_through_normalization(
     with_image, null_parts, samples
 ):
+    """Nullable annotations and parallel sampling must preserve video-first order."""
     video = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
     parts = [_media_part("video", video)]
     if with_image:
@@ -1514,6 +1515,43 @@ def test_chat_preserves_video_order_through_normalization(
             assert [(it.offsets, it.identity) for it in full.mm_items] == [
                 (it.offsets, it.identity) for it in meta.mm_items
             ]
+    finally:
+        proc.shutdown()
+        reset_context()
+
+
+@pytest.mark.parametrize("annotation", ["video", "multi-images"])
+@pytest.mark.parametrize("samples", [1, 2])
+def test_chat_rejects_conflicting_explicit_visual_order(annotation, samples):
+    """Filling nulls must not turn a mismatched image label into a valid request."""
+    parts = [
+        _media_part("video", _make_synthetic_mp4(num_frames=4, width=56, height=28)),
+        dict(_media_part("image", _png_bytes()), modalities=annotation),
+    ]
+    proc = _make_k3_processor()
+    try:
+        req = _chat_media_request(proc, parts)
+        req.sampling_params = {"n": samples}
+        req.normalize_batch_and_arguments()
+        obj = req if samples == 1 else req[0]
+        with patch.object(proc, "fast_load_mm_data") as load:
+            with pytest.raises(ValueError, match="media order"):
+                asyncio.run(
+                    proc.process_mm_data_async(obj.image_data, obj.input_ids, obj)
+                )
+            load.assert_not_called()
+        with pytest.raises(ValueError, match="media order"):
+            asyncio.run(
+                proc.process_mm_metadata_async(
+                    obj.image_data,
+                    obj.input_ids,
+                    obj,
+                    ticket=7,
+                    require_preprocess_cache=False,
+                    allow_video=True,
+                    raise_on_corrupt_media=True,
+                )
+            )
     finally:
         proc.shutdown()
         reset_context()

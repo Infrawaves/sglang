@@ -3805,7 +3805,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     # K3 uses the same pad for images and videos. Optional part
                     # annotations can be null, so use the retained sources in order.
                     modalities = [
-                        "video" if part["type"] == "video_url" else "image"
+                        part.get("modalities")
+                        or ("video" if part["type"] == "video_url" else "image")
                         for message in messages
                         if isinstance(message.get("content"), list)
                         for part in message["content"]
