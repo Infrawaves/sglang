@@ -9,7 +9,7 @@ pub mod prefix_cache;
 
 use crate::policies::{Policy, PrefillProposal, SelectionContext, SelectionProposal};
 use crate::workers::Worker;
-use argmax::{Selector, ARGMAX};
+use argmax::{Selector, ARGMAX, RANDOM_TIE};
 use std::sync::Arc;
 
 /// What a filter means when it has rejected every worker it was shown.
@@ -72,9 +72,18 @@ pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Whether tied top scores should be broken at random instead of rotating.
+    fn random_tie_break(&self) -> bool {
+        false
+    }
+
     /// Selects a winner from the score vector.
     fn selector(&self) -> &dyn Selector {
-        &ARGMAX
+        if self.random_tie_break() {
+            &RANDOM_TIE
+        } else {
+            &ARGMAX
+        }
     }
 }
 
@@ -484,6 +493,13 @@ impl ScoringPolicy for FusedScorePolicy {
             .iter()
             .any(|(policy, _)| policy.needs_dispatch_timestamps())
     }
+
+    fn random_tie_break(&self) -> bool {
+        self.terms
+            .iter()
+            .map(view)
+            .any(|(t, _)| t.random_tie_break())
+    }
 }
 
 /// Owned boxes as the borrowed views [`admit`] consumes. Shared by the tests
@@ -757,6 +773,62 @@ mod tests {
 
         let load_score = ScorePolicy::new(Arc::new(LoadBasedPolicy::new()));
         assert!(load_score.needs_dispatch_timestamps());
+    }
+
+    #[test]
+    fn fused_score_propagates_random_tie_break_across_nested_and_score_policy() {
+        use crate::config::LoadBasedMetric;
+
+        let plain = FusedScorePolicy::new(vec![term(LoadBasedPolicy::new(), None)]).unwrap();
+        assert!(!plain.random_tie_break());
+        assert!(format!("{:?}", plain.selector()).starts_with("Argmax"));
+
+        let tokens_term = LoadBasedPolicy::with_metric(LoadBasedMetric::Tokens);
+        let fused =
+            FusedScorePolicy::new(vec![term(by(0.0), None), term(tokens_term, None)]).unwrap();
+        assert!(fused.random_tie_break());
+        assert_eq!(format!("{:?}", fused.selector()), "RandomTie");
+
+        // Nested FusedScorePolicy and outer ScorePolicy preserve random tie-breaking.
+        let nested = FusedScorePolicy::new(vec![term(fused, None)]).unwrap();
+        assert!(nested.random_tie_break());
+        let score = ScorePolicy::new(Arc::new(nested));
+        assert_eq!(
+            format!("{:?}", score.as_scoring().unwrap().selector()),
+            "RandomTie"
+        );
+
+        // Behavioral check: ScorePolicy over tied workers spreads picks rather than locking on one.
+        let model = ModelId("tiny".into());
+        let ws = vec![worker("w0"), worker("w1"), worker("w2")];
+        let at = Instant::now();
+        let make_load = |waiting_tokens| EngineReportedSchedulingLoad {
+            num_running_reqs: 2,
+            num_waiting_reqs: 0,
+            num_waiting_uncached_tokens: waiting_tokens,
+            num_used_tokens: 100,
+            num_total_tokens: 100,
+            max_total_num_tokens: 1000,
+            max_running_requests: 64,
+            prefill_throughput_tokens_per_s: None,
+            estimated_prefill_queue_ms: None,
+            total_prefill_uncached_tokens: 0,
+            total_prefill_input_tokens: None,
+            captured_at: at,
+        };
+        let snap = EngineReportedLoadSnapshot::from_native_cache_workers(
+            71,
+            HashMap::from([
+                (ws[0].url.clone(), make_load(2_000)),
+                (ws[1].url.clone(), make_load(10_000)),
+                (ws[2].url.clone(), make_load(15_000)),
+            ]),
+        );
+        let ctx = SelectionContext::new(&model, None).with_load_snapshot(&snap);
+        let picked: std::collections::HashSet<_> = (0..200)
+            .map(|_| score.select(&ws, &ctx).unwrap().id.clone())
+            .collect();
+        assert_eq!(picked.len(), 3, "all tied workers are picked: {picked:?}");
     }
 
     #[test]

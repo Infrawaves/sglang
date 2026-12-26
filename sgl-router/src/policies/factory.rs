@@ -515,6 +515,50 @@ mod tests {
         assert!(policy.uses_shared_prefill_admission());
     }
 
+    /// Both `fused_score` and `score_policy` must propagate random tie-breaking
+    /// when any fused term uses `--load-based-metric tokens`, and keep `Argmax`
+    /// for `requests`.
+    #[test]
+    fn fused_score_and_score_policy_propagate_random_tie_break_for_tokens() {
+        use crate::config::LoadBasedMetric;
+
+        for kind in [PolicyKind::FusedScore, PolicyKind::ScorePolicy] {
+            for (metric, expected_selector) in [
+                (LoadBasedMetric::Tokens, "RandomTie"),
+                (LoadBasedMetric::Requests, "Argmax"),
+            ] {
+                let mut cfg = cfg_with_model("modelA", kind);
+                cfg.model.load_based_metric = metric;
+                cfg.model.fused = Some(vec![
+                    crate::config::FusedTerm {
+                        kind: ScoreTermKind::PrefixCache,
+                        weight: Some(1.0),
+                    },
+                    crate::config::FusedTerm {
+                        kind: ScoreTermKind::LoadBased,
+                        weight: Some(1.0),
+                    },
+                ]);
+
+                let registry = build_registry_with_defaults(&cfg).expect("policy builds");
+                let policy = registry
+                    .get(&ModelId("modelA".into()))
+                    .expect("configured model has a policy");
+                let selector = format!(
+                    "{:?}",
+                    policy
+                        .as_scoring()
+                        .expect("composed score policy exposes ScoringPolicy")
+                        .selector()
+                );
+                assert!(
+                    selector.starts_with(expected_selector),
+                    "kind={kind:?} metric={metric:?} expected {expected_selector}, got {selector}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn factory_rejects_missing_or_zero_overloaded_capacity() {
         for max_in_flight in [None, Some(0)] {

@@ -249,10 +249,18 @@ impl<'a> CandidateLoads<'a> {
 
     /// Returns a queue depth consistent with admission for this request.
     ///
-    /// A fully covered candidate set uses `waiting + running`; otherwise the
-    /// whole set uses Router-local active load. Dispatches after the snapshot
-    /// are added to the reported value.
+    /// A fully covered candidate set uses `waiting + running` plus dispatches
+    /// after the snapshot, floored by this router's own in-flight count;
+    /// otherwise the whole set uses Router-local active load. The floor keeps
+    /// requests stalled before the engine's scheduler (HTTP, tokenization,
+    /// multimodal preprocessing) from vanishing whenever the scheduler's next
+    /// load heartbeat advances `captured_at` while still reporting zero queue.
     pub(crate) fn score_load(&self, worker: &Arc<Worker>) -> usize {
+        let local_active = self
+            .local_active_by_worker_id
+            .get(worker.id.0.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
         self.compare_basic_engine
             .then(|| self.basic_by_worker_id.get(worker.id.0.as_str()).copied())
             .flatten()
@@ -261,18 +269,15 @@ impl<'a> CandidateLoads<'a> {
                     .slots_acquired_since(load.captured_at)
                     .try_into()
                     .unwrap_or(u64::MAX);
-                load.num_waiting_reqs
+                let engine_load: usize = load
+                    .num_waiting_reqs
                     .saturating_add(load.num_running_reqs)
                     .saturating_add(recent_dispatches)
                     .try_into()
-                    .unwrap_or(usize::MAX)
+                    .unwrap_or(usize::MAX);
+                engine_load.max(local_active)
             })
-            .unwrap_or_else(|| {
-                self.local_active_by_worker_id
-                    .get(worker.id.0.as_str())
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            })
+            .unwrap_or(local_active)
     }
 
     /// Prompt tokens this worker still has to prefill: the engine's
