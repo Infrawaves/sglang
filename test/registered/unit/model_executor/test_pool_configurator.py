@@ -192,7 +192,6 @@ def _make_model_runner(
         dflash_draft_num_layers=None,
         draft_model_config=None,
     )
-    mr.dflash_draft_rows_dcp_collapsed = False
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
     mr.fused_entry_bytes.return_value = None
@@ -1791,7 +1790,6 @@ class TestDflashDraftKvBudget(CustomTestCase):
                 draft_model_config=None,
             )
             mr.dflash_draft_cell_size_per_token = draft_kv_per_token
-            mr.dflash_draft_rows_dcp_collapsed = collapsed
             with self.subTest(dcp_size=dcp_size, collapsed=collapsed):
                 # TP=8 makes both topologies valid. The mock deliberately keeps
                 # target geometry fixed so this assertion isolates the draft term.

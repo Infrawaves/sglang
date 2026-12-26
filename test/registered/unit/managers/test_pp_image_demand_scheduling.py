@@ -699,13 +699,10 @@ def test_pp_session_image_append_preserves_text_prefix_hit(materialized):
             if isinstance(inputs, MultimodalProcessorOutput):
                 inputs = MultimodalInputs.from_processor_output(inputs)
             prefix_len = len(local.origin_input_ids) - len(wire.input_ids)
-            expected_offsets = SessionController.with_session_mm_offsets(
-                wire, local, inputs
-            ).mm_items[0].offsets
             inputs = SessionController.copy_mm_inputs_for_session(inputs)
             assert stage._try_apply_padded_mm_input_ids(wire, local, inputs)
             SessionController.adjust_mm_offsets(prefix_len, inputs, local.origin_input_ids)
-            assert inputs.mm_items[0].offsets == expected_offsets == [(16, 23)]
+            assert inputs.mm_items[0].offsets == [(16, 23)]
             local.extend_image_inputs(inputs)
             local_requests.append(local)
             if rank == 0:

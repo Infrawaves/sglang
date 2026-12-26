@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     AsymmetricMHATokenToKVPoolHost,
@@ -138,20 +139,6 @@ def _cpu_jit_one_layer_mla_copy(
     indices_dst = indices_dst.to(dtype=torch.int64, device="cpu")
     indices_src = indices_src.to(dtype=torch.int64, device="cpu")
     cache_dst[indices_dst] = cache_src[indices_src]
-
-
-def _cpu_per_layer_pf_lf_copy(
-    *,
-    src,
-    dst,
-    src_indices,
-    dst_indices,
-    layer_id,
-    **_,
-):
-    src_indices = src_indices.to(dtype=torch.int64, device="cpu")
-    dst_indices = dst_indices.to(dtype=torch.int64, device="cpu")
-    dst[dst_indices] = src[src_indices, layer_id]
 
 
 class _FakeEvent:
@@ -634,6 +621,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             with self.subTest(layout=layout):
                 self.assertEqual(load.call_args.kwargs["block_quota"], 6)
 
+    @host_memory_budget_scope(1 << 20)
     def test_npu_mha_transfer_uses_contiguous_hicache_backing(self):
         """FIA views and packed drafts restore through their current backing."""
         from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMHATokenToKVPool
@@ -657,18 +645,23 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         npu_patch = mock.patch(f"{MHA_POOL_HOST_MODULE}._is_npu", True)
         npu_patch.start()
         self.addCleanup(npu_patch.stop)
-        host = MHATokenToKVPoolHost(
-            infos[0],
-            2,
-            0,
-            16,
-            "page_first_direct",
-            pin_memory=False,
-            device_capacity_tokens=32,
-            start_layer=0,
-            end_layer=2,
-            draft_buffer_infos=infos[1:],
-        )
+        # Exercise the backing layout independently of Linux mmap prefault flags.
+        with mock.patch(
+            "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
+            side_effect=lambda dims, dtype: torch.empty(dims, dtype=dtype),
+        ):
+            host = MHATokenToKVPoolHost(
+                infos[0],
+                2,
+                0,
+                16,
+                "page_first_direct",
+                pin_memory=False,
+                device_capacity_tokens=32,
+                start_layer=0,
+                end_layer=2,
+                draft_buffer_infos=infos[1:],
+            )
         self.addCleanup(host.destroy)
         self.assertEqual(
             host.k_buffer.shape,

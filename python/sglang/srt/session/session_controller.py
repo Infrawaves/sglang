@@ -729,17 +729,6 @@ class SessionController:
         )
 
     @staticmethod
-    def with_session_mm_offsets(
-        recv_req: TokenizedGenerateReqInput, req: Req, image_inputs: MultimodalInputs
-    ) -> MultimodalInputs:
-        prefix_len = len(req.origin_input_ids) - len(recv_req.input_ids)
-        if prefix_len <= 0:
-            return image_inputs
-        local = SessionController.copy_mm_inputs_for_session(image_inputs)
-        SessionController.adjust_mm_offsets(prefix_len, local, req.origin_input_ids)
-        return local
-
-    @staticmethod
     def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
         # Padding runs in turn-local coordinates; shift to absolute positions after it.
         if image_inputs.image_offsets:

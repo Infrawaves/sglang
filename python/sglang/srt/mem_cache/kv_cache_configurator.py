@@ -404,28 +404,6 @@ class _PoolSizes(msgspec.Struct, frozen=True, kw_only=True):
     unified_total_bytes: Optional[int] = None
 
 
-def mla_draft_rows_are_dcp_collapsed(
-    *,
-    model_config: ModelConfig,
-    use_mla_backend: bool,
-    has_mambaish_state: bool,
-    is_hybrid_swa: bool,
-    kv_cache_dtype: torch.dtype,
-) -> bool:
-    """Whether the private plain MLA pool addresses physical owner rows."""
-    return (
-        get_parallel().attn_dcp_size > 1
-        and use_mla_backend
-        and not has_mambaish_state
-        and not is_hybrid_swa
-        and not is_deepseek_dsa(model_config.hf_config)
-        and not is_deepseek_v4(model_config.hf_config)
-        and not is_float4_e2m1fn_x2(kv_cache_dtype)
-        and not current_platform.is_out_of_tree()
-        and get_exec().kernel.attention_backend != "ascend"
-    )
-
-
 def host_only_mamba_checkpoint() -> bool:
     """Radix mamba checkpoints stay in the hicache host pool.
 
@@ -755,14 +733,17 @@ class KVCacheConfigurator:
     def draft_mla_rows_are_physical(self) -> bool:
         """True when the plain MLA draft pool stores owner rows at ``loc // dcp_size``
         under DCP (MLATokenToKVPool._scatter_mla_rows), unlike an MHA draft."""
-        if not self.is_draft_worker or get_parallel().attn_dcp_size <= 1:
-            return False
-        return mla_draft_rows_are_dcp_collapsed(
-            model_config=self.model_config,
-            use_mla_backend=self.use_mla_backend,
-            has_mambaish_state=self.mambaish_config is not None,
-            is_hybrid_swa=self.is_hybrid_swa,
-            kv_cache_dtype=self.kv_cache_dtype,
+        return (
+            self.is_draft_worker
+            and get_parallel().attn_dcp_size > 1
+            and self.use_mla_backend
+            and self.mambaish_config is None
+            and not self.is_hybrid_swa
+            and not is_deepseek_dsa(self.model_config.hf_config)
+            and not is_deepseek_v4(self.model_config.hf_config)
+            and not is_float4_e2m1fn_x2(self.kv_cache_dtype)
+            and not current_platform.is_out_of_tree()
+            and get_exec().kernel.attention_backend != "ascend"
         )
 
     # Note(kpham-sgl):
