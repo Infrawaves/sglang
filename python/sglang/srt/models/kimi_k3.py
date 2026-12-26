@@ -178,6 +178,7 @@ from sglang.srt.runtime_context import (
     linear_attn_parallel_group,
     linear_attn_tp_rank,
     linear_attn_tp_size,
+    remote_instance_transfer_engine_enabled,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_hip, is_npu, make_pp_layers
@@ -822,7 +823,7 @@ class KimiK3MoE(nn.Module):
         self._shared_weight_stream_min_rows = (
             envs.SGLANG_K3_SHARED_EXPERTS_WEIGHT_STREAM_MIN_ROWS.get()
         )
-        # Set after weight loading by _setup_dense_weight_stream(); used to
+        # Set by KimiK3LinearModel during construction; used to
         # trigger next-layer attention prefetch right after MegaMoE exits.
         self._dense_weight_stream: Optional[DenseWeightStream] = None
         self._next_dense_attn_layer_idx: Optional[int] = None
@@ -3735,11 +3736,18 @@ def _resolve_dense_dwdp_config():
             "an EP a2a backend (incompatible with 3-way merged front)."
         )
     load_format = _dense_dwdp_load_format()
-    if load_format not in _DENSE_DWDP_ALLOWED_LOAD_FORMATS:
+    if load_format == "remote_instance":
+        if get_model().remote_instance_weight_loader_backend != "transfer_engine":
+            raise ValueError(
+                "SGLANG_K3_DENSE_DWDP requires --remote-instance-weight-loader-backend "
+                "transfer_engine for remote_instance loading."
+            )
+    elif load_format not in _DENSE_DWDP_ALLOWED_LOAD_FORMATS:
         raise ValueError(
             f"SGLANG_K3_DENSE_DWDP does not support --load-format {load_format!r}; "
             "supported formats are "
-            f"{sorted(_DENSE_DWDP_ALLOWED_LOAD_FORMATS)}."
+            f"{sorted(_DENSE_DWDP_ALLOWED_LOAD_FORMATS)} or remote_instance "
+            "with transfer_engine."
         )
     if getattr(get_model(), "is_startup_weight_load_overlap", False) or (
         getattr(get_model(), "startup_weight_load_mode", "serial") == "overlap"
@@ -4018,8 +4026,16 @@ class KimiK3LinearModel(nn.Module):
                 rank=dwdp_group.rank_in_group,
                 world_size=dwdp_group.world_size,
                 defer_load=True,
+                gpu_direct_rdma=remote_instance_transfer_engine_enabled(),
             )
             self._dense_weight_stream = stream
+            # WeightExporter reads named_parameters/state_dict directly.
+            # TransferEngine has its own shard-aware registration path.
+            self._weight_export_error = (
+                "Dense DWDP uses transient full-weight views. Use a TransferEngine "
+                "seed for remote loading, or disable SGLANG_K3_DENSE_DWDP for "
+                "NCCL weight export and checkpoint saving."
+            )
             self._derived_weight_cache_error = (
                 "Online weight updates are not supported while SGLANG_K3_DENSE_DWDP "
                 "is active: dense weights are sharded into VMM pools and rebound to "

@@ -273,11 +273,12 @@ class FabricWeightPool:
         cpu_group: dist.ProcessGroup,
         rank: int,
         world_size: int,
+        gpu_direct_rdma: bool = False,
     ) -> None:
         from sglang.srt.utils.cuda_vmm_utils import (
             VmmReservation,
             align_up,
-            get_device_granularity,
+            get_allocation_granularity,
             make_device_allocation_prop,
             tensor_from_pointer,
         )
@@ -288,8 +289,10 @@ class FabricWeightPool:
         self._world_size = int(world_size)
         self._pool_bytes = int(pool_bytes)
 
-        granularity = get_device_granularity(self._device_id)
-        self._prop = make_device_allocation_prop(self._device_id)
+        self._prop = make_device_allocation_prop(
+            self._device_id, gpu_direct_rdma=gpu_direct_rdma
+        )
+        granularity = get_allocation_granularity(self._prop)
         self._granularity = granularity
         self._phys_size = align_up(max(self._pool_bytes, 1), granularity)
 
@@ -451,6 +454,7 @@ class DenseWeightStream:
         rank: int,
         world_size: int,
         defer_load: bool = False,
+        gpu_direct_rdma: bool = False,
     ) -> None:
         if not entries:
             raise ValueError("DenseWeightStream requires at least one linear entry")
@@ -540,6 +544,7 @@ class DenseWeightStream:
             cpu_group=cpu_group,
             rank=rank,
             world_size=world_size,
+            gpu_direct_rdma=gpu_direct_rdma,
         )
         self._finalizer = weakref.finalize(self, self._pool.close)
         try:
@@ -591,6 +596,8 @@ class DenseWeightStream:
                 )
                 if defer_load:
                     self._install_weight_loader(key, mod)
+                else:
+                    self._install_remote_shard(key, mod)
 
             # Release any freed storages back to CUDA before loading / KV sizing.
             if not defer_load:
@@ -730,6 +737,25 @@ class DenseWeightStream:
 
         mod.weight.weight_loader = _weight_loader
         mod.weight._dense_dwdp_load_rows = _load_rows
+        self._install_remote_shard(key, mod)
+
+    def _install_remote_shard(self, key, mod) -> None:
+        from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+            RemoteInstanceRowShard,
+        )
+
+        shard = self._pool_slices[key]
+
+        def on_loaded():
+            # TransferEngine writes directly into the pool. Only commit the
+            # range after every rank has finished its reads and MR cleanup.
+            if self._finalized or self._loaded_ranges[key]:
+                raise RuntimeError(f"Dense DWDP shard {key} already loaded")
+            self._loaded_ranges[key].append((0, shard.shape[0]))
+
+        mod.weight._remote_instance_row_shard = RemoteInstanceRowShard(
+            shard, self._rank, self._world_size, on_loaded
+        )
 
     def check_loaded(self) -> None:
         missing = []

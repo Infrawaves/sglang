@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -64,6 +64,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     weight_transfer_layout,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_model,
     get_parallel,
@@ -3245,6 +3246,50 @@ def _seed_endpoint_for_local_engine(seed_info, protocol: str):
     return endpoint
 
 
+class _RowShardLoadPlan:
+    """Receive a seed rank's rows and defer TP work until the world vote."""
+
+    def __init__(self):
+        self.layout = []
+        self.local_shards = []
+        self.gathers = []
+
+    def target(self, name, param, metadata, rank, size):
+        shard = getattr(param, "_remote_instance_row_shard", None)
+        if (
+            size < 2
+            or not 0 <= rank < size
+            or param.ndim != 2
+            or not param.is_contiguous()
+            or param.shape[0] % size
+            or metadata != ["tp_rows_v1", rank, size, *param.shape, str(param.dtype)]
+        ):
+            raise UnsupportedWeightLayout(f"Incompatible TP row shard for {name}")
+        self.layout.append((name, metadata[2:], shard is not None))
+        if shard is not None:
+            if shard.metadata() != metadata:
+                raise UnsupportedWeightLayout(f"Wrong local row shard for {name}")
+            self.local_shards.append(shard)
+            return shard.tensor
+
+        # A replicated reader owns the full matrix. Receive directly into its
+        # local rows, then gather the other rows from this reader's TP peers.
+        full = param.detach()
+        rows = full.shape[0] // size
+        local = full.narrow(0, rank * rows, rows)
+        self.gathers.append((full, local))
+        return local
+
+    def commit(self):
+        if self.gathers:
+            group = get_parallel().tp_group
+            for full, local in self.gathers:
+                # Avoid overlapping the collective's input and output.
+                group.all_gather_into_tensor(full, local.clone())
+        for shard in self.local_shards:
+            shard.on_loaded()
+
+
 class RemoteInstanceModelLoader(BaseModelLoader):
     """Model loader that can load Tensors from remote sglang instance."""
 
@@ -3353,6 +3398,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             engine = load_config.remote_instance_weight_loader_transfer_engine
             engine_protocol = _reader_protocol(load_config)
             self.remote_instance_transfer_engine_weight_info = None
+            row_shards = _RowShardLoadPlan()
             staging = None
             registered_blocks = None
             release_reader = _should_release_reader_registration(engine_protocol)
@@ -3409,6 +3455,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     load_config.tp_rank,
                     staging=staging,
                     protocol=engine_protocol,
+                    row_shards=row_shards,
                 )
             except UnsupportedWeightLayout as exc:
                 logger.warning("Cannot transfer weights from the seed. %s", exc)
@@ -3433,7 +3480,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 staging = None
             # A peer's failure also requires releasing persistent registrations
             # before the checkpoint can be loaded.
-            success = self._all_ranks_succeeded(success)
+            success = self._all_ranks_succeeded(success, row_shards=row_shards)
             # K3 can replace parameter storage during post-load. Finish cleanup
             # while the original allocations are still owned by the skeleton.
             released = True
@@ -3450,7 +3497,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             if not success:
                 # The skeleton holds a full copy of the weights, which will
                 # not fit alongside the one the fallback builds.
-                del model
+                del row_shards, model
                 return self._fallback_to_disk(
                     model_config=model_config,
                     device_config=device_config,
@@ -3458,6 +3505,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             # K3 exchanges IPC handles in a subgroup here. Propagate errors
             # to the worker supervisor: a world vote could deadlock against
             # peers still inside that subgroup.
+            row_shards.commit()
             post_load_weights(model)
             if registered_blocks is not None:
                 self.remote_instance_transfer_engine_weight_info = reader_info
@@ -3497,7 +3545,9 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         return True
 
     @staticmethod
-    def _all_ranks_succeeded(local_success: bool | None) -> bool:
+    def _all_ranks_succeeded(
+        local_success: bool | None, *, row_shards: _RowShardLoadPlan | None = None
+    ) -> bool:
         """True only if every rank loaded from the seed.
 
         SGLang is SPMD, so a rank falling back alone leaves the group serving a
@@ -3510,10 +3560,17 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             group = get_parallel().world_group
         except (AssertionError, AttributeError, RuntimeError):
             group = None
+        vote = local_success
+        if local_success and row_shards is not None and row_shards.layout:
+            # Include the ordered gather plan in the existing vote. Even a
+            # rank reading a non-sharded seed must see a peer's different plan.
+            parallel = get_parallel()
+            digest = hashlib.sha256(json.dumps(row_shards.layout).encode()).digest()
+            vote = (parallel.tp_rank, parallel.tp_size, digest)
         all_success = (
-            group.all_gather_object(local_success)
+            group.all_gather_object(vote)
             if group is not None and group.world_size > 1
-            else [local_success]
+            else [vote]
         )
         undrained = [rank for rank, ok in enumerate(all_success) if ok is None]
         if undrained:
@@ -3532,6 +3589,19 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 failed[:8],
             )
             return False
+        # World ranks are ordered by (pp_rank, tp_rank). Different PP stages
+        # can have different projections, but each TP group must agree.
+        checked_until = 0
+        for index, result in enumerate(all_success):
+            if index < checked_until or not isinstance(result, tuple):
+                continue
+            rank, size, digest = result
+            checked_until = index + size
+            if rank != 0 or index % size or all_success[index:checked_until] != [
+                (r, size, digest) for r in range(size)
+            ]:
+                logger.warning("Inconsistent TP row shards. Falling back to disk.")
+                return False
         return True
 
     def _fallback_to_disk(
@@ -3564,9 +3634,17 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             tp_rank=self.load_config.tp_rank,
             load_group=self.load_config.load_group,
         )
-        return get_model_loader(fallback_config, model_config).load_model(
-            model_config=model_config, device_config=device_config
+        # K3 uses the runtime format during construction to initialize dummy
+        # shards and to validate checkpoint loaders.
+        format_scope = (
+            get_model().override(load_format=fallback_format.value)
+            if get_context().is_config_namespace_published("model")
+            else nullcontext()
         )
+        with format_scope:
+            return get_model_loader(fallback_config, model_config).load_model(
+                model_config=model_config, device_config=device_config
+            )
 
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
@@ -3619,7 +3697,15 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         current_platform.empty_cache()
 
     def load_model_from_remote_instance_by_transfer_engine(
-        self, model, transfer_engine, seed_url, tp_rank, *, staging=None, protocol=None
+        self,
+        model,
+        transfer_engine,
+        seed_url,
+        tp_rank,
+        *,
+        staging=None,
+        protocol=None,
+        row_shards: _RowShardLoadPlan | None = None,
     ) -> bool:
         parallel = get_parallel()
         rank = compute_global_rank(parallel.tp_size, parallel.pp_rank, tp_rank)
@@ -3646,7 +3732,22 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 logger.error(f"Cannot find weight info for {name}.")
                 return False
 
-            if len(weight_info) not in (3, 4):
+            if len(weight_info) == 5 and row_shards is not None:
+                if tp_rank != parallel.tp_rank:
+                    logger.error("Seed rank does not match local TP rank for %s.", name)
+                    return False
+                if weight_info[3] is not None:
+                    logger.error("Non-contiguous seed row shard for %s.", name)
+                    return False
+                tensor = row_shards.target(
+                    name, tensor, weight_info[4], tp_rank, parallel.tp_size
+                )
+            elif getattr(tensor, "_remote_instance_row_shard", None) is not None:
+                # Without explicit metadata a legacy seed may be exposing
+                # staging views. Never read them into a persistent DWDP pool.
+                logger.error("Missing seed row shard metadata for %s.", name)
+                return False
+            elif len(weight_info) not in (3, 4):
                 logger.error("Invalid weight metadata for %s.", name)
                 return False
             seed_ptr, seed_numel, seed_element_size = weight_info[:3]
