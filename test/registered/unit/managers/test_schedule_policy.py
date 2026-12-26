@@ -3,8 +3,13 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -72,6 +77,44 @@ class TestSchedulePolicyHRRN(CustomTestCase):
                 queue = [cold, cached]
                 SchedulePolicy._sort_by_hrrn(queue, set(), processed_tokens=100)
                 self.assertEqual([r.rid for r in queue], ["b", "a"])
+
+    def test_dllm_hrrn_ages_requests_between_admissions(self):
+        """With one dLLM slot, a fresh short request must not keep winning
+        after the long request has waited through a prefill."""
+        scheduler = SchedulerDllmMixin()
+        scheduler.enable_priority_preemption = False
+        scheduler.get_num_allocatable_reqs = lambda running_bs: 1
+        scheduler.dllm_config = SimpleNamespace(max_running_requests=1)
+        scheduler.dllm_manager = DllmManager(scheduler.dllm_config, abort=self.fail)
+        scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.policy = SchedulePolicy(
+            policy="hrrn",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        running = SimpleNamespace(reqs=[], batch_is_full=False)
+        long_req = _make_req("long", "x" * 100, range(100))
+        scheduler.waiting_queue.join([long_req])
+
+        # Exercise admission into the dLLM manager without allocating KV or a batch.
+        with (
+            patch.object(
+                scheduler,
+                "_create_dllm_prefill_adder",
+                return_value=SimpleNamespace(can_run_list=[]),
+            ),
+            patch.object(scheduler, "_process_dllm_batches"),
+        ):
+            for counter, expected in [(0, "short0"), (8, "long")]:
+                scheduler.processed_tokens_counter = counter
+                fresh = _make_req(f"short{counter}", "y" * 8, range(100, 108))
+                fresh.arrival_processed_tokens = counter
+                scheduler.waiting_queue.join([fresh])
+                scheduler.get_new_batch_dllm(running)
+                admitted = scheduler.dllm_manager.waiting_queue.take()
+                self.assertEqual([req.rid for req in admitted], [expected])
 
     def test_calc_priority_hrrn_aging_overtakes_short(self):
         """A long request that has waited enough should overtake a

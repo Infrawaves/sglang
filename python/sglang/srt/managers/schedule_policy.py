@@ -592,8 +592,8 @@ class SchedulePolicy:
             (pop_bootstrapped for disagg prefill, _add_request_to_queue for unified).
 
         Equal ratios favor fewer uncached tokens, then the smaller request ID.
-        This also orders fresh requests and callers that omit `processed_tokens`
-        (dLLM and disaggregated decode), where all waits are zero.
+        Pass `processed_tokens` on every prefill path, including dLLM; without
+        it all waits are zero and shorter requests always win.
 
         `staged_cached_len` (rid -> cached tokens) overrides the matched length
         for buffer-only requests whose L3 fetch is staged outside the tree.
