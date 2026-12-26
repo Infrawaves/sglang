@@ -1,0 +1,96 @@
+--- a/flashinfer/kda_kernels/kda_chunked_bt16.py
++++ b/flashinfer/kda_kernels/kda_chunked_bt16.py
+@@ -10347,26 +10347,73 @@
+         has_checkpoint_state_indices,
+         gate_dtype,
+     )
+-    unified = cute.compile(
+-        host_unified,
+-        *fakes,
+-        make_fake_stream(),
+-        0,  # seq_route
+-        0,  # sm_count
+-        0,  # checkpoint_stride_chunks
+-        0,  # prep_num_ctas
+-        0,  # prep_cpc
+-        DEFAULT_SCALE,
+-        fckpt,
+-        fcuk,
+-        fcheckpoint_state_indices,
+-        safe_gate,
+-        gate_scale_log2,
+-        THREADS_PER_CTA,
+-        mode,  # MODE constexpr (route specialization)
+-        gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
+-        options="--enable-tvm-ffi",
+-    )
++    # Opt-in for the embedded SGLang build. Cache only the compiled host
++    # entry. Keep _make_call, module warmup, stream and workspace handling
++    # identical on cache hits. The cache must be private to a trusted image.
++    import os
++
++    cache = None
++    if os.environ.get("FLASHINFER_KDA_SGLANG_CACHE") == "1":
++        import logging
++        import time
++
++        started = time.perf_counter()
++        log = logging.getLogger(__name__)
++        try:
++            from sglang.kernels.jit.cute_aot_cache import get_jit_cache
++
++            cache = get_jit_cache(
++                "flashinfer_kda_bt16",
++                source_paths=(__file__,),
++                enable_tvm_ffi=True,
++            )
++            # Include every formal specialization argument. The helper also
++            # fingerprints the source, Python, target, CuTe and FFI versions.
++            key = (
++                "host_unified_v1",
++                str(dtype), str(state_dtype), str(gate_dtype), bool(safe_gate),
++                float(gate_lower_bound).hex(), bool(has_state_in),
++                bool(has_state_out), bool(has_state_ckpt), bool(has_state_indices),
++                bool(has_checkpoint_state_indices), mode,
++                str(torch.__version__), str(torch.version.cuda),
++                os.environ.get("CUTE_DSL_COMPILER_OPT", ""),
++                tuple(torch.cuda.get_device_capability()),
++            )
++            unified = cache[key] if key in cache else None
++        except Exception:
++            log.warning("KDA cache lookup failed; compiling normally", exc_info=True)
++            cache = None
++    if cache is None or unified is None:
++        unified = cute.compile(
++            host_unified,
++            *fakes,
++            make_fake_stream(),
++            0,  # seq_route
++            0,  # sm_count
++            0,  # checkpoint_stride_chunks
++            0,  # prep_num_ctas
++            0,  # prep_cpc
++            DEFAULT_SCALE,
++            fckpt,
++            fcuk,
++            fcheckpoint_state_indices,
++            safe_gate,
++            gate_scale_log2,
++            THREADS_PER_CTA,
++            mode,  # MODE constexpr (route specialization)
++            gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
++            options="--enable-tvm-ffi",
++        )
++        if cache is not None:
++            try:
++                cache[key] = unified
++                log.info("[startup-timing] kda_cache miss checkpoint=%s elapsed=%.3fs",
++                         has_state_ckpt, time.perf_counter() - started)
++            except Exception:
++                log.warning("KDA cache export failed; using compiled entry", exc_info=True)
++    else:
++        log.info("[startup-timing] kda_cache hit checkpoint=%s elapsed=%.3fs",
++                 has_state_ckpt, time.perf_counter() - started)
+     fn = _make_call(
+         unified,
+         dict(
