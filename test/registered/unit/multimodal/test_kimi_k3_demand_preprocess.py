@@ -24,10 +24,12 @@ from sglang.srt.multimodal.demand_preprocess import (
     ImageDemandStatus,
     needed_image_indices,
 )
+from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -36,7 +38,12 @@ _IMAGE_TOKEN_ID = 42
 
 
 class _Tokenizer:
+    def decode(self, ids):
+        return ""
+
     def encode(self, text, allowed_special=None):
+        if text.startswith("00:00:"):
+            return [20]
         if text.startswith("<|media_begin|>image "):
             return [10, 11]
         if text == "<|media_end|>":
@@ -514,6 +521,150 @@ def test_process_mm_data_async_offloads_video_sha256_to_io_executor(processor):
     hash_tid, hashed_obj = observed_hashes[0]
     assert hash_tid != loop_tid
     assert hashed_obj is payload
+
+
+class _BlockingVideo(VideoDecoderWrapper):
+    frame_shape = (28, 28)
+
+    def __init__(self, index, phase, release, both_running):
+        self.index = index
+        self.phase = phase
+        self.release = release
+        self.both_running = both_running
+        self.started = threading.Event()
+        self.events = []
+        self._source_bytes = bytes([index])
+
+    def __len__(self):
+        if self.phase == "admission" and self.index == 0:
+            self._block()
+        return 4
+
+    @property
+    def avg_fps(self):
+        return 0 if self.phase == "invalid" and self.index == 0 else 4
+
+    def _block(self):
+        self.events.append("start")
+        self.started.set()
+        assert self.release.wait(5)
+        self.events.append("finish")
+
+    def get_frames_at(self, indices):
+        if self.phase == "failure" and self.index == 0:
+            # On the dedicated-slot path the second video must already be decoding.
+            if self.both_running is not None:
+                assert self.both_running.wait(5)
+            raise ValueError("first video failed")
+        if self.index == 1 and self.both_running is not None:
+            self.both_running.set()
+        self._block()
+        return np.zeros((len(indices), 28, 28, 3), dtype=np.uint8)
+
+    def get_frames_as_tensor(self, indices, num_threads=None):
+        return torch.from_numpy(self.get_frames_at(indices))
+
+    def close(self):
+        self.events.append("close")
+
+
+@pytest.mark.parametrize(
+    "dedicated_slot,phase",
+    [
+        (dedicated, phase)
+        for dedicated in (False, True)
+        for phase in ("admission", "decode", "failure", "invalid", "load", "late_load")
+    ]
+    + [(True, "queued"), (True, "shared")],
+)
+def test_video_decoder_lifetime(processor, dedicated_slot, phase):
+    """Requests can finish while a worker still needs the decoder and its source."""
+    release = threading.Event()
+    both_running = threading.Event() if dedicated_slot else None
+    videos = [_BlockingVideo(i, phase, release, both_running) for i in range(2)]
+    processor.video_slot_token_id = 98
+    processor.media_proc_cfg.update(
+        timestamp_mode="hh:mm:ss.fff",
+        in_patch_limit_each_frame=1024,
+        in_patch_limit_video=4096,
+        max_num_frames_each_video=None,
+        sample_fps=4,
+        temporal_merge_kernel_size=4,
+    )
+    slot = 98 if dedicated_slot else _IMAGE_TOKEN_ID
+    request = _request()
+    request.rid = "video-lifetime"
+    request.modalities = ["video", "video"]
+    request.video_data = [b"0", b"1"]
+
+    def load(data, **kwargs):
+        if phase == "shared":
+            return videos[0]
+        if phase == "late_load":
+            if data == b"0":
+                assert videos[1].started.wait(5)
+                raise ValueError("first video failed to load")
+            videos[1]._block()
+        if phase == "load" and data == b"1":
+            raise ValueError("second video failed to load")
+        return videos[int(data)]
+
+    async def run():
+        task = asyncio.create_task(
+            processor.process_mm_data_async([], [7, slot, slot, 8], request)
+        )
+        try:
+            if phase == "shared":
+                release.set()
+                assert len((await task).mm_items) == 2
+            elif phase in ("admission", "decode", "queued"):
+                assert await asyncio.to_thread(videos[0].started.wait, 5)
+                if dedicated_slot and phase == "decode":
+                    assert await asyncio.to_thread(videos[1].started.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(
+                    ValueError,
+                    match={
+                        "failure": "first video failed",
+                        "invalid": "Invalid video"
+                        if dedicated_slot
+                        else "positive frame rate",
+                        "load": "loading video data",
+                        "late_load": "loading video data",
+                    }[phase],
+                ):
+                    await task
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    with (
+        MediaThreadPool(max_workers=1 if phase in ("queued", "shared") else 2) as pool,
+        patch.object(processor, "io_executor", pool),
+        patch(
+            "sglang.srt.multimodal.multimodal_processor_mixin.load_video",
+            side_effect=load,
+        ),
+    ):
+        asyncio.run(run())
+    # Hold strong references through executor shutdown so __del__ cannot mask a leak.
+    if phase == "shared":
+        assert videos[0].events == ["start", "finish", "start", "finish", "close"]
+        return
+    if phase == "queued":
+        assert not videos[1].started.is_set()
+    for video in videos:
+        if (phase == "load" and video.index == 1) or (
+            phase == "late_load" and video.index == 0
+        ):
+            continue
+        expected = ["start", "finish", "close"] if video.started.is_set() else ["close"]
+        assert video.events == expected
 
 
 if __name__ == "__main__":

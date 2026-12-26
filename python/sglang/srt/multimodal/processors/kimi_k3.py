@@ -18,9 +18,11 @@ import re
 import struct
 import threading
 import time
+from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import Any, Dict, List, Literal, Optional, Union
@@ -796,33 +798,106 @@ def _check_k3_frame_limit(total_sampled_frames: int, video_count: int) -> None:
         )
 
 
+_register_video = ContextVar("kimi_k3_register_video", default=None)
+
+
+def _close_video(video):
+    try:
+        close = getattr(video, "close", None)
+        if close is not None:
+            close()
+    except Exception:
+        logger.warning("Failed to close Kimi-K3 video decoder", exc_info=True)
+
+
+@contextmanager
+def _video_jobs(executor):
+    """Own decoders from load until their final executor job finishes."""
+    videos = {}
+    jobs = set()
+    active = Counter()
+    remaining = Counter()
+    lock = threading.Lock()
+    finished = False
+
+    def register(video):
+        # MediaThreadPool copies this context to loaders. A sibling may fail
+        # or the request may be cancelled before this loader returns.
+        with lock:
+            if not finished:
+                videos[id(video)] = video
+                return
+        _close_video(video)
+
+    def submit(function, source, *args, **kwargs):
+        admission = function is _admit_k3_videos
+        if admission:
+            for video in source:
+                register(video)
+            remaining.update(map(id, source))
+        keys = set(map(id, source)) if admission else {id(source)}
+        job = executor.submit(function, source, *args, **kwargs)
+        with lock:
+            jobs.add(job)
+            active.update(keys)
+
+        def done(future):
+            # The asyncio waiter can finish before the worker. Keep a shared
+            # decoder open until every submitted reader has stopped.
+            with lock:
+                jobs.remove(future)
+                active.subtract(keys)
+                if not admission:
+                    remaining[id(source)] -= 1
+                idle = take_idle(keys)
+            for video in idle:
+                _close_video(video)
+
+        job.add_done_callback(done)
+        return asyncio.wrap_future(job)
+
+    def take_idle(keys):
+        return [
+            videos.pop(key)
+            for key in keys
+            if not active[key] and (finished or not remaining[key])
+        ]
+
+    token = _register_video.set(register)
+    try:
+        yield submit
+    finally:
+        _register_video.reset(token)
+        with lock:
+            finished = True
+            pending = tuple(jobs)
+            idle = take_idle(set(videos))
+        for job in pending:
+            job.cancel()
+        for video in idle:
+            _close_video(video)
+
+
 def _admit_k3_videos(videos, media_proc_cfg: dict, *, slot_config=None):
     """Reject the entire request before any worker starts fetching frame batches."""
     total = 0
     plans = []
-    try:
-        for video in videos:
-            num_frames = len(video)
-            fps = float(getattr(video, "avg_fps", 0) or 0)
-            if slot_config is None:
-                # Geometry is read from the decoded frames on the shared-pad path.
-                total += _k3_sample_count(num_frames, fps, media_proc_cfg)
-                plans.append((num_frames, fps))
-            else:
-                height, width = video.frame_shape
-                indices, resize_config = _plan_k3_slot_video(
-                    num_frames, fps, width, height, media_proc_cfg, slot_config
-                )
-                total += len(indices)
-                plans.append(((width, height), fps, indices, resize_config))
-        _check_k3_frame_limit(total, len(videos))
-        return plans
-    except BaseException:
-        for video in videos:
-            close = getattr(video, "close", None)
-            if close is not None:
-                close()
-        raise
+    for video in videos:
+        num_frames = len(video)
+        fps = float(getattr(video, "avg_fps", 0) or 0)
+        if slot_config is None:
+            # Geometry is read from the decoded frames on the shared-pad path.
+            total += _k3_sample_count(num_frames, fps, media_proc_cfg)
+            plans.append((num_frames, fps))
+        else:
+            height, width = video.frame_shape
+            indices, resize_config = _plan_k3_slot_video(
+                num_frames, fps, width, height, media_proc_cfg, slot_config
+            )
+            total += len(indices)
+            plans.append(((width, height), fps, indices, resize_config))
+    _check_k3_frame_limit(total, len(videos))
+    return plans
 
 
 def _plan_k3_video(
@@ -1329,16 +1404,9 @@ def _preprocess_k3_video(
     media_proc_cfg: dict,
     config: KimiK3PreprocessConfig,
     pixel_values_dtype: Optional[torch.dtype],
-    plan=None,
+    plan,
 ) -> tuple[tuple[int, int], list[str], int, list]:
-    if plan is None:
-        height, width = video.frame_shape
-        fps = video.avg_fps
-        indices, resize_config = _plan_k3_slot_video(
-            len(video), fps, width, height, media_proc_cfg, config
-        )
-    else:
-        (width, height), fps, indices, resize_config = plan
+    (width, height), fps, indices, resize_config = plan
     lut = normalization_lut(config.image_mean, config.image_std)
     if pixel_values_dtype is not None:
         # Each gathered value is cast alike, so the gather writes the transport dtype.
@@ -2375,7 +2443,13 @@ class KimiK3ImageProcessor(
         if modality == Modality.IMAGE and isinstance(data, KimiLoadedImage):
             # The cache-off auto path already snapshotted and decoded this item.
             return data
-        return super()._load_single_item(data, modality, *args, **kwargs)
+        item = super()._load_single_item(data, modality, *args, **kwargs)
+        if (
+            modality == Modality.VIDEO
+            and (register := _register_video.get()) is not None
+        ):
+            register(item)
+        return item
 
     def decode_media_snapshot(self, snapshot, modality):
         """Leave raw image bytes undecoded while the "auto" budget is active.
@@ -3629,6 +3703,7 @@ class KimiK3ImageProcessor(
         request_obj,
         use_gpu=None,
         raw_image_sources=None,
+        submit_video=None,
         **kwargs,
     ):
         """Compatibility path for precomputed inputs and lightweight test stubs."""
@@ -3687,8 +3762,8 @@ class KimiK3ImageProcessor(
             modalities = self._resolve_visual_modalities(
                 request_obj, len(image_data), len(video_data)
             )
-            timing = await asyncio.get_running_loop().run_in_executor(
-                self.io_executor, _admit_k3_videos, loaded_videos, self.media_proc_cfg
+            timing = await submit_video(
+                _admit_k3_videos, loaded_videos, self.media_proc_cfg
             )
             image_iter = iter(loaded_images)
             image_src_iter = iter(raw_image_sources)
@@ -3730,58 +3805,33 @@ class KimiK3ImageProcessor(
 
                 video, (total_frames, avg_fps) = next(video_iter)
                 raw_video_source = next(video_src_iter)
-                try:
-                    video_content_digest = (
-                        await self._compute_video_content_digest_async(
-                            video, raw_video_source
-                        )
-                    )
-                    # _split_k3_video decodes pixel frames synchronously
-                    # (video.get_frames_as_tensor/get_frames_at can take
-                    # seconds for a long video) with no internal await --
-                    # running it inline on the event loop thread would
-                    # starve every other coroutine on this worker for that
-                    # whole time, including the health-check endpoint's own
-                    # internal generate call (confirmed in production: a
-                    # sustained batch of concurrent long-video requests made
-                    # /health time out under its 5s HTTP timeout for three
-                    # consecutive 30s-interval probes, which is exactly this
-                    # gate's failure_threshold, and the router's circuit
-                    # breaker took the otherwise-healthy prefill worker out
-                    # of rotation). Reuse the existing IO thread pool (the
-                    # same one video loading already runs on) instead of
-                    # spinning up a dedicated executor.
-                    chunks = await asyncio.get_running_loop().run_in_executor(
-                        self.io_executor,
-                        functools.partial(
-                            _split_k3_video,
-                            content_digest=video_content_digest,
-                            timing=(total_frames, avg_fps),
-                        ),
-                        video,
-                        self.media_proc_cfg,
-                        source_index,
-                    )
-                    sampled_frames = sum(len(item.frames) for item in chunks)
-                    total_sampled_frames += sampled_frames
-                    logger.info(
-                        "Kimi-K3 video request rid=%s source_index=%d "
-                        "duration=%.1fs source_frames=%d avg_fps=%.2f "
-                        "sampled_frames=%d chunks=%d total_sampled_frames=%d",
-                        request_obj.rid,
-                        source_index,
-                        total_frames / avg_fps if avg_fps > 0 else float("nan"),
-                        total_frames,
-                        avg_fps,
-                        sampled_frames,
-                        len(chunks),
-                        total_sampled_frames,
-                    )
-                    visual_items.extend(chunks)
-                finally:
-                    close = getattr(video, "close", None)
-                    if close is not None:
-                        close()
+                video_content_digest = await self._compute_video_content_digest_async(
+                    video, raw_video_source
+                )
+                chunks = await submit_video(
+                    _split_k3_video,
+                    video,
+                    self.media_proc_cfg,
+                    source_index,
+                    content_digest=video_content_digest,
+                    timing=(total_frames, avg_fps),
+                )
+                sampled_frames = sum(len(item.frames) for item in chunks)
+                total_sampled_frames += sampled_frames
+                logger.info(
+                    "Kimi-K3 video request rid=%s source_index=%d "
+                    "duration=%.1fs source_frames=%d avg_fps=%.2f "
+                    "sampled_frames=%d chunks=%d total_sampled_frames=%d",
+                    request_obj.rid,
+                    source_index,
+                    total_frames / avg_fps if avg_fps > 0 else float("nan"),
+                    total_frames,
+                    avg_fps,
+                    sampled_frames,
+                    len(chunks),
+                    total_sampled_frames,
+                )
+                visual_items.extend(chunks)
 
             # K3 uses the image placeholder id for every MoonViT grid. The T
             # dimension distinguishes temporal video chunks from still images.
@@ -3867,7 +3917,9 @@ class KimiK3ImageProcessor(
         )
         return self._artifact_key(digest, {"in_patch_limit": item.in_patch_limit})
 
-    async def _process_video_request(self, image_data, input_text, request_obj):
+    async def _process_video_request(
+        self, image_data, input_text, request_obj, submit_video
+    ):
         if getattr(request_obj, "mm_content_hashes", None):
             raise ValueError("Video requests do not support mm_content_hashes")
         if any(self._is_preprocessed_input(image) for image in image_data or []):
@@ -3894,19 +3946,14 @@ class KimiK3ImageProcessor(
             raise ValueError("Video input must be a URL, file path or encoded bytes")
         # Videos need no processor clone, so they decode on the IO pool and do
         # not hold the processor workers that image requests wait on.
-        loop = asyncio.get_running_loop()
-        plans = await loop.run_in_executor(
-            self.io_executor,
-            functools.partial(
-                _admit_k3_videos,
-                base_output.videos,
-                self.media_proc_cfg,
-                slot_config=self._processor.preprocess_config,
-            ),
+        plans = await submit_video(
+            _admit_k3_videos,
+            base_output.videos,
+            self.media_proc_cfg,
+            slot_config=self._processor.preprocess_config,
         )
         video_futures = [
-            loop.run_in_executor(
-                self.io_executor,
+            submit_video(
                 _preprocess_k3_video,
                 video,
                 self.media_proc_cfg,
@@ -4066,9 +4113,12 @@ class KimiK3ImageProcessor(
                 else self.count_image_placeholders(input_text, self.video_slot_token_id)
             )
             if slot_count == len(video_data):
-                with _preprocess_cache_scope(self._preprocess_release_threshold_bytes):
+                with (
+                    _preprocess_cache_scope(self._preprocess_release_threshold_bytes),
+                    _video_jobs(self.io_executor) as submit_video,
+                ):
                     return await self._process_video_request(
-                        image_data, input_text, request_obj
+                        image_data, input_text, request_obj, submit_video
                     )
         if placeholder_count is not None and placeholder_count != expected_media_count:
             raise ValueError(
@@ -4081,9 +4131,17 @@ class KimiK3ImageProcessor(
                 request_obj, len(image_data), len(video_data)
             )
         with _preprocess_cache_scope(self._preprocess_release_threshold_bytes):
+            if video_data:
+                with _video_jobs(self.io_executor) as submit_video:
+                    return await self._process_mm_data_uncached(
+                        image_data,
+                        input_text,
+                        request_obj,
+                        submit_video=submit_video,
+                        **kwargs,
+                    )
             if (
-                video_data
-                or any(self._is_preprocessed_input(item) for item in image_data)
+                any(self._is_preprocessed_input(item) for item in image_data)
                 or not self.mm_preprocess_cache.enabled
             ):
                 return await self._process_mm_data_uncached(

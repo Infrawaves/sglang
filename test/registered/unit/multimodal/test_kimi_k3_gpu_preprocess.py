@@ -32,6 +32,7 @@ from sglang.srt.multimodal.processors import kimi_k3
 from sglang.srt.multimodal.processors.kimi_k3 import (
     KimiK3GPUProcessorWrapper,
     KimiK3ImageProcessor,
+    _admit_k3_videos,
     _estimate_gpu_preprocess_bytes,
     _host_preprocess_frames,
     _K3EncodedImage,
@@ -235,7 +236,8 @@ def test_video_chunks_gather_in_the_transport_dtype(dtype):
         image_mean=(0.48145466, 0.4578275, 0.40821073),
         image_std=(0.26862954, 0.26130258, 0.27577711),
     )
-    *_, expected = _preprocess_k3_video(video, media_proc_cfg, config, None)
+    (plan,) = _admit_k3_videos([video], media_proc_cfg, slot_config=config)
+    *_, expected = _preprocess_k3_video(video, media_proc_cfg, config, None, plan)
 
     lut_dtypes = []
 
@@ -246,7 +248,7 @@ def test_video_chunks_gather_in_the_transport_dtype(dtype):
         )
 
     with patch.object(kimi_k3, "_host_preprocess_frames", recording_preprocess):
-        *_, chunks = _preprocess_k3_video(video, media_proc_cfg, config, dtype)
+        *_, chunks = _preprocess_k3_video(video, media_proc_cfg, config, dtype, plan)
 
     assert len(chunks) == len(expected) == 2
     assert lut_dtypes == [dtype] * len(chunks)
