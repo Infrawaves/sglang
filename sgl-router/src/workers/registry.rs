@@ -5,7 +5,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::workers::worker::{EngineProfile, WireProtocol, Worker};
 use dashmap::DashMap;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// Reason a [`WorkerRegistry::add`] call refused the spec.
@@ -44,7 +44,7 @@ pub struct WorkerRegistry {
     /// state — the exact corruption the check is meant to prevent.
     /// Reads (`workers_for`, `get`, `len`, …) stay lock-free against
     /// the underlying DashMaps. Pull commits briefly take this lock too so
-    /// their authorization cannot race a removal or replacement.
+    /// their authorization cannot race a removal, replacement or membership change.
     write: Mutex<()>,
 }
 
@@ -57,10 +57,22 @@ impl WorkerRegistry {
         worker: &Arc<Worker>,
         operation: impl FnOnce() -> T,
     ) -> Option<T> {
+        self.with_registered_workers(std::slice::from_ref(worker), operation)
+    }
+
+    /// Check the entire pair and authorize it under the same registry lock.
+    /// A worker ID or URL alone can survive a rolling replacement.
+    pub(crate) fn with_registered_workers<T>(
+        &self,
+        workers: &[Arc<Worker>],
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
         let _write = self.write.lock().unwrap();
-        let current = self.by_id.get(&worker.id)?;
-        if !Arc::ptr_eq(&current, worker) {
-            return None;
+        for worker in workers {
+            let current = self.by_id.get(&worker.id)?;
+            if !Arc::ptr_eq(&current, worker) {
+                return None;
+            }
         }
         Some(operation())
     }
@@ -164,6 +176,27 @@ impl WorkerRegistry {
         // about to be removed, or vice versa).
         let _guard = self.write.lock().unwrap();
         self.remove_locked(id);
+    }
+
+    /// Discovery can change roles without replacing the worker. Serialize that
+    /// change with the first accept of a pull assignment.
+    pub fn set_mode(&self, id: &WorkerId, mode: WorkerMode) -> bool {
+        let _guard = self.write.lock().unwrap();
+        let Some(worker) = self.by_id.get(id) else {
+            return false;
+        };
+        worker.set_mode(mode);
+        true
+    }
+
+    /// A pod may leave a selected Service without leaving the registry.
+    pub fn set_services(&self, id: &WorkerId, services: BTreeSet<String>) -> bool {
+        let _guard = self.write.lock().unwrap();
+        let Some(worker) = self.by_id.get(id) else {
+            return false;
+        };
+        worker.set_services(services);
+        true
     }
 
     /// Internal removal that assumes the write lock is already held.

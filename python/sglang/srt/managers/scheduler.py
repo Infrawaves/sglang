@@ -3353,12 +3353,15 @@ class Scheduler(
             req, paused=self._engine_paused
         )
 
-    def _maybe_notify_prefill_pull_capacity(self) -> None:
+    def _maybe_notify_prefill_pull_capacity(
+        self, *, before_sleep: bool = False
+    ) -> None:
         if self.prefill_work_admission is None:
             return
         self.prefill_work_admission.maybe_notify_capacity_ready(
             paused=self._engine_paused,
             send_notification=self.ipc_channels.send_to_tokenizer.send_output,
+            before_sleep=before_sleep,
         )
 
     def init_batch_result_processor(self) -> None:
@@ -7212,6 +7215,9 @@ class Scheduler(
 
     def maybe_sleep_on_idle(self):
         if self.idle_sleeper is not None:
+            # The last Push may have retired inside the scan interval. Its
+            # completion cannot wake the pull agent, and the next poll may block.
+            self._maybe_notify_prefill_pull_capacity(before_sleep=True)
             self.idle_sleeper.maybe_sleep()
 
     def handle_freeze_gc(self, recv_req: FreezeGCReq):

@@ -11,6 +11,7 @@ import unittest
 from array import array
 from itertools import product
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -437,6 +438,12 @@ class TestPrefillPullAdmission(CustomTestCase):
         """Scheduler wake-up fires when local capacity transitions from full to
         claimable or from busy to idle-for-oversized, without spamming steady state."""
         pending = {}
+        scans = []
+
+        def pending_tokens(req):
+            scans.append(id(req))
+            return pending.get(id(req))
+
         stats = SimpleNamespace(
             is_hybrid_swa=False,
             is_hisparse=False,
@@ -462,7 +469,7 @@ class TestPrefillPullAdmission(CustomTestCase):
             group_rank=0,
             group_size=1,
         )
-        adapter.ledger.pending_work_tokens = lambda req: pending.get(id(req))
+        adapter.ledger.pending_work_tokens = pending_tokens
         notifications = []
         # Initial transition: (False, False) -> (True, True) fires once.
         self.assertTrue(
@@ -547,18 +554,75 @@ class TestPrefillPullAdmission(CustomTestCase):
         adapter.maybe_notify_capacity_ready(
             paused=False, send_notification=notifications.append, min_interval=0.0
         )
+        scans.clear()
         pending[id(req)] = 0
         self.assertFalse(
             adapter.maybe_notify_capacity_ready(
                 paused=False, send_notification=notifications.append, min_interval=60.0
             )
         )
+        self.assertEqual(scans, [])
         self.assertTrue(
             adapter.maybe_notify_capacity_ready(
                 paused=False, send_notification=notifications.append, min_interval=0.0
             )
         )
         self.assertEqual(len(notifications), 6)
+
+    def test_last_push_retirement_wakes_pull_before_sleep(self):
+        """A final Push can retire between the last scan and a blocking idle poll."""
+        from sglang.srt.managers.scheduler import Scheduler
+
+        stats = _stats(1024 - 40)
+        adapter = SchedulerPrefillWorkAdmission(
+            max_tokens=64,
+            max_requests=4,
+            safety_margin_tokens=0,
+            pool_stats=SimpleNamespace(
+                get_pool_stats=lambda: stats,
+                storage=SimpleNamespace(
+                    usage=lambda: [SimpleNamespace(metrics="full")]
+                ),
+            ),
+            req_pool=SimpleNamespace(available_size=lambda: 4),
+            metadata_allocator=SimpleNamespace(available_size=lambda: 4),
+            page_size=4,
+            cpu_group=None,
+            group_rank=0,
+            group_size=1,
+            allow_push=True,
+        )
+        req = _request(allocated=40, row=0, metadata=0, seqlen=40)
+        grant = adapter.ledger.admit_internal("push", 40, kind="push")
+        adapter.ledger.attach_request(grant, req)
+        peek = PrefillPullBudgetReq(action="peek", reservation_id="p")
+        initial = adapter.handle_control(peek, paused=False).data["max_tokens"]
+        events = []
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.prefill_work_admission = adapter
+        scheduler._engine_paused = False
+        scheduler.ipc_channels = SimpleNamespace(
+            send_to_tokenizer=SimpleNamespace(
+                send_output=lambda _: events.append("wake")
+            )
+        )
+        scheduler.idle_sleeper = SimpleNamespace(
+            maybe_sleep=lambda: events.append("sleep")
+        )
+        with patch("time.monotonic", return_value=1.0):
+            scheduler._maybe_notify_prefill_pull_capacity()
+            stats.full_available_size += 40
+            adapter.ledger.retire(req)
+            # After transfer retirement, then before on_idle in the next step.
+            scheduler._maybe_notify_prefill_pull_capacity()
+            scheduler._maybe_notify_prefill_pull_capacity()
+            self.assertEqual(events, [])
+            scheduler.maybe_sleep_on_idle()
+            scheduler.maybe_sleep_on_idle()
+        self.assertEqual(events, ["wake", "sleep", "sleep"])
+        self.assertGreater(
+            adapter.handle_control(peek, paused=False).data["max_tokens"], initial
+        )
 
     def test_tp_min_peek_does_not_overwrite_local_notification_baseline(self):
         """With TP > 1, a peer rank may have smaller KV headroom than rank 0.
@@ -839,6 +903,8 @@ class TestPrefillPullAdmission(CustomTestCase):
         self.ledger.retire(req)
         state = self.ledger.control(action="query", reservation_id="r", now=100)
         self.assertEqual(state["data"]["state"], "retired")
+        replay = self.ledger.control(action="release", reservation_id="r", now=100)
+        self.assertEqual(replay["data"]["state"], "retired")
         self.assertIsNotNone(self.consume(now=100))
         self.assertFalse(self.reserve(now=100)["success"])
 
@@ -875,6 +941,8 @@ class TestPrefillPullAdmission(CustomTestCase):
         # Past the 10 s TTL: the unbound grant expires, the bound one stays.
         result = self.ledger.control(action="query", reservation_id="idle", now=30)
         self.assertEqual(result["data"]["state"], "expired")
+        replay = self.ledger.control(action="release", reservation_id="idle", now=30)
+        self.assertEqual(replay["data"]["state"], "expired")
         self.assertIsNone(
             self.ledger.consume(
                 reservation_id="bound",

@@ -4,7 +4,7 @@ use crate::config::PrefillDispatchMode;
 use crate::discovery::WorkerMode;
 use crate::server::{app_context::AppContext, error::ApiError};
 use crate::state::work_pull::{
-    validate_acquire, validate_outcome, Acquire, Action, Outcome, Polled,
+    validate_acquire, validate_outcome, Acquire, Action, OfferExpiry, Outcome, Polled, Reject,
 };
 use axum::{
     extract::{FromRequestParts, State},
@@ -81,54 +81,58 @@ pub async fn acquire(
             "pull requires a registered DP1 prefill worker".into(),
         ));
     }
-    Ok(Json(
-        match ctx.pull_queue.acquire(&input, &worker.breaker).await? {
-            Polled::Offer(offer) => serde_json::to_value(offer).unwrap(),
-            Polled::Empty => json!({"status":"empty"}),
-            Polled::Held => json!({"status":"empty","held":true}),
-            Polled::Retry => json!({"status":"empty","retry":true}),
-        },
-    ))
+    let mut reply = match ctx.pull_queue.acquire(&input, &worker.breaker).await? {
+        Polled::Offer(offer) => serde_json::to_value(offer).unwrap(),
+        Polled::Empty => json!({"status":"empty"}),
+        Polled::Held(until) => json!({
+            "status": "empty",
+            "held": true,
+            "hold_remaining_ms": until.saturating_duration_since(std::time::Instant::now()).as_millis(),
+            "hold_window_ms": ctx.config.proxy.pull.starvation_ms,
+        }),
+        Polled::Retry => json!({"status":"empty","retry":true}),
+    };
+    // Heartbeats still arrive when the old instance's outcome backlog blocks claims.
+    reply["router_instance_id"] = json!(ctx.pull_queue.instance_id);
+    Ok(Json(reply))
 }
+
+// A different replica cannot authoritatively expire an unknown assignment.
+fn action_reply(ctx: &AppContext, status: &str) -> Json<Value> {
+    Json(json!({"status": status, "router_instance_id": ctx.pull_queue.instance_id}))
+}
+
 pub async fn accept(
     State(ctx): State<Arc<AppContext>>,
     _authorization: PullAuthorization,
     Json(input): Json<Action>,
 ) -> Result<Json<Value>, ApiError> {
     let Some(assignment) = ctx.pull_queue.assignment(&input)? else {
-        return Ok(Json(json!({"status":"expired"})));
+        return Ok(action_reply(&ctx, "expired"));
     };
-    let worker = ctx.registry.all().into_iter().find(|worker| {
-        worker.url.trim_end_matches('/') == assignment.worker_url
-            && worker.mode() == WorkerMode::Prefill
-            && worker.dp_ranks() == 1
-            && assignment.offered_to(worker)
-    });
-    let status = worker
-        .and_then(|worker| {
-            ctx.registry
-                .with_registered_worker(&worker, || ctx.pull_queue.accept(&assignment, true))
-        })
-        .unwrap_or_else(|| ctx.pull_queue.accept(&assignment, false));
-    Ok(Json(json!({"status":status})))
+    let status = ctx.pull_queue.accept_registered(&assignment, &ctx.registry);
+    Ok(action_reply(&ctx, status))
 }
 pub async fn reject(
     State(ctx): State<Arc<AppContext>>,
     _authorization: PullAuthorization,
-    Json(input): Json<Action>,
+    Json(input): Json<Reject>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({"status":ctx.pull_queue.assignment(&input)?.map_or("expired", |a| a.reject())}),
-    ))
+    let assignment = ctx.pull_queue.assignment(&input.action)?;
+    let reason = input
+        .hold_until
+        .map_or(OfferExpiry::Rejected, OfferExpiry::HeldElsewhere);
+    let status = assignment.map_or("expired", |a| a.reject_with(reason));
+    Ok(action_reply(&ctx, status))
 }
 pub async fn status(
     State(ctx): State<Arc<AppContext>>,
     _authorization: PullAuthorization,
     Json(input): Json<Action>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({"status":ctx.pull_queue.assignment(&input)?.map_or("expired", |a| a.status())}),
-    ))
+    let assignment = ctx.pull_queue.assignment(&input)?;
+    let status = assignment.map_or("expired", |a| a.status());
+    Ok(action_reply(&ctx, status))
 }
 pub async fn outcome(
     State(ctx): State<Arc<AppContext>>,
@@ -136,7 +140,7 @@ pub async fn outcome(
     Json(input): Json<Outcome>,
 ) -> Result<Json<Value>, ApiError> {
     validate_outcome(&input)?;
-    Ok(Json(
-        json!({"status":ctx.pull_queue.assignment(&input.action)?.map_or("expired", |a| a.outcome(input.status_code, input.body))}),
-    ))
+    let assignment = ctx.pull_queue.assignment(&input.action)?;
+    let status = assignment.map_or("expired", |a| a.outcome(input.status_code, input.body));
+    Ok(action_reply(&ctx, status))
 }

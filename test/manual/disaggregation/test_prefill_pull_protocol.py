@@ -35,7 +35,7 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
     async def asyncSetUp(self):
         self.addAsyncCleanup(self.cleanup)
         self.runners = []
-        self.router = None
+        self.routers = []
         self.agent = None
         self.tasks = []
         self.log = self.enterContext(tempfile.TemporaryFile(mode="w+"))
@@ -44,6 +44,7 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.prefills = []
         self.decodes = []
         self.aborts = []
+        self.decode_aborts = []
         self.executing = {}
         self.completed = {}
         self.allow_finish = asyncio.Event()
@@ -52,6 +53,9 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.prefill_status = 200
         self.p_url = await self.worker("prefill")
         self.d_url = await self.worker("decode")
+        self.router, self.router_url = await self.start_router(starvation_ms=1000)
+
+    async def start_router(self, *, starvation_ms):
         binary = Path(
             os.environ.get(
                 "SGL_ROUTER_BINARY",
@@ -63,8 +67,8 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        self.router_url = f"http://127.0.0.1:{port}"
-        self.router = await asyncio.create_subprocess_exec(
+        router_url = f"http://127.0.0.1:{port}"
+        router = await asyncio.create_subprocess_exec(
             str(binary),
             "--host",
             "127.0.0.1",
@@ -82,6 +86,8 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             "pull",
             "--pull-control-api-key",
             "pull-test-secret",
+            "--pull-starvation-ms",
+            str(starvation_ms),
             "--pd-stream-after-prefill",
             "--request-timeout-secs",
             "10",
@@ -90,6 +96,7 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             stdout=self.log,
             stderr=self.log,
         )
+        self.routers.append(router)
         # Presence is separate from capacity: in pull mode /readyz waits for a
         # live agent session, so send the fixture heartbeat once discovery has
         # registered the prefill worker, then wait for /readyz to return 200.
@@ -105,29 +112,31 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         }
         async with asyncio.timeout(15):
             while True:
-                if self.router.returncode is not None:
+                if router.returncode is not None:
                     self.log.seek(0)
                     self.fail(self.log.read())
                 try:
                     async with self.http.post(
-                        self.router_url + "/internal/pull/acquire",
+                        router_url + "/internal/pull/acquire",
                         headers={"Authorization": "Bearer pull-test-secret"},
                         json=heartbeat_body,
                     ) as response:
                         if response.status == 200:
-                            self.assertEqual(await response.json(), {"status": "empty"})
+                            heartbeat = await response.json()
+                            self.assertEqual(heartbeat["status"], "empty")
+                            self.assertTrue(heartbeat["router_instance_id"])
                             break
                 except aiohttp.ClientError:
                     pass
                 await asyncio.sleep(0.02)
             while True:
-                if self.router.returncode is not None:
+                if router.returncode is not None:
                     self.log.seek(0)
                     self.fail(self.log.read())
                 try:
-                    async with self.http.get(self.router_url + "/readyz") as response:
+                    async with self.http.get(router_url + "/readyz") as response:
                         if response.status == 200:
-                            break
+                            return router, router_url
                 except aiohttp.ClientError:
                     pass
                 await asyncio.sleep(0.02)
@@ -139,13 +148,15 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         await asyncio.gather(*self.tasks, return_exceptions=True)
         if self.agent is not None:
             await self.agent.close()
-        if self.router is not None and self.router.returncode is None:
-            self.router.terminate()
+        for router in self.routers:
+            if router.returncode is not None:
+                continue
+            router.terminate()
             try:
-                await asyncio.wait_for(self.router.wait(), 3)
+                await asyncio.wait_for(router.wait(), 3)
             except TimeoutError:
-                self.router.kill()
-                await self.router.wait()
+                router.kill()
+                await router.wait()
         await self.http.close()
         for runner in self.runners:
             await runner.cleanup()
@@ -183,10 +194,21 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 self.ledger.attach_request(body["prefill_pull_reservation_id"], req)
                 self.executing[rid] = req
                 self.prefills.append(body)
+                if self.prefill_status == 308:
+                    # Redirect after intake, leaving the body open. A replay
+                    # of /generate would hit the duplicate consumption check.
+                    response = web.StreamResponse(
+                        status=308, headers={"Location": "/generate"}
+                    )
+                    await response.prepare(request)
+                    await self.allow_finish.wait()
+                    return response
                 await self.allow_finish.wait()
                 if not self.hold_retirement:
                     self.ledger.retire(req)
-                self.completed.setdefault(rid, asyncio.Event()).set()
+                # An aborted prefill cannot publish KV to the waiting decode.
+                if self.prefill_status != 499:
+                    self.completed.setdefault(rid, asyncio.Event()).set()
                 return web.json_response(
                     (
                         {"error": "prefill rejected"}
@@ -206,7 +228,10 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             return web.json_response(result)
 
         async def abort(request):
-            self.abort((await request.json())["rid"])
+            rid = (await request.json())["rid"]
+            if mode == "decode":
+                self.decode_aborts.append(rid)
+            self.abort(rid)
             return web.json_response({})
 
         app = web.Application()
@@ -226,7 +251,7 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         # An abort notification deliberately does not release in-flight KV.
         self.aborts.append(rid)
 
-    async def start_agent(self, *, ready=lambda: True, poll_wait_ms=50):
+    async def start_agent(self, *, ready=lambda: True, poll_wait_ms=50, other_routers=()):
         async def budget(**kwargs):
             return self.ledger.control(
                 **kwargs,
@@ -236,7 +261,7 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
 
         self.agent = PrefillPullAgent(
             PrefillPullAgentConfig(
-                router_urls=(self.router_url,),
+                router_urls=(self.router_url, *other_routers),
                 worker_url=self.p_url,
                 local_url=self.p_url,
                 api_key="pull-test-secret",
@@ -252,12 +277,12 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         )
         await self.agent.start()
 
-    def generate(self, *, stream=False):
+    def generate(self, *, stream=False, router_url=None, tokens=3):
         async def send():
             async with self.http.post(
-                self.router_url + "/generate",
+                (router_url or self.router_url) + "/generate",
                 json={
-                    "input_ids": [1, 2, 3],
+                    "input_ids": list(range(1, tokens + 1)),
                     "sampling_params": {"max_new_tokens": 1},
                     "stream": stream,
                 },
@@ -299,12 +324,86 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.assertEqual((await second)[0], 200)
         self.assertEqual(len(self.prefills), 2)
 
+    def leave_room_for_short_requests(self):
+        self.ledger = PrefillWorkAdmission(max_tokens=16, max_requests=2)
+        # Leave 10 compute tokens and enough KV for a long head to hold.
+        grant = self.ledger.control(
+            action="reserve_and_bind",
+            reservation_id="busy",
+            assignment_id="busy",
+            request_id="busy",
+            tokens=6,
+            now=time.monotonic(),
+            capacity=PrefillCapacity(tokens=128, requests=4, metadata=4),
+        )
+        self.assertTrue(grant["success"])
+
+    async def test_backfill_serves_short_request_behind_another_routers_held_head(self):
+        """A second router's local hold used to hide short work throughout
+        the worker's backfill window, even when the agent resumed polling it."""
+        _, other = await self.start_router(starvation_ms=1600)
+        self.leave_room_for_short_requests()
+        first = self.generate(tokens=80)
+        second = self.generate(router_url=other, tokens=80)
+        await self.start_agent(poll_wait_ms=10000, other_routers=(other,))
+        # Both polls are open before A holds at 1 s. B starts holding at 1.6 s
+        # until 3.2 s, overlapping A's backfill window from 2 to 3 s.
+        await self.wait_for(lambda: other in self.agent._held_until)
+        short = self.generate(router_url=other)
+        self.assertEqual((await asyncio.wait_for(short, 1))[0], 200)
+        self.assertFalse(first.done())
+        self.assertFalse(second.done())
+        self.assertEqual([p["input_ids"] for p in self.prefills], [[1, 2, 3]])
+
+    async def test_late_offer_can_retry_in_the_first_short_backfill_window(self):
+        """A fixed 250 ms retry delay kept putting the short request back
+        into the next hold when each hold/backfill cycle lasted about 250 ms."""
+        _, holder = await self.start_router(starvation_ms=126)
+        self.leave_room_for_short_requests()
+        long = self.generate(router_url=holder, tokens=80)
+        await self.start_agent(poll_wait_ms=10000, other_routers=(holder,))
+        original = self.agent._control
+        rejected = []
+
+        async def track_control(router, action, body, **kwargs):
+            if router == self.router_url and action == "reject":
+                rejected.append(body["assignment_id"])
+            return await original(router, action, body, **kwargs)
+
+        self.agent._control = track_control
+        # The short request reaches a poll opened before the hold began.
+        await self.wait_for(
+            lambda: self.agent._other_hold_remaining(self.router_url) > 0.08
+        )
+        short = self.generate()
+        self.assertEqual((await asyncio.wait_for(short, 2))[0], 200)
+        self.assertEqual(len(rejected), 1)
+        self.assertFalse(long.done())
+        self.assertEqual([p["input_ids"] for p in self.prefills], [[1, 2, 3]])
+
     async def test_prefill_error_reaches_original_client(self):
         self.prefill_status = 422
         await self.start_agent()
         status, body = await self.generate()
         self.assertEqual(status, 422)
         self.assertEqual(json.loads(body), {"error": "prefill rejected"})
+
+    async def test_consumed_prefill_abort_cancels_waiting_decode(self):
+        """A consumed P can abort without publishing KV. D cannot finish first."""
+        self.prefill_status = 499
+        await self.start_agent()
+        for i, stream in enumerate((False, True), start=1):
+            self.allow_finish.clear()
+            request = self.generate(stream=stream)
+            await self.wait_for(lambda: len(self.decodes) == len(self.prefills) == i)
+            rid = self.prefills[-1]["rid"]
+            self.assertEqual(self.ledger.summary()["consumed"], 1)
+            self.allow_finish.set()
+            status, _ = await asyncio.wait_for(request, 3)
+            self.assertEqual(status, 499)
+            await self.wait_for(lambda: rid in self.decode_aborts)
+            self.assertEqual(self.ledger.reservations, {})
+            self.completed[rid].set()
 
     async def test_readiness_loss_requeues_an_offer_from_an_open_poll(self):
         """An unready P must return a late offer so it can run after recovery."""
@@ -353,6 +452,22 @@ class TestPrefillPullProtocol(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.allow_finish.set()
         self.assertEqual((await next_request)[0], 200)
         self.assertNotEqual(self.prefills[1]["rid"], rid)
+        self.assertEqual(self.ledger.reservations, {})
+
+    async def test_prefill_redirect_after_intake_keeps_consumed_kv(self):
+        """A redirect can arrive after the scheduler owns the grant. Fail
+        on the headers and leave KV charged until safe retirement."""
+        self.prefill_status = 308
+        self.allow_finish.clear()
+        await self.start_agent()
+        status, _ = await asyncio.wait_for(self.generate(), 3)
+        self.assertEqual(status, 502)
+        rid = self.prefills[0]["rid"]
+        self.assertIn(rid, self.aborts)
+        self.assertEqual(self.ledger.summary()["consumed"], 1)
+        self.assertFalse(self.agent._pending_releases)
+        self.ledger.retire(self.executing[rid])
+        self.assertEqual(self.ledger.reservations, {})
 
     async def test_sigterm_drain_lets_a_claimed_request_finish(self):
         """Graceful shutdown stopped accepting connections while a claimed

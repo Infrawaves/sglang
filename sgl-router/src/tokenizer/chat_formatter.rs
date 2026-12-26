@@ -1159,7 +1159,7 @@ mod tests {
         assert_eq!(
             rendered,
             json!([
-                {"role": "user", "content": "hi"},
+                {"role": "user", "content": "hi", "name": "bob"},
                 {"role": "assistant", "content": "", "name": "a", "tool_call_id": "c1"},
                 {"role": "user", "content": "again"}
             ])

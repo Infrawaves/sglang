@@ -3323,12 +3323,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         raises ValueError/HTTPException for non-stream aborts."""
         finish_reason = out["meta_info"]["finish_reason"]
 
+        if finish_reason.get("type") != "abort":
+            return None
         status_code = finish_reason.get("status_code")
         if (
-            finish_reason.get("type") != "abort"
-            or status_code is None
-            or not HTTPStatus.BAD_REQUEST <= status_code < 600
+            status_code is None
+            and not is_stream
+            and getattr(state.obj, "prefill_pull_reservation_id", None)
+            and get_disagg().prefill_pull_router is not None
         ):
+            # The agent drains successful responses without parsing the body.
+            # Surface a scheduler cancellation as client cancellation over HTTP.
+            status_code = 499
+        if status_code is None or not HTTPStatus.BAD_REQUEST <= status_code < 600:
             return None
 
         # A newer request may already be using the same rid.
@@ -3342,7 +3349,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if status_code == HTTPStatus.BAD_REQUEST:
                 raise ValueError(finish_reason["message"])
             raise fastapi.HTTPException(
-                status_code=status_code, detail=finish_reason["message"]
+                status_code=status_code,
+                detail=finish_reason.get("message") or "Aborted",
             )
         return out
 
@@ -3376,7 +3384,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             # Skipped by _skip_dispatch_if_aborted. Finish it here, once the
             # waiter holds its state, as the scheduler finishes a queued abort.
-            self._handle_abort_req(AbortReq(rid=obj.rid))
+            abort = AbortReq(rid=obj.rid)
+            if get_disagg().prefill_pull_router is not None and getattr(
+                obj, "prefill_pull_reservation_id", None
+            ):
+                # The local pull agent treats a 2xx as proof of consumption.
+                # This grant is still bound and only the agent can release it.
+                abort.finished_reason = {
+                    "type": "abort",
+                    "message": "Prefill aborted before scheduler dispatch",
+                    "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                }
+            self._handle_abort_req(abort)
         return self._stream_one_response(obj=obj, state=state, request=request)
 
     async def _stream_one_response(

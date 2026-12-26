@@ -429,6 +429,32 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
 class TestRidToStateCleanupOnAbort(CustomTestCase):
     """Test that _handle_abort_req removes rid from rid_to_state."""
 
+    def test_dispatched_pull_abort_without_status_fails_local_generate(self):
+        """A consumed Pull's native abort must reach the agent as HTTP 499."""
+        tm = _make_tm_for_generate(self)
+
+        async def drive(reservation_id, stream):
+            state = _make_req_state("dispatched")
+            state.dispatched = True
+            state.obj.stream = stream
+            state.obj.prefill_pull_reservation_id = reservation_id
+            tm.rid_to_state[state.obj.rid] = state
+            waiter = tm._wait_one_response(state.obj)
+            abort = _make_abort_req(state.obj.rid)
+            abort.finished_reason["status_code"] = None
+            tm._handle_abort_req(abort)
+            return await anext(waiter)
+
+        with get_disagg().override(prefill_pull_router="http://router:8000"):
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(drive("reservation", False))
+            self.assertEqual(error.exception.status_code, 499)
+            self.assertEqual(error.exception.detail, "Aborted")
+            for reservation, stream in ((None, False), ("reservation", True)):
+                out = asyncio.run(drive(reservation, stream))
+                self.assertEqual(out["meta_info"]["finish_reason"]["type"], "abort")
+        self.assertNotIn("dispatched", tm.rid_to_state)
+
     def test_abort_removes_rid_from_state(self):
         """An abort must release its adapter even when no response waiter remains."""
 
@@ -1649,6 +1675,29 @@ class TestAbortBeforeDispatch(CustomTestCase):
         self.assertIs(
             tm._dispatch_to_scheduler.call_args_list[1].args[0], tokenized["held"]
         )
+
+    def test_aborted_pull_before_dispatch_fails_the_local_generate(self):
+        """A synthesized HTTP 200 abort made the agent skip release, even
+        though the scheduler never received the request to consume its grant."""
+        tm = self._make_tm(self)
+        tm.server_status = ServerStatus.Up
+        obj = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            rid="aborted_pull",
+            prefill_pull_reservation_id="reservation",
+            prefill_pull_assignment_id="assignment",
+        )
+
+        async def tokenize(obj):
+            tm.abort_request(abort_all=True)
+            return SimpleNamespace(rid=obj.rid, mm_inputs=None)
+
+        tm._tokenize_one_request = tokenize
+        with get_disagg().override(prefill_pull_router="http://router:8000"):
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(tm.generate_request(obj).__anext__())
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertNotIn(obj.rid, tm.rid_to_state)
 
     def test_batch_dispatches_only_requests_not_aborted(self):
         tm = self._make_tm(self)

@@ -3,17 +3,19 @@
 
 //! Bounded router-owned requests and fenced, idempotent pull assignments.
 //! A committed assignment is never made available to a second prefill worker.
+use crate::buckets_reorg::{Bucket, BucketGroups};
 use crate::config::PullConfig;
+use crate::discovery::WorkerMode;
 use crate::health::circuit_breaker::{CircuitBreaker, OwnedCircuitPermit};
 use crate::server::error::ApiError;
-use crate::workers::Worker;
+use crate::workers::{Worker, WorkerRegistry};
 use axum::body::Body;
 use axum::http::{HeaderMap, Response, StatusCode};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
@@ -57,6 +59,23 @@ pub struct Acquire {
     #[serde(default = "one")]
     pub max_offered: usize,
     pub wait_ms: u64,
+    /// A shared worker can be in a backfill window set by another router.
+    /// Fix its end once at receipt so long-poll rescans cannot extend it.
+    #[serde(
+        default,
+        rename = "backfill_remaining_ms",
+        deserialize_with = "poll_deadline"
+    )]
+    pub backfill_until: Option<Instant>,
+}
+
+const MAX_POLL_MS: u64 = 30_000;
+
+fn poll_deadline<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Instant>, D::Error> {
+    let ms = u64::deserialize(deserializer)?.min(MAX_POLL_MS);
+    Ok((ms > 0).then(|| Instant::now() + Duration::from_millis(ms)))
 }
 
 impl Acquire {
@@ -95,11 +114,35 @@ pub struct Action {
 }
 
 #[derive(Deserialize)]
+pub struct Reject {
+    #[serde(flatten)]
+    pub action: Action,
+    /// A poll opened before another router's hold may return an offer
+    /// during it. The same worker can claim again when the hold ends.
+    #[serde(
+        default,
+        rename = "hold_remaining_ms",
+        deserialize_with = "poll_deadline"
+    )]
+    pub hold_until: Option<Instant>,
+}
+
+#[derive(Deserialize)]
 pub struct Outcome {
     #[serde(flatten)]
     pub action: Action,
     pub status_code: u16,
     pub body: String,
+}
+
+/// These all report "expired" to agents. Only a published offer timing out renews
+/// the client's no-claim timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfferExpiry {
+    LeaseElapsed,
+    Rejected,
+    HeldElsewhere(Instant),
+    Replaced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +151,7 @@ enum Phase {
     Committed,
     Completed,
     Cancelled,
-    Expired,
+    Expired(OfferExpiry),
 }
 impl Phase {
     fn name(self) -> &'static str {
@@ -117,11 +160,11 @@ impl Phase {
             Self::Committed => "committed",
             Self::Completed => "completed",
             Self::Cancelled => "cancelled",
-            Self::Expired => "expired",
+            Self::Expired(_) => "expired",
         }
     }
     fn terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Cancelled | Self::Expired)
+        matches!(self, Self::Completed | Self::Cancelled | Self::Expired(_))
     }
 }
 /// Cumulative pull counters, rendered on `/metrics` scrape.
@@ -145,11 +188,44 @@ fn micros(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Only an outstanding offer needs these identities and its selected groups.
+/// An in-place Service change need not invalidate an offer if another Service
+/// in the same group still matches.
+struct OfferedPair {
+    workers: [Arc<Worker>; 2],
+    services: [Option<HashSet<String>>; 2],
+}
+
+impl OfferedPair {
+    /// Called once under the registry write lock and the assignment lock.
+    fn admit_decode(&self) -> Result<OwnedCircuitPermit, OfferExpiry> {
+        let [prefill, decode] = &self.workers;
+        if prefill.mode() != WorkerMode::Prefill
+            || decode.mode() != WorkerMode::Decode
+            || self
+                .workers
+                .iter()
+                .zip(&self.services)
+                .any(|(worker, filter)| {
+                    filter
+                        .as_ref()
+                        .is_some_and(|services| !worker.matches_services(services))
+                })
+        {
+            return Err(OfferExpiry::Replaced);
+        }
+        // Another offer may have claimed the last recovery probe while the
+        // agent was binding capacity. It is still safe to reselect now.
+        decode.breaker.acquire_owned().ok_or(OfferExpiry::Replaced)
+    }
+}
+
 struct AssignmentState {
     phase: Phase,
     offer: Option<Offer>,
     prefill_permit: Option<OwnedCircuitPermit>,
-    prefill_worker: Option<Weak<Worker>>,
+    offered_pair: Option<Arc<OfferedPair>>,
+    decode_permit: Option<OwnedCircuitPermit>,
     outcome: Option<(u16, String)>,
     /// Set once the client's response ended while still committed. The
     /// background prefill task still needs its outcome before this deadline.
@@ -213,12 +289,18 @@ impl Assignment {
         }
         if to.terminal() && !state.phase.terminal() {
             drop(state.prefill_permit.take());
+            // P can finish before the dispatch task wakes to send D.
+            if to != Phase::Completed {
+                state.decode_permit = None;
+            }
             // A leaf lock: nothing holding it takes an assignment or queue lock.
             self.retired
                 .lock()
                 .unwrap()
                 .push_back((Instant::now(), self.id.clone()));
         }
+        // Only the first accept needs the original registration identities.
+        state.offered_pair = None;
         state.phase = to;
         let c = &self.counters;
         match to {
@@ -236,7 +318,7 @@ impl Assignment {
             Phase::Cancelled => {
                 c.cancelled.fetch_add(1, Ordering::Relaxed);
             }
-            Phase::Expired => {
+            Phase::Expired(_) => {
                 c.expired.fetch_add(1, Ordering::Relaxed);
             }
             Phase::Offered => {}
@@ -245,13 +327,23 @@ impl Assignment {
     fn state(&self) -> std::sync::MutexGuard<'_, AssignmentState> {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
-        if state.phase == Phase::Offered && now >= self.expires {
-            self.transition(&mut state, Phase::Expired);
-            state.offer = None;
-            self.notify_changed();
-        }
+        self.expire_offer_locked(&mut state, now);
         self.expire_orphan_locked(&mut state, now);
         state
+    }
+    fn expire_offer_locked(&self, state: &mut AssignmentState, now: Instant) {
+        if state.phase == Phase::Offered && now >= self.expires {
+            // A timeout during pair selection or serialization is an admission
+            // failure. The agent never got a lease to accept, so retain both
+            // the original claim deadline and the elapsed affinity credit.
+            let reason = if state.offer.take().is_some() {
+                OfferExpiry::LeaseElapsed
+            } else {
+                OfferExpiry::Rejected
+            };
+            self.transition(state, Phase::Expired(reason));
+            self.notify_changed();
+        }
     }
     fn expire_orphan(&self, now: Instant) {
         let mut state = self.state.lock().unwrap();
@@ -267,18 +359,56 @@ impl Assignment {
         self.state().phase.name()
     }
     pub fn expired(&self) -> bool {
-        self.state().phase == Phase::Expired
+        self.expiry_reason().is_some()
+    }
+    pub(crate) fn expiry_reason(&self) -> Option<OfferExpiry> {
+        match self.state().phase {
+            Phase::Expired(reason) => Some(reason),
+            _ => None,
+        }
     }
     /// Attach admission before publishing the offer. P may finish after D's
     /// response ends, so the assignment owns the permit until its terminal state.
-    pub fn admit_prefill(&self, worker: &Arc<Worker>) -> bool {
+    pub(crate) fn admit_pair(
+        &self,
+        prefill: &Arc<Worker>,
+        decode: &Arc<Worker>,
+        bucket: &Bucket,
+    ) -> bool {
+        let BucketGroups::Pd {
+            prefill: p_group,
+            decode: d_group,
+        } = &bucket.groups
+        else {
+            return false;
+        };
         let mut state = self.state();
-        if state.phase != Phase::Offered || state.prefill_permit.is_some() {
+        if state.phase != Phase::Offered
+            || state.prefill_permit.is_some()
+            || prefill.url.trim_end_matches('/') != self.worker_url
+            || prefill.dp_ranks() != 1
+        {
             return false;
         }
-        state.prefill_permit = worker.breaker.acquire_owned();
-        state.prefill_worker = Some(Arc::downgrade(worker));
-        state.prefill_permit.is_some()
+        let Some(permit) = prefill.breaker.acquire_owned() else {
+            return false;
+        };
+        state.prefill_permit = Some(permit);
+        state.offered_pair = Some(Arc::new(OfferedPair {
+            workers: [prefill.clone(), decode.clone()],
+            services: [
+                p_group.worker_services.clone(),
+                d_group.worker_services.clone(),
+            ],
+        }));
+        true
+    }
+
+    pub(crate) fn take_decode_permit(&self) -> Result<OwnedCircuitPermit, ApiError> {
+        self.state()
+            .decode_permit
+            .take()
+            .ok_or(ApiError::PullAssignmentCancelled)
     }
     pub fn cancel(&self) {
         let mut state = self.state();
@@ -292,22 +422,35 @@ impl Assignment {
         self.cancel();
         // The client can leave after P reports but before response() consumes
         // it. Preserve its classification without retaining the full body.
-        self.state().compact_outcome();
+        let mut state = self.state();
+        state.decode_permit = None;
+        state.compact_outcome();
     }
     /// Production commits through [`PullQueue::accept`], which also leaves the FIFO.
     #[cfg(test)]
     fn accept(&self) -> &'static str {
         self.accept_if(true)
     }
-    fn accept_if(&self, worker_registered: bool) -> &'static str {
+    fn accept_if(&self, pair_registered: bool) -> &'static str {
         let mut state = self.state();
         if state.phase == Phase::Offered && state.offer.is_some() {
             // Recheck registration only for the first commit. A repeated accept
-            // must preserve a committed assignment even after its P disappears.
-            let phase = if worker_registered {
-                Phase::Committed
+            // must preserve a committed assignment even after either worker disappears.
+            let phase = if !pair_registered {
+                Phase::Expired(OfferExpiry::Replaced)
             } else {
-                Phase::Expired
+                match state
+                    .offered_pair
+                    .as_deref()
+                    .map(OfferedPair::admit_decode)
+                    .transpose()
+                {
+                    Ok(permit) => {
+                        state.decode_permit = permit;
+                        Phase::Committed
+                    }
+                    Err(reason) => Phase::Expired(reason),
+                }
             };
             self.transition(&mut state, phase);
             state.offer = None;
@@ -315,19 +458,13 @@ impl Assignment {
         }
         state.phase.name()
     }
-    /// An offer belongs to the exact P instance selected before it was published.
-    /// Re-registering the URL must not authorize work on its replacement.
-    pub fn offered_to(&self, worker: &Arc<Worker>) -> bool {
-        self.state()
-            .prefill_worker
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|offered| Arc::ptr_eq(&offered, worker))
-    }
     pub fn reject(&self) -> &'static str {
+        self.reject_with(OfferExpiry::Rejected)
+    }
+    pub(crate) fn reject_with(&self, reason: OfferExpiry) -> &'static str {
         let mut state = self.state();
         let to = match state.phase {
-            Phase::Offered => Phase::Expired,
+            Phase::Offered => Phase::Expired(reason),
             Phase::Committed => {
                 state.prefill_cancelled = true;
                 Phase::Cancelled
@@ -355,7 +492,7 @@ impl Assignment {
                 self.transition(&mut state, Phase::Completed);
             }
             // No execution was authorized; let the waiting client reoffer safely.
-            Phase::Offered => self.transition(&mut state, Phase::Expired),
+            Phase::Offered => self.transition(&mut state, Phase::Expired(OfferExpiry::Rejected)),
             _ => {}
         }
         state.offer = None;
@@ -397,15 +534,15 @@ impl Assignment {
         // Must match what the agent forwards to its local /generate
         // (`PrefillPullAgent._execute`): trace context only.
         let headers = ["traceparent", "tracestate", "baggage"]
-        .into_iter()
-        .filter_map(|name| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| v.len() <= 4096)
-                .map(|v| (name.to_owned(), v.to_owned()))
-        })
-        .collect();
+            .into_iter()
+            .filter_map(|name| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| v.len() <= 4096)
+                    .map(|v| (name.to_owned(), v.to_owned()))
+            })
+            .collect();
         {
             let mut state = self.state();
             if state.phase == Phase::Offered {
@@ -465,10 +602,12 @@ impl Assignment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unclaimed {
     Nothing,
+    /// Intake closed and no queued or uncommitted work can return.
+    Drained,
     /// The breaker is open or already has a recovery probe.
     BreakerUnavailable,
     /// A starved request this worker cannot fit yet holds it back.
-    Held,
+    Held(Instant),
 }
 
 /// What one acquire long poll ended with.
@@ -478,7 +617,7 @@ pub enum Polled {
     Empty,
     /// Held back for a starved request: the worker should ask its scheduler
     /// for fresher room and poll again soon, not wait out a long poll.
-    Held,
+    Held(Instant),
     /// A claimed request was undone before an offer could be published (for
     /// example, decode unavailable or client disconnect): the worker should
     /// retry after a short backoff instead of sleeping the full retry interval.
@@ -514,6 +653,72 @@ impl QuotaHold {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deferral {
+    RemotePrefix,
+    HotterRequest,
+}
+
+/// Disjoint intervals during which fitting polls deferred to cache affinity.
+/// Times are offsets from enqueue, bounded by the original affinity window.
+#[derive(Default)]
+struct AffinityWait {
+    elapsed: Duration,
+    since: Option<Duration>,
+    skipped: HashMap<String, Deferral>,
+}
+
+impl AffinityWait {
+    fn defer(&mut self, worker: &str, age: Duration, reason: Deferral) {
+        self.since.get_or_insert(age);
+        if let Some(previous) = self.skipped.get_mut(worker) {
+            *previous = reason;
+        } else {
+            self.skipped.insert(worker.to_owned(), reason);
+        }
+    }
+
+    fn stop(&mut self, age: Duration) {
+        if let Some(since) = self.since.take() {
+            self.elapsed += age.saturating_sub(since);
+            self.skipped.clear();
+        }
+    }
+
+    // Losing one of several fitting workers does not end a shared interval
+    // while another one is still waiting for a better cache.
+    fn refresh(
+        &mut self,
+        eligible: &HashSet<String>,
+        matched: &HashMap<String, usize>,
+        age: Duration,
+    ) {
+        if self.since.is_none() {
+            return;
+        }
+        let best = matched.values().copied().max().unwrap_or(0);
+        // Local overtaking compares two requests, not two workers' hits on
+        // the same request. It survives a refresh while the claimant remains.
+        self.skipped.retain(|worker, reason| {
+            eligible.contains(worker)
+                && (*reason == Deferral::HotterRequest
+                    || matched.get(worker).copied().unwrap_or(0) < best)
+        });
+        if self.skipped.is_empty() {
+            self.stop(age);
+        }
+    }
+
+    /// While deferred, project through the window. A refresh can shorten it.
+    fn credit(&self, window: Duration) -> Option<Duration> {
+        let active = self
+            .since
+            .map_or(Duration::ZERO, |since| window.saturating_sub(since));
+        let total = self.elapsed.saturating_add(active).min(window);
+        (!total.is_zero()).then_some(total)
+    }
+}
+
 struct Pending {
     eligible: HashSet<String>,
     tokens: usize,
@@ -522,11 +727,26 @@ struct Pending {
     claims: mpsc::UnboundedSender<Arc<Assignment>>,
     current: Option<Arc<Assignment>>,
     enqueued: Instant,
-    /// Prompt tokens each eligible worker held cached at enqueue, by URL.
+    affinity_wait: AffinityWait,
+    /// Latest cached prompt token counts by eligible worker URL.
     matched: HashMap<String, usize>,
-    /// Skipped by claims until then, after its decode could not admit it.
-    not_before: Option<Instant>,
+    /// Admission rejected this claimant or its compatible decode group.
+    retry_after: HashMap<String, Instant>,
 }
+
+impl Pending {
+    fn backed_off_until(&self, worker: &str, now: Instant) -> Option<Instant> {
+        self.retry_after.get(worker).copied().filter(|&at| at > now)
+    }
+
+    fn prefers_other(&self, worker: &str, now: Instant) -> bool {
+        let mine = self.matched.get(worker).copied().unwrap_or(0);
+        self.matched
+            .iter()
+            .any(|(url, &tokens)| tokens > mine && self.backed_off_until(url, now).is_none())
+    }
+}
+
 #[derive(Default)]
 struct QueueState {
     /// Set once shutdown stops new intake; held requests still finish.
@@ -550,6 +770,9 @@ struct QueueState {
     /// Last valid acquire or zero-budget heartbeat per worker. Separate from
     /// capacity, so a saturated P can remain an eligible queue destination.
     last_poll: HashMap<String, Instant>,
+    /// A worker gets a full backfill window after its last advertised hold,
+    /// even if the oldest waiting request changes in the meantime.
+    last_hold_end: HashMap<String, Instant>,
 }
 /// Agents heartbeat every 10 s even while their scheduler has no capacity.
 /// Allow a missed heartbeat and the control timeout before dropping eligibility.
@@ -578,6 +801,13 @@ const TOMBSTONE_TTL: Duration = Duration::from_secs(600);
 const MAX_RETIRED_EPOCHS: usize = 128;
 
 impl QueueState {
+    fn active_urls(&self, now: Instant) -> impl Iterator<Item = &String> {
+        self.last_poll
+            .iter()
+            .filter(move |(_, at)| now.saturating_duration_since(**at) < WORKER_LIVE_FOR)
+            .map(|(url, _)| url)
+    }
+
     /// Drops the epoch fence and grant history of workers that stopped polling
     /// and hold no live assignment, so worker churn under discovery stays bounded.
     fn forget_idle_workers(&mut self, now: Instant) {
@@ -593,12 +823,14 @@ impl QueueState {
                 self.last_poll.remove(&url);
                 self.epochs.remove(&url);
                 self.largest_grant.remove(&url);
+                self.last_hold_end.remove(&url);
             }
         }
     }
 }
 
 pub struct PullQueue {
+    pub(crate) instance_id: String,
     limits: PullConfig,
     state: Mutex<QueueState>,
     changed: Arc<Notify>,
@@ -611,6 +843,7 @@ pub struct PullQueue {
 impl PullQueue {
     pub fn new(limits: PullConfig) -> Arc<Self> {
         Arc::new(Self {
+            instance_id: uuid::Uuid::new_v4().to_string(),
             limits,
             state: Mutex::new(QueueState::default()),
             changed: Arc::new(Notify::new()),
@@ -629,6 +862,14 @@ impl PullQueue {
         // are: otherwise an enqueue past its check could land after drained()
         // saw an empty queue and the listener closed.
         self.state.lock().unwrap().closing = true;
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn check_open(&self) -> Result<(), ApiError> {
+        if self.state.lock().unwrap().closing {
+            return Err(ApiError::PullDraining);
+        }
+        Ok(())
     }
 
     /// Resolves once no request is held: every queued, claimed or decoding
@@ -690,10 +931,17 @@ impl PullQueue {
         self.state
             .lock()
             .unwrap()
-            .last_poll
-            .iter()
-            .filter(|(_, at)| now.saturating_duration_since(**at) < WORKER_LIVE_FOR)
-            .map(|(url, _)| url.clone())
+            .active_urls(now)
+            .cloned()
+            .collect()
+    }
+
+    /// Snapshot presence and identity together for the shared fleet fingerprint.
+    pub(crate) fn active_worker_epochs(&self) -> HashMap<String, String> {
+        let state = self.state.lock().unwrap();
+        state
+            .active_urls(Instant::now())
+            .map(|url| (url.clone(), state.epochs[url].0.clone()))
             .collect()
     }
 
@@ -868,8 +1116,9 @@ impl PullQueue {
                 claims,
                 current: None,
                 enqueued: Instant::now(),
+                affinity_wait: AffinityWait::default(),
                 matched,
-                not_before: None,
+                retry_after: HashMap::new(),
             },
         );
         state.fifo.push_back(id.clone());
@@ -897,6 +1146,17 @@ impl PullQueue {
     ) {
         let mut state = self.state.lock().unwrap();
         if let Some(p) = state.pending.get_mut(&lease.id) {
+            let age = tokio::time::Instant::now()
+                .into_std()
+                .saturating_duration_since(p.enqueued);
+            p.affinity_wait.refresh(
+                &eligible,
+                &matched,
+                age.min(Duration::from_millis(self.limits.affinity_max_wait_ms)),
+            );
+            if p.eligible == eligible && p.matched == matched {
+                return;
+            }
             p.eligible = eligible;
             p.matched = matched;
             self.changed.notify_waiters();
@@ -907,83 +1167,142 @@ impl PullQueue {
         self.requeue_at(lease, None);
     }
 
-    /// Like [`Self::requeue`], but claims skip the request for `delay`; it keeps
-    /// its FIFO position.
+    /// Keep the FIFO position and cool down only the failed claimant. Another
+    /// prefill may have a different set of compatible decode workers.
     pub fn requeue_after(&self, lease: &RequestLease, delay: Duration) {
         self.requeue_at(lease, Some(Instant::now() + delay));
     }
 
-    fn requeue_at(&self, lease: &RequestLease, not_before: Option<Instant>) {
+    pub(crate) fn requeue_at(&self, lease: &RequestLease, not_before: Option<Instant>) {
         let mut state = self.state.lock().unwrap();
-        if let Some(p) = state.pending.get_mut(&lease.id) {
-            if p.current.as_ref().is_some_and(|a| a.expired()) {
-                // Its original queue position remains reserved while offered.
-                // Only an uncommitted attempt can return to the waiting set.
-                p.current = None;
-                p.not_before = not_before;
-                self.changed.notify_waiters();
+        let Some(p) = state.pending.get_mut(&lease.id) else {
+            return;
+        };
+        let Some(failed) = p.current.as_ref() else {
+            return;
+        };
+        // Only an uncommitted attempt can return to its original FIFO position.
+        let Some(reason) = failed.expiry_reason() else {
+            return;
+        };
+        let now = Instant::now();
+        p.retry_after.retain(|_, until| *until > now);
+        if let Some(until) = not_before.filter(|&at| at > now) {
+            p.retry_after.insert(failed.worker_url.clone(), until);
+        }
+        // All other retries retain the original deadline and the time
+        // already spent waiting for prefix affinity.
+        if reason == OfferExpiry::LeaseElapsed {
+            p.affinity_wait = AffinityWait::default();
+        }
+        p.current = None;
+        self.changed.notify_waiters();
+    }
+
+    // A new queue head cannot extend its predecessor's hold or skip its
+    // backfill window. Long polls use the same boundaries as selection.
+    fn hold_window(
+        &self,
+        enqueued: Instant,
+        now: Instant,
+        last_end: Option<Instant>,
+        backfill_until: Option<Instant>,
+    ) -> (bool, Option<Instant>) {
+        let period = u128::from(self.limits.starvation_ms);
+        if period == 0 {
+            return (false, None);
+        }
+        // Ignore a staggered local hold during the agent's shared backfill.
+        // An open poll must reconsider the local head when that window ends.
+        if let Some(until) = backfill_until.filter(|&until| until > now) {
+            return (false, Some(until));
+        }
+        if let Some(end) = last_end {
+            if now >= end && now.duration_since(end).as_millis() < period {
+                return (
+                    false,
+                    end.checked_add(Duration::from_millis(self.limits.starvation_ms)),
+                );
             }
         }
+        let window = now.saturating_duration_since(enqueued).as_millis() / period;
+        let next = u64::try_from((window + 1) * period)
+            .ok()
+            .and_then(|ms| enqueued.checked_add(Duration::from_millis(ms)));
+        let holding = window % 2 == 1;
+        let boundary = match (last_end, next) {
+            (Some(end), Some(next)) if holding && end > now => Some(end.min(next)),
+            _ => next,
+        };
+        (holding, boundary)
     }
+
     /// FIFO position of the request this worker should claim, if any.
     ///
     /// The queue is in enqueue order, so requests past the affinity wait form
     /// its head: the first that fits is taken as is. Among younger requests,
     /// the first `AFFINITY_SCAN` that fit are compared and the longest prefix
     /// hit on this worker wins, FIFO on ties; one whose prefix another worker
-    /// holds longer is left for that worker until it ages. A request starved
-    /// past `starvation_ms` that this worker has ever had room for stops it
-    /// from claiming anything younger, so its headroom can grow to fit.
+    /// holds longer is left for that worker until it ages. Only the oldest
+    /// feasible waiter can hold the worker during a drain window.
     fn select(
         &self,
-        state: &QueueState,
+        state: &mut QueueState,
         input: &Acquire,
         largest_grant: usize,
         now: Instant,
     ) -> Result<usize, Unclaimed> {
         let affinity_wait = Duration::from_millis(self.limits.affinity_max_wait_ms);
-        let starvation = Duration::from_millis(self.limits.starvation_ms);
+        let mut checked_hold = false;
         let worker = input.worker_url.as_str();
+        let eligible = |p: &Pending| {
+            p.current.is_none()
+                && p.eligible.contains(worker)
+                && p.backed_off_until(worker, now).is_none()
+        };
         let mut pick: Option<(usize, usize)> = None;
         let mut compared = 0;
+        let mut first_local = None;
         for (position, id) in state.fifo.iter().enumerate() {
-            let Some(p) = state.pending.get(id) else {
+            let Some(p) = state.pending.get_mut(id) else {
                 continue;
             };
-            if p.current.is_some()
-                || !p.eligible.contains(worker)
-                || p.not_before.is_some_and(|at| now < at)
-            {
+            if !eligible(p) {
                 continue;
             }
             let waited = now.saturating_duration_since(p.enqueued);
             if !input.fits(p.tokens) {
-                // Hold this worker back for one more starvation period at
-                // most. Unbounded, it could stall the whole queue: other
-                // routers and push traffic keep using the room this router
-                // waits for, so it may never appear.
-                let holding = waited >= starvation && waited < starvation.saturating_mul(2);
-                if pick.is_none() && holding && p.tokens <= largest_grant {
-                    return Err(Unclaimed::Held);
+                if !checked_hold && pick.is_none() && p.tokens <= largest_grant {
+                    checked_hold = true;
+                    let last_end = state.last_hold_end.get(worker).copied();
+                    if let (true, Some(until)) =
+                        self.hold_window(p.enqueued, now, last_end, input.backfill_until)
+                    {
+                        if last_end != Some(until) {
+                            state.last_hold_end.insert(worker.to_owned(), until);
+                        }
+                        return Err(Unclaimed::Held(until));
+                    }
                 }
                 continue;
             }
             if waited >= affinity_wait {
-                return Ok(pick.map_or(position, |(chosen, _)| chosen));
+                pick.get_or_insert((position, 0));
+                break;
             }
-            let mine = p.matched.get(worker).copied().unwrap_or(0);
-            let elsewhere = p
-                .matched
-                .iter()
-                .filter(|(url, _)| url.as_str() != worker)
-                .map(|(_, &tokens)| tokens)
-                .max()
-                .unwrap_or(0);
             // One left for another worker's longer prefix does not use up the
             // scan, or a run of them could hide the next request this worker fits.
-            if elsewhere > mine {
+            if p.prefers_other(worker, now) {
+                // Before the first local candidate this request is guaranteed
+                // to lose a turn, even if the poll later ends in a hold.
+                if pick.is_none() {
+                    p.affinity_wait
+                        .defer(worker, waited, Deferral::RemotePrefix);
+                }
                 continue;
             }
+            let mine = p.matched.get(worker).copied().unwrap_or(0);
+            first_local.get_or_insert(position);
             if pick.is_none_or(|(_, best)| mine > best) {
                 pick = Some((position, mine));
             }
@@ -992,7 +1311,24 @@ impl PullQueue {
                 break;
             }
         }
-        pick.map(|(position, _)| position).ok_or(Unclaimed::Nothing)
+        let (chosen, _) = pick.ok_or(Unclaimed::Nothing)?;
+        // Only a later winner needs a second pass. The overtaken range can
+        // contain arbitrarily many remote hits, so avoid buffering positions.
+        for id in state.fifo.range(first_local.unwrap_or(chosen)..chosen) {
+            let Some(p) = state.pending.get_mut(id) else {
+                continue;
+            };
+            if eligible(p) && input.fits(p.tokens) {
+                let waited = now.saturating_duration_since(p.enqueued);
+                let reason = if p.prefers_other(worker, now) {
+                    Deferral::RemotePrefix
+                } else {
+                    Deferral::HotterRequest
+                };
+                p.affinity_wait.defer(worker, waited, reason);
+            }
+        }
+        Ok(chosen)
     }
 
     #[cfg(test)]
@@ -1047,11 +1383,12 @@ impl PullQueue {
                 // flags). The old epoch's largest grant would let a request
                 // it can no longer fit hold back the shorter ones behind it.
                 state.largest_grant.remove(&input.worker_url);
+                state.last_hold_end.remove(&input.worker_url);
                 for a in live(&mut state.by_worker, &input.worker_url) {
                     // Losing an agent session revokes uncommitted offers so
                     // their clients can requeue. Committed work stays cancelled:
                     // an epoch change cannot prove that execution has stopped.
-                    a.reject();
+                    a.reject_with(OfferExpiry::Replaced);
                 }
             }
         } else {
@@ -1082,12 +1419,16 @@ impl PullQueue {
         // A retried poll of a live assignment gets it back. Once terminal, a
         // retry may claim afresh: the agent reserves only after an offer, and
         // a lost offer that expired has been returned to the queue.
+        let drained = state.closing && state.fifo.is_empty();
         let mine = live(&mut state.by_worker, &input.worker_url);
         if let Some(a) = mine
             .iter()
             .find(|a| a.epoch == input.worker_epoch && a.poll_id == input.poll_id)
         {
             return Ok(Ok(a.clone()));
+        }
+        if drained {
+            return Ok(Err(Unclaimed::Drained));
         }
         // An offered probe already occupies the half-open slot. Its poll can
         // still be retried, but a new poll must wait for the breaker to admit.
@@ -1109,7 +1450,7 @@ impl PullQueue {
             *largest = (*largest).max(input.max_tokens);
             *largest
         };
-        let position = match self.select(&state, input, largest_grant, now) {
+        let position = match self.select(&mut state, input, largest_grant, now) {
             Ok(position) => position,
             Err(unclaimed) => return Ok(Err(unclaimed)),
         };
@@ -1127,7 +1468,8 @@ impl PullQueue {
                 phase: Phase::Offered,
                 offer: None,
                 prefill_permit: None,
-                prefill_worker: None,
+                offered_pair: None,
+                decode_permit: None,
                 outcome: None,
                 orphaned_until: None,
                 prefill_cancelled: false,
@@ -1142,6 +1484,10 @@ impl PullQueue {
             retired: self.retired.clone(),
         });
         self.counters.offered.fetch_add(1, Ordering::Relaxed);
+        p.affinity_wait.stop(
+            now.saturating_duration_since(p.enqueued)
+                .min(Duration::from_millis(self.limits.affinity_max_wait_ms)),
+        );
         p.current = Some(assignment.clone());
         let _ = p.claims.send(assignment.clone());
         state
@@ -1163,7 +1509,7 @@ impl PullQueue {
             let _ = self.try_claim(input, breaker, Instant::now(), true)?;
             return Ok(Polled::Empty);
         }
-        let deadline = Instant::now() + Duration::from_millis(input.wait_ms.min(30_000));
+        let deadline = Instant::now() + Duration::from_millis(input.wait_ms.min(MAX_POLL_MS));
         let mut record_contact = true;
         loop {
             let changed = self.changed.notified();
@@ -1184,10 +1530,12 @@ impl PullQueue {
                         .await
                         .map_or(Polled::Retry, |o| Polled::Offer(Box::new(o))))
                 }
-                Err(Unclaimed::BreakerUnavailable) => return Ok(Polled::Empty),
+                Err(Unclaimed::BreakerUnavailable | Unclaimed::Drained) => {
+                    return Ok(Polled::Empty)
+                }
                 // Only fresher room can serve this worker now, and it learns
                 // of that by asking its scheduler, not by waiting here.
-                Err(Unclaimed::Held) => return Ok(Polled::Held),
+                Err(Unclaimed::Held(until)) => return Ok(Polled::Held(until)),
                 Err(Unclaimed::Nothing) => {}
             }
             // A request left for another worker's cache, or a starved one's
@@ -1206,8 +1554,10 @@ impl PullQueue {
                             .offer()
                             .await
                             .map_or(Polled::Retry, |o| Polled::Offer(Box::new(o))),
-                        Err(Unclaimed::Held) => Polled::Held,
-                        Err(Unclaimed::Nothing | Unclaimed::BreakerUnavailable) => Polled::Empty,
+                        Err(Unclaimed::Held(until)) => Polled::Held(until),
+                        Err(
+                            Unclaimed::Nothing | Unclaimed::BreakerUnavailable | Unclaimed::Drained,
+                        ) => Polled::Empty,
                     },
                 );
             }
@@ -1221,8 +1571,7 @@ impl PullQueue {
     /// poll time out immediately and rescan the queue in a busy loop.
     fn next_wake(&self, input: &Acquire, now: Instant) -> Option<Instant> {
         let affinity_wait = Duration::from_millis(self.limits.affinity_max_wait_ms);
-        let starvation = Duration::from_millis(self.limits.starvation_ms);
-        let hold_end = starvation.saturating_mul(2);
+        let mut checked_hold = false;
         let worker = input.worker_url.as_str();
         let state = self.state.lock().unwrap();
         let largest_grant = state.largest_grant.get(worker).copied().unwrap_or(0);
@@ -1232,38 +1581,61 @@ impl PullQueue {
             .filter_map(|id| state.pending.get(id))
             .filter(|p| p.current.is_none() && p.eligible.contains(worker))
             .filter_map(|p| {
-                if let Some(at) = p.not_before.filter(|&at| at > now) {
+                if let Some(at) = p.backed_off_until(worker, now) {
                     return Some(at);
                 }
                 if !input.fits(p.tokens) {
-                    if p.tokens > largest_grant {
+                    if checked_hold || p.tokens > largest_grant {
                         return None;
                     }
-                    let hold_start = p.enqueued + starvation;
-                    return Some(if hold_start > now {
-                        hold_start
-                    } else {
-                        p.enqueued + hold_end
-                    });
+                    checked_hold = true;
+                    return self
+                        .hold_window(
+                            p.enqueued,
+                            now,
+                            state.last_hold_end.get(worker).copied(),
+                            input.backfill_until,
+                        )
+                        .1;
                 }
-                let mine = p.matched.get(worker).copied().unwrap_or(0);
-                p.matched
-                    .iter()
-                    .any(|(url, &tokens)| url.as_str() != worker && tokens > mine)
-                    .then(|| p.enqueued + affinity_wait)
+                if p.prefers_other(worker, now) {
+                    p.enqueued.checked_add(affinity_wait)
+                } else {
+                    None
+                }
             })
             .filter(|&at| at > now)
             .min()
     }
+    pub(crate) fn accept_registered(
+        &self,
+        a: &Assignment,
+        registry: &WorkerRegistry,
+    ) -> &'static str {
+        // Release the assignment lock before taking the registry lock. The
+        // first accept checks the phase again under both locks. Replays need
+        // neither a live registration nor a second breaker permit.
+        let pair = a.state().offered_pair.clone();
+        pair.and_then(|pair| {
+            registry.with_registered_workers(&pair.workers, || self.accept(a, true))
+        })
+        .unwrap_or_else(|| self.accept(a, false))
+    }
+
     /// Commits `a` and takes its request out of the FIFO: a committed request
     /// never returns to waiting, and leaving it there made every poll and
     /// scan grow with the requests in decode.
-    pub fn accept(&self, a: &Assignment, worker_registered: bool) -> &'static str {
-        let status = a.accept_if(worker_registered);
+    fn accept(&self, a: &Assignment, pair_registered: bool) -> &'static str {
+        let status = a.accept_if(pair_registered);
         if status == "committed" {
             let mut state = self.state.lock().unwrap();
             if let Some(position) = state.fifo.iter().position(|id| id == &a.request) {
                 state.fifo.remove(position);
+                // accept_if notified before taking the queue lock. A woken
+                // poll may have seen the last offer still in the FIFO.
+                if state.closing && state.fifo.is_empty() {
+                    self.changed.notify_waiters();
+                }
             }
         }
         status
@@ -1294,6 +1666,20 @@ pub struct RequestLease {
     expiration: CancellationToken,
 }
 impl RequestLease {
+    /// Only a fitting poll skipped for affinity can extend the no-claim budget.
+    pub(crate) fn affinity_wait(&self) -> Option<Duration> {
+        self.queue
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .get(&self.id)?
+            .affinity_wait
+            .credit(Duration::from_millis(
+                self.queue.limits.affinity_max_wait_ms,
+            ))
+    }
+
     /// The client's response ended normally. P's outcome usually arrives
     /// after D's stream ends, so its assignment stays committed for that
     /// report instead of being cancelled (and P aborting work it finished).
@@ -1402,6 +1788,7 @@ mod tests {
             max_requests: 1,
             max_offered: 1,
             wait_ms: 0,
+            backfill_until: None,
         }
     }
 
@@ -1450,28 +1837,99 @@ mod tests {
         assert!(claims.try_recv().is_err());
     }
 
-    #[test]
-    fn registration_recheck_expires_only_uncommitted_work() {
-        let queue = PullQueue::new(PullConfig::default());
-        let (lease, _) = queue
-            .enqueue(HashSet::from(["p".into()]), HashMap::new(), 10, 10)
-            .unwrap();
-        let offer = |assignment: &Assignment| Offer {
+    fn offer(assignment: &Assignment) -> Offer {
+        Offer {
             status: "offer",
             assignment_id: assignment.id.clone(),
             request_id: "rid".into(),
             path: "/generate",
             body: serde_json::Value::Null,
             headers: HashMap::new(),
-            input_tokens: 10,
+            input_tokens: assignment.tokens,
             expires_in_ms: 0,
+        }
+    }
+
+    #[test]
+    fn first_commit_rechecks_services_for_both_selected_groups() {
+        use crate::buckets_reorg::EngineGroup;
+        use crate::discovery::{ModelId, WorkerId, WorkerSpec};
+        use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
+        use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
+
+        let policy = Arc::new(PowerOfTwoPolicy::new(EngineReportedLoadTable::new()));
+        let group = |service: &str| {
+            let mut group = EngineGroup::new(policy.clone());
+            group.worker_services = Some([service.to_owned(), "ns/shared".into()].into());
+            group
         };
+        let bucket = Bucket::new(
+            "selected",
+            BucketGroups::Pd {
+                prefill: group("ns/p"),
+                decode: group("ns/d"),
+            },
+        );
+        let registry = WorkerRegistry::default();
+        let register = |name: &str, mode| {
+            let id = WorkerId(name.into());
+            registry
+                .add(WorkerSpec {
+                    id: id.clone(),
+                    mode,
+                    model_ids: vec![ModelId("tiny".into())],
+                    services: [format!("ns/{name}")].into(),
+                    url: format!("http://{name}"),
+                    bootstrap_port: Some(8997),
+                    ..Default::default()
+                })
+                .unwrap();
+            registry.get(&id).unwrap()
+        };
+        let p = register("p", WorkerMode::Prefill);
+        let d = register("d", WorkerMode::Decode);
+        let queue = PullQueue::new(PullConfig::default());
+        for worker in [&p, &d] {
+            let (lease, _) = queue
+                .enqueue([p.url.clone()].into(), HashMap::new(), 10, 10)
+                .unwrap();
+            let claim = |poll| {
+                let a = queue
+                    .try_acquire(&acquire(&p.url, "epoch", poll, 10))
+                    .unwrap()
+                    .unwrap();
+                assert!(a.admit_pair(&p, &d, &bucket));
+                a.state().offer = Some(offer(&a));
+                a
+            };
+            let old = claim("old");
+            registry.set_services(&worker.id, ["ns/other".into()].into());
+            assert_eq!(queue.accept_registered(&old, &registry), "expired");
+            queue.requeue(&lease);
+            registry.set_services(&worker.id, ["ns/shared".into()].into());
+            let next = claim("new");
+            // Changing services is fine as long as this group still matches.
+            registry.set_services(&worker.id, [format!("ns/{}", worker.id.0)].into());
+            assert_eq!(queue.accept_registered(&next, &registry), "committed");
+            registry.set_services(&worker.id, ["ns/other".into()].into());
+            assert_eq!(queue.accept_registered(&next, &registry), "committed");
+            registry.set_services(&worker.id, ["ns/shared".into()].into());
+        }
+    }
+
+    #[test]
+    fn registration_recheck_expires_only_uncommitted_work() {
+        let queue = PullQueue::new(PullConfig::default());
+        let (lease, _) = queue
+            .enqueue(HashSet::from(["p".into()]), HashMap::new(), 10, 10)
+            .unwrap();
         let first = queue
             .try_acquire(&acquire("p", "e", "first", 10))
             .unwrap()
             .unwrap();
         first.state().offer = Some(offer(&first));
         assert_eq!(queue.accept(&first, false), "expired");
+        assert_eq!(first.expiry_reason(), Some(OfferExpiry::Replaced));
         queue.requeue(&lease);
         let second = queue
             .try_acquire(&acquire("p", "e", "second", 10))
@@ -1581,6 +2039,7 @@ mod tests {
         // Rotation can happen during D selection, before an offer is published.
         // A subsequent D rejection must still permit clearing Pending.current.
         assert_eq!(a.reject(), "expired");
+        assert_eq!(a.expiry_reason(), Some(OfferExpiry::Replaced));
         queue.requeue(&lease);
         let retried = queue
             .try_acquire(&acquire("p", "new", "4", 10))
@@ -1750,6 +2209,185 @@ mod tests {
     }
 
     #[test]
+    fn local_cache_winner_credits_only_the_older_fitting_candidates() {
+        let queue = PullQueue::new(PullConfig {
+            affinity_max_wait_ms: 60_000,
+            ..Default::default()
+        });
+        let enqueue = |tokens, hit| {
+            queue
+                .enqueue(
+                    HashSet::from(["p".into()]),
+                    HashMap::from([("p".into(), hit)]),
+                    tokens,
+                    10,
+                )
+                .unwrap()
+                .0
+        };
+        let first = enqueue(10, 4);
+        let second = enqueue(10, 2);
+        let large = enqueue(100, 8);
+        let hot = enqueue(10, 9);
+        let younger = enqueue(10, 1);
+        let start = queue.state.lock().unwrap().pending[&first.id].enqueued;
+        let winner = queue
+            .try_acquire_at(&acquire("p", "e", "1", 10), start + Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner.request, hot.id);
+        assert_eq!(first.affinity_wait(), Some(Duration::from_secs(58)));
+        assert!(second.affinity_wait().is_some());
+        assert_eq!(large.affinity_wait(), None);
+        assert_eq!(hot.affinity_wait(), None);
+        assert_eq!(younger.affinity_wait(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_overtaking_credit_survives_an_unchanged_fleet_refresh() {
+        let queue = PullQueue::new(PullConfig {
+            affinity_max_wait_ms: 60_000,
+            ..Default::default()
+        });
+        let eligible = HashSet::from(["p".into()]);
+        let (cold, _) = queue
+            .enqueue(eligible.clone(), HashMap::new(), 10, 10)
+            .unwrap();
+        let (hot, _) = queue
+            .enqueue(eligible.clone(), HashMap::from([("p".into(), 8)]), 10, 10)
+            .unwrap();
+        let start = queue.state.lock().unwrap().pending[&cold.id].enqueued;
+        let picked = queue
+            .try_acquire_at(&acquire("p", "e", "1", 10), start + Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.request, hot.id);
+        tokio::time::advance(Duration::from_secs(7)).await;
+        queue.update_candidates(&cold, eligible, HashMap::new());
+        assert_eq!(cold.affinity_wait(), Some(Duration::from_secs(58)));
+        queue.update_candidates(&cold, HashSet::new(), HashMap::new());
+        let elapsed = cold.affinity_wait().unwrap().as_secs_f64();
+        assert!((4.9..=5.1).contains(&elapsed));
+    }
+
+    #[test]
+    fn remote_hits_only_get_affinity_credit_when_overtaken() {
+        let queue = PullQueue::new(PullConfig {
+            affinity_max_wait_ms: 60_000,
+            ..Default::default()
+        });
+        let enqueue = |worker: &str, hit| {
+            queue
+                .enqueue(
+                    HashSet::from(["p".into(), "q".into()]),
+                    HashMap::from([(worker.to_owned(), hit)]),
+                    10,
+                    10,
+                )
+                .unwrap()
+                .0
+        };
+        let first = enqueue("p", 1);
+        let second = enqueue("p", 1);
+        let remote: Vec<_> = (0..=AFFINITY_SCAN).map(|_| enqueue("q", 8)).collect();
+        let winner = queue
+            .try_acquire(&acquire("p", "e", "first", 10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner.request, first.id);
+        assert!(remote.iter().all(|r| r.affinity_wait().is_none()));
+        drop(first);
+
+        // A better local hit behind the remote run overtakes all of it.
+        let hot = enqueue("p", 9);
+        let tail = enqueue("q", 8);
+        let winner = queue
+            .try_acquire(&acquire("p", "e", "second", 10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner.request, hot.id);
+        assert!(second.affinity_wait().is_some());
+        assert!(remote.iter().all(|r| r.affinity_wait().is_some()));
+        assert_eq!(tail.affinity_wait(), None);
+    }
+
+    #[test]
+    fn affinity_credit_counts_overlapping_skips_once_and_excludes_gaps() {
+        let mut wait = AffinityWait::default();
+        let seconds = Duration::from_secs;
+        let candidates = HashSet::from(["a".into(), "cached".into()]);
+        let hits = HashMap::from([("cached".into(), 8)]);
+        wait.defer("a", seconds(1), Deferral::RemotePrefix);
+        wait.defer("b", seconds(2), Deferral::RemotePrefix);
+        // b disappears, but a is still deferring to the same cached worker.
+        wait.refresh(&candidates, &hits, seconds(3));
+        wait.refresh(&candidates, &hits, seconds(4));
+        wait.refresh(&HashSet::new(), &HashMap::new(), seconds(6));
+        assert_eq!(wait.credit(seconds(60)), Some(seconds(5)));
+        // A cache reappearing does not start another interval without a poll.
+        wait.refresh(&candidates, &hits, seconds(8));
+        wait.defer("a", seconds(10), Deferral::RemotePrefix);
+        wait.refresh(&candidates, &HashMap::new(), seconds(12));
+        assert_eq!(wait.credit(seconds(60)), Some(seconds(7)));
+    }
+
+    #[test]
+    fn affinity_credit_requires_a_fitting_poll_and_does_not_accumulate() {
+        let queue = PullQueue::new(PullConfig {
+            affinity_max_wait_ms: 60_000,
+            ..Default::default()
+        });
+        let (lease, _claims) = queue
+            .enqueue(
+                HashSet::from(["p".into(), "q".into()]),
+                HashMap::from([("q".into(), 8)]),
+                10,
+                10,
+            )
+            .unwrap();
+        let start = queue.state.lock().unwrap().pending[&lease.id].enqueued;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(queue
+            .try_acquire_at(&acquire("p", "e", "1", 5), at(1))
+            .unwrap()
+            .is_none());
+        assert_eq!(lease.affinity_wait(), None);
+        for seconds in [2, 31, 59] {
+            assert!(queue
+                .try_acquire_at(&acquire("p", "e", "2", 10), at(seconds))
+                .unwrap()
+                .is_none());
+            assert_eq!(lease.affinity_wait(), Some(Duration::from_secs(58)));
+        }
+        let a = queue
+            .try_acquire_at(&acquire("p", "e", "3", 10), at(60))
+            .unwrap()
+            .unwrap();
+        a.reject();
+        queue.requeue(&lease);
+        assert_eq!(lease.affinity_wait(), Some(Duration::from_secs(58)));
+        // A slow admission can run out of time before publishing an offer.
+        let next = queue
+            .try_acquire_at(&acquire("p", "e", "4", 10), at(61))
+            .unwrap()
+            .unwrap();
+        next.expire_offer_locked(&mut next.state(), next.expires);
+        assert_eq!(next.expiry_reason(), Some(OfferExpiry::Rejected));
+        queue.requeue(&lease);
+        assert_eq!(lease.affinity_wait(), Some(Duration::from_secs(58)));
+        // Only a new budget following a real lease timeout discards credit.
+        let published = queue
+            .try_acquire_at(&acquire("p", "e", "5", 10), at(62))
+            .unwrap()
+            .unwrap();
+        published.state().offer = Some(offer(&published));
+        published.expire_offer_locked(&mut published.state(), published.expires);
+        assert_eq!(published.expiry_reason(), Some(OfferExpiry::LeaseElapsed));
+        queue.requeue(&lease);
+        assert_eq!(lease.affinity_wait(), None);
+    }
+
+    #[test]
     fn claims_prefer_own_prefix_and_leave_other_owners_prefix_until_it_ages() {
         let both = || HashSet::from(["p".to_string(), "q".to_string()]);
         let queue = PullQueue::new(PullConfig {
@@ -1898,6 +2536,71 @@ mod tests {
     }
 
     #[test]
+    fn shared_backfill_overrides_local_hold_only_until_its_deadline() {
+        let queue = PullQueue::new(PullConfig::default());
+        queue.try_acquire(&acquire("p", "e", "idle", 100)).unwrap();
+        let enqueue = |tokens| {
+            queue
+                .enqueue(HashSet::from(["p".into()]), HashMap::new(), tokens, 10)
+                .unwrap()
+                .0
+        };
+        let head = enqueue(80);
+        let start = queue.state.lock().unwrap().pending[&head.id].enqueued;
+        let at = |s| start + Duration::from_secs(s);
+        let mut poll = acquire("p", "e", "busy", 20);
+        poll.backfill_until = Some(at(8));
+        // The local hold is [5, 10). Even without arrivals an open poll must
+        // wake at 8 and restore the hold for the last two seconds.
+        assert_eq!(queue.next_wake(&poll, at(6)), Some(at(8)));
+        let short = enqueue(10);
+        let picked = queue.try_acquire_at(&poll, at(7)).unwrap().unwrap();
+        assert_eq!(picked.request, short.id);
+        picked.reject();
+        let _next = enqueue(10);
+        assert!(matches!(
+            queue.try_claim(&poll, &CircuitBreaker::disabled(), at(8), true),
+            Ok(Err(Unclaimed::Held(until))) if until == at(10)
+        ));
+    }
+
+    #[test]
+    fn changing_starved_head_preserves_worker_backfill_window() {
+        let queue = PullQueue::new(PullConfig::default());
+        queue.try_acquire(&acquire("p", "e", "0", 100)).unwrap();
+        let enqueue = |tokens| {
+            queue
+                .enqueue(HashSet::from(["p".into()]), HashMap::new(), tokens, 10)
+                .unwrap()
+                .0
+        };
+        let first = enqueue(80);
+        let second = enqueue(80);
+        let short = enqueue(10);
+        let start = queue.state.lock().unwrap().pending[&first.id].enqueued;
+        let at = |s| start + Duration::from_secs(s);
+        {
+            let mut state = queue.state.lock().unwrap();
+            state.pending.get_mut(&second.id).unwrap().enqueued = at(4);
+            state.pending.get_mut(&short.id).unwrap().enqueued = at(28);
+        }
+        let small = acquire("p", "e", "1", 20);
+        let breaker = CircuitBreaker::disabled();
+        let held_until = |time| match queue.try_claim(&small, &breaker, at(time), true) {
+            Ok(Err(Unclaimed::Held(until))) => until,
+            _ => panic!("expected a hold at t={time}"),
+        };
+        assert_eq!(held_until(28), at(30));
+        // The first client leaves during a hold. Its successor would hold
+        // until t=34 if it could restart the worker's clock.
+        drop(first);
+        assert_eq!(held_until(29), at(30));
+        assert_eq!(queue.next_wake(&small, at(30)), Some(at(35)));
+        let winner = queue.try_acquire_at(&small, at(30)).unwrap().unwrap();
+        assert_eq!(winner.request, short.id);
+    }
+
+    #[test]
     fn starved_long_request_holds_back_younger_ones_for_a_bounded_time() {
         // Holding back without a bound could stall the whole queue: other
         // routers and push traffic keep taking the room this one waits for.
@@ -1938,6 +2641,21 @@ mod tests {
             .unwrap()
             .expect("the hold must end after one starvation period");
         assert_eq!(short_claims.try_recv().unwrap().id, short.id);
+
+        // A long request that missed its first window gets another chance.
+        let (_next, mut claims) = queue
+            .enqueue(HashSet::from(["p".into()]), HashMap::new(), 10, 10)
+            .unwrap();
+        short.reject();
+        let small = acquire("p", "e", "3", 20);
+        assert_eq!(queue.next_wake(&small, at(2500)), Some(at(3000)));
+        assert!(queue.try_acquire_at(&small, at(3500)).unwrap().is_none());
+        assert!(claims.try_recv().is_err());
+        let big = queue
+            .try_acquire_at(&acquire("p", "e", "4", 100), at(3600))
+            .unwrap()
+            .unwrap();
+        assert_eq!(big.tokens, 80);
 
         // Longer than any grant this worker ever reported: it never holds p.
         let queue = PullQueue::new(PullConfig {
@@ -2123,7 +2841,7 @@ mod tests {
         .await
         .expect("a held poll must not wait out wait_ms")
         .unwrap();
-        assert!(matches!(polled, Polled::Held));
+        assert!(matches!(polled, Polled::Held(_)));
     }
 
     #[test]
@@ -2294,13 +3012,44 @@ mod tests {
         let breaker = CircuitBreaker::disabled();
         assert!(matches!(
             queue.try_claim(&acquire("p", "old", "1", 20), &breaker, inside_hold, true),
-            Ok(Err(Unclaimed::Held))
+            Ok(Err(Unclaimed::Held(_)))
         ));
         let short = queue
             .try_acquire_at(&acquire("p", "new", "2", 20), inside_hold)
             .unwrap()
             .expect("the old epoch's capacity must not hold back a fitting request");
         assert_eq!(short_claims.try_recv().unwrap().id, short.id);
+    }
+
+    #[test]
+    fn rejected_claimant_cannot_block_other_workers_even_with_a_prefix_hit() {
+        let queue = PullQueue::new(PullConfig::default());
+        let (lease, _claims) = queue
+            .enqueue(
+                HashSet::from(["p".into(), "q".into(), "r".into()]),
+                HashMap::from([("p".into(), 8)]),
+                10,
+                10,
+            )
+            .unwrap();
+        let now = Instant::now();
+        let claim = |worker| {
+            queue
+                .try_acquire_at(&acquire(worker, "e", "1", 10), now)
+                .unwrap()
+        };
+        for worker in ["p", "q"] {
+            let failed = claim(worker).expect("the other worker must not be backed off");
+            failed.reject();
+            queue.requeue_after(&lease, Duration::from_millis(250));
+        }
+        for worker in ["p", "q"] {
+            assert!(claim(worker).is_none());
+            assert!(queue
+                .next_wake(&acquire(worker, "e", "2", 10), now)
+                .is_some());
+        }
+        assert_eq!(claim("r").unwrap().request, lease.id);
     }
 
     #[test]
@@ -2429,18 +3178,42 @@ mod tests {
         init.allow_oversized_work = true;
         assert!(queue.try_acquire(&init).unwrap().is_none());
 
-        let (_big, _) = queue.enqueue(p(), HashMap::new(), 100, 10).unwrap();
+        let (big, _) = queue.enqueue(p(), HashMap::new(), 100, 10).unwrap();
         let (_small, mut small_claims) = queue.enqueue(p(), HashMap::new(), 5, 10).unwrap();
-        let inside_hold = Instant::now() + Duration::from_millis(1500);
+        let start = queue.state.lock().unwrap().pending[&big.id].enqueued;
+        let inside_hold = start + Duration::from_millis(1950);
         let mut busy = acquire("p", "e", "1", 1000);
         busy.max_work_tokens = Some(10);
         busy.allow_oversized_work = false;
         let breaker = CircuitBreaker::disabled();
         assert!(matches!(
             queue.try_claim(&busy, &breaker, inside_hold, true),
-            Ok(Err(Unclaimed::Held))
+            Ok(Err(Unclaimed::Held(until))) if until.duration_since(inside_hold) == Duration::from_millis(50)
         ));
         assert!(small_claims.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_wakes_idle_polls_and_does_not_park_new_ones() {
+        let queue = PullQueue::new(PullConfig::default());
+        let mut input = acquire("p", "e", "1", 10);
+        input.wait_ms = 30_000;
+        let breaker = CircuitBreaker::disabled();
+        let waiting = queue.acquire(&input, &breaker);
+        tokio::pin!(waiting);
+        // The first contact itself notifies the queue. Wait until it is parked.
+        assert!(poll!(waiting.as_mut()).is_pending());
+        queue.close();
+        assert!(matches!(
+            poll!(waiting.as_mut()),
+            std::task::Poll::Ready(Ok(Polled::Empty))
+        ));
+        let next = queue.acquire(&input, &breaker);
+        tokio::pin!(next);
+        assert!(matches!(
+            poll!(next.as_mut()),
+            std::task::Poll::Ready(Ok(Polled::Empty))
+        ));
     }
 
     #[tokio::test]
@@ -2485,6 +3258,7 @@ mod tests {
         // A repeated reject is idempotent and must not count a second expiry.
         first.reject();
         first.reject();
+        assert_eq!(first.expiry_reason(), Some(OfferExpiry::Rejected));
         queue.requeue(&lease);
         let _second = queue
             .try_acquire(&acquire("p", "e", "2", 10))

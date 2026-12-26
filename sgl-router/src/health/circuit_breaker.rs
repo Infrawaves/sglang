@@ -288,6 +288,18 @@ impl OwnedCircuitPermit {
     pub(crate) fn breaker(&self) -> &CircuitBreaker {
         &self.breaker
     }
+
+    /// Move a previously claimed probe into the ordinary forwarding guard.
+    /// Dropping either guard must never release a different probe.
+    pub(crate) fn transfer_to<'a>(
+        &mut self,
+        breaker: &'a CircuitBreaker,
+    ) -> Option<CircuitPermit<'a>> {
+        std::ptr::eq(self.breaker(), breaker).then(|| CircuitPermit {
+            breaker,
+            generation: self.generation.take(),
+        })
+    }
 }
 
 impl Drop for OwnedCircuitPermit {

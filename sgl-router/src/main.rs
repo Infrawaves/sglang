@@ -404,13 +404,18 @@ fn build_app_context(
         && external_kv_indexer_client.is_none())
     .then(|| RadixTreePrefixProvider::new(engine_state.tree(), Arc::clone(&block_size_oracle)));
     app_context.prefix_index = external_kv_indexer_client;
-    app_context.radix_tree_prefix_provider = (config.model.policy == PolicyKind::CacheAware
+    // Pull ranks queued requests for a fixed worker independently of the
+    // bucket's worker-selection policy. Only a local KV tree can serve it.
+    let pull_affinity = config.proxy.pull.mode == sgl_router::config::PrefillDispatchMode::Pull
+        && config.proxy.pull.affinity_max_wait_ms > 0;
+    let cache_aware = config.model.policy == PolicyKind::CacheAware
         && config
             .model
             .cache_aware
             .as_ref()
-            .is_some_and(|cache| cache.prefix_provider == CachePrefixProvider::RadixTree))
-    .then(|| {
+            .is_some_and(|cache| cache.prefix_provider == CachePrefixProvider::RadixTree);
+    let local_affinity = app_context.prefix_index.is_none() && (pull_affinity || cache_aware);
+    app_context.radix_tree_prefix_provider = local_affinity.then(|| {
         let provider =
             RadixTreePrefixProvider::new(engine_state.tree(), Arc::clone(&block_size_oracle));
         match config
@@ -707,6 +712,81 @@ mod tests {
         )
         .unwrap();
         assert!(ctx.dp_rank_prefix_provider.is_some());
+    }
+
+    #[tokio::test]
+    async fn pull_affinity_reads_the_local_tree_under_any_policy() {
+        use sgl_router::state::kv_events::{compute_block_hashes, CacheNamespace, KvWorkerId};
+
+        // Production used to wire the local provider only for cache_aware;
+        // tests injecting a provider directly missed the default reorg policy.
+        for (flags, uses_indexer) in [
+            (&[][..], false),
+            (&["--policy=load_based"], false),
+            (&["--policy=session_aware"], false),
+            (&["--policy=cache_aware"], false),
+            (
+                &[
+                    "--policy=cache_aware",
+                    "--kv-indexer-endpoint=http://127.0.0.1:50051",
+                ],
+                true,
+            ),
+        ] {
+            let config = Cli::try_parse_from(
+                [
+                    "sgl-router",
+                    "--model-id=tiny",
+                    "--tokenizer-path=tests/fixtures/tiny_tokenizer.json",
+                    "--worker-urls=http://127.0.0.1:1",
+                    "--chat-routing=reorg",
+                    "--prefill-dispatch-mode=pull",
+                    "--pull-control-api-key=pull-test-secret",
+                ]
+                .into_iter()
+                .chain(flags.iter().copied()),
+            )
+            .unwrap()
+            .into_config()
+            .unwrap();
+            let external = create_external_kv_indexer_client(&config).unwrap();
+            let monitor = start_engine_state_monitor(&config, external.is_some());
+            let ctx = build_app_context(
+                &config,
+                Arc::new(TokenizerRegistry::load_from_config(&config).unwrap()),
+                Default::default(),
+                Default::default(),
+                start_local_inflight_tracker(&config).0,
+                &monitor,
+                external,
+            )
+            .unwrap();
+            assert_eq!(ctx.prefix_index.is_some(), uses_indexer);
+            if uses_indexer {
+                assert!(ctx.radix_tree_prefix_provider.is_none());
+                continue;
+            }
+            let tokens = [1, 2, 3];
+            let url = "http://127.0.0.1:1";
+            monitor.block_size_oracle().try_set(1).unwrap();
+            monitor.tree().insert(
+                &KvWorkerId::new(url.into(), 0),
+                None,
+                &compute_block_hashes(&tokens, 1),
+            );
+            let hit = ctx
+                .radix_tree_prefix_provider
+                .as_ref()
+                .and_then(|provider| provider.match_request_tokens(&tokens, CacheNamespace::NONE));
+            assert!(
+                matches!(
+                    hit.map(|result| result.outcome),
+                    Some(sgl_kv_indexer::PrefixOutcome::Matched { matches, .. })
+                        if matches.iter().any(|m| m.address == url && m.matched_prefix_blocks == 3)
+                ),
+                "missing pull affinity for {flags:?}"
+            );
+        }
     }
 
     #[tokio::test]

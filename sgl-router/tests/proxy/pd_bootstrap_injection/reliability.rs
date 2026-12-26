@@ -318,7 +318,10 @@ async fn streaming_pd_prefill_rejection_keeps_its_status() {
         .unwrap()
         .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(response.headers()["x-router-error-code"], "prefill_request_rejected");
+        assert_eq!(
+            response.headers()["x-router-error-code"],
+            "prefill_request_rejected"
+        );
         assert_eq!(outcomes(&ctx, &prefill_url, "prefill"), ["client_error"]);
     }
 }

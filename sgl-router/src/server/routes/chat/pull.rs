@@ -4,7 +4,10 @@
 use super::{forward, preparation::PreparedRequest, reorg, ModelRouting};
 use crate::discovery::WorkerMode;
 use crate::server::{app_context::AppContext, error::ApiError};
-use crate::state::kv_events::PrefixLookupResult;
+use crate::state::{
+    kv_events::PrefixLookupResult,
+    work_pull::{Assignment, OfferExpiry},
+};
 use axum::{
     body::Body,
     http::{HeaderMap, Response},
@@ -20,20 +23,13 @@ use tokio_util::sync::CancellationToken;
 
 /// How often an unclaimed request checks whether its worker fleet changed.
 const FLEET_RECHECK: Duration = Duration::from_secs(1);
-/// An unclaimed request with nobody eligible recomputes this often even if the
-/// fleet looks unchanged, for any input the fingerprint misses. Requests that
-/// someone can claim skip it: at scale it ran bucket checks for every queued
-/// request against every prefill. Arbitrary; bounds a stuck request to 5 s.
-const FLEET_REFRESH_EMPTY: Duration = Duration::from_secs(5);
-/// A queued request that nobody has been able to claim for this long fails, so
-/// a client can retry another router instead of waiting out the request
-/// timeout while every prefill is gone. Arbitrary; agent liveness already
-/// takes up to 45 s to lapse, so the total stays around a minute.
+/// Changes and recoveries inside the fingerprint TTL can cancel out.
+const FLEET_REFRESH: Duration = Duration::from_secs(5);
+/// Heartbeats prove liveness, not that a worker can fit this prompt.
 const NO_CLAIMANT_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a request whose claim found no admissible decode stays out of
-/// the queue, so the next claim reaches the requests behind it. Arbitrary;
-/// about one agent retry backoff.
-const DECODE_REJECT_BACKOFF: Duration = Duration::from_millis(250);
+/// Cool down a claimant whose P/D pair failed admission for about one
+/// agent retry interval. Other groups can still serve the request.
+const ADMISSION_BACKOFF: Duration = Duration::from_millis(250);
 /// Room left in the offer body for the rid, bootstrap fields and sampling
 /// defaults dispatch adds after this check. Arbitrary but generous.
 const OFFER_BODY_HEADROOM: usize = 64 * 1024;
@@ -47,7 +43,8 @@ const OFFER_BODY_HEADROOM: usize = 64 * 1024;
 fn worker_fleet(ctx: &AppContext, request: &PreparedRequest) -> u64 {
     ctx.pull_queue
         .fleet_generation(&request.model.0, FLEET_RECHECK, || {
-            let active_agents = ctx.pull_queue.active_workers();
+            // A static worker can restart with the same ID and URL but an empty KV cache.
+            let active_agents = ctx.pull_queue.active_worker_epochs();
             let mut fleet: Vec<_> = ctx
                 .registry
                 .workers_for(&request.model)
@@ -57,6 +54,7 @@ fn worker_fleet(ctx: &AppContext, request: &PreparedRequest) -> u64 {
                     // prefill still inside its bootstrap-port grace is skipped
                     // and becomes eligible later with no registry change.
                     (
+                        w.id.0.clone(),
                         w.url.trim_end_matches('/').to_owned(),
                         w.mode() as u8,
                         w.breaker.would_allow(),
@@ -64,7 +62,7 @@ fn worker_fleet(ctx: &AppContext, request: &PreparedRequest) -> u64 {
                         w.version_group().map(str::to_owned),
                         w.dp_ranks(),
                         w.services(),
-                        active_agents.contains(w.url.trim_end_matches('/')),
+                        active_agents.get(w.url.trim_end_matches('/')),
                     )
                 })
                 .collect();
@@ -75,47 +73,34 @@ fn worker_fleet(ctx: &AppContext, request: &PreparedRequest) -> u64 {
         })
 }
 
-/// URLs of the prefill workers that may claim `request` now.
-async fn eligible_prefills(
+/// Pair by version once per bucket. Decode admission still runs only at claim time.
+fn eligible_prefills(
     ctx: &AppContext,
-    resolver: &crate::buckets_reorg::BucketResolver,
-    request: &PreparedRequest,
-    headers: &HeaderMap,
-) -> Result<HashSet<String>, ApiError> {
-    let mut eligible = HashSet::new();
-    let active_agents = ctx.pull_queue.active_workers();
-    for p in ctx
-        .registry
-        .workers_for_mode(&request.model, WorkerMode::Prefill)
-    {
-        if p.dp_ranks() != 1 || !active_agents.contains(p.url.trim_end_matches('/')) {
-            continue;
-        }
-        match reorg::prefill_is_eligible(ctx, resolver, request, headers, &p).await {
-            Ok(()) => {
-                eligible.insert(p.url.trim_end_matches('/').to_owned());
-            }
-            Err(
-                ApiError::NoPrefillWorkersAvailable { .. }
-                | ApiError::NoDecodeWorkersAvailable { .. }
-                | ApiError::NoHealthyWorkers { .. },
-            ) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(eligible)
+    buckets: &[&crate::buckets_reorg::Bucket],
+    model: &crate::discovery::ModelId,
+) -> HashSet<String> {
+    let active = ctx.pull_queue.active_workers();
+    buckets
+        .iter()
+        .flat_map(|bucket| bucket.ready_prefills(&ctx.registry, model))
+        .filter(|p| p.dp_ranks() == 1 && active.contains(p.url.trim_end_matches('/')))
+        .map(|p| p.url.trim_end_matches('/').to_owned())
+        .collect()
 }
 
-/// Prompt tokens each eligible prefill worker holds cached, from the router's
+/// Cached prefix positions for each eligible prefill worker, from the router's
 /// local KV-event tree, keyed by the URL the queue matches workers on. Empty
 /// without a local tree: the remote KV indexer is not queried on this path.
 fn prefix_hits(
     ctx: &AppContext,
     request: &PreparedRequest,
     eligible: &HashSet<String>,
-    tokens: usize,
+    max_prefix_len: usize,
 ) -> HashMap<String, usize> {
     let mut hits = HashMap::new();
+    if ctx.config.proxy.pull.affinity_max_wait_ms == 0 || max_prefix_len == 0 {
+        return hits;
+    }
     let (Some(provider), Some(prompt)) = (
         ctx.radix_tree_prefix_provider.as_ref(),
         request.tokens.as_ref(),
@@ -126,7 +111,8 @@ fn prefix_hits(
         outcome: PrefixOutcome::Matched { matches, .. },
         query_blocks,
         ..
-    }) = provider.match_request_tokens(&prompt.ids, &request.cache_namespace)
+    }) = provider
+        .match_confirmed_request_tokens(&prompt.ids[..max_prefix_len], &request.cache_namespace)
     else {
         return hits;
     };
@@ -140,7 +126,7 @@ fn prefix_hits(
         }
         let blocks = (entry.matched_prefix_blocks as usize).min(query_blocks);
         let hit = hits.entry(url.to_owned()).or_insert(0);
-        *hit = (*hit).max(tokens.saturating_mul(blocks) / query_blocks);
+        *hit = (*hit).max(provider.matched_positions(blocks));
     }
     hits
 }
@@ -148,8 +134,7 @@ fn prefix_hits(
 /// What pull did with one request.
 pub(super) enum Pulled {
     Served(Response<Body>),
-    /// Pull cannot serve it and `--pull-push-fallback` is on: dispatch it
-    /// through push, unchanged.
+    /// Dispatch through push using the normal forwarding rules.
     Push(Box<PreparedRequest>, HeaderMap),
 }
 
@@ -160,12 +145,16 @@ pub(super) async fn dispatch(
     headers: HeaderMap,
     start: Instant,
 ) -> Result<Pulled, ApiError> {
+    ctx.pull_queue.check_open()?;
     let ModelRouting::Reorg(resolver) = routing else {
         return Err(ApiError::BadRequest(
             "pull requires HTTP reorg PD routing".into(),
         ));
     };
     if let Some(reason) = unservable(&request)? {
+        if ctx.config.proxy.pull.push_fallback {
+            request.forward_fallback_ids(ctx)?;
+        }
         return fall_back(ctx, request, headers, reason);
     }
     // A byte estimate can prevent a valid prompt from ever fitting a P's token
@@ -199,6 +188,8 @@ pub(super) async fn dispatch(
             "pull request exceeds 15 MiB once its prompt is token ids",
         );
     }
+    // Queue quota counts only the rewritten body. Release the fallback snapshot now.
+    drop(client_body);
     serve(ctx, resolver, request, headers, start, tokens)
         .await
         .map(Pulled::Served)
@@ -223,20 +214,6 @@ fn fall_back(
     Ok(Pulled::Push(Box::new(request), headers))
 }
 
-/// Prefill workers the push fallback must not pick: they reported running
-/// without `--prefill-pull-allow-push`, so they would reject the request.
-pub(super) fn push_refusing_prefills(
-    ctx: &AppContext,
-    model: &crate::discovery::ModelId,
-) -> Vec<crate::discovery::WorkerId> {
-    ctx.registry
-        .workers_for_mode(model, WorkerMode::Prefill)
-        .into_iter()
-        .filter(|p| p.refuses_push())
-        .map(|p| p.id.clone())
-        .collect()
-}
-
 /// Why pull cannot serve `request`, or `None` when it can. Push can serve
 /// every request that fails these checks, which is what the fallback relies on.
 fn unservable(request: &PreparedRequest) -> Result<Option<&'static str>, ApiError> {
@@ -256,6 +233,7 @@ fn unservable(request: &PreparedRequest) -> Result<Option<&'static str>, ApiErro
             "session_id",
             "session_params",
             "lora_path",
+            "lora_id",
             "positional_embed_overrides",
         ]
         .iter()
@@ -263,7 +241,9 @@ fn unservable(request: &PreparedRequest) -> Result<Option<&'static str>, ApiErro
         || value.get("sampling_params").is_some_and(|params| {
             !params.is_null()
                 && (!params.is_object()
-                    || params.get("n").is_some_and(|n| !n.is_null() && n.as_u64() != Some(1))
+                    || params
+                        .get("n")
+                        .is_some_and(|n| !n.is_null() && n.as_u64() != Some(1))
                     || params
                         .get("beam_width")
                         .is_some_and(|width| !width.is_null() && width.as_u64() != Some(1)))
@@ -281,10 +261,50 @@ fn unservable(request: &PreparedRequest) -> Result<Option<&'static str>, ApiErro
             "pull requires scalar text or a single input_ids array",
         ));
     }
-    if request.tokens.is_none() {
+    if request.tokens.is_none() || (value["text"].is_string() && !request.deferred_text_ids) {
         return Ok(Some(
             "pull requires exact prompt tokens; configure a router tokenizer or send input_ids",
         ));
+    }
+    Ok(None)
+}
+
+/// Resolve the claimed worker again and acquire its breaker permit only
+/// after selection, so a half-open P cannot exclude its own probe.
+async fn admit_claim(
+    ctx: &AppContext,
+    resolver: &crate::buckets_reorg::BucketResolver,
+    request: &PreparedRequest,
+    headers: &HeaderMap,
+    assignment: &Assignment,
+) -> Result<Option<forward::SelectedWorkers>, ApiError> {
+    let Some(p) = ctx
+        .registry
+        .workers_for_mode(&request.model, WorkerMode::Prefill)
+        .into_iter()
+        .find(|p| p.url.trim_end_matches('/') == assignment.worker_url)
+    else {
+        assignment.reject_with(OfferExpiry::Replaced);
+        return Ok(None);
+    };
+    match reorg::select_workers_for_prefill(ctx, resolver, request, headers, &p).await {
+        Ok((workers, bucket)) => {
+            let decode = workers.decode.as_ref().expect("pull selects a P/D pair");
+            if assignment.admit_pair(&workers.prefill, decode, bucket) {
+                return Ok(Some(workers));
+            }
+            assignment.reject();
+        }
+        Err(ApiError::NoPrefillWorkersAvailable { .. } | ApiError::NoHealthyWorkers { .. }) => {
+            assignment.reject_with(OfferExpiry::Replaced);
+        }
+        Err(ApiError::NoDecodeWorkersAvailable { .. } | ApiError::PolicySelectionFailed { .. }) => {
+            assignment.reject();
+        }
+        Err(error) => {
+            assignment.reject();
+            return Err(error);
+        }
     }
     Ok(None)
 }
@@ -297,17 +317,23 @@ async fn serve(
     start: Instant,
     tokens: usize,
 ) -> Result<Response<Body>, ApiError> {
+    let buckets = reorg::matching_buckets(resolver, &request, &headers)?;
     let mut fleet = worker_fleet(ctx, &request);
-    let eligible = eligible_prefills(ctx, resolver, &request, &headers).await?;
+    let eligible = eligible_prefills(ctx, &buckets, &request.model);
     if eligible.is_empty() {
         return Err(ApiError::NoPrefillWorkersAvailable {
             model: request.model.0.clone(),
         });
     }
-    let matched = prefix_hits(ctx, &request, &eligible, tokens);
+    // Forwarding consumes the parsed body. Keep the same logprob limit across
+    // retries and fleet refreshes, and still admit against the full prompt.
+    let max_prefix_len = request.max_prefix_len(tokens);
+    let matched = prefix_hits(ctx, &request, &eligible, max_prefix_len);
     let (lease, mut claims) =
         ctx.pull_queue
             .enqueue(eligible, matched, tokens, request.body.len())?;
+    let enqueued = tokio::time::Instant::now();
+    let affinity_wait = Duration::from_millis(ctx.config.proxy.pull.affinity_max_wait_ms);
     // Queue + claim + header phase is bounded by min(stale, request_timeout),
     // while streaming body completion is bounded by stale_request_timeout alone
     // (matching push mode, where request_timeout_secs only bounds headers).
@@ -317,112 +343,88 @@ async fn serve(
     let duration = forward::RequestDurationGuard::new(ctx, &request.model, start);
     // Kept across claim attempts: a worker that claims and rejects faster than
     // the interval must not keep pushing the next refresh out.
-    let mut next_check = Instant::now() + FLEET_RECHECK;
-    let mut next_refresh = Instant::now() + FLEET_REFRESH_EMPTY;
-    let mut nobody_eligible = false;
-    let mut nobody_since: Option<Instant> = None;
+    let mut next_check = tokio::time::Instant::now() + FLEET_RECHECK;
+    // The initial fingerprint may predate our live membership lookup.
+    let mut next_refresh = next_check;
     let dispatch = async {
+        // Admission failures must not buy another 30 seconds with each poll.
+        let mut base_deadline = tokio::time::Instant::now() + NO_CLAIMANT_TIMEOUT;
         loop {
             let assignment = loop {
-                if Instant::now() >= next_check {
-                    // A rolling replacement or a decode coming back changes who
-                    // may claim this unclaimed request: re-derive it instead of
-                    // keeping the set fixed at enqueue. Empty keeps it queued.
-                    let now = Instant::now();
+                let now = tokio::time::Instant::now();
+                if now >= next_check {
                     next_check = now + FLEET_RECHECK;
                     let current = worker_fleet(ctx, &request);
-                    if current != fleet || (nobody_eligible && now >= next_refresh) {
+                    if current != fleet || now >= next_refresh {
                         fleet = current;
-                        next_refresh = now + FLEET_REFRESH_EMPTY;
-                        let eligible = eligible_prefills(ctx, resolver, &request, &headers).await?;
-                        nobody_eligible = eligible.is_empty();
-                        nobody_since = if nobody_eligible {
-                            Some(nobody_since.unwrap_or(now))
+                        next_refresh = now + FLEET_REFRESH;
+                        let eligible = eligible_prefills(ctx, &buckets, &request.model);
+                        // The KV subscriber may clear a restarted worker's tree
+                        // after its new epoch is already visible. Recheck on each
+                        // refresh until the queue switches to FIFO for this prompt.
+                        let matched = if enqueued.elapsed() < affinity_wait {
+                            prefix_hits(ctx, &request, &eligible, max_prefix_len)
                         } else {
-                            None
+                            HashMap::new()
                         };
-                        let matched = prefix_hits(ctx, &request, &eligible, tokens);
                         ctx.pull_queue.update_candidates(&lease, eligible, matched);
                     }
-                    if nobody_since
-                        .is_some_and(|since| now.duration_since(since) >= NO_CLAIMANT_TIMEOUT)
-                    {
-                        return Err(ApiError::NoPrefillWorkersAvailable {
-                            model: request.model.0.clone(),
-                        });
-                    }
+                }
+                // After the base budget runs out, recompute at every fleet
+                // check. A lost prefix can shorten a previously extended wait.
+                let claim_deadline = if now < base_deadline {
+                    base_deadline
+                } else {
+                    base_deadline
+                        .checked_add(lease.affinity_wait().unwrap_or_default())
+                        .unwrap_or_else(|| header_deadline.into())
+                };
+                if now >= claim_deadline {
+                    return Err(ApiError::NoPrefillWorkersAvailable {
+                        model: request.model.0.clone(),
+                    });
                 }
                 tokio::select! {
+                    biased;
                     claim = claims.recv() => {
                         break claim.ok_or(ApiError::PrefillFailed { status: None })?;
                     }
-                    _ = tokio::time::sleep_until(next_check.into()) => {}
+                    _ = tokio::time::sleep_until(next_check.min(claim_deadline)) => {}
                 }
             };
-            let Some(p) = ctx
-                .registry
-                .workers_for_mode(&request.model, WorkerMode::Prefill)
-                .into_iter()
-                .find(|p| p.url.trim_end_matches('/') == assignment.worker_url)
-            else {
-                // The claimant left the registry after claiming. Nothing ran
-                // yet, so return the request for another prefill to claim.
-                assignment.reject();
-                ctx.pull_queue.requeue(&lease);
-                continue;
-            };
-            // Re-read decode health/admission at acquisition; the P identity stays pinned.
-            let workers = match reorg::select_workers_for_prefill(
-                ctx, resolver, &request, &headers, &p,
-            )
-            .await
+            if let Some(workers) =
+                admit_claim(ctx, resolver, &request, &headers, &assignment).await?
             {
-                Ok(workers) => workers,
-                Err(
-                    ApiError::NoPrefillWorkersAvailable { .. } | ApiError::NoHealthyWorkers { .. },
-                ) => {
-                    assignment.reject();
+                let result = forward::forward_request(
+                    ctx,
+                    &mut request,
+                    workers,
+                    headers.clone(),
+                    start,
+                    &duration,
+                    Some(assignment.clone()),
+                )
+                .await;
+                // A commit is never replayable, including on transport failure.
+                if !assignment.expired() {
+                    return result.map(|r| r.response);
+                }
+            }
+            // Use the recorded reason even if expiry raced admission or a rejection.
+            match assignment.expiry_reason() {
+                Some(OfferExpiry::LeaseElapsed) => {
                     ctx.pull_queue.requeue(&lease);
-                    continue;
+                    base_deadline = tokio::time::Instant::now() + NO_CLAIMANT_TIMEOUT;
                 }
-                // Decode is full or gone: requeued at once, the next poll from any
-                // prefill claims this request again ahead of ones that could run.
-                Err(
-                    ApiError::NoDecodeWorkersAvailable { .. }
-                    | ApiError::PolicySelectionFailed { .. },
-                ) => {
-                    assignment.reject();
-                    ctx.pull_queue.requeue_after(&lease, DECODE_REJECT_BACKOFF);
-                    continue;
+                Some(OfferExpiry::Rejected) => {
+                    ctx.pull_queue.requeue_after(&lease, ADMISSION_BACKOFF)
                 }
-                Err(error) => {
-                    assignment.reject();
-                    return Err(error);
+                Some(OfferExpiry::HeldElsewhere(until)) => {
+                    ctx.pull_queue.requeue_at(&lease, Some(until))
                 }
-            };
-            // Selection checks breaker readiness. Claim the probe after that
-            // check so selecting a half-open P does not exclude itself.
-            if !assignment.admit_prefill(&workers.prefill) {
-                assignment.reject();
-                ctx.pull_queue.requeue(&lease);
-                continue;
+                Some(OfferExpiry::Replaced) => ctx.pull_queue.requeue(&lease),
+                None => return Err(ApiError::PrefillFailed { status: None }),
             }
-            let result = forward::forward_request(
-                ctx,
-                &mut request,
-                workers,
-                headers.clone(),
-                start,
-                &duration,
-                Some(assignment.clone()),
-            )
-            .await;
-            if assignment.expired() {
-                ctx.pull_queue.requeue(&lease);
-                continue;
-            }
-            // No automatic retry after commit: execution may have reached the P/D pair.
-            return result.map(|r| r.response);
         }
     };
     let response = tokio::time::timeout_at(header_deadline.into(), dispatch)

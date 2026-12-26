@@ -53,7 +53,7 @@ _ADMISSION_SLACK_TOKENS = 1
 class PrefillHeadroom(msgspec.Struct, frozen=True, array_like=True):
     """What one more request may still take; TP ranks reduce it field-wise by MIN."""
 
-    # max_tokens minus prompt tokens still to prefill; positive admits one more.
+    # Remaining compute budget. Only an idle queue admits oversized work.
     work_tokens: int
     # Longest prompt whose KV, one output token and state still fit.
     kv_tokens: int
@@ -114,14 +114,22 @@ class PrefillWorkAdmission:
         # the whole prompt.
         self.pending_work_tokens = pending_work_tokens
         self.reservations: dict[str, _Reservation] = {}
-        # Bounded replay history. Old UUIDs are never reissued by the agent.
         self._terminal: OrderedDict[str, str] = OrderedDict()
+        # Lost release ACKs are reconciled by ID. Unrelated retirements must
+        # not evict a revocation before the agent can query it.
+        self._release_history: OrderedDict[str, str] = OrderedDict()
 
-    def _remember(self, reservation_id: str, state: str) -> None:
-        self._terminal[reservation_id] = state
-        self._terminal.move_to_end(reservation_id)
-        while len(self._terminal) > 8192:
-            self._terminal.popitem(last=False)
+    def _terminal_state(self, reservation_id: str) -> Optional[str]:
+        return self._release_history.get(reservation_id) or self._terminal.get(
+            reservation_id
+        )
+
+    def _remember(self, reservation_id: str, state: str, *, release: bool = False) -> None:
+        history = self._release_history if release else self._terminal
+        history[reservation_id] = state
+        history.move_to_end(reservation_id)
+        while len(history) > 8192:
+            history.popitem(last=False)
 
     @staticmethod
     def _lapsed(reservation: _Reservation, now: float) -> bool:
@@ -325,8 +333,8 @@ class PrefillWorkAdmission:
         if action == "peek":
             return self.peek(limit(None))
         if action == "reserve":
-            if reservation_id in self._terminal:
-                return self._result(False, error=self._terminal[reservation_id])
+            if terminal := self._terminal_state(reservation_id):
+                return self._result(False, error=terminal)
             if reservation is None:
                 headroom = limit(None)
                 if headroom is None:
@@ -355,7 +363,7 @@ class PrefillWorkAdmission:
                 },
             )
         if action == "query":
-            state = self._terminal.get(reservation_id, "unknown")
+            state = self._terminal_state(reservation_id) or "unknown"
             if reservation is not None:
                 state = (
                     "consumed"
@@ -368,10 +376,13 @@ class PrefillWorkAdmission:
                 return self._result(False, {"state": "consumed"}, "already_consumed")
             if reservation is not None:
                 del self.reservations[reservation_id]
-                self._remember(reservation_id, "released")
-            return self._result(
-                True, {"state": self._terminal.get(reservation_id, "unknown")}
-            )
+            # Release can arrive before bind or after its history was evicted.
+            # Record the revocation so a lost reply can be confirmed by query
+            # and a delayed reserve or bind cannot recreate the grant.
+            state = self._terminal_state(reservation_id) or "released"
+            self._terminal.pop(reservation_id, None)
+            self._remember(reservation_id, state, release=True)
+            return self._result(True, {"state": state})
         if action not in ("bind", "reserve_and_bind"):
             return self._result(False, error="unknown action")
         return self._bind(
@@ -396,10 +407,10 @@ class PrefillWorkAdmission:
         create: bool,
     ) -> dict:
         reservation = self.reservations.get(reservation_id)
-        if reservation is None and (not create or reservation_id in self._terminal):
-            return self._result(
-                False, error=self._terminal.get(reservation_id, "unknown reservation")
-            )
+        if reservation is None:
+            terminal = self._terminal_state(reservation_id)
+            if not create or terminal is not None:
+                return self._result(False, error=terminal or "unknown reservation")
         if not assignment_id or not request_id or tokens is None or tokens <= 0:
             return self._result(
                 False,
@@ -606,7 +617,7 @@ class SchedulerPrefillWorkAdmission:
         # scheduler wakes the agent whenever claimable capacity appears or grows
         # (work_tokens, kv_tokens, oversized_ready). Zero tuple means unclaimable.
         self._last_ready_room: tuple[int, int, bool] = (0, 0, False)
-        self._last_notify_at = float("-inf")
+        self._last_capacity_check_at = float("-inf")
 
     def _is_primary_rank(self) -> bool:
         if self._logs_ledger is None:
@@ -638,12 +649,18 @@ class SchedulerPrefillWorkAdmission:
         paused: bool,
         send_notification: Callable[[Any], None],
         min_interval: float = 0.005,
+        before_sleep: bool = False,
     ) -> bool:
         """Send a coalesced wake-up when local claimable capacity appears or grows."""
         if not self._is_primary_rank():
             return False
+        # Throttle the O(outstanding requests) advisory scan, not admission.
+        now = time.monotonic()
+        if not before_sleep and now - self._last_capacity_check_at < min_interval:
+            return False
+        self._last_capacity_check_at = now
         headroom = self.ledger.peek_headroom(
-            self._capacity(paused), now=time.monotonic() + self._clock_offset
+            self._capacity(paused), now=now + self._clock_offset
         )
         prev_work, prev_kv, prev_oversized = self._last_ready_room
         cur_work, cur_kv, cur_oversized = self._ready_room(headroom)
@@ -657,16 +674,9 @@ class SchedulerPrefillWorkAdmission:
                 or (cur_oversized and not prev_oversized)
             )
         )
-        if not grew:
-            self._last_ready_room = (cur_work, cur_kv, cur_oversized)
-            return False
-        now = time.monotonic()
-        if now - self._last_notify_at < min_interval:
-            # Coalesced: keep `_last_ready_room` at the pre-growth baseline so
-            # the next iteration past `min_interval` still delivers the wake-up.
-            return False
         self._last_ready_room = (cur_work, cur_kv, cur_oversized)
-        self._last_notify_at = now
+        if not grew:
+            return False
         from sglang.srt.managers.io_struct import PrefillPullCapacityReadyOutput
 
         send_notification(PrefillPullCapacityReadyOutput())

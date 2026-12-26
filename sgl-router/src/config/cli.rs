@@ -144,13 +144,13 @@ pub struct ServerArgs {
     /// Uncommitted offer lease in milliseconds; expiry permits reassignment.
     #[arg(long, default_value_t = 30_000)]
     pub pull_offer_timeout_ms: u64,
-    /// Milliseconds a pull request waits for the prefill worker holding its
-    /// longest cached prefix before any eligible worker may claim it. 0 is FIFO.
+    /// Milliseconds a pull request waits for the prefill with the longest
+    /// cached prefix. Uses local KV events under all reorg policies. An
+    /// external KV indexer or a zero window disables pull cache affinity.
     #[arg(long, default_value_t = 500)]
     pub pull_affinity_max_wait_ms: u64,
-    /// Queue age in milliseconds after which a pull request too long for a
-    /// worker's current grant stops that worker from claiming younger requests,
-    /// for at most one more such period.
+    /// Alternate backfill and drain windows of this many milliseconds for
+    /// the oldest waiting prompt the worker has had room for. 0 disables holds.
     #[arg(long, default_value_t = 5_000)]
     pub pull_starvation_ms: u64,
     /// In pull mode, dispatch requests pull cannot serve (chat the router does
@@ -1356,7 +1356,9 @@ mod tests {
         let config = Cli::try_parse_from(base).unwrap().into_config().unwrap();
         assert_eq!(config.proxy.max_chat_body_bytes, 70_000_000);
 
-        let args = base.iter().chain(["--max-chat-body-bytes", "536870912"].iter());
+        let args = base
+            .iter()
+            .chain(["--max-chat-body-bytes", "536870912"].iter());
         let config = Cli::try_parse_from(args).unwrap().into_config().unwrap();
         assert_eq!(config.proxy.max_chat_body_bytes, 512 << 20);
     }

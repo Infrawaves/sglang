@@ -38,7 +38,8 @@ pub(super) const RERANK_PATH: &str = "/v1/rerank";
 
 /// The engine's KV namespace for a request on `path`, from the fields SGLang
 /// reads there: `model: "base:adapter"` (OpenAI routes) wins over `lora_path`,
-/// and only generation honors `cache_salt`.
+/// and only generation honors `cache_salt`. KV events omit native `extra_key`,
+/// so a nonempty one cannot be matched against any published prefix.
 pub(super) fn cache_namespace(path: &str, body: &Value) -> CacheNamespace {
     let openai = matches!(path, CHAT_PATH | COMPLETIONS_PATH | EMBEDDINGS_PATH);
     let generates = matches!(path, CHAT_PATH | COMPLETIONS_PATH | GENERATE_PATH);
@@ -62,7 +63,7 @@ pub(super) fn cache_namespace(path: &str, body: &Value) -> CacheNamespace {
         (Ok(lora_name), Ok(cache_salt)) => CacheNamespace {
             cache_salt,
             lora_name,
-            ambiguous: false,
+            ambiguous: path == GENERATE_PATH && namespace_field(&body["extra_key"]) != Ok(None),
         },
         _ => CacheNamespace {
             ambiguous: true,
@@ -99,6 +100,9 @@ pub(super) struct PreparedRequest {
     pub(super) output_tokens: Option<u64>,
     pub(super) body: Bytes,
     pub(super) tokens: Option<RequestTokens>,
+    /// Only a successful engine-compatible encode authorizes replacing scalar
+    /// `text` with `tokens` later. Routing can also produce IDs without BOS/EOS.
+    pub(super) deferred_text_ids: bool,
     /// The engine KV namespace `tokens` are cached under.
     pub(super) cache_namespace: CacheNamespace,
     /// Token count for routing/load accounting; estimated from body size when unavailable.
@@ -287,6 +291,7 @@ impl PreparedRequest {
                 .map(|output| (input_tokens as u64).saturating_add(output)),
             body,
             tokens,
+            deferred_text_ids: false,
             cache_namespace: parsed_body
                 .as_ref()
                 .map(|body| cache_namespace(path, body))
@@ -347,6 +352,7 @@ impl PreparedRequest {
                 .map(|output| output.saturating_mul(lengths.len() as u64 * samples)),
             body,
             tokens,
+            deferred_text_ids: false,
             input_token_count: lengths
                 .iter()
                 .sum::<usize>()
@@ -394,12 +400,20 @@ impl PreparedRequest {
             None => true,
         };
         let text_ids = tokenize_text(ctx, &model, &value);
-        // Routing sees `text` as the engine's ids, whether or not they are forwarded.
+        // Prefer engine IDs for routing. On encoding failure, request_tokens_for
+        // may still produce routing-only IDs from the raw text.
         let routed = text_ids.as_ref().map(|ids| json!({ "input_ids": ids }));
         let routed = routed.as_ref().unwrap_or(&value);
         let tokens = request_tokens_for(&ctx.tokenizers, &model, routed);
         let batch = batch_prompt_tokens(routed);
-        if let Some(input_ids) = text_ids.filter(|_| forwards_text_ids(ctx, &value)) {
+        // Pull rewrites a scalar prompt only after checking fallback eligibility.
+        // Keep the text here so oversize offers can still be pushed as text.
+        let deferred_text_ids = text_ids.is_some()
+            && ctx.config.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull
+            && value["text"].is_string();
+        if let Some(input_ids) =
+            text_ids.filter(|_| !deferred_text_ids && forwards_text_ids(ctx, &value))
+        {
             let fields = value.as_object_mut().expect("parsed as an object");
             fields.remove("text");
             fields.insert("input_ids".into(), input_ids);
@@ -449,6 +463,7 @@ impl PreparedRequest {
             }),
             body,
             tokens,
+            deferred_text_ids,
             cache_namespace: cache_namespace(GENERATE_PATH, &value),
             prefill_token_override: None,
             caller_set_rid: !value["rid"].is_null(),
@@ -568,6 +583,7 @@ impl PreparedRequest {
             output_tokens: output.map(|output| output.saturating_mul(samples)),
             body: Bytes::new(),
             tokens,
+            deferred_text_ids: false,
             input_token_count: input.saturating_mul(samples as usize),
             sequence_token_count: input,
             expected_peak_sequence_tokens: output
@@ -606,6 +622,7 @@ impl PreparedRequest {
             expected_peak_sequence_tokens: Some(sequence_tokens as u64),
             body,
             tokens: None,
+            deferred_text_ids: false,
             cache_namespace: CacheNamespace::default(),
             prefill_token_override: None,
             caller_set_rid: false,
@@ -661,14 +678,44 @@ impl PreparedRequest {
                 &reparsed
             }
         };
-        let rid = body.get(self.request_id_key()).filter(|rid| !rid.is_null())?;
+        let rid = body
+            .get(self.request_id_key())
+            .filter(|rid| !rid.is_null())?;
         Some(rid.as_str().map_or_else(|| rid.to_string(), str::to_owned))
+    }
+
+    /// Match Req._compute_max_prefix_len before the radix cache applies its
+    /// bigram view and page alignment. The last input token is always recomputed.
+    pub(super) fn max_prefix_len(&self, input_len: usize) -> usize {
+        let limit = input_len.saturating_sub(1);
+        let start = self
+            .parsed_body
+            .as_ref()
+            .filter(|body| body["return_logprob"] == true)
+            .and_then(|body| body["logprob_start_len"].as_u64())
+            .and_then(|start| usize::try_from(start).ok());
+        start.map_or(limit, |start| limit.min(start))
+    }
+
+    /// Apply ordinary push forwarding to a scalar prompt deferred for pull.
+    pub(super) fn forward_fallback_ids(&mut self, ctx: &AppContext) -> Result<(), ApiError> {
+        if self
+            .parsed_body
+            .as_ref()
+            .is_some_and(|value| forwards_text_ids(ctx, value))
+        {
+            self.forward_prompt_ids()?;
+        }
+        Ok(())
     }
 
     /// Replaces a single `text` prompt with the router's ids, overriding
     /// `--disable-input-ids-forwarding`. Pull admission rejects an engine count
     /// above the router's, so both sides must count the same ids.
     pub(super) fn forward_prompt_ids(&mut self) -> Result<(), ApiError> {
+        if !self.deferred_text_ids {
+            return Ok(());
+        }
         let Some(tokens) = &self.tokens else {
             return Ok(());
         };
@@ -1574,9 +1621,9 @@ pub(super) fn pd_prefill_body(body: &Bytes) -> Result<Bytes, ApiError> {
         fields.insert("logprobs".into(), Value::Bool(true));
         fields.remove("top_logprobs");
     }
-    serde_json::to_vec(&value)
-        .map(Bytes::from)
-        .map_err(|e| ApiError::Internal(anyhow::Error::new(e).context("serialize PD prefill request")))
+    serde_json::to_vec(&value).map(Bytes::from).map_err(|e| {
+        ApiError::Internal(anyhow::Error::new(e).context("serialize PD prefill request"))
+    })
 }
 
 /// Preserve original bytes where possible; reuse parsed JSON for token or bootstrap injection.
@@ -2274,6 +2321,30 @@ mod tests {
                 r.expected_peak_sequence_tokens,
             );
             assert_eq!((r.fans_out, actual), (fans_out, counts));
+        }
+    }
+
+    #[test]
+    fn routing_ids_remain_available_without_authorizing_a_text_rewrite() {
+        use crate::config::PrefillDispatchMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        std::fs::copy("tests/fixtures/tiny_tokenizer.json", &path).unwrap();
+        let mut ctx = AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(path.to_str().unwrap().into());
+        ctx.tokenizers = Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap());
+        let body = Bytes::from_static(br#"{"text":"hi"}"#);
+        for mode in [PrefillDispatchMode::Push, PrefillDispatchMode::Pull] {
+            ctx.config.proxy.pull.mode = mode;
+            let mut request =
+                PreparedRequest::generate(&ctx, ModelId("stub-model".into()), body.clone())
+                    .unwrap();
+            if mode == PrefillDispatchMode::Pull {
+                request.forward_fallback_ids(&ctx).unwrap();
+            }
+            assert_eq!(request.tokens.unwrap().ids, [104, 105]);
+            assert_eq!(request.body, body);
         }
     }
 
@@ -3291,5 +3362,11 @@ mod tests {
         assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
         let mixed = json!({"lora_path": ["a", "b"]});
         assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+        // Native extra_key is independent of cache_salt and absent from KV events.
+        let keyed = json!({"cache_salt":"t", "extra_key":"x"});
+        assert_eq!(ns(GENERATE_PATH, keyed.clone()), (some("t"), None, true));
+        assert_eq!(ns(CHAT_PATH, keyed), (some("t"), None, false));
+        let uniform = json!({"extra_key":["x", "x"]});
+        assert_eq!(ns(GENERATE_PATH, uniform), (None, None, true));
     }
 }

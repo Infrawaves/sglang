@@ -370,17 +370,17 @@ impl<'a> ModelRouting<'a> {
         mut headers: HeaderMap,
         start: Instant,
     ) -> Result<Response<Body>, ApiError> {
-        let mut excluded = Vec::new();
-        if ctx.config.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull {
+        let pull_enabled = ctx.config.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull;
+        if pull_enabled {
             match pull::dispatch(ctx, self, request, headers, start).await? {
                 pull::Pulled::Served(response) => return Ok(response),
                 pull::Pulled::Push(unserved, unserved_headers) => {
                     request = *unserved;
                     headers = unserved_headers;
-                    excluded = pull::push_refusing_prefills(ctx, &request.model);
                 }
             }
         }
+        let mut failed_workers = Vec::new();
         let mut failed = None;
         let mut duration = None;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {
@@ -398,7 +398,7 @@ impl<'a> ModelRouting<'a> {
                 }
             }
             let workers = match self
-                .select_workers(ctx, &request, &headers, &excluded)
+                .select_workers(ctx, &request, &headers, &failed_workers)
                 .await
             {
                 Ok(workers) => workers,
@@ -423,7 +423,7 @@ impl<'a> ModelRouting<'a> {
             if attempt.retry_excluding.is_empty() {
                 return Ok(attempt.response);
             }
-            excluded.extend(attempt.retry_excluding);
+            failed_workers.extend(attempt.retry_excluding);
             failed = Some(attempt.response);
         }
         Ok(failed.expect("at least one attempt"))

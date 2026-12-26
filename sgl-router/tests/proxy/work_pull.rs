@@ -3,6 +3,7 @@
 
 use crate::common::mock_worker::MockWorker;
 use axum::{body::Body, http::Request, Router};
+use bytes::Bytes;
 use clap::Parser;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -19,6 +20,9 @@ use sgl_router::{
     server::{
         app::build_router,
         app_context::{AppContext, ChatRouting},
+    },
+    state::kv_events::{
+        compute_block_hashes, BlockSizeOracle, HashTree, KvWorkerId, RadixTreePrefixProvider,
     },
     tokenizer::TokenizerRegistry,
     workers::{EngineProfile, Worker, WorkerRegistry},
@@ -39,6 +43,8 @@ struct Fixture {
     prefill: MockWorker,
     decode: MockWorker,
     registry: Arc<WorkerRegistry>,
+    tree: Arc<HashTree>,
+    block_size: Arc<BlockSizeOracle>,
 }
 impl Fixture {
     async fn new(lease_ms: u64, max_requests: usize) -> Self {
@@ -169,6 +175,8 @@ impl Fixture {
                 .unwrap();
         }
         let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
+        let stale_timeout =
+            Duration::from_secs(cfg.router_inflight_load.stale_request_timeout_secs);
         let mut ctx = AppContext::with_router_inflight_load(
             cfg,
             tokenizers,
@@ -177,7 +185,7 @@ impl Fixture {
             policies,
             sgl_router::state::load_monitor::router_inflight_load::RouterInflightLoadRegistry::new(
                 Arc::new(sgl_router::state::load_monitor::router_inflight_load::SystemTimeClock),
-                Duration::from_secs(3),
+                stale_timeout,
             ),
         );
         let policy = Arc::new(PowerOfTwoPolicy::new(ctx.engine_reported_load.clone()));
@@ -196,7 +204,14 @@ impl Fixture {
             )])
             .unwrap(),
         )]));
+        let tree = Arc::new(HashTree::new());
+        ctx.radix_tree_prefix_provider = Some(RadixTreePrefixProvider::new(
+            tree.clone(),
+            ctx.block_size_oracle.clone(),
+        ));
         let fixture = Self {
+            tree,
+            block_size: ctx.block_size_oracle.clone(),
             pull_queue: ctx.pull_queue.clone(),
             app: build_router(Arc::new(ctx)),
             prefill,
@@ -214,6 +229,67 @@ impl Fixture {
             .await;
         fixture
     }
+    async fn with_cached_peer() -> Self {
+        let f = Self::build(
+            MockWorker::start(vec![]).await,
+            true,
+            1000,
+            10,
+            None,
+            None,
+            CircuitBreakerConfig::default(),
+            |cfg| {
+                cfg.proxy.pull.affinity_max_wait_ms = 60_000;
+                cfg.proxy.request_timeout_secs = 120;
+                cfg.router_inflight_load.stale_request_timeout_secs = 120;
+            },
+        )
+        .await;
+        f.block_size.try_set(1).unwrap();
+        let url = "http://cached:30000";
+        f.registry
+            .add(prefill_spec("cached", url, WorkerMode::Prefill))
+            .unwrap();
+        f.post(
+            "acquire",
+            json!({
+                "worker_url": url, "worker_epoch": "cached-epoch", "dp_rank": 0,
+                "poll_id": "hb", "max_tokens": 0, "max_requests": 1, "wait_ms": 0
+            }),
+        )
+        .await;
+        f.tree.insert(
+            &KvWorkerId::new(url.into(), 0),
+            None,
+            &compute_block_hashes(&[1, 2, 3], 1),
+        );
+        f
+    }
+
+    async fn poll_uncached(&self, wait_ms: u64) -> Value {
+        self.post(
+            "acquire",
+            json!({
+                "worker_url": self.prefill.url, "worker_epoch": "epoch-1", "dp_rank": 0,
+                "poll_id": "uncached", "max_tokens": 100, "max_requests": 1, "wait_ms": wait_ms
+            }),
+        )
+        .await
+    }
+
+    async fn restart_cached_peer(&self) {
+        let heartbeat = self
+            .post(
+                "acquire",
+                json!({
+                    "worker_url": "http://cached:30000", "worker_epoch": "new-epoch", "dp_rank": 0,
+                    "poll_id": "hb", "max_tokens": 0, "max_requests": 1, "wait_ms": 0
+                }),
+            )
+            .await;
+        assert_eq!(heartbeat["status"], "empty");
+    }
+
     fn generate(&self) -> tokio::task::JoinHandle<axum::response::Response> {
         let app = self.app.clone();
         tokio::spawn(async move {
@@ -274,6 +350,455 @@ impl EngineAdmission for DecodeAdmission {
             Decision::Reject("decode full".into())
         })
     }
+}
+
+#[tokio::test]
+async fn held_reply_limits_cross_router_pause_to_current_window() {
+    let f = Fixture::build(
+        MockWorker::start(vec![]).await,
+        true,
+        1000,
+        10,
+        None,
+        None,
+        CircuitBreakerConfig::default(),
+        |cfg| cfg.proxy.pull.starvation_ms = 500,
+    )
+    .await;
+    let mut poll = json!({
+        "worker_url": f.prefill.url, "worker_epoch": "epoch-1", "dp_rank": 0,
+        "poll_id": "idle", "max_tokens": 10, "max_requests": 1, "wait_ms": 0
+    });
+    assert_eq!(f.post("acquire", poll.clone()).await["status"], "empty");
+    let client = f.generate();
+    poll["poll_id"] = json!("busy");
+    poll["max_tokens"] = json!(2);
+    poll["wait_ms"] = json!(2000);
+    let held = f.post("acquire", poll).await;
+    assert_eq!(held["held"], true);
+    assert_eq!(held["hold_window_ms"], 500);
+    assert!(held["hold_remaining_ms"].as_u64().unwrap() <= 500);
+    client.abort();
+}
+
+/// Submit two prompts in order with lengths expressed in cache positions.
+/// An EAGLE prompt needs one extra token to form its first bigram.
+async fn first_cached_offer(bigram: bool, first_len: usize, second_len: usize) -> usize {
+    let f = Fixture::new(1000, 10).await;
+    f.block_size.try_set(128).unwrap();
+    f.block_size.set_bigram(bigram);
+    let prompt = |positions| vec![7; positions + usize::from(bigram)];
+    let worker = KvWorkerId::new(f.prefill.url.clone(), 0);
+    for positions in [100, 128] {
+        let hashes = f
+            .block_size
+            .block_hashes(&prompt(positions), &Default::default())
+            .unwrap();
+        f.tree.insert(&worker, None, &hashes);
+    }
+    let submit = |len| {
+        f.app.clone().oneshot(request(
+            "/generate",
+            json!({"input_ids": prompt(len), "stream": false}),
+        ))
+    };
+    let first = submit(first_len);
+    let second = submit(second_len);
+    tokio::pin!(first, second);
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    let offer = f.post(
+        "acquire",
+        json!({
+            "worker_url": f.prefill.url, "worker_epoch": "epoch-1", "dp_rank": 0,
+            "poll_id": "first", "max_tokens": 256, "max_requests": 1, "wait_ms": 0
+        }),
+    );
+    tokio::select! {
+        result = offer => result["input_tokens"].as_u64().unwrap() as usize,
+        _ = &mut first => panic!("first request ended before commit"),
+        _ = &mut second => panic!("second request ended before commit"),
+    }
+}
+
+#[tokio::test]
+async fn equally_cached_prompts_stay_fifo_regardless_of_tail_length() {
+    // Both match exactly the first page. Averaging across query blocks
+    // scored them as 64 and 127, letting the longer tail jump the queue.
+    for bigram in [false, true] {
+        assert_eq!(
+            first_cached_offer(bigram, 129, 255).await,
+            129 + usize::from(bigram)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cached_full_page_outranks_a_shorter_partial_match() {
+    // Only the 128-position hit can be reused. The earlier 100 positions
+    // do not fill a page, even if the cache reports their hash.
+    for bigram in [false, true] {
+        assert_eq!(
+            first_cached_offer(bigram, 100, 129).await,
+            129 + usize::from(bigram)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fitting_poll_deferred_for_affinity_survives_the_no_claim_timeout() {
+    let f = Fixture::with_cached_peer().await;
+    let client = f.generate();
+    tokio::task::yield_now().await;
+    assert_eq!(f.poll_uncached(0).await["status"], "empty");
+    // Only the request timer advances; the queue's real clock keeps the hit live.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
+    assert!(!client.is_finished());
+    tokio::time::advance(Duration::from_secs(29)).await;
+    tokio::task::yield_now().await;
+    assert!(!client.is_finished());
+    let response = tokio::time::timeout(Duration::from_secs(31), client)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        response.headers()["x-router-error-code"],
+        "no_prefill_workers_available"
+    );
+}
+
+#[tokio::test]
+async fn new_epoch_at_same_worker_id_refreshes_queued_prefix_hits() {
+    let f = Fixture::with_cached_peer().await;
+    let client = f.generate();
+    tokio::task::yield_now().await;
+    assert_eq!(f.poll_uncached(0).await["status"], "empty");
+
+    // A static prefill restarts without a registry or liveness change.
+    let url = "http://cached:30000";
+    f.tree.clear_worker(&KvWorkerId::new(url.into(), 0));
+    f.restart_cached_peer().await;
+    assert_eq!(f.poll_uncached(3000).await["status"], "offer");
+    client.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_preserves_time_already_spent_waiting_for_affinity() {
+    let f = Fixture::with_cached_peer().await;
+    let client = f.generate();
+    tokio::task::yield_now().await;
+    assert_eq!(f.poll_uncached(0).await["status"], "empty");
+
+    // The refresh after the reset settles the elapsed credit. More than
+    // 30 s have passed, but most of that time was spent waiting for cache.
+    tokio::time::sleep(Duration::from_secs(24)).await;
+    f.tree
+        .clear_worker(&KvWorkerId::new("http://cached:30000".into(), 0));
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let old = f.poll_uncached(0).await;
+    assert_eq!(old["status"], "offer");
+    let new = f
+        .post(
+            "acquire",
+            json!({
+                "worker_url": f.prefill.url, "worker_epoch": "new", "dp_rank": 0,
+                "poll_id": "restarted", "max_tokens": 0, "max_requests": 1, "wait_ms": 0
+            }),
+        )
+        .await;
+    assert_eq!(new["status"], "empty");
+    tokio::task::yield_now().await;
+    assert!(
+        !client.is_finished(),
+        "rotation discarded elapsed affinity credit"
+    );
+    let retry = f
+        .post(
+            "acquire",
+            json!({
+                "worker_url": f.prefill.url, "worker_epoch": "new", "dp_rank": 0,
+                "poll_id": "next", "max_tokens": 100, "max_requests": 1, "wait_ms": 0
+            }),
+        )
+        .await;
+    assert_eq!(retry["status"], "offer");
+    assert_ne!(retry["request_id"], old["request_id"]);
+    client.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefix_reset_before_timeout_limits_affinity_credit() {
+    check_affinity_credit_after_reset(2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefix_reset_after_timeout_retracts_the_unused_extension() {
+    check_affinity_credit_after_reset(35).await;
+}
+
+async fn check_affinity_credit_after_reset(clear_at: u64) {
+    let f = Fixture::with_cached_peer().await;
+    let start = tokio::time::Instant::now();
+    let client = f.generate();
+    tokio::task::yield_now().await;
+    assert_eq!(f.poll_uncached(0).await["status"], "empty");
+    // No further polls. Once the next 5 s refresh observes a reset, only
+    // the wait through that refresh should count toward the extension.
+    tokio::time::sleep(Duration::from_secs(clear_at)).await;
+    assert!(!client.is_finished());
+    f.tree
+        .clear_worker(&KvWorkerId::new("http://cached:30000".into(), 0));
+    let response = client.await.unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(response.status(), 503, "after {elapsed:?}");
+    assert_eq!(
+        response.headers()["x-router-error-code"],
+        "no_prefill_workers_available"
+    );
+    assert!(
+        (30 + clear_at - 1..=30 + clear_at + 6).contains(&elapsed.as_secs()),
+        "after {elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_kv_reset_drops_stale_affinity_after_epoch_change() {
+    let f = Fixture::with_cached_peer().await;
+    let client = f.generate();
+    tokio::task::yield_now().await;
+    assert_eq!(f.poll_uncached(0).await["status"], "empty");
+
+    // The agent heartbeat beats the KV subscriber's reset. The first
+    // refresh still sees the old tree, then membership stays unchanged.
+    f.restart_cached_peer().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(f.poll_uncached(0).await["status"], "empty");
+    f.tree
+        .clear_worker(&KvWorkerId::new("http://cached:30000".into(), 0));
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(f.poll_uncached(0).await["status"], "offer");
+    client.abort();
+}
+
+#[tokio::test]
+async fn replacement_at_same_url_drops_stale_prefix_affinity() {
+    let f = Fixture::with_cached_peer().await;
+    let client = f.generate();
+    tokio::task::yield_now().await;
+    assert_eq!(f.poll_uncached(0).await["status"], "empty");
+    let url = "http://cached:30000";
+    f.registry.remove(&WorkerId("cached".into()));
+    f.tree.clear_worker(&KvWorkerId::new(url.into(), 0));
+    f.registry
+        .add(prefill_spec("replacement", url, WorkerMode::Prefill))
+        .unwrap();
+    assert_eq!(f.poll_uncached(3000).await["status"], "offer");
+    client.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn insufficient_live_grants_time_out_and_return_quota() {
+    let f = Fixture::build(
+        MockWorker::start(vec![]).await,
+        true,
+        1000,
+        1,
+        None,
+        None,
+        CircuitBreakerConfig::default(),
+        |cfg| {
+            cfg.proxy.request_timeout_secs = 120;
+            cfg.router_inflight_load.stale_request_timeout_secs = 120;
+        },
+    )
+    .await;
+    let client = f.generate();
+    tokio::task::yield_now().await;
+    for i in 0..3 {
+        let reply = f.post("acquire", json!({
+            "worker_url": f.prefill.url, "worker_epoch": "epoch-1", "dp_rank": 0,
+            "poll_id": format!("small-{i}"), "max_tokens": 2, "max_requests": 1, "wait_ms": 0
+        })).await;
+        assert_eq!(reply["status"], "empty");
+        assert!(!client.is_finished());
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+    let response = tokio::time::timeout(Duration::from_secs(1), client)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        response.headers()["x-router-error-code"],
+        "no_prefill_workers_available"
+    );
+    let next = f.generate();
+    assert_eq!(f.acquire("fits").await["status"], "offer");
+    next.abort();
+}
+
+#[tokio::test]
+async fn draining_rejects_fallback_but_keeps_control_plane_open() {
+    let f = Fixture::with_push_fallback(true).await;
+    let client = f.generate();
+    let offer = f.acquire("before-drain").await;
+    f.pull_queue.close();
+    let response = f.app.clone().oneshot(chat_request()).await.unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["x-router-error-code"], "pull_draining");
+    assert!(f.prefill.captured.lock().unwrap().last_body.is_none());
+    let accepted = f.post("accept", Fixture::action(&offer)).await;
+    assert_eq!(accepted["status"], "committed");
+    assert!(offer["router_instance_id"].is_string());
+    assert_eq!(accepted["router_instance_id"], offer["router_instance_id"]);
+    let outcome = f.outcome(&offer, 200, "{}").await;
+    assert_eq!(outcome["router_instance_id"], offer["router_instance_id"]);
+    assert_eq!(client.await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn large_fleet_pairs_only_matching_versions_before_claim() {
+    for size in [32, 64] {
+        let f = Fixture::new(1000, 10).await;
+        let mut polls = Vec::new();
+        for index in 1..size {
+            let id = format!("p{index}");
+            let url = format!("http://{id}:30000");
+            let mut spec = prefill_spec(&id, &url, WorkerMode::Prefill);
+            if index != size - 1 {
+                spec.version_group = Some("no-peer".into());
+            }
+            f.registry.add(spec).unwrap();
+            let mut poll = json!({
+                "worker_url": url, "worker_epoch": "epoch-1", "dp_rank": 0,
+                "poll_id": "heartbeat", "max_tokens": 0, "max_requests": 1, "wait_ms": 0
+            });
+            f.post("acquire", poll.clone()).await;
+            poll["max_tokens"] = json!(100);
+            poll["poll_id"] = json!("claim");
+            polls.push(poll);
+        }
+        let client = f.generate();
+        tokio::task::yield_now().await;
+        let mut paired = polls.pop().unwrap();
+        for poll in polls {
+            assert_eq!(f.post("acquire", poll).await["status"], "empty");
+        }
+        paired["wait_ms"] = json!(500);
+        assert_eq!(f.post("acquire", paired).await["status"], "offer");
+        client.abort();
+    }
+}
+
+#[tokio::test]
+async fn restored_prefill_inside_fingerprint_ttl_can_claim_queued_work() {
+    let f = Fixture::new(1000, 10).await;
+    let second = MockWorker::start(vec![]).await;
+    let spec = prefill_spec("p2", &second.url, WorkerMode::Prefill);
+    f.registry.add(spec.clone()).unwrap();
+    let mut poll = json!({
+        "worker_url": second.url, "worker_epoch": "epoch-1", "dp_rank": 0,
+        "poll_id": "heartbeat", "max_tokens": 0, "max_requests": 1, "wait_ms": 0
+    });
+    f.post("acquire", poll.clone()).await;
+    // Cache the two-worker fingerprint, then enqueue while only P1 is registered.
+    let first = f.generate();
+    let probe = f.acquire("seed").await;
+    assert_eq!(probe["status"], "offer");
+    first.abort();
+    let _ = first.await;
+    f.registry.remove(&WorkerId("p2".into()));
+    let queued = f.generate();
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while !f
+            .pull_queue
+            .render_metrics()
+            .contains("sgl_router_pull_requests{state=\"waiting\"} 1\n")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.registry.add(spec).unwrap();
+    poll["max_tokens"] = json!(100);
+    poll["wait_ms"] = json!(2000);
+    poll["poll_id"] = json!("restored");
+    let offer = f.post("acquire", poll).await;
+    assert_eq!(offer["status"], "offer");
+    queued.abort();
+}
+
+#[tokio::test]
+async fn decode_full_does_not_back_off_another_version_group() {
+    #[derive(Debug)]
+    struct FullPrimary;
+    impl EngineAdmission for FullPrimary {
+        fn check(&self, worker: &Worker, _: &EngineMetrics) -> Result<Decision, PickError> {
+            Ok(if worker.version_group() == Some("spare") {
+                Decision::Allow
+            } else {
+                Decision::Reject("primary decode full".into())
+            })
+        }
+    }
+
+    let f = Fixture::with_decode_admission(1000, 10, Some(Arc::new(FullPrimary))).await;
+    let spare = "http://spare:30000";
+    for (id, url, mode) in [
+        ("p2", spare, WorkerMode::Prefill),
+        ("d2", "http://spare:30001", WorkerMode::Decode),
+    ] {
+        let mut spec = prefill_spec(id, url, mode);
+        spec.version_group = Some("spare".into());
+        f.registry.add(spec).unwrap();
+    }
+    let poll = |id: &str, tokens: usize| {
+        json!({
+            "worker_url": spare, "worker_epoch": "spare", "dp_rank": 0,
+            "poll_id": id, "max_tokens": tokens, "max_requests": 1, "wait_ms": 0
+        })
+    };
+    f.post("acquire", poll("heartbeat", 0)).await;
+    let client = f.generate();
+    assert_eq!(f.acquire("primary").await["retry"], true);
+    assert_eq!(f.poll_uncached(0).await["status"], "empty");
+    assert_eq!(
+        f.post("acquire", poll("spare", 10)).await["status"],
+        "offer"
+    );
+    client.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_failure_does_not_reset_the_no_claim_timeout() {
+    let f = Fixture::build(
+        MockWorker::start(vec![]).await,
+        true,
+        1000,
+        1,
+        Some(Arc::new(DecodeAdmission(AtomicBool::new(false)))),
+        None,
+        CircuitBreakerConfig::default(),
+        |cfg| {
+            cfg.proxy.request_timeout_secs = 120;
+            cfg.router_inflight_load.stale_request_timeout_secs = 120;
+        },
+    )
+    .await;
+    let client = f.generate();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(f.poll_uncached(0).await["retry"], true);
+    let response = tokio::time::timeout(Duration::from_secs(11), client)
+        .await
+        .expect("rejection reset the original 30 s budget")
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-router-error-code"],
+        "no_prefill_workers_available"
+    );
 }
 
 #[tokio::test]
@@ -697,6 +1222,121 @@ async fn pull_outcome_wire_limit_accounts_for_json_escaping() {
     assert_eq!(client.await.unwrap().status(), 200);
 }
 
+#[tokio::test(start_paused = true)]
+async fn agent_rejections_preserve_the_original_queue_deadline() {
+    let f = Fixture::build(
+        MockWorker::start(vec![]).await,
+        true,
+        30_000,
+        1,
+        None,
+        None,
+        CircuitBreakerConfig::default(),
+        |cfg| {
+            cfg.proxy.pull.affinity_max_wait_ms = 0;
+            cfg.proxy.request_timeout_secs = 60;
+            cfg.router_inflight_load.stale_request_timeout_secs = 60;
+        },
+    )
+    .await;
+    let poll = |i, tokens| {
+        json!({
+            "worker_url": format!("http://peer-{i}:30000"), "worker_epoch": "epoch-1",
+            "dp_rank": 0, "poll_id": format!("poll-{i}-{tokens}"), "max_tokens": tokens,
+            "max_requests": 1, "wait_ms": 0
+        })
+    };
+    for i in 0..4 {
+        f.registry
+            .add(prefill_spec(
+                &format!("p{i}"),
+                &format!("http://peer-{i}:30000"),
+                WorkerMode::Prefill,
+            ))
+            .unwrap();
+        f.post("acquire", poll(i, 0)).await;
+    }
+    let start = tokio::time::Instant::now();
+    let client = f.generate();
+    tokio::task::yield_now().await;
+    // Each peer rejects before commit, e.g. because another router just
+    // consumed the capacity it saw when opening the poll.
+    for i in 0..4 {
+        tokio::time::sleep_until(start + Duration::from_secs(i * 8)).await;
+        let offer = f.post("acquire", poll(i, 100)).await;
+        assert_eq!(offer["status"], "offer");
+        assert_eq!(
+            f.post("reject", Fixture::action(&offer)).await["status"],
+            "expired"
+        );
+    }
+    let response = tokio::time::timeout_at(start + Duration::from_secs(31), client)
+        .await
+        .expect("a rejected offer renewed the no-claim budget")
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(30));
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        response.headers()["x-router-error-code"],
+        "no_prefill_workers_available"
+    );
+    // The timed-out request held the only queue slot.
+    let next = f.generate();
+    assert_eq!(f.acquire("next").await["status"], "offer");
+    next.abort();
+}
+
+#[tokio::test]
+async fn peer_hold_rejection_wakes_the_poll_in_the_next_backfill_window() {
+    let f = Fixture::new(1000, 10).await;
+    let client = f.generate();
+    let first = f.acquire("first").await;
+    let mut reject = Fixture::action(&first);
+    reject["hold_remaining_ms"] = json!(60);
+    let start = std::time::Instant::now();
+    assert_eq!(f.post("reject", reject.clone()).await["status"], "expired");
+    // A duplicated reject must not replace the original hold with a new backoff.
+    reject["hold_remaining_ms"] = json!(500);
+    assert_eq!(f.post("reject", reject).await["status"], "expired");
+    let second = f
+        .post(
+            "acquire",
+            json!({
+                "worker_url": f.prefill.url, "worker_epoch": "epoch-1", "dp_rank": 0,
+                "poll_id": "next", "max_tokens": 100, "max_requests": 1, "wait_ms": 160
+            }),
+        )
+        .await;
+    assert_eq!(second["status"], "offer");
+    assert!(start.elapsed() >= Duration::from_millis(60));
+    assert_ne!(second["assignment_id"], first["assignment_id"]);
+    client.abort();
+}
+
+#[tokio::test]
+async fn rejected_offer_backs_off_only_its_claimant() {
+    let f = Fixture::with_cached_peer().await;
+    let client = f.generate();
+    let cached = |id: &str| {
+        json!({
+            "worker_url": "http://cached:30000", "worker_epoch": "cached-epoch", "dp_rank": 0,
+            "poll_id": id, "max_tokens": 100, "max_requests": 1, "wait_ms": 0
+        })
+    };
+    tokio::task::yield_now().await;
+    let first = f.post("acquire", cached("first")).await;
+    assert_eq!(first["status"], "offer");
+    let reject = json!({"assignment_id": first["assignment_id"], "worker_epoch": "cached-epoch"});
+    assert_eq!(f.post("reject", reject.clone()).await["status"], "expired");
+    tokio::task::yield_now().await;
+    assert_eq!(f.post("acquire", cached("retry")).await["status"], "empty");
+    let second = f.poll_uncached(0).await;
+    assert_eq!(second["status"], "offer");
+    assert_ne!(first["assignment_id"], second["assignment_id"]);
+    assert_eq!(f.post("accept", reject).await["status"], "expired");
+    client.abort();
+}
+
 #[tokio::test]
 async fn pull_expired_offer_requeues_with_new_request_and_room() {
     let f = Fixture::new(30, 10).await;
@@ -830,6 +1470,7 @@ async fn pull_rejects_unsupported_request_shapes_before_queueing() {
         json!({"input_ids":[1],"session_id":"session"}),
         json!({"input_ids":[1],"session_params":{"id":"session"}}),
         json!({"input_ids":[1],"lora_path":"adapter"}),
+        json!({"input_ids":[1],"lora_id":"adapter"}),
         json!({"input_ids":[1],"positional_embed_overrides":{}}),
     ] {
         let response = tokio::time::timeout(
@@ -851,7 +1492,7 @@ async fn pull_rejects_unsupported_request_shapes_before_queueing() {
             "/generate",
             json!({
                 "input_ids":[1], "session_id":null, "session_params":null,
-                "lora_path":null, "positional_embed_overrides":null,
+                "lora_path":null, "lora_id":null, "positional_embed_overrides":null,
                 "sampling_params":{"n":1, "beam_width":null}, "stream":false,
             }),
         ))
@@ -870,6 +1511,79 @@ fn chat_request() -> Request<Body> {
         "/v1/chat/completions",
         json!({"model":"tiny", "messages":[{"role":"user","content":"hi"}], "stream":false}),
     )
+}
+
+#[tokio::test]
+async fn scalar_fallback_preserves_push_tokenizer_rules() {
+    for disabled in [false, true] {
+        let f = Fixture::build(
+            MockWorker::start(vec![]).await,
+            true,
+            1000,
+            10,
+            None,
+            Some("tests/fixtures/tiny_tokenizer.json"),
+            CircuitBreakerConfig::default(),
+            |cfg| {
+                cfg.model.disable_input_ids_forwarding = disabled;
+                cfg.proxy.pull.push_fallback = true;
+            },
+        )
+        .await;
+        let response = f
+            .app
+            .clone()
+            .oneshot(request(
+                "/generate",
+                json!({
+                    "text":"hello", "sampling_params":{"n":2}
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        for worker in [&f.prefill, &f.decode] {
+            let body = worker.captured_json().await;
+            assert_eq!(body["sampling_params"]["n"], 2);
+            assert_eq!(body["input_ids"].is_array(), !disabled);
+            assert_eq!(body["text"].is_string(), disabled);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pull_rewrite_releases_original_body_before_claim() {
+    let f = Fixture::build(
+        MockWorker::start(vec![]).await,
+        true,
+        1000,
+        10,
+        None,
+        Some("tests/fixtures/tiny_tokenizer.json"),
+        CircuitBreakerConfig::default(),
+        |cfg| cfg.model.disable_input_ids_forwarding = false,
+    )
+    .await;
+    let original: Arc<[u8]> = Arc::from(br#"{"text":"hello"}"#.as_slice());
+    let owner = Arc::downgrade(&original);
+    let req = request("/generate", Value::Null).map(|_| Body::from(Bytes::from_owner(original)));
+    let client = tokio::spawn(f.app.clone().oneshot(req));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !f
+            .pull_queue
+            .render_metrics()
+            .contains("sgl_router_pull_requests{state=\"waiting\"} 1\n")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        owner.upgrade().is_none(),
+        "queued request retained the text"
+    );
+    client.abort();
 }
 
 #[tokio::test]
@@ -988,6 +1702,7 @@ async fn pull_forwards_router_ids_even_when_text_forwarding_is_disabled() {
             "lstrip":false, "rstrip":false, "normalized":true
         }));
     std::fs::write(&path, tokenizer.to_string()).unwrap();
+    std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
     let f = Fixture::configured(1000, 10, None, Some(path.to_str().unwrap())).await;
     let app = f.app.clone();
     let client = tokio::spawn(async move {
@@ -1309,6 +2024,7 @@ async fn pull_requires_a_live_agent_before_a_registered_prefill_is_eligible() {
         )
         .await;
     assert_eq!(heartbeat["status"], "empty");
+    assert!(heartbeat["router_instance_id"].is_string());
     let client = f.generate();
     let offer = f
         .post(
@@ -1320,6 +2036,7 @@ async fn pull_requires_a_live_agent_before_a_registered_prefill_is_eligible() {
         )
         .await;
     assert_eq!(offer["status"], "offer");
+    assert_eq!(offer["router_instance_id"], heartbeat["router_instance_id"]);
     assert_eq!(
         f.post("accept", Fixture::action(&offer)).await["status"],
         "committed"
@@ -1366,6 +2083,153 @@ async fn pull_rechecks_the_exact_worker_registration_before_committing() {
             .await;
         assert_eq!(new["status"], "offer");
         assert_ne!(new["request_id"], old["request_id"]);
+        assert_eq!(
+            f.post("accept", Fixture::action(&new)).await["status"],
+            "committed"
+        );
+        f.outcome(&new, 200, "{}").await;
+        assert_eq!(client.await.unwrap().status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn pull_rechecks_both_roles_after_in_place_mode_changes() {
+    for (id, old_role, new_role) in [
+        ("p", WorkerMode::Prefill, WorkerMode::Decode),
+        ("d", WorkerMode::Decode, WorkerMode::Prefill),
+    ] {
+        let f = Fixture::new(1000, 10).await;
+        let client = f.generate();
+        let offer = f.acquire("original").await;
+        let id = WorkerId(id.into());
+        assert!(f.registry.set_mode(&id, new_role));
+        assert_eq!(
+            f.post("accept", Fixture::action(&offer)).await["status"],
+            "expired"
+        );
+        assert!(f.registry.set_mode(&id, old_role));
+        let retry = f.acquire("recovered").await;
+        assert_eq!(retry["status"], "offer");
+        assert_ne!(retry["request_id"], offer["request_id"]);
+        assert!(f.decode.captured.lock().unwrap().last_body.is_none());
+        client.abort();
+    }
+}
+
+#[tokio::test]
+async fn open_decode_before_accept_reoffers_the_same_client_to_a_healthy_peer() {
+    let f = Fixture::new(1500, 10).await;
+    let client = f.generate();
+    let old = f.acquire("first").await;
+    let d = f.registry.get(&WorkerId("d".into())).unwrap();
+    for _ in 0..d.breaker.config().unwrap().threshold.get() {
+        d.breaker.record_failure();
+    }
+    let spare = MockWorker::start(vec![]).await;
+    f.registry
+        .add(prefill_spec("spare", &spare.url, WorkerMode::Decode))
+        .unwrap();
+    assert_eq!(
+        f.post("accept", Fixture::action(&old)).await["status"],
+        "expired"
+    );
+    let next = f.acquire("next").await;
+    assert_eq!(next["status"], "offer");
+    assert_ne!(old["request_id"], next["request_id"]);
+    assert_eq!(
+        f.post("accept", Fixture::action(&next)).await["status"],
+        "committed"
+    );
+    f.outcome(&next, 200, "{}").await;
+    assert_eq!(client.await.unwrap().status(), 200);
+    assert_eq!(spare.captured_json().await["rid"], next["request_id"]);
+    assert!(f.decode.captured.lock().unwrap().last_body.is_none());
+}
+
+#[tokio::test]
+async fn half_open_decode_permit_is_taken_once_at_commit_and_follows_dispatch() {
+    for stream in [false, true] {
+        let f = Fixture::new(1500, 10).await;
+        f.registry
+            .add_with_cb(
+                prefill_spec("d", &f.decode.url, WorkerMode::Decode),
+                Some(CircuitBreakerConfig {
+                    threshold: 1.try_into().unwrap(),
+                    cool_down: Duration::ZERO,
+                }),
+                sgl_router::workers::WireProtocol::default(),
+            )
+            .unwrap();
+        let d = f.registry.get(&WorkerId("d".into())).unwrap();
+        d.breaker.record_failure();
+        // Drive both clients only until their offers are published. D cannot
+        // run or complete between the accepts, regardless of machine speed.
+        let first = f.app.clone().oneshot(request(
+            "/generate",
+            json!({"input_ids":[1], "stream":stream}),
+        ));
+        tokio::pin!(first);
+        let a = tokio::select! {
+            offer = f.acquire_with_limit("first", 2) => offer,
+            _ = &mut first => panic!("first client finished before commit"),
+        };
+        let second = f.generate();
+        let b = f.acquire_with_limit("second", 2).await;
+        assert_eq!(a["status"], "offer");
+        assert_eq!(b["status"], "offer");
+        for _ in 0..2 {
+            assert_eq!(
+                f.post("accept", Fixture::action(&a)).await["status"],
+                "committed"
+            );
+        }
+        assert!(!d.breaker.would_allow());
+        assert_eq!(
+            f.post("accept", Fixture::action(&b)).await["status"],
+            "expired"
+        );
+        second.abort();
+        let _ = second.await;
+        // Even a P outcome arriving before D starts must preserve the probe.
+        f.outcome(&a, 200, "{}").await;
+        assert!(!d.breaker.would_allow());
+        let response = first.await.unwrap();
+        assert_eq!(response.status(), 200);
+        response.into_body().collect().await.unwrap();
+        assert_eq!(f.decode.captured_json().await["rid"], a["request_id"]);
+        assert_eq!(d.breaker.snapshot().state_code, 0);
+    }
+}
+
+#[tokio::test]
+async fn pull_rechecks_decode_registration_before_committing() {
+    for same_url in [false, true] {
+        let f = Fixture::new(1000, 10).await;
+        let client = f.generate();
+        let old = f.acquire("old").await;
+        let replacement = MockWorker::start(vec![]).await;
+        let target = if same_url { &f.decode } else { &replacement };
+        f.registry
+            .add(prefill_spec("d", &target.url, WorkerMode::Decode))
+            .unwrap();
+        assert_eq!(
+            f.post("accept", Fixture::action(&old)).await["status"],
+            "expired"
+        );
+        let new = f.acquire("replacement").await;
+        assert_eq!(new["status"], "offer");
+        assert_ne!(new["request_id"], old["request_id"]);
+        assert_ne!(new["body"]["bootstrap_room"], old["body"]["bootstrap_room"]);
+        assert!(f.decode.captured.lock().unwrap().last_body.is_none());
+        assert_eq!(
+            f.post("accept", Fixture::action(&new)).await["status"],
+            "committed"
+        );
+        assert_eq!(target.captured_json().await["rid"], new["request_id"]);
+        if !same_url {
+            assert!(f.decode.captured.lock().unwrap().last_body.is_none());
+        }
+        f.registry.remove(&WorkerId("d".into()));
         assert_eq!(
             f.post("accept", Fixture::action(&new)).await["status"],
             "committed"
@@ -1440,7 +2304,8 @@ async fn pull_candidate_refresh_is_not_postponed_by_repeated_rejections() {
     let churn = {
         let f = f.clone();
         tokio::spawn(async move {
-            for i in 0.. {
+            // Cover the three-second poll even at the minimum interval.
+            for i in 0..=60 {
                 let offer = f
                     .post(
                         "acquire",
@@ -1516,7 +2381,10 @@ async fn pull_push_fallback_takes_a_prompt_too_large_once_it_is_token_ids() {
         None,
         Some("tests/fixtures/tiny_tokenizer.json"),
         CircuitBreakerConfig::default(),
-        |cfg| cfg.proxy.pull.push_fallback = true,
+        |cfg| {
+            cfg.model.disable_input_ids_forwarding = false;
+            cfg.proxy.pull.push_fallback = true;
+        },
     )
     .await;
     let text = "a ".repeat(4 * 1024 * 1024);
@@ -1527,7 +2395,14 @@ async fn pull_push_fallback_takes_a_prompt_too_large_once_it_is_token_ids() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    let body = f.prefill.captured.lock().unwrap().last_body.clone().unwrap();
+    let body = f
+        .prefill
+        .captured
+        .lock()
+        .unwrap()
+        .last_body
+        .clone()
+        .unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["text"].as_str().map(str::len), Some(text.len()));
     assert!(body.get("input_ids").is_none());
@@ -1564,3 +2439,9 @@ async fn pull_candidates_refresh_when_a_prefill_gets_its_bootstrap_port() {
     f.outcome(&offer, 200, "{}").await;
     assert_eq!(client.await.unwrap().status(), 200);
 }
+
+#[path = "work_pull_fallback.rs"]
+mod work_pull_fallback;
+
+#[path = "work_pull_stream.rs"]
+mod work_pull_stream;

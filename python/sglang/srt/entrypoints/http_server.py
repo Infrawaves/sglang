@@ -182,6 +182,7 @@ from sglang.srt.observability.func_timer import enable_func_timer
 from sglang.srt.observability.http_request_metrics import (
     add_http_request_metrics_middleware,
     init_http_request_metrics,
+    record_prefill_pull_releases,
 )
 from sglang.srt.observability.trace import (
     fastapi_telemetry_disabled_kwargs,
@@ -511,6 +512,7 @@ async def lifespan(fast_api_app: FastAPI):
                 budget=_global_state.tokenizer_manager.prefill_pull_budget,
                 abort=_global_state.tokenizer_manager.abort_request,
                 ready=_global_state.tokenizer_manager.is_ready,
+                release_metrics=record_prefill_pull_releases,
             )
             _global_state.tokenizer_manager.prefill_pull_agent = prefill_pull_agent
             await prefill_pull_agent.start()

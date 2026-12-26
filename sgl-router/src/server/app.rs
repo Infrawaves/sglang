@@ -537,7 +537,11 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
         let logs = captured(&buf);
-        assert!(logs.contains("request_id=\"rid-venus\""), "{logs}");
+        assert!(
+            logs.split_whitespace()
+                .any(|field| field == "request_id=rid-venus"),
+            "{logs}"
+        );
         assert!(!logs.contains("rid-client"), "{logs}");
     }
 

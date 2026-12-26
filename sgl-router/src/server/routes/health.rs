@@ -242,6 +242,7 @@ mod tests {
                 max_requests: 1,
                 max_offered: 1,
                 wait_ms: 0,
+                backfill_until: None,
             };
             let queue = Arc::clone(&ctx.pull_queue);
             async move { queue.acquire(&acquire, &worker.breaker).await.unwrap() }

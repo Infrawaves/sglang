@@ -200,7 +200,7 @@ fn slice_key(es: &EndpointSlice) -> String {
     format!("{ns}/{name}")
 }
 
-/// Send all `Added` / `Removed` / `ModeChanged` events that bring the
+/// Send all worker and Service membership changes that bring the
 /// consumer from `prev_union` to the recomputed union of `per_slice`.
 ///
 /// Returns `Err` on the first send failure (consumer dropped); the caller is
@@ -210,7 +210,7 @@ async fn emit_diff(
     tx: &mpsc::Sender<DiscoveryEvent>,
     per_slice: &HashMap<String, HashMap<WorkerId, WorkerSpec>>,
     prev_union: &mut HashMap<WorkerId, WorkerSpec>,
-) -> Result<(), mpsc::error::SendError<DiscoveryEvent>> {
+) -> Result<()> {
     // A pod can be selected by several Services or temporarily appear in
     // overlapping slices. Keep every membership until its last slice leaves.
     let mut union: HashMap<WorkerId, WorkerSpec> = HashMap::new();
@@ -1286,8 +1286,7 @@ mod tests {
                 }
                 DiscoveryEvent::ServicesChanged { id, services } => {
                     membership_updates.push(services.clone());
-                    let worker = registry.get(&id).unwrap();
-                    worker.set_services(services);
+                    assert!(registry.set_services(&id, services));
                 }
                 _ => panic!("unexpected discovery event"),
             }

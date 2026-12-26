@@ -359,9 +359,7 @@ async fn handle_discovery_event(
             if let Some(prev) = pending.remove(&id) {
                 let _ = prev.await;
             }
-            if let Some(worker) = registry.get(&id) {
-                worker.set_services(services);
-            }
+            registry.set_services(&id, services);
         }
         DiscoveryEvent::ModeChanged { id, mode } => {
             if let Some(prev) = pending.remove(&id) {
@@ -375,18 +373,14 @@ async fn handle_discovery_event(
             //
             // workers_for_mode filters at query time via w.mode(), so no
             // secondary index needs updating.
-            match registry.get(&id) {
-                Some(w) => {
-                    tracing::info!("discovery: ~worker {id} mode→{mode:?}");
-                    w.set_mode(mode);
-                }
-                None => {
-                    tracing::warn!(
-                        id = %id,
-                        mode = ?mode,
-                        "discovery: ModeChanged for unknown worker — out-of-order event from backend",
-                    );
-                }
+            if registry.set_mode(&id, mode) {
+                tracing::info!("discovery: ~worker {id} mode→{mode:?}");
+            } else {
+                tracing::warn!(
+                    id = %id,
+                    mode = ?mode,
+                    "discovery: ModeChanged for unknown worker — out-of-order event from backend",
+                );
             }
         }
     }

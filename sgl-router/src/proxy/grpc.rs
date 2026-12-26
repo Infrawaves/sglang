@@ -442,7 +442,7 @@ macro_rules! embedding_rpc {
 embedding_rpc!(EmbedRequest -> EmbedResponse, embed, |r| &r.input_ids, None);
 embedding_rpc!(TextEmbedRequest -> TextEmbedResponse, text_embed, |r| &[], Some(&r.text));
 embedding_rpc!(ClassifyRequest -> ClassifyResponse, classify, |r| &r.input_ids,
-    Some(r.text.as_str()).filter(|_| r.input_ids.is_empty()));
+    r.input_ids.is_empty().then_some(r.text.as_str()));
 
 /// `TextEmbed` as `Embed` with the router's tokens; both reply with an embedding.
 pub fn text_to_embed(request: proto::TextEmbedRequest, input_ids: Vec<i32>) -> proto::EmbedRequest {

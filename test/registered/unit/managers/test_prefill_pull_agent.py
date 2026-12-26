@@ -13,6 +13,10 @@ from sglang.srt.managers.prefill_pull_agent import (
     PrefillPullAgent,
     PrefillPullAgentConfig,
 )
+from sglang.srt.managers.scheduler_components.prefill_work_admission import (
+    PrefillCapacity,
+    PrefillWorkAdmission,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -45,6 +49,11 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.lose_commit = False
         self.fail_status = False
         self.fail_outcome = False
+        self.router_instance_id = None
+        self.assignment_id = "assignment-a"
+        self.request_id = "router-engine-rid"
+        self.misdirected = {}
+        self.monitored = asyncio.Event()
         self.delay_intake = False
         # Request ids whose local intake waits for intake_continue.
         self.blocked_rids = set()
@@ -97,6 +106,8 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         other_routers=(),
         ready=lambda: True,
         retry_interval=0.01,
+        control_timeout=1,
+        release_metrics=None,
         **config,
     ):
         self.agent = PrefillPullAgent(
@@ -109,13 +120,14 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 router_api_key="router-key",
                 retry_interval=retry_interval,
                 status_interval=0.01,
-                control_timeout=1,
+                control_timeout=control_timeout,
                 max_response_bytes=max_response_bytes,
                 **config,
             ),
             budget=self._budget,
             abort=self._abort,
             ready=ready,
+            release_metrics=release_metrics,
         )
         await self.agent.start()
 
@@ -168,14 +180,24 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.abort_states.append(tuple(self.reservations.values()))
         self.aborted.set()
 
+    def _router_reply(self, payload):
+        if self.router_instance_id is not None:
+            payload = {**payload, "router_instance_id": self.router_instance_id}
+        return web.json_response(payload)
+
     async def _control(self, request):
         body = await request.json()
         self.router_auth.append(request.headers.get("Authorization"))
         action = request.match_info["action"]
+        if self.misdirected.get(action, 0) > 0:
+            self.misdirected[action] -= 1
+            return web.json_response(
+                {"router_instance_id": "other", "status": "expired"}
+            )
         if action == "acquire":
             if body["max_tokens"] == 0:
                 self.heartbeats.put_nowait(body)
-                return web.json_response({"status": "empty"})
+                return self._router_reply({"status": "empty"})
             self.poll_ids.append(body["poll_id"])
             if body["max_tokens"] < self.offer_needs_tokens:
                 # Like the router: nothing fits, so the long poll waits.
@@ -197,11 +219,11 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             if self.lose_offer:
                 self.lose_offer = False
                 request.transport.close()
-            return web.json_response(
+            return self._router_reply(
                 {
                     "status": "offer",
-                    "assignment_id": "assignment-a",
-                    "request_id": "router-engine-rid",
+                    "assignment_id": self.assignment_id,
+                    "request_id": self.request_id,
                     "path": "/generate",
                     "input_tokens": 3,
                     "body": {"input_ids": [1, 2, 3], "bootstrap_room": 123},
@@ -209,6 +231,8 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                     "expires_in_ms": 30000,
                 }
             )
+        if body.get("router_instance_id") != self.router_instance_id:
+            return self._router_reply({"status": "expired"})
         if action == "accept":
             self.state = self.commit_state
             self.accept_started.set()
@@ -216,16 +240,18 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             if self.lose_commit:
                 self.lose_commit = False
                 request.transport.close()
-            return web.json_response({"status": self.state})
+            return self._router_reply({"status": self.state})
         if action == "status":
             if self.fail_status:
                 raise web.HTTPServiceUnavailable()
-            return web.json_response({"status": self.state})
+            if self.intake_started.is_set():
+                self.monitored.set()
+            return self._router_reply({"status": self.state})
         if action == "reject":
             if self.state in ("offered", "committed"):
                 self.state = "expired" if self.state == "offered" else "cancelled"
             self.assignment_rejected.set()
-            return web.json_response({"status": self.state})
+            return self._router_reply({"status": self.state})
         if action == "outcome":
             self.outcomes.append(body)
             self.outcome_attempted.set()
@@ -234,7 +260,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             if self.state == "committed":
                 self.state = "completed"
             self.outcome_finished.set()
-            return web.json_response({"status": self.state})
+            return self._router_reply({"status": self.state})
         raise web.HTTPNotFound()
 
     async def _generate(self, request):
@@ -242,6 +268,12 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.execution_bodies.append(body)
         self.local_auth.append(request.headers.get("Authorization"))
         self.intake_started.set()
+        if self.local_status == 307:
+            # Neither endpoint consumes the reservation. A 200 at the target
+            # must not be mistaken for successful scheduler intake.
+            if request.query.get("redirected"):
+                return web.json_response({})
+            raise web.HTTPTemporaryRedirect(location="/generate?redirected=1")
         if self.delay_intake or body["rid"] in self.blocked_rids:
             await self.intake_continue.wait()
         reservation_id = body["prefill_pull_reservation_id"]
@@ -272,6 +304,346 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.assertEqual(body["bootstrap_room"], 123)
         self.assertEqual(body["routed_dp_rank"], 0)
         self.assertFalse(body["stream"])
+
+    async def test_wrong_replica_cannot_expire_a_live_assignment(self):
+        """A different router's expired reply is not a cancellation or an ACK."""
+        self.router_instance_id = "owner"
+        self.misdirected = {"accept": 1, "status": 1, "outcome": 1}
+        self.delay_intake = True
+        await self._start()
+        await asyncio.wait_for(self.monitored.wait(), 3)
+        self.intake_continue.set()
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        self.assertFalse(any(self.misdirected.values()))
+        self.assertFalse(self.aborted.is_set())
+        self.assertEqual(self.executed, ["router-engine-rid"])
+        self.assertEqual(self.state, "completed")
+
+    async def test_router_restart_does_not_block_claims_behind_old_outcomes(self):
+        """At a reused URL, an unacknowledged outcome blocked the new router
+        for the entire unreachable grace, longer than its queue timeout."""
+        await self._check_router_replacement("old", "replacement")
+
+    async def test_router_rollback_can_claim_while_the_old_owner_is_unreachable(self):
+        """After rollback, a heartbeat without an instance ID left new work
+        blocked by the previous instance's outcome retries."""
+        await self._check_router_replacement("old", None)
+
+    async def test_router_upgrade_keeps_legacy_outcomes_separate(self):
+        """An upgraded router cannot expire or acknowledge a legacy offer."""
+        self.misdirected = {"accept": 1}
+        await self._check_router_replacement(None, "replacement")
+
+    async def _check_router_replacement(self, previous, replacement):
+        self.router_instance_id = previous
+        self.fail_outcome = True
+        await self._start(max_inflight=1, heartbeat_interval=0.01)
+        await asyncio.wait_for(self.outcome_attempted.wait(), 3)
+
+        self.router_instance_id = replacement
+        self.assignment_id = "assignment-b"
+        self.request_id = "new-rid"
+        self.assignment_offered = False
+        self.fail_outcome = False
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        self.assertEqual(self.executed, ["router-engine-rid", "new-rid"])
+        self.assertEqual(self.outcomes[0].get("router_instance_id"), previous)
+        self.assertEqual(self.outcomes[-1].get("router_instance_id"), replacement)
+        # A misrouted heartbeat must never discard the old owner's report.
+        self.assertIn("assignment-a", self.agent._reporting)
+
+    async def test_unreachable_owner_after_commit_fails_closed(self):
+        """Only the router that offered the request can authorize execution."""
+        self.router_instance_id = "owner"
+        self.lose_commit = True
+        self.misdirected = {"status": 100}
+        await self._start()
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        self.assertEqual(self.execution_bodies, [])
+        self.assertEqual(self.outcomes[0]["status_code"], 502)
+        self.assertEqual(list(self.reservations.values()), ["revoked"])
+
+    async def test_lost_release_after_unconfirmed_commit_does_not_pin_capacity(self):
+        """A bound grant does not expire even when execution never starts."""
+        budget = self._budget
+        releases = []
+
+        async def transient_failure(**kwargs):
+            if kwargs["action"] == "release":
+                releases.append(kwargs["reservation_id"])
+                if len(releases) == 1:
+                    raise TimeoutError("release never reached the scheduler")
+            return await budget(**kwargs)
+
+        self._budget = transient_failure
+        self.lose_commit = True
+        self.fail_status = True
+        await self._start()
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        await asyncio.wait_for(self.reservation_released.wait(), 3)
+        self.assertEqual(self.execution_bodies, [])
+        self.assertEqual(list(self.reservations.values()), ["revoked"])
+        self.assertEqual(releases, list(self.reservations) * 2)
+
+    async def test_abort_does_not_wait_for_release_retries(self):
+        """A failed first release must not block local abort on the next IPC."""
+        budget = self._budget
+        retry_started = asyncio.Event()
+        allow_retry = asyncio.Event()
+        order = []
+
+        async def unreliable(**kwargs):
+            if kwargs["action"] == "release":
+                order.append("release")
+                if len(order) == 1:
+                    raise TimeoutError("first release lost")
+                retry_started.set()
+                await allow_retry.wait()
+            return await budget(**kwargs)
+
+        self._budget = unreliable
+        abort = self._abort
+
+        def record_abort(rid):
+            order.append("abort")
+            abort(rid)
+
+        self._abort = record_abort
+        self.delay_intake = True
+        await self._start()
+        try:
+            await asyncio.wait_for(self.intake_started.wait(), 3)
+            self.state = "cancelled"
+            await asyncio.wait_for(retry_started.wait(), 3)
+            self.assertEqual(order, ["release", "abort", "release"])
+            await asyncio.wait_for(self.outcome_finished.wait(), 3)
+            self.assertEqual(self.outcomes[0]["status_code"], 499)
+        finally:
+            allow_retry.set()
+        await asyncio.wait_for(self.reservation_released.wait(), 3)
+        self.intake_continue.set()
+        self.assertEqual(self.executed, [])
+
+    async def test_late_intake_after_cancel_receives_abort(self):
+        """After a lost release, the local POST can register its RID after the 499."""
+        budget = self._budget
+        registered_aborts = []
+
+        async def unreliable(*, action, reservation_id, **kwargs):
+            if action == "release":
+                raise TimeoutError("release never reached scheduler")
+            if action == "query":
+                await self.intake_finished.wait()
+                return {
+                    "success": True,
+                    "data": {"state": self.reservations[reservation_id]},
+                }
+            return await budget(action=action, reservation_id=reservation_id, **kwargs)
+
+        def abort(rid):
+            # A single tokenizer ignores an abort until that RID is registered.
+            if rid in self.executed:
+                registered_aborts.append(rid)
+
+        self._budget = unreliable
+        self._abort = abort
+        self.delay_intake = True
+        await self._start()
+        await asyncio.wait_for(self.intake_started.wait(), 3)
+        self.state = "cancelled"
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        self.assertEqual(self.outcomes[0]["status_code"], 499)
+        self.assertEqual(registered_aborts, [])
+        self.intake_continue.set()
+        await asyncio.wait_for(self.intake_finished.wait(), 3)
+        await asyncio.wait_for(self.agent.drain(), 3)
+        self.assertEqual(registered_aborts, [self.request_id])
+        self.assertEqual(list(self.reservations.values()), ["consumed"])
+        self.assertFalse(self.agent._pending_releases)
+
+    async def test_pending_release_survives_assignment_and_drain_until_ipc_recovers(self):
+        """An unconfirmed commit must not permanently occupy the only scheduler slot."""
+        ledger = PrefillWorkAdmission(max_tokens=64, max_requests=1)
+        capacity = PrefillCapacity(tokens=128, requests=1, metadata=1)
+        retrying = asyncio.Event()
+        recover = asyncio.Event()
+        releases = []
+        metrics = []
+
+        async def budget(**kwargs):
+            if kwargs["action"] == "release":
+                releases.append(kwargs["reservation_id"])
+                if len(releases) <= 4:
+                    raise TimeoutError("request never reached scheduler")
+                retrying.set()
+                await recover.wait()
+            return ledger.control(**kwargs, now=0, capacity=capacity)
+
+        self._budget = budget
+        self.lose_commit = True
+        self.fail_status = True
+        await self._start(
+            release_metrics=lambda pending, failed: metrics.append((pending, failed))
+        )
+        try:
+            async with asyncio.timeout(3):
+                await retrying.wait()
+                await self.outcome_finished.wait()
+                while self.agent._assignments:
+                    await asyncio.sleep(0)
+            self.assertEqual(self.executed, [])
+            self.assertEqual(ledger.summary()["bound"], 1)
+            self.assertEqual(ledger.headroom(capacity, now=1000).requests, 0)
+            self.assertEqual(set(releases), set(ledger.reservations))
+            self.assertEqual(metrics[-1], (1, True))
+            self.assertEqual(sum(failed for _, failed in metrics), 4)
+            draining = asyncio.create_task(self.agent.drain())
+            await asyncio.sleep(0)
+            self.assertFalse(draining.done())
+        finally:
+            recover.set()
+        await asyncio.wait_for(draining, 3)
+        self.assertEqual(metrics[-1], (0, False))
+        self.assertEqual(ledger.headroom(capacity, now=1000).requests, 1)
+
+    async def test_lost_release_ack_does_not_stall_all_routers(self):
+        """A missing grant used to stay unknown after release, blocking both
+        routers forever when the release reply was lost."""
+        ledger = PrefillWorkAdmission(max_tokens=64, max_requests=1)
+        capacity = PrefillCapacity(tokens=128, requests=1, metadata=1)
+
+        def control(action, rid):
+            return ledger.control(
+                action=action,
+                reservation_id=rid,
+                assignment_id="a",
+                request_id="rid",
+                tokens=3,
+                now=0,
+                capacity=capacity,
+            )
+
+        # Lose an old release record to bounded replay history.
+        self.assertTrue(control("reserve_and_bind", "old")["success"])
+        control("release", "old")
+        for i in range(8192):
+            control("reserve", str(i))
+            control("release", str(i))
+        self.assertEqual(control("query", "old")["data"]["state"], "unknown")
+        self.assertTrue(control("reserve_and_bind", "bound")["success"])
+        # The scheduler rejected this bind but its reply never reached the agent.
+        self.assertEqual(
+            control("reserve_and_bind", "rejected")["error"], "no_capacity"
+        )
+        ready = asyncio.Event()
+        peer_polled = asyncio.Event()
+        drop_first_release = {"undelivered"}
+        release_attempts = []
+
+        async def budget(**kwargs):
+            rid = kwargs["reservation_id"]
+            if kwargs["action"] == "release":
+                release_attempts.append(rid)
+            if kwargs["action"] == "release" and rid in drop_first_release:
+                # The first query returns unknown. It must still retry release.
+                drop_first_release.remove(rid)
+                raise TimeoutError("release request never reached the scheduler")
+            result = ledger.control(**kwargs, now=1, capacity=capacity)
+            if kwargs["action"] == "release":
+                raise TimeoutError("release reply lost")
+            return result
+
+        async def peer(request):
+            if (await request.json())["max_tokens"]:
+                peer_polled.set()
+            return web.json_response({"status": "empty"})
+
+        self._budget = budget
+        self.empty_polls = 10**6
+        other = await self._serve_router(peer)
+        await self._start(ready=ready.is_set, other_routers=(other,))
+        for rid in ("bound", "undelivered", "rejected", "old"):
+            with self.subTest(rid=rid):
+                await self.agent._release(rid)
+                if rid == "bound":
+                    # More unrelated retirements than the terminal history can hold,
+                    # all before the first reconciliation query.
+                    for i in range(8193):
+                        kind = "push" if i % 2 else "internal"
+                        other = ledger.admit_internal(str(i), 1, kind=kind)
+                        if i % 2:
+                            req = object()
+                            ledger.attach_request(other, req)
+                            ledger.retire(req)
+                        else:
+                            ledger.finish_intake(other, failed=True)
+                self.assertEqual(ledger.headroom(capacity, now=1).requests, 1)
+                await asyncio.wait_for(self.agent._pending_releases[rid], 2)
+                self.assertEqual(
+                    release_attempts.count(rid), 2 if rid == "undelivered" else 1
+                )
+                self.assertEqual(control("query", rid)["data"]["state"], "released")
+                self.assertFalse(control("reserve", rid)["success"])
+                self.assertFalse(control("reserve_and_bind", rid)["success"])
+        ready.set()
+        async with asyncio.timeout(2):
+            await peer_polled.wait()
+            while not self.poll_ids:
+                await asyncio.sleep(0.005)
+        self.assertFalse(self.agent._pending_releases)
+
+    async def test_drain_has_a_bound_when_scheduler_never_confirms_release(self):
+        """A dead scheduler must not block the process shutdown path forever."""
+        metrics = []
+        retry_started = asyncio.Event()
+        attempts = 0
+
+        async def budget(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError("scheduler is gone")
+            retry_started.set()
+            await asyncio.Event().wait()
+
+        self._budget = budget
+        await self._start(
+            ready=lambda: False,
+            control_timeout=0.05,
+            release_metrics=lambda pending, failed: metrics.append(pending),
+        )
+        await self.agent._release("lost-release")
+        await asyncio.wait_for(retry_started.wait(), 2)
+        retry = self.agent._pending_releases["lost-release"]
+        with self.assertLogs(PrefillPullAgent.__module__, level="ERROR") as logs:
+            await asyncio.wait_for(self.agent.drain(), 2)
+        self.assertIn("1 unconfirmed prefill releases", logs.output[-1])
+        self.assertTrue(retry.cancelled())
+        self.assertEqual(metrics[-1], 1)
+
+    async def test_background_release_stops_at_consumed_without_freeing_kv(self):
+        """Late intake can win the race with an undelivered release."""
+        ledger = PrefillWorkAdmission(max_tokens=64, max_requests=1)
+        capacity = PrefillCapacity(tokens=128, requests=1, metadata=1)
+        identity = dict(reservation_id="r", assignment_id="a", request_id="rid", tokens=3)
+        ledger.control(action="reserve_and_bind", **identity, now=0, capacity=capacity)
+        attempts = 0
+
+        async def budget(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 3:
+                raise TimeoutError("scheduler unavailable")
+            return ledger.control(**kwargs, now=1, capacity=capacity)
+
+        self._budget = budget
+        await self._start(ready=lambda: False)
+        await self.agent._release("r")
+        self.assertIsNone(ledger.consume(**identity))
+        await asyncio.wait_for(self.agent.drain(), 3)
+        self.assertEqual(attempts, 4)
+        self.assertEqual(ledger.summary()["consumed"], 1)
+        self.assertEqual(ledger.headroom(capacity, now=1000).requests, 0)
 
     async def test_cancel_revokes_delayed_intake_while_acquisition_is_blocked(self):
         """Status polling must continue while another acquire is long polling."""
@@ -806,7 +1178,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                     }
                 )
             if action == "reject":
-                rejected.append(body["assignment_id"])
+                rejected.append(body)
             return web.json_response({"status": "expired"})
 
         app = web.Application()
@@ -824,7 +1196,8 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         async with asyncio.timeout(3):
             while not rejected:
                 await asyncio.sleep(0.01)
-        self.assertEqual(rejected, ["assignment-b"])
+        self.assertEqual([r["assignment_id"] for r in rejected], ["assignment-b"])
+        self.assertNotIn("hold_remaining_ms", rejected[0])
         self.assertEqual(list(self.agent._assignments), ["assignment-a"])
 
     async def test_a_successful_assignment_sends_no_release(self):
@@ -847,6 +1220,17 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         async with asyncio.timeout(3):
             while self.agent._assignments:
                 await asyncio.sleep(0.005)
+        self.assertEqual(self.release_calls, 1)
+
+    async def test_local_redirect_cannot_replay_or_orphan_a_bound_grant(self):
+        """Following a local redirect replayed the POST and left the grant
+        bound when the target returned success without consuming it."""
+        self.local_status = 307
+        await self._start()
+        await asyncio.wait_for(self.outcome_finished.wait(), 3)
+        self.assertEqual(len(self.execution_bodies), 1)
+        self.assertEqual(self.outcomes[0]["status_code"], 502)
+        self.assertEqual(list(self.reservations.values()), ["revoked"])
         self.assertEqual(self.release_calls, 1)
 
     async def test_shutdown_releases_a_running_assignment_once(self):
@@ -910,6 +1294,78 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             sorted(self.agent._assignments), ["assignment-a", "assignment-b"]
         )
 
+    async def test_short_hold_expires_while_owner_long_polls(self):
+        """Another router must get a backfill turn before the next hold."""
+        self.empty_reply = {"status": "empty", "held": True, "hold_remaining_ms": 100}
+        self.empty_polls = 1
+        self.offer_continue.clear()
+        other_url, outcomes = await self._serve_healthy_router(self.offer_started)
+        await self._start(held_pause=10.0, other_routers=(other_url,))
+        await asyncio.wait_for(self.offer_started.wait(), 3)
+        async with asyncio.timeout(1):
+            while not outcomes:
+                await asyncio.sleep(0.005)
+        self.assertEqual(self.executed, ["other-rid"])
+        self.assertFalse(self.offer_continue.is_set())
+
+    async def test_lost_acquire_response_does_not_extend_backfill(self):
+        """Retries must reuse the poll ID while reducing the remaining time
+        advertised to a peer that may already have processed the first poll."""
+        polls = []
+
+        async def peer(request):
+            polls.append(await request.json())
+            if len(polls) == 1:
+                await asyncio.sleep(0.02)
+                request.transport.close()
+            return web.json_response({"status": "empty"})
+
+        peer_url = await self._serve_router(peer)
+        await self._start(ready=lambda: False)
+        self.agent._note_hold(
+            self.url, {"held": True, "hold_remaining_ms": 0, "hold_window_ms": 5000}
+        )
+        await self.agent._acquire_once(peer_url, {"poll_id": "same", "wait_ms": 10000})
+        self.assertEqual([p["poll_id"] for p in polls], ["same", "same"])
+        first, retry = (p["backfill_remaining_ms"] for p in polls)
+        self.assertTrue(0 < retry < first <= 5000)
+
+    async def test_staggered_router_holds_leave_a_worker_backfill_window(self):
+        """A second router renewed its hold as the first ended, so a third
+        router's fitting offer was rejected on every turn."""
+        self.empty_polls = 1
+        self.empty_reply = {
+            "status": "empty",
+            "held": True,
+            "hold_remaining_ms": 40,
+            "hold_window_ms": 5000,
+        }
+        # The first router parks its next poll after the remaining 40 ms.
+        self.offer_continue.clear()
+        second_holding = asyncio.Event()
+        polls = 0
+
+        async def second(request):
+            nonlocal polls
+            if not (await request.json())["max_tokens"]:
+                return web.json_response({"status": "empty"})
+            await self.offer_started.wait()
+            polls += 1
+            if polls == 2:
+                # Its first hold has reached the agent. Let the third router
+                # return an offer while this one continues renewing.
+                second_holding.set()
+            return web.json_response({**self.empty_reply, "hold_remaining_ms": 4500})
+
+        second_url = await self._serve_router(second)
+        third_url, outcomes = await self._serve_healthy_router(second_holding)
+        await self._start(other_routers=(second_url, third_url))
+        async with asyncio.timeout(2):
+            while not outcomes:
+                await asyncio.sleep(0.005)
+        self.assertEqual(self.executed, ["other-rid"])
+        self.assertFalse(self.offer_continue.is_set())
+
     async def test_a_hold_from_one_router_pauses_claims_from_the_others(self):
         """A router holding this worker for a starved request only paused its
         own claims; the other routers kept taking the room it waited for."""
@@ -922,7 +1378,12 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             body = await request.json()
             action = request.match_info["action"]
             if action == "reject":
-                rejected.append(body["assignment_id"])
+                rejected.append(body)
+                if len(rejected) == 1:
+                    # The retry to the owner must not restart the hold.
+                    return web.json_response(
+                        {"status": "expired", "router_instance_id": "another"}
+                    )
                 return web.json_response({"status": "expired"})
             if action != "acquire" or body["max_tokens"] == 0:
                 return web.json_response({"status": "empty"})
@@ -938,9 +1399,11 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         other_url = await self._serve_router(other)
         await self._start(max_inflight=2, other_routers=(other_url,))
         async with asyncio.timeout(3):
-            while not rejected:
+            while len(rejected) < 2:
                 await asyncio.sleep(0.005)
-        self.assertEqual(rejected, ["assignment-b"])
+        self.assertEqual([r["assignment_id"] for r in rejected], ["assignment-b"] * 2)
+        first, retry = (r["hold_remaining_ms"] for r in rejected)
+        self.assertTrue(0 < retry < first <= 1000)
         await asyncio.sleep(0.2)
         self.assertEqual(len(other_polls), 1)
         self.assertNotIn("other-rid", self.executed)
@@ -1123,6 +1586,8 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         """Offers admitted before reserve_and_bind were invisible to sibling
         polls sharing the cached peek, so concurrent loops advertised the same
         unbound headroom and raced on bind."""
+        # Only the manually admitted offer below should compete for the peek.
+        self.offer_continue.clear()
         bind_entered = asyncio.Event()
         bind_release = asyncio.Event()
         original_budget = self._budget
@@ -1195,6 +1660,7 @@ class TestPrefillPullAgent(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         """A sibling poll across routers must deduct pending bind tokens from
         max_work_tokens (not only KV) and drop allow_oversized_work so concurrent
         routers cannot bypass the compute watermark."""
+        self.offer_continue.clear()
         bind_entered = asyncio.Event()
         bind_release = asyncio.Event()
 

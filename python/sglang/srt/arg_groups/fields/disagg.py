@@ -70,7 +70,7 @@ class Disagg(msgspec.Struct):
     ] = None
     prefill_pull_max_tokens: A[
         Optional[int],
-        "Maximum outstanding prompt tokens still to prefill, after cache hits; a request stops counting once its last chunk is scheduled. One more request is claimed while any remains, so the total may exceed this by one request. KV is budgeted separately from free memory. Required with --prefill-pull-router.",
+        "Maximum outstanding prompt tokens still to prefill, after cache hits; a request stops counting once its last chunk is scheduled. A new prompt must fit the remaining compute budget. Only when no compute is pending may a single larger prompt exceed the limit, provided its KV fits. KV is budgeted separately from free memory. Required with --prefill-pull-router.",
     ] = None
     prefill_pull_max_requests: A[
         Optional[int],

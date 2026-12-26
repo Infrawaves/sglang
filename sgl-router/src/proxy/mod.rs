@@ -9,7 +9,7 @@ pub mod sse;
 
 pub use abort::AbortOnDrop;
 
-use crate::health::circuit_breaker::CircuitBreaker;
+use crate::health::circuit_breaker::{CircuitBreaker, CircuitPermit, OwnedCircuitPermit};
 use crate::server::error::ApiError;
 use crate::server::header_utils::should_forward_request_header;
 use crate::workers::WireProtocol;
@@ -187,6 +187,10 @@ pub struct Proxy {
     /// is used only for workers whose `/server_info` reported `--enable-http2`
     /// on a cleartext URL.
     h2c_client: Client,
+    /// A committed decode needs its own pools because reqwest configures
+    /// redirects and retries per client, including inside a single send.
+    pull_client: Client,
+    pull_h2c_client: Client,
     /// Wall-clock timeout for a non-streaming upstream request, and for a
     /// streaming one's response headers, which SGLang's chat endpoint sends with
     /// the first token. A stream's body is not bounded by it
@@ -200,7 +204,7 @@ pub struct Proxy {
 /// across protocols. The h2c variant pins HTTP/2 prior knowledge, which is
 /// what Granian's `HTTPModes.auto` serves on a plaintext port; plaintext has
 /// no ALPN, so prior knowledge is the only way to reach it.
-fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
+fn build_client(protocol: WireProtocol, committed_pull: bool) -> Result<Client, anyhow::Error> {
     let builder = Client::builder()
         .pool_max_idle_per_host(64)
         // Under SGLang's default 5 s keep-alive, so idle connections close here first.
@@ -211,6 +215,13 @@ fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
     // process is busy with a burst of long prompts. request_timeout bounds requests instead.
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     let builder = builder.tcp_user_timeout(None);
+    let builder = if committed_pull {
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+    } else {
+        builder
+    };
     match protocol {
         WireProtocol::Http1 => builder,
         WireProtocol::H2c => builder.http2_prior_knowledge(),
@@ -219,16 +230,62 @@ fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
     .context("build reqwest client")
 }
 
-/// Sends `req`, and once more if the worker closed an HTTP/1.1 connection before
-/// answering: an engine closing an idle keep-alive connection never read the request.
-/// Not for h2c, where one connection carries many requests.
-async fn send_retrying_closed_connection(
+/// A decode paired with an already committed pull assignment. Its POST must
+/// never be replayed and a decode failure must cancel its prefill.
+pub(crate) struct CommittedPull {
+    pub decode_permit: OwnedCircuitPermit,
+    pub prefill_done: Option<CancellationToken>,
+    pub cancel_prefill: Box<dyn FnOnce() + Send>,
+}
+
+/// Push admits at dispatch. Pull must use the permit acquired atomically
+/// with commit, including when it is the only half-open probe.
+fn dispatch_permit<'a>(
+    worker_url: &str,
+    breaker: &'a CircuitBreaker,
+    pull: Option<&mut CommittedPull>,
+) -> Result<CircuitPermit<'a>, ApiError> {
+    match pull {
+        Some(pull) => pull.decode_permit.transfer_to(breaker),
+        None => breaker.acquire(),
+    }
+    .ok_or_else(|| ApiError::BreakerOpen {
+        worker: worker_url.to_string(),
+    })
+}
+
+impl CommittedPull {
+    fn reject(
+        self,
+        status: reqwest::StatusCode,
+        worker: &Url,
+        breaker: &CircuitBreaker,
+    ) -> Result<(), ApiError> {
+        (self.cancel_prefill)();
+        // Do not pass the redirect on to the caller or wait for its body.
+        // The original D may already have started work on this bootstrap room.
+        if status.is_redirection() {
+            breaker.record_failure();
+            return Err(ApiError::UpstreamUnreachable {
+                worker: worker.clone(),
+                source: anyhow::anyhow!("committed pull decode refused redirect ({status})"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Push retries a closed HTTP/1.1 keep-alive connection once. A disconnect
+/// before headers can also happen after D has read the entire POST, so a
+/// committed pull has to fail the pair even on this ambiguous error.
+async fn send_request(
     req: RequestBuilder,
     protocol: WireProtocol,
+    committed_pull: bool,
 ) -> reqwest::Result<reqwest::Response> {
-    let retry = match protocol {
-        WireProtocol::Http1 => req.try_clone(),
-        WireProtocol::H2c => None,
+    let retry = match (protocol, committed_pull) {
+        (WireProtocol::Http1, false) => req.try_clone(),
+        _ => None,
     };
     match (req.send().await, retry) {
         (Err(e), Some(retry)) if closed_before_response(&e) => {
@@ -257,15 +314,17 @@ impl Proxy {
     /// non-streaming forwards and for streaming response headers. Connect timeout is hard-coded to 5 s — even a
     /// streaming request fails fast at TCP setup if the worker is unreachable.
     ///
-    /// WHY both clients up front: protocol is a per-worker property resolved
+    /// Build all pools up front. Protocol is a per-worker property resolved
     /// from each engine's `/server_info`, so the request path must be able to
     /// pick either one per request. Building them here reduces that to a
     /// selection — no per-request client construction, and no single shared
     /// client whose first writer decides the protocol for the whole fleet.
     pub fn new(request_timeout: Duration) -> Result<Self, anyhow::Error> {
         Ok(Self {
-            default_client: build_client(WireProtocol::Http1)?,
-            h2c_client: build_client(WireProtocol::H2c)?,
+            default_client: build_client(WireProtocol::Http1, false)?,
+            h2c_client: build_client(WireProtocol::H2c, false)?,
+            pull_client: build_client(WireProtocol::Http1, true)?,
+            pull_h2c_client: build_client(WireProtocol::H2c, true)?,
             request_timeout,
             stream_idle_timeout: None,
         })
@@ -278,10 +337,12 @@ impl Proxy {
 
     /// The forwarding client for `protocol`, taken from the selected worker's
     /// [`crate::workers::Worker::protocol`].
-    fn client_for(&self, protocol: WireProtocol) -> &Client {
-        match protocol {
-            WireProtocol::Http1 => &self.default_client,
-            WireProtocol::H2c => &self.h2c_client,
+    fn client_for(&self, protocol: WireProtocol, committed_pull: bool) -> &Client {
+        match (protocol, committed_pull) {
+            (WireProtocol::Http1, false) => &self.default_client,
+            (WireProtocol::H2c, false) => &self.h2c_client,
+            (WireProtocol::Http1, true) => &self.pull_client,
+            (WireProtocol::H2c, true) => &self.pull_h2c_client,
         }
     }
 
@@ -294,7 +355,7 @@ impl Proxy {
     ) -> AbortOnDrop {
         Url::parse(worker_url).map_or_else(
             |_| AbortOnDrop::default(),
-            |worker| AbortOnDrop::new(self.client_for(protocol), &worker, headers, rid),
+            |worker| AbortOnDrop::new(self.client_for(protocol, false), &worker, headers, rid),
         )
     }
 
@@ -350,14 +411,31 @@ impl Proxy {
         body: Bytes,
         abort_rid: Option<&str>,
     ) -> Result<Response<Body>, ApiError> {
-        let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
-            worker: worker_url.to_string(),
-        })?;
+        self.forward_json_with_failure(
+            worker_url, protocol, breaker, path, headers, body, abort_rid, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward_json_with_failure(
+        &self,
+        worker_url: &str,
+        protocol: WireProtocol,
+        breaker: &CircuitBreaker,
+        path: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        abort_rid: Option<&str>,
+        mut pull: Option<CommittedPull>,
+    ) -> Result<Response<Body>, ApiError> {
+        let permit = dispatch_permit(worker_url, breaker, pull.as_mut())?;
         let worker_url = parse_worker_url(worker_url, breaker)?;
         let url = worker_url.join(path).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
-        let mut req = self.client_for(protocol).post(url.clone()).body(body);
+        let client = self.client_for(protocol, pull.is_some());
+        let mut req = client.post(url.clone()).body(body);
         for (k, v) in headers {
             if should_forward_request_header(k) {
                 req = req.header(k, v);
@@ -366,9 +444,13 @@ impl Proxy {
         req = req
             .header("content-type", "application/json")
             .timeout(self.request_timeout);
-        let mut abort =
-            AbortOnDrop::new(self.client_for(protocol), &worker_url, headers, abort_rid);
-        let resp = send_retrying_closed_connection(req, protocol)
+        let mut abort = AbortOnDrop::new(
+            self.client_for(protocol, false),
+            &worker_url,
+            headers,
+            abort_rid,
+        );
+        let resp = send_request(req, protocol, pull.is_some())
             .await
             .map_err(|e| {
                 breaker.record_failure();
@@ -378,6 +460,9 @@ impl Proxy {
         let cache_headers = if status.is_success() {
             cache_write_response_headers(resp.headers())
         } else {
+            if let Some(pull) = pull.take() {
+                pull.reject(status, &worker_url, breaker)?;
+            }
             HeaderMap::new()
         };
         // Defer breaker recording until after the body completes — a
@@ -405,6 +490,13 @@ impl Proxy {
             }
         };
         abort.disarm();
+        if let Some(pull) = pull {
+            // A 2xx can carry a native abort or end with no result at all.
+            // D has no more use for the KV. Preserve its exact response.
+            if bytes.trim_ascii().is_empty() || sse::native_abort(&bytes) {
+                (pull.cancel_prefill)();
+            }
+        }
         match breaker_outcome(status) {
             BreakerOutcome::Failure => breaker.record_failure(),
             BreakerOutcome::Success => breaker.record_success(),
@@ -464,14 +556,48 @@ impl Proxy {
         expiration: Option<CancellationToken>,
         stream_abort: Option<CancellationToken>,
     ) -> Result<Response<Body>, ApiError> {
-        let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
-            worker: worker_url.to_string(),
-        })?;
+        self.forward_streaming_with_failure(
+            worker_url,
+            protocol,
+            breaker,
+            path,
+            headers,
+            body,
+            abort_rid,
+            stream_guards,
+            on_first_byte,
+            on_stream_end,
+            expiration,
+            stream_abort,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward_streaming_with_failure(
+        &self,
+        worker_url: &str,
+        protocol: WireProtocol,
+        breaker: &Arc<CircuitBreaker>,
+        path: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        abort_rid: Option<&str>,
+        stream_guards: Option<Box<dyn Send + 'static>>,
+        on_first_byte: Option<Box<dyn FnOnce() + Send + 'static>>,
+        on_stream_end: Option<Box<dyn FnOnce(sse::StreamEnd) + Send + 'static>>,
+        expiration: Option<CancellationToken>,
+        stream_abort: Option<CancellationToken>,
+        mut pull: Option<CommittedPull>,
+    ) -> Result<Response<Body>, ApiError> {
+        let permit = dispatch_permit(worker_url, breaker, pull.as_mut())?;
         let worker_url = parse_worker_url(worker_url, breaker)?;
         let url = worker_url.join(path).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
-        let mut req = self.client_for(protocol).post(url.clone()).body(body);
+        let client = self.client_for(protocol, pull.is_some());
+        let mut req = client.post(url.clone()).body(body);
         for (k, v) in headers {
             if should_forward_request_header(k) {
                 req = req.header(k, v);
@@ -480,12 +606,16 @@ impl Proxy {
         req = req
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
-        let mut abort =
-            AbortOnDrop::new(self.client_for(protocol), &worker_url, headers, abort_rid);
+        let mut abort = AbortOnDrop::new(
+            self.client_for(protocol, false),
+            &worker_url,
+            headers,
+            abort_rid,
+        );
         // A worker that never answers is a fault, unlike a long stream once it answers.
         let resp = match tokio::time::timeout(
             self.request_timeout,
-            send_retrying_closed_connection(req, protocol),
+            send_request(req, protocol, pull.is_some()),
         )
         .await
         {
@@ -500,9 +630,6 @@ impl Proxy {
             }
         };
         let status = resp.status();
-        if !status.is_success() {
-            abort.disarm();
-        }
         let upstream_ct = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -516,10 +643,12 @@ impl Proxy {
         } else {
             upstream_ct
         };
-        // A non-2xx body is an error payload, not a generation: collect and
-        // truncate it rather than pumping it as SSE. No stream hooks fire, and
-        // the load guards can be released once the error body has been read.
+        // A rejected decode cannot receive KV, even while its error body is pending.
         if !status.is_success() {
+            if let Some(pull) = pull {
+                pull.reject(status, &worker_url, breaker)?;
+            }
+            abort.disarm();
             let mut stream = resp.bytes_stream();
             let mut prefix = Vec::with_capacity(MAX_UPSTREAM_ERROR_BODY_BYTES + 1);
             let mut total = 0usize;
@@ -585,7 +714,10 @@ impl Proxy {
             }))
         };
         permit.disarm();
-        let body = sse::bytes_stream_to_body(
+        let (cancel_prefill, prefill_done) = pull
+            .map(|pull| (Some(pull.cancel_prefill), pull.prefill_done))
+            .unwrap_or_default();
+        let body = Body::from_stream(sse::pump_with_failure(
             resp.bytes_stream(),
             stream_guards,
             on_complete,
@@ -595,7 +727,9 @@ impl Proxy {
                 expiration,
                 abort: stream_abort.filter(|_| status.is_success()),
             },
-        );
+            cancel_prefill,
+            prefill_done,
+        ));
         let mut out = Response::new(body);
         *out.status_mut() = status;
         out.headers_mut().insert(
@@ -637,12 +771,23 @@ mod tests {
     async fn client_for_maps_each_protocol_to_its_own_client() {
         let p = Proxy::new(Duration::from_secs(5)).unwrap();
         assert!(std::ptr::eq(
-            p.client_for(WireProtocol::Http1),
+            p.client_for(WireProtocol::Http1, false),
             &p.default_client
         ));
-        assert!(std::ptr::eq(p.client_for(WireProtocol::H2c), &p.h2c_client));
         assert!(std::ptr::eq(
-            p.client_for(WireProtocol::Http1),
+            p.client_for(WireProtocol::H2c, false),
+            &p.h2c_client
+        ));
+        assert!(std::ptr::eq(
+            p.client_for(WireProtocol::Http1, true),
+            &p.pull_client
+        ));
+        assert!(std::ptr::eq(
+            p.client_for(WireProtocol::H2c, true),
+            &p.pull_h2c_client
+        ));
+        assert!(std::ptr::eq(
+            p.client_for(WireProtocol::Http1, false),
             p.admin_client()
         ));
     }
@@ -1161,9 +1306,7 @@ mod tests {
             post(|| async {
                 (
                     StatusCode::BAD_REQUEST,
-                    Body::from_stream(futures::stream::pending::<
-                        Result<Bytes, std::io::Error>,
-                    >()),
+                    Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>()),
                 )
             }),
         );

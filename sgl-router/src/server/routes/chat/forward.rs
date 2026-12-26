@@ -12,7 +12,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::policies::dp_rank::select_dp_rank;
 use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
-use crate::proxy::Proxy;
+use crate::proxy::{CommittedPull, Proxy};
 use crate::server::app_context::AppContext;
 use crate::server::error::{ApiError, PREFILL_REQUEST_REJECTED, X_ROUTER_ERROR_CODE};
 use crate::server::metrics::{
@@ -64,8 +64,11 @@ pub(super) async fn forward_request(
     duration: &Arc<RequestDurationGuard>,
     pull: Option<Arc<crate::state::work_pull::Assignment>>,
 ) -> Result<HttpDispatched, ApiError> {
+    let prefill_done =
+        (pull.is_some() && request.streaming && ctx.config.proxy.stream_after_prefill)
+            .then(CancellationToken::new);
     let dispatched = dispatch(
-        Http(pull),
+        Http { pull, prefill_done },
         ctx,
         request,
         workers,
@@ -588,11 +591,15 @@ impl Leg {
 }
 
 #[derive(Clone)]
-struct Http(Option<Arc<crate::state::work_pull::Assignment>>);
+struct Http {
+    pull: Option<Arc<crate::state::work_pull::Assignment>>,
+    /// Only a held Pull response needs to read ahead while prefill is pending.
+    prefill_done: Option<CancellationToken>,
+}
 
 impl Transport for Http {
     fn pulled(&self) -> bool {
-        self.0.is_some()
+        self.pull.is_some()
     }
 
     async fn prepare_prefill(
@@ -601,7 +608,7 @@ impl Transport for Http {
         rid: Option<&str>,
         path: &'static str,
     ) -> Result<(), ApiError> {
-        if let Some(assignment) = &self.0 {
+        if let Some(assignment) = &self.pull {
             assignment
                 .publish_and_wait(
                     rid.expect("pull requires PD request ID"),
@@ -647,7 +654,7 @@ impl Transport for Http {
     ) -> Result<Response<Body>, ApiError> {
         // Pull's request lease owns the deadline through the client body's
         // lifetime, which can outlast the upstream pump's buffered response.
-        let expiration = self.0.as_ref().map_or(expiration, |a| a.expiration());
+        let expiration = self.pull.as_ref().map_or(expiration, |a| a.expiration());
         forward_to_response_worker(
             ctx,
             worker,
@@ -660,6 +667,7 @@ impl Transport for Http {
             expiration,
             stream_abort,
             decode_slot,
+            self,
         )
         .await
     }
@@ -671,7 +679,8 @@ impl Transport for Http {
         path: &'static str,
         leg: Leg,
     ) -> PrefillFailure {
-        if let Some(assignment) = self.0 {
+        if let Some(assignment) = self.pull {
+            let _done = self.prefill_done.map(CancellationToken::drop_guard);
             return prefill_failure(assignment.response().await).await;
         }
         let result = proxy
@@ -913,6 +922,9 @@ fn spawn_prefill_request<T: Transport>(
         };
         registry.record_worker_request(prefill_url, &model, WorkerModeLabel::Prefill, outcome);
         match &failure {
+            // D's SSE failure can cancel the assignment. Keep the original
+            // decode stream and error bytes instead of blaming P.
+            Some(Err(ApiError::PullAssignmentCancelled)) => return None,
             None => tracing::debug!(%prefill_url, bootstrap_room, "prefill side completed"),
             Some(Ok(response)) => tracing::debug!(
                 %prefill_url, bootstrap_room, status = T::status(response),
@@ -1023,14 +1035,23 @@ async fn forward_to_response_worker(
     expiration: CancellationToken,
     stream_abort: CancellationToken,
     decode_slot: Option<DecodeSlot>,
+    http: Http,
 ) -> Result<Response<Body>, ApiError> {
+    let pull = match http.pull {
+        Some(assignment) => Some(CommittedPull {
+            decode_permit: assignment.take_decode_permit()?,
+            prefill_done: http.prefill_done,
+            cancel_prefill: Box::new(move || assignment.cancel()),
+        }),
+        None => None,
+    };
     if metrics.streaming {
         // Load and duration guards live until the SSE pump ends, not just until headers arrive.
         let stream_guards: Box<dyn Send + 'static> =
             Box::new((load_guards, metrics.stream_duration_guard()));
         let first_byte = release_on_first_byte(decode_slot, metrics.first_byte_callback());
         ctx.proxy
-            .forward_streaming_to(
+            .forward_streaming_with_failure(
                 &worker.url,
                 worker.protocol(),
                 &worker.breaker,
@@ -1043,13 +1064,14 @@ async fn forward_to_response_worker(
                 Some(metrics.stream_end_callback(worker.url.clone())),
                 Some(expiration),
                 Some(stream_abort),
+                pull,
             )
             .await
     } else {
         // JSON forwarding reads the full response body before releasing load guards.
         let _load_guards = load_guards;
         ctx.proxy
-            .forward_json_to(
+            .forward_json_with_failure(
                 &worker.url,
                 worker.protocol(),
                 &worker.breaker,
@@ -1057,6 +1079,7 @@ async fn forward_to_response_worker(
                 headers,
                 body,
                 engine_rid,
+                pull,
             )
             .await
     }

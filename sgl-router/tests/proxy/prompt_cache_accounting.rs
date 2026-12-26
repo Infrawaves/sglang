@@ -298,7 +298,10 @@ fn captured(worker: &MockWorker, original: &Value, forward_ids: bool) -> Value {
         forwarded.get("prompt_cache_options"),
         original.get("prompt_cache_options"),
     );
-    assert_eq!(forwarded.get("cache_user_id"), original.get("cache_user_id"));
+    assert_eq!(
+        forwarded.get("cache_user_id"),
+        original.get("cache_user_id")
+    );
     assert_eq!(forwarded["messages"], original["messages"]);
     if forward_ids {
         assert!(!forwarded["input_ids"].as_array().unwrap().is_empty());
@@ -396,8 +399,17 @@ async fn pd_preserves_options_and_returns_only_decode_json_or_stream_usage() {
                     } else {
                         assert_eq!(response.as_ref(), expected.to_string().as_bytes());
                     }
-                    let p = captured(&prefill, &body, forward_ids);
                     let d = captured(&decode, &body, forward_ids);
+                    // Decode can answer before the background prefill arrives.
+                    // This worker is reused, so last_body may still be the previous PD pair.
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while prefill.captured_json().await["rid"] != d["rid"] {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("prefill did not receive the matching decode rid");
+                    let p = captured(&prefill, &body, forward_ids);
                     assert_eq!(p["stream"], false);
                     assert!(p.get("stream_options").is_none());
                     assert_eq!(d["stream"], streaming);
@@ -427,8 +439,7 @@ async fn write_headers_survive_without_stream_usage_and_ignore_prefill_headers()
     for writes in [["0", "0"], ["700", "0"], ["0", "700"]] {
         for streaming in [false, true] {
             let mut expected = response_body();
-            let total_write =
-                writes[0].parse::<u64>().unwrap() + writes[1].parse::<u64>().unwrap();
+            let total_write = writes[0].parse::<u64>().unwrap() + writes[1].parse::<u64>().unwrap();
             expected["usage"]["prompt_tokens_details"]["cache_write_tokens"] = json!(total_write);
             let worker = if streaming {
                 MockWorker::start_with_response_headers(
