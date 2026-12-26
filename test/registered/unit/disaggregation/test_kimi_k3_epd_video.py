@@ -1465,6 +1465,60 @@ def test_chat_video_epd_dispatch_and_local_fallback(partial, model_type):
         reset_context()
 
 
+@pytest.mark.parametrize(
+    "with_image, null_parts, samples",
+    [
+        (True, (0,), 1),
+        (True, (1,), 1),
+        (True, (0, 1), 1),
+        (False, (), 2),
+        (True, (), 2),
+    ],
+)
+def test_chat_preserves_video_order_through_normalization(
+    with_image, null_parts, samples
+):
+    video = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
+    parts = [_media_part("video", video)]
+    if with_image:
+        parts.append(_media_part("image", _png_bytes()))
+    for index in null_parts:
+        parts[index]["modalities"] = None
+    proc = _make_k3_processor()
+    try:
+        req = _chat_media_request(proc, parts)
+        req.sampling_params = {"n": samples}
+        req.normalize_batch_and_arguments()
+        expected_order = ["video", "image"] if with_image else ["video"]
+        for i in range(samples):
+            obj = req if samples == 1 else req[i]
+            assert obj.modalities == expected_order
+            with patch(
+                "sglang.srt.multimodal.multimodal_processor_mixin.load_video",
+                side_effect=lambda data, **_: _PyAVDecoderStub(video),
+            ):
+                full = _run_full_mm_data_async(proc, obj.image_data, obj.input_ids, obj)
+            # A video timestamp precedes both video chunks, then the image marker.
+            assert full.input_ids[1] == 20
+            # MoonViT represents each video chunk as an image with a temporal grid.
+            assert [it.image_grid_thw[0, 0].item() for it in full.mm_items] == (
+                [4, 4, 1] if with_image else [4, 4]
+            )
+            if with_image:
+                assert full.input_ids.index(10) > full.mm_items[1].offsets[-1][1]
+            meta = asyncio.run(
+                proc.process_mm_metadata_only_async(obj.image_data, obj.input_ids, obj)
+            )
+            proc.finalize_cache_identities(meta)
+            assert full.input_ids == meta.input_ids
+            assert [(it.offsets, it.identity) for it in full.mm_items] == [
+                (it.offsets, it.identity) for it in meta.mm_items
+            ]
+    finally:
+        proc.shutdown()
+        reset_context()
+
+
 def test_chat_video_retains_frames_and_limits_request_before_decode():
     """Keep 64 frames under patch pressure, reject two such clips before frame reads."""
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper

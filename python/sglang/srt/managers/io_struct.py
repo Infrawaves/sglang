@@ -530,6 +530,11 @@ class GenerateReqInput:
         self._determine_batch_size()
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
+        # An interleaved visual prompt has one ordering per request. Promotion
+        # to a batch would otherwise infer image-only labels from image_data.
+        visual_order = (
+            self.modalities if self.is_single and self.video_data is not None else None
+        )
         self._handle_parallel_sampling()
         if self.decision_layout is not None:
             if self.parallel_sample_num != 1:
@@ -548,6 +553,10 @@ class GenerateReqInput:
             self._normalize_single_inputs()
         else:
             self._normalize_batch_inputs()
+            if isinstance(visual_order, list) and "video" in visual_order:
+                self.modalities = [
+                    list(visual_order) for _ in range(self.parallel_sample_num)
+                ]
 
         self._validate_rid_uniqueness()
 
