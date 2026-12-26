@@ -188,6 +188,84 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                 )
                 self.assertCountEqual(result, expected)
 
+    def test_required_weight_prefixes_prunes_shards(self):
+        _write_index(
+            self.folder,
+            {
+                "language_model.layers.0.weight": "model-00001-of-00003.safetensors",
+                "vision_tower.patch_embed.weight": "model-00002-of-00003.safetensors",
+                "mm_projector.proj.0.weight": "model-00003-of-00003.safetensors",
+            },
+        )
+        shard1 = _touch(self.folder, "model-00001-of-00003.safetensors")
+        shard2 = _touch(self.folder, "model-00002-of-00003.safetensors")
+        shard3 = _touch(self.folder, "model-00003-of-00003.safetensors")
+
+        result = filter_duplicate_safetensors_files(
+            hf_weights_files=[shard1, shard2, shard3],
+            hf_folder=self.folder,
+            index_file=INDEX_NAME,
+            required_weight_prefixes=("vision_tower.", "mm_projector."),
+        )
+        self.assertEqual(sorted(result), sorted([shard2, shard3]))
+
+    def test_required_weight_prefixes_ignores_missing_unmatched_shards(self):
+        # Vision-only deployment should not fail when an unrelated LLM shard is absent,
+        # but must still fail if a matched vision shard is missing.
+        _write_index(
+            self.folder,
+            {
+                "language_model.layers.0.weight": "model-00001-of-00002.safetensors",
+                "vision_tower.patch_embed.weight": "model-00002-of-00002.safetensors",
+            },
+        )
+        shard2 = _touch(self.folder, "model-00002-of-00002.safetensors")
+
+        result = filter_duplicate_safetensors_files(
+            hf_weights_files=[shard2],
+            hf_folder=self.folder,
+            index_file=INDEX_NAME,
+            required_weight_prefixes=("vision_tower.", "mm_projector."),
+        )
+        self.assertEqual(result, [shard2])
+
+    def test_required_weight_prefixes_missing_matched_shard_raises(self):
+        _write_index(
+            self.folder,
+            {
+                "language_model.layers.0.weight": "model-00001-of-00002.safetensors",
+                "vision_tower.patch_embed.weight": "model-00002-of-00002.safetensors",
+            },
+        )
+        shard1 = _touch(self.folder, "model-00001-of-00002.safetensors")
+
+        with self.assertRaisesRegex(RuntimeError, r"model-00002-of-00002\.safetensors"):
+            filter_duplicate_safetensors_files(
+                hf_weights_files=[shard1],
+                hf_folder=self.folder,
+                index_file=INDEX_NAME,
+                required_weight_prefixes=("vision_tower.", "mm_projector."),
+            )
+
+    def test_required_weight_prefixes_no_match_falls_back_to_all_shards(self):
+        _write_index(
+            self.folder,
+            {
+                "other.weight": "model-00001-of-00002.safetensors",
+                "other2.weight": "model-00002-of-00002.safetensors",
+            },
+        )
+        shard1 = _touch(self.folder, "model-00001-of-00002.safetensors")
+        shard2 = _touch(self.folder, "model-00002-of-00002.safetensors")
+
+        result = filter_duplicate_safetensors_files(
+            hf_weights_files=[shard1, shard2],
+            hf_folder=self.folder,
+            index_file=INDEX_NAME,
+            required_weight_prefixes=("vision_tower.",),
+        )
+        self.assertEqual(sorted(result), sorted([shard1, shard2]))
+
 
 class TestMaybeAddMtpSafetensors(CustomTestCase):
     def test_remote_mtp_guards(self):

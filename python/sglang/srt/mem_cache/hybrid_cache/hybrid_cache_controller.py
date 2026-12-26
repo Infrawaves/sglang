@@ -260,6 +260,7 @@ class PrefetchOperation(StorageOperation):
         # Take the whole span as present instead of querying for it; the read
         # itself is fail-soft, so a wrong guess shortens the fetch.
         self.assume_stored = assume_stored
+        self.is_pp_broadcast = False
         super().__init__(
             None,
             token_ids,
@@ -273,6 +274,8 @@ class PrefetchOperation(StorageOperation):
         # pages) up to which the pool is present; rank-reduced with the
         # folded hit count. Empty until the query ran on this rank.
         self.query_pool_hit_pages: dict[PoolName, int] = {}
+        # Rank-agreed absolute KV endpoint, frozen before any buffer-mode trim.
+        self.query_storage_kv_end: Optional[int] = None
         self.buffer_host_occupied_units: Optional[int] = None
         # The Python transfer worker leaves the unfinished tail to the ACK drain;
         # a controller that releases it itself must set this False.
@@ -1556,6 +1559,25 @@ class HybridCacheController(BaseHiCacheController):
                 raise RuntimeError(f"PP HiCache ticket thread exited: req={rid}")
             return state.ready_event.is_set()
 
+    def get_pp_prefetch_prefix_hint(self, rid: str) -> Optional[int]:
+        """Return early-preparation prefix hint for a PP buffer-mode ticket.
+
+        Returns ``None`` while the ticket is still in flight (so PP0 waits for
+        the L3 hit query before requesting demand images), the agreed prefix
+        end once the ticket completes, or ``0`` if no active ticket exists.
+        """
+        with self.pp_prefetch_state_lock:
+            decision = self.pp_prefetch_decisions.get(rid)
+            if decision is not PPPrefetchDecision.TICKETED:
+                return 0
+            state = self.pp_prefetch_states.get(rid)
+            if state is None or state.consumed or not state.ready_event.is_set():
+                return None
+            op = state.operation
+            if op.host_indices is None or op.completed_tokens <= 0:
+                return 0
+            return op.storage_start + op.completed_tokens
+
     def take_ready_pp_prefetch(self, rid: str) -> Optional[PPPrefetchState]:
         with self.pp_prefetch_state_lock:
             state = self.pp_prefetch_states.get(rid)
@@ -1840,6 +1862,14 @@ class HybridCacheController(BaseHiCacheController):
             )
             if pages != _NO_POOL_VERDICT
         }
+        # Capture query coordinates before buffer mode trims a resident head.
+        # PP tickets do not carry the original start_page yet; leave them unset.
+        kv_pages = operation.query_pool_hit_pages.get(PoolName.KV)
+        operation.query_storage_kv_end = (
+            (operation.start_page + kv_pages) * self.page_size
+            if kv_pages and not operation.is_pp_broadcast
+            else None
+        )
         if spread:
             # Cross-rank spread of the raw storage hit (observability only).
             operation.query_rank_spread = -reduced[-1] - storage_hit_count

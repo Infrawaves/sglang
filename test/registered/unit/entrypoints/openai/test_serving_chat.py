@@ -25,22 +25,21 @@ from unittest.mock import Mock, patch
 import xgrammar as xgr
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
+from jsonschema import Draft202012Validator, SchemaError
 from tokenizers import Tokenizer as BackendTokenizer
 from tokenizers import models as tokenizer_models
 from tokenizers import pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from transformers.utils.chat_template_utils import _compile_jinja_template
-from fastapi.responses import StreamingResponse
 from xgrammar import Grammar
-from jsonschema import Draft202012Validator, SchemaError
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import encode_prompt_segments
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
-    Function,
     ChatCompletionResponse,
+    Function,
     MessageProcessingResult,
     StreamOptions,
     Tool,
@@ -59,7 +58,9 @@ from sglang.srt.function_call.kimik3_format import (
     CALL_CLOSE,
     MESSAGE_CLOSE,
     RESPONSE_CLOSE,
+    RESPONSE_OPEN,
     THINK_CLOSE,
+    THINK_OPEN,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
@@ -519,11 +520,14 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertNotIn("X-Sgl-Cached-Tokens", response.model_dump_json())
                 self.assertEqual(body["usage"]["prompt_tokens"], 1919)
                 if cache_usage is not None:
+                    self.assertEqual(body["usage"]["cached_tokens"], 256)
                     self.assertEqual(
                         body["usage"]["prompt_tokens_details"]["cached_tokens"], 256
                     )
                     self.assertEqual(headers["Msh-Usage-Cache-Write-Tokens-5m"], "512")
                     self.assertEqual(headers["Msh-Usage-Cache-Write-Tokens-1h"], "0")
+                else:
+                    self.assertNotIn("cached_tokens", body["usage"])
                 if prefix:
                     self.assertEqual(headers[f"{prefix}-Prompt-Tokens"], "1919")
                 if prefix == "X-Billing":
@@ -584,6 +588,7 @@ class ServingChatTestCase(CustomTestCase):
                 summaries = [frame for frame in frames if not frame.get("choices")]
                 self.assertEqual(len(summaries), int(include_usage))
                 if include_usage:
+                    self.assertEqual(summaries[0]["usage"]["cached_tokens"], 256)
                     self.assertEqual(
                         summaries[0]["usage"]["prompt_tokens_details"]["cached_tokens"],
                         256,
@@ -596,6 +601,53 @@ class ServingChatTestCase(CustomTestCase):
                     response.headers["Msh-Usage-Cache-Write-Tokens-1h"],
                     "512" if ttl == 3600 else "0",
                 )
+
+    def test_theoretical_cache_header_uses_first_event_only_when_streaming(self):
+        """X-Sgl-Cache-Gt is internal: streams send the first event's result,
+        non-streaming responses the final one, and neither body carries it."""
+        final_gt = {"st": "ok", "p": 1922, "h": 1792, "c": 0, "h1": 1792, "m5": 1536}
+        first = _spec_result(0)
+        first["meta_info"].update(
+            prompt_tokens=1922,
+            cached_tokens=0,
+            finish_reason=None,
+            cache_gt={"st": "late"},
+        )
+        final = copy.deepcopy(first)
+        final["meta_info"].update(finish_reason={"type": "stop"}, cache_gt=final_gt)
+
+        async def generate_stream(*_args, **_kwargs):
+            yield first
+            yield final
+
+        async def stream():
+            response = await self.chat._handle_streaming_request(
+                Mock(), self.stream_req, self.fastapi_request
+            )
+            chunks = [chunk async for chunk in response.body_iterator]
+            return response.headers, "".join(chunks)
+
+        self.tm.generate_request = generate_stream
+        with envs.SGLANG_USAGE_HEADER_PREFIX.override(""):
+            headers, body = asyncio.run(stream())
+        self.assertEqual(headers["X-Sgl-Cache-Gt"], "v=1;st=late")
+        self.assertNotIn("cache_gt", body)
+
+        async def generate_once(*_args, **_kwargs):
+            yield final
+
+        self.tm.generate_request = generate_once
+        with envs.SGLANG_USAGE_HEADER_PREFIX.override(""):
+            response = asyncio.run(
+                self.chat._handle_non_streaming_request(
+                    Mock(), self.basic_req, self.fastapi_request
+                )
+            )
+        self.assertEqual(
+            response._response_headers["X-Sgl-Cache-Gt"],
+            "v=1;st=ok;p=1922;h=1792;c=0;h1=1792;m5=1536",
+        )
+        self.assertNotIn("cache_gt", response.model_dump_json())
 
     def test_cache_header_uses_prefill_measurement_only_on_decode(self):
         """A warm decode cache cannot conceal a cold or unmeasured prefill."""
@@ -676,7 +728,9 @@ class ServingChatTestCase(CustomTestCase):
                 ("decode", "X-Sgl"),
                 ("decode", "x-SGL"),
             ):
-                with self.subTest(finish_reason=finish_reason, prefix=prefix, mode=mode):
+                with self.subTest(
+                    finish_reason=finish_reason, prefix=prefix, mode=mode
+                ):
                     with (
                         get_disagg().override(disaggregation_mode=mode),
                         envs.SGLANG_USAGE_HEADER_PREFIX.override(prefix),
@@ -2251,8 +2305,11 @@ class ServingChatTestCase(CustomTestCase):
         response = self.chat._build_chat_response(self.basic_req, ret, created=123)
 
         self.assertEqual(response.usage.prompt_tokens, 2072)
+        self.assertEqual(response.usage.completion_tokens, 1)
         self.assertEqual(response.usage.total_tokens, 2073)
-        self.assertEqual(response.usage.prompt_tokens_details.image_tokens, 2035)
+        dumped_details = response.usage.model_dump()["prompt_tokens_details"]
+        self.assertNotIn("image_tokens", dumped_details)
+        self.assertEqual(dumped_details["cached_tokens"], 0)
 
     def test_kimi_tool_call_keeps_default_reasoning(self):
         self.template_manager.reasoning_config = ReasoningToggleConfig(
@@ -3108,8 +3165,11 @@ class ServingChatTestCase(CustomTestCase):
                 self.chat._resolve_kimi_k3_tool_schemas(request)
             )
 
-        self.assertIn("parameters schema", validate(parameters=recursive, strict=True))
-        self.assertIn("parameters schema", validate(parameters=recursive, strict=False))
+        for strict in (True, False):
+            self.assertIn(
+                "tools.function.parameters is not a valid",
+                validate(parameters=recursive, strict=strict),
+            )
         # Deeper than the interpreter stack: served, not a 500.
         self.assertIsNone(validate(parameters=deep_alias_chain, strict=True))
 
@@ -3702,6 +3762,52 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual(
                     kwargs["response_format"]["type"], response_format["type"]
                 )
+
+    def test_kimi_k3_prefilled_json_keeps_marker_literals(self):
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.chat.tool_call_parser = "kimi_k3"
+        self.chat.reasoning_parser = "kimi_k3"
+        schema = {"type": "string"}
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Return JSON"}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": schema, "strict": True},
+            },
+            thinking={"type": "disabled"},
+            stop=["END"],
+        )
+        request._kimi_k3_canonical_response_schema = schema
+        ids = {
+            THINK_OPEN: [900, 910, 902],
+            THINK_CLOSE: [901, 910, 902],
+            TOOLS_OPEN: [900, 911, 902],
+            MESSAGE_CLOSE: [901, 912, 902],
+        }
+        with patch.object(self.chat, "_kimi_k3_marker_stop_ids", side_effect=ids.get):
+            adapted, _ = self.chat._convert_to_internal_request(
+                request, self.fastapi_request
+            )
+        custom = adapted.sampling_params["custom_params"]
+        self.assertIsNone(get_request_conditional_token_ban(custom))
+        self.assertEqual(
+            list(get_request_stop_token_sequences(custom)), [tuple(ids[MESSAGE_CLOSE])]
+        )
+        self.assertFalse(adapted.require_reasoning)
+        self.assertIn("END", adapted.sampling_params["stop"])
+        answer = json.dumps("literal " + THINK_CLOSE + RESPONSE_CLOSE + TOOLS_OPEN)
+        output = answer + RESPONSE_CLOSE + MESSAGE_CLOSE
+        parser = ReasoningParser("kimi_k3", request=request, force_reasoning=False)
+        self.assertEqual(parser.parse_non_stream(output), ("", answer))
+        parser = ReasoningParser("kimi_k3", request=request, force_reasoning=False)
+        pieces = [parser.parse_stream_chunk(c) for c in output]
+        pieces.append(parser.parse_stream_end())
+        self.assertEqual("".join(s for _, s in pieces), answer)
+        self.assertFalse(any(r for r, _ in pieces))
+        self.assertNotIn(TOOLS_OPEN, adapted.sampling_params["stop"])
 
     def test_kimi_k3_stops_reasoning_written_without_thinking(self):
         """Only a prompt that opens the response channel stops on a think close,
@@ -4373,10 +4479,8 @@ class ServingChatTestCase(CustomTestCase):
             self.assertEqual(tool_calls[1].id, "functions.get_weather:2")
             self.assertEqual(tool_calls[1].function.name, "get_weather")
 
-    def test_kimi_k3_tool_call_id_unique_when_history_count_repeats(self):
-        # Regression: history-count K3 ids repeated when a client sent a shorter
-        # history (context compaction); dedup-by-id clients dropped the call.
-        self.chat.tool_call_parser = "kimi_k3"
+    def test_generic_tool_call_id_unique_when_history_count_repeats(self):
+        self.chat.tool_call_parser = "deepseekv4"
         call_item = Mock()
         call_item.name = "Bash"
         call_item.tool_index = 0
@@ -5703,6 +5807,31 @@ class ServingChatTestCase(CustomTestCase):
         )
         serialized_response = json.dumps(dumped_response)
         self.assertEqual(serialized_response.count('"routed_experts"'), 2)
+
+    def test_returned_meta_info_omits_theoretical_cache_result(self):
+        """return_meta_info must not expose the shared ledger to one caller."""
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            max_tokens=100,
+            return_meta_info=True,
+        )
+        ret = [_spec_result(0)]
+        ret[0]["meta_info"]["cache_gt"] = {
+            "st": "ok",
+            "p": 1922,
+            "h": 1792,
+            "c": 256,
+            "h1": 1792,
+            "m5": 1536,
+        }
+
+        response = self.chat._build_chat_response(req, ret, 1234567890)
+
+        meta_info = response.choices[0].meta_info
+        self.assertEqual(meta_info["prompt_tokens"], 10)
+        self.assertNotIn("cache_gt", meta_info)
+        self.assertNotIn("cache_gt", response.model_dump_json())
 
     def test_non_streaming_meta_info_preserves_cache_and_spec_in_sglext(self):
         req = ChatCompletionRequest(
@@ -8228,9 +8357,9 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
         self.tm.process_request_preprocessor = None
         schema = {"type": "object", "properties": {"lat": {"type": "number"}}}
         answer = {"content": '{"lat":'}
-        framed = get_kimik3_json_response_structural_tag(schema).model_dump(
-            by_alias=True
-        )
+        framed = get_kimik3_json_response_structural_tag(
+            schema, thinking_mode=True
+        ).model_dump(by_alias=True)
         for last, strict, expected in (
             (answer, {}, HTTPStatus.BAD_REQUEST),
             (answer, {"strict": True}, HTTPStatus.BAD_REQUEST),
@@ -8268,6 +8397,10 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
                 tag = params.get("structural_tag")
                 self.assertEqual(json.loads(tag) if tag is not None else None, expected)
                 self.assertEqual(adapted.require_reasoning, "reasoning_content" in last)
+                self.assertEqual(
+                    get_request_reasoning_in_grammar(params.get("custom_params")),
+                    "reasoning_content" in last,
+                )
 
     def test_partial_usage_reports_the_reopened_channel_as_input(self):
         """Moonshot counts the whole rendered prompt as input and only the
@@ -8299,7 +8432,7 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
         self.assertEqual(self.chat._k3_stub_tokens(request), 0)
 
 
-class K3StreamSpecConformanceTestCase(unittest.TestCase):
+class K3StreamSpecConformanceTestCase(CustomTestCase):
     """Wire-level conformance for the Kimi K3 streaming chat contract.
 
     Each test names the spec rule it pins. The mock engine stands in for a real
@@ -8391,18 +8524,37 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         the usage accounting header.
         """
         self.tm.server_args.enable_cache_report = False
-        req = self._req(stream_options={"include_usage": True})
-        frames = self._frames(
-            self._stream([self._event(finish={"type": "stop", "matched": None})], req)
-        )
+        for reasoning_tokens, cached_tokens in ((4, 6), (0, 0)):
+            with self.subTest(
+                reasoning_tokens=reasoning_tokens, cached_tokens=cached_tokens
+            ):
+                req = self._req(stream_options={"include_usage": True})
+                frames = self._frames(
+                    self._stream(
+                        [
+                            self._event(
+                                reasoning_tokens=reasoning_tokens,
+                                cached_tokens=cached_tokens,
+                                finish={"type": "stop", "matched": None},
+                            )
+                        ],
+                        req,
+                    )
+                )
 
-        summary = [f for f in frames if f["choices"] == []]
-        self.assertEqual(len(summary), 1, "expected exactly one summary frame")
-        usage = summary[0]["usage"]
-        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], 4)
-        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 6)
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            self.assertIs(type(usage[key]), int, key)
+                summary = [f for f in frames if f["choices"] == []]
+                self.assertEqual(len(summary), 1, "expected exactly one summary frame")
+                usage = summary[0]["usage"]
+                self.assertEqual(
+                    usage["completion_tokens_details"],
+                    {"reasoning_tokens": reasoning_tokens},
+                )
+                self.assertEqual(
+                    usage["prompt_tokens_details"],
+                    {"cached_tokens": cached_tokens},
+                )
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    self.assertIs(type(usage[key]), int, key)
 
     def test_end_frame_usage_matches_summary_frame(self):
         """Per-choice end-frame usage and the summary agree."""
@@ -8424,17 +8576,17 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
             self.assertEqual(end_usage[key], summary_usage[key], key)
 
     def test_other_encodings_keep_the_historical_usage_shape(self):
-        """Other models keep their usage shape except upstream's OpenAI location
-        of reasoning tokens (#46133), present only when there are some."""
+        """Other models report reasoning tokens only in completion_tokens_details."""
         self.chat.chat_encoding_spec = None
         req = self._req(stream_options={"include_usage": True})
         frames = self._frames(
             self._stream([self._event(finish={"type": "stop", "matched": None})], req)
         )
         summary = [f for f in frames if f["choices"] == []][0]
+        self.assertNotIn("reasoning_tokens", summary["usage"])
         self.assertEqual(
             summary["usage"].get("completion_tokens_details"),
-            {"reasoning_tokens": summary["usage"]["reasoning_tokens"]},
+            {"reasoning_tokens": 4},
         )
         # ...and no per-choice usage is bolted onto the end frame either.
         end = [f for f in frames if f["choices"] and f["choices"][0]["finish_reason"]]
@@ -8469,13 +8621,109 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                     else:
                         self.assertIsNone(choice.get("usage"))
 
-    def test_k3_tool_ids_are_unique_when_history_repeats_or_shrinks(self):
+    @staticmethod
+    def _call_history(name, *ids):
+        messages = []
+        for call_id in ids:
+            call = {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": "{}"},
+            }
+            messages.append({"role": "assistant", "tool_calls": [call]})
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": "ok"})
+        return messages
+
+    def test_k3_tool_ids_continue_across_functions_and_parallel_calls(self):
         self.chat.tool_call_parser = "kimi_k3"
-        call = ToolCallItem(tool_index=0, name="Bash", parameters="{}")
-        ids = [self.chat._process_tool_call_id(call, count) for count in (3, 3, 0, 1)]
-        self.assertEqual(len(set(ids)), len(ids))
-        for tool_id in ids:
-            self.assertRegex(tool_id, r"^call_[0-9a-f]{24}$")
+        req = self._req(
+            stream=False,
+            messages=self._call_history(
+                "get_weather",
+                "get_weather_2",
+                "get_weather_1",
+                "get_time_3",
+                "get_time_5",
+                "call_abcdef",
+            ),
+            tools=[{"type": "function", "function": {"name": "get_time"}}],
+        )
+        text = (
+            TOOLS_OPEN
+            + '<|open|>call tool="get_time" index="1"<|sep|><|close|>call<|sep|>'
+            + '<|open|>call tool="get_time" index="2"<|sep|><|close|>call<|sep|>'
+            + TOOLS_CLOSE
+        )
+        result = self._event(
+            text=text, finish={"type": "stop"}, weight_version="default"
+        )
+        (choice,) = self.chat._build_chat_response(req, [result], created=0).choices
+        self.assertEqual(
+            [c.id for c in choice.message.tool_calls], ["get_time_4", "get_time_6"]
+        )
+
+    def test_k3_parallel_ids_skip_only_collisions_in_the_same_choice(self):
+        """A lower occupied search ID must not displace a later search call."""
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(
+            n=2,
+            messages=self._call_history("lookup", "search_0"),
+            tools=[
+                {"type": "function", "function": {"name": name}}
+                for name in ("time", "search")
+            ],
+        )
+        pieces = [
+            TOOLS_OPEN
+            + '<|open|>call tool="time" index="1"<|sep|><|close|>call<|sep|>',
+            '<|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|>'
+            + TOOLS_CLOSE,
+        ]
+        expected = ["time_0", "search_1"]
+        results = [
+            self._event(
+                index=i,
+                text="".join(pieces),
+                finish={"type": "stop"},
+                weight_version="default",
+            )
+            for i in range(req.n)
+        ]
+        with patch.object(
+            self.chat, "_k3_tool_history", wraps=self.chat._k3_tool_history
+        ) as scan_history:
+            response = self.chat._build_chat_response(
+                req.model_copy(update={"stream": False}), results, created=0
+            )
+        scan_history.assert_called_once()
+        self.assertEqual(
+            [[call.id for call in c.message.tool_calls] for c in response.choices],
+            [expected, expected],
+        )
+
+        events = [
+            self._event(
+                index=index,
+                rid=f"rid{index}",
+                text=piece,
+                completion_tokens=i + 1,
+                finish={"type": "stop"} if i == len(pieces) - 1 else None,
+            )
+            for i, piece in enumerate(pieces)
+            for index in range(req.n)
+        ]
+        ids = [[], []]
+        with patch.object(
+            self.chat, "_k3_tool_history", wraps=self.chat._k3_tool_history
+        ) as scan_history:
+            frames = self._frames(self._stream(events, req))
+        scan_history.assert_called_once()
+        for frame in frames:
+            for choice in frame["choices"]:
+                for call in choice["delta"].get("tool_calls") or []:
+                    if call.get("id"):
+                        ids[choice["index"]].append(call["id"])
+        self.assertEqual(ids, [expected, expected])
 
     # ------------- usage accounting headers -------------
     def test_usage_headers_agree_with_the_final_usage(self):
@@ -8552,10 +8800,11 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
 
     def test_partial_message_usage_keeps_the_generation_stub_in_place(self):
         """A continued message renders its channel opening as input, which
-        Moonshot reports as input; only other requests move the K3 stub."""
+        Moonshot reports as input; only other requests exclude the generation stub
+        from prompt_tokens."""
         partial = {"role": "assistant", "content": "1, 2,", "partial": True}
         for messages, expected in (
-            ([{"role": "user", "content": "Hi?"}], (10 - self._STUB, 2 + self._STUB)),
+            ([{"role": "user", "content": "Hi?"}], (10 - self._STUB, 2)),
             ([{"role": "user", "content": "Hi?"}, partial], (10, 2)),
         ):
             with self.subTest(messages=messages):
@@ -8700,14 +8949,14 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.assertEqual(end[0]["choices"][0]["finish_reason"], "server_interrupted")
         self.assertIsInstance(end[0]["choices"][0]["usage"], dict)
 
-    def _abort_before_first_token(self, status_code):
+    def _abort_before_first_token(self, status_code, message="grammar failed"):
         async def _gen():
             yield self._event(
                 text="",
                 finish={
                     "type": "abort",
                     "status_code": status_code,
-                    "message": "grammar failed",
+                    "message": message,
                 },
             )
 
@@ -8747,7 +8996,19 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                     self._abort_before_first_token(status)
                 self.assertEqual(ctx.exception.status_code, status.value)
                 self.assertEqual(ctx.exception.detail, status.phrase)
+                self.assertNotIn("x-sgl-decode-failure", ctx.exception.headers or {})
                 self.assertIn("grammar failed", "\n".join(logs.output))
+
+    def test_decode_transfer_failure_before_first_token_keeps_detail_private(self):
+        """The router can identify a KV failure without exposing rank or request IDs."""
+        with self.assertRaises(HTTPException) as ctx:
+            self._abort_before_first_token(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "Decode transfer failed for request rank=0 rid=synthetic",
+            )
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertEqual(ctx.exception.detail, "Internal Server Error")
+        self.assertEqual(ctx.exception.headers, {"x-sgl-decode-failure": "kv-transfer"})
 
     def test_other_encodings_still_emit_the_abort_error_frame(self):
         """The mid-stream abort change is K3-gated; stock sglang behavior is untouched."""
@@ -8902,6 +9163,208 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         # normal text + the tool-call open chunk + its argument continuation
         self.assertGreaterEqual(increments, 3)
 
+    def test_think_close_precedes_tool_once_with_generated_logprobs(self):
+        """Even with empty reasoning, internal_content must include the generated
+        close IDs and logprobs exactly once before the first tool call."""
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "kimi_k3"
+        self.chat._reasoning_detector = ReasoningParser(model_type="kimi_k3").detector
+        tail = [
+            "<|close|>",
+            "think",
+            "<|sep|>",
+            TOOLS_OPEN,
+            '<|open|>call tool="python" index="1"<|sep|>',
+            CALL_CLOSE,
+            TOOLS_CLOSE,
+        ]
+        for prefix, ends in (
+            (["Planning"], [8]),
+            (["Planning"], [2, 8]),
+            (["Planning"], [3, 8]),
+            (["Planning"], list(range(1, 9))),
+            ([], [7]),
+            ([], [1, 2, 3, 7]),
+            ([THINK_OPEN], [8]),
+            ([THINK_OPEN], list(range(1, 9))),
+        ):
+            with self.subTest(prefix=prefix, ends=ends):
+                pieces = prefix + tail
+                req = self._req(
+                    thinking={"type": "enabled"},
+                    tools=[{"type": "function", "function": {"name": "python"}}],
+                    logprobs=True,
+                    stream_options={"include_internal_content": True},
+                )
+                steps = [list(range(a, b)) for a, b in zip([0] + ends, ends)]
+                events = self._step_events(pieces, steps, finish={"type": "stop"})
+                frames = self._frames(self._stream(events, req))
+                choices = [c for f in frames for c in f["choices"]]
+                boundaries = [
+                    c for c in choices if c["delta"].get("reasoning_content") == ""
+                ]
+                self.assertEqual(len(boundaries), 1)
+                entry = boundaries[0]["internal_content"][0]
+                close = [1, 2, 3] if prefix else [0, 1, 2]
+                self.assertEqual(entry["token_ids"], close)
+                self.assertEqual(entry["logprobs"], [-0.1 * (i + 1) for i in close])
+                ids = [
+                    tid
+                    for c in choices
+                    for part in c.get("internal_content") or []
+                    for tid in part["token_ids"]
+                ]
+                expected = close + [len(prefix) + 4]
+                if prefix == ["Planning"]:
+                    expected.insert(0, 0)
+                self.assertEqual(ids[: len(expected)], expected)
+                self.assertTrue(set(close).isdisjoint(ids[len(expected) :]))
+                self._assert_k3_logprobs_frames(
+                    frames, [f"t{i}" for i in range(len(pieces))]
+                )
+
+    def test_literal_think_close_at_response_start(self):
+        """A literal at the start of a prefilled or directly opened response stays content."""
+        self.chat.reasoning_parser = "kimi_k3"
+        self.chat._reasoning_detector = ReasoningParser(model_type="kimi_k3").detector
+        for thinking, prefix, literal in (
+            ("disabled", [], list(THINK_CLOSE)),
+            ("disabled", [], ["<|close|>", "think", "<|sep|>"]),
+            ("enabled", [RESPONSE_OPEN], list(THINK_CLOSE)),
+        ):
+            with self.subTest(thinking=thinking, literal=literal):
+                req = self._req(
+                    thinking={"type": thinking},
+                    logprobs=True,
+                    stream_options={"include_internal_content": True},
+                )
+                pieces = prefix + literal
+                ids = list(range(len(pieces)))
+                events = self._step_events(pieces, [ids], finish={"type": "stop"})
+                frames = self._frames(self._stream(events, req))
+                choices = [c for f in frames for c in f["choices"]]
+                self.assertFalse(
+                    any("reasoning_content" in c["delta"] for c in choices)
+                )
+                self.assertEqual(choices[-1]["finish_reason"], "stop")
+                content = [c for c in choices if c["delta"].get("content")]
+                self.assertEqual(
+                    [c["delta"]["content"] for c in content], [THINK_CLOSE]
+                )
+                entry = content[0]["internal_content"][0]
+                expected = ids[len(prefix) :]
+                self.assertEqual(entry["token_ids"], expected)
+                self.assertEqual(entry["logprobs"], [-0.1 * (i + 1) for i in expected])
+                self._assert_k3_logprobs_frames(frames, [f"t{i}" for i in ids])
+
+    def test_literal_think_close_in_content_and_tool_arguments(self):
+        """A later literal think close must neither end reasoning nor interrupt output."""
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "kimi_k3"
+        self.chat._reasoning_detector = ReasoningParser(model_type="kimi_k3").detector
+        for finish, head, tail in (
+            ("stop", ["<|open|>response<|sep|>", "Here is "], [" done"]),
+            (
+                "tool_calls",
+                self._TOOL_PIECES[:3],
+                [ARGUMENT_CLOSE, CALL_CLOSE, TOOLS_CLOSE],
+            ),
+        ):
+            with self.subTest(finish=finish):
+                tool = finish == "tool_calls"
+                req = self._req(
+                    thinking={"type": "enabled" if tool else "disabled"},
+                    tools=[{"type": "function", "function": {"name": "python"}}]
+                    if tool
+                    else None,
+                    logprobs=True,
+                    stream_options={"include_internal_content": True},
+                )
+                pieces = head + ["<|close|>", "think", "<|sep|>"] + tail
+                ids = list(range(len(pieces)))
+                start = len(head)
+                steps = [ids[:start], ids[start : start + 3], ids[start + 3 :]]
+                events = self._step_events(pieces, steps, finish={"type": "stop"})
+                frames = self._frames(self._stream(events, req))
+                choices = [c for f in frames for c in f["choices"]]
+                deltas = [c["delta"] for c in choices]
+                self.assertFalse(any(d.get("reasoning_content") == "" for d in deltas))
+                self.assertEqual(choices[-1]["finish_reason"], finish)
+                self.assertIn(
+                    {
+                        "token_ids": steps[1],
+                        "logprobs": [-0.1 * (i + 1) for i in steps[1]],
+                    },
+                    [p for c in choices for p in c.get("internal_content") or []],
+                )
+                if tool:
+                    args = "".join(
+                        call["function"]["arguments"]
+                        for d in deltas
+                        for call in d.get("tool_calls") or []
+                    )
+                    self.assertEqual(json.loads(args), {"code": THINK_CLOSE})
+                else:
+                    self.assertEqual(
+                        "".join(d.get("content") or "" for d in deltas),
+                        f"Here is {THINK_CLOSE} done",
+                    )
+                self._assert_k3_logprobs_frames(
+                    frames, [f"t{i}" for i in range(len(pieces))]
+                )
+
+    def test_k3_stream_skips_tool_history_without_calls(self):
+        """Declaring tools must not trigger ID allocation for a text-only response."""
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(
+            messages=self._call_history("python", "python_7")
+            + [{"role": "user", "content": "Say hello"}],
+            tools=[{"type": "function", "function": {"name": "python"}}],
+        )
+        events = [
+            self._event(text="Hello", finish={"type": "stop"}, weight_version="default")
+        ]
+        with patch.object(
+            self.chat, "_k3_tool_history", wraps=self.chat._k3_tool_history
+        ) as scan_history:
+            frames = self._frames(self._stream(events, req))
+            (choice,) = self.chat._build_chat_response(
+                req.model_copy(update={"stream": False}), events, created=0
+            ).choices
+        self.assertEqual(choice.message.content, "Hello")
+        self.assertIsNone(choice.message.tool_calls)
+        choices = [choice for frame in frames for choice in frame["choices"]]
+        self.assertEqual(
+            "".join(c["delta"].get("content") or "" for c in choices), "Hello"
+        )
+        self.assertEqual(choices[-1]["finish_reason"], "stop")
+        scan_history.assert_not_called()
+
+    def test_k3_stream_scans_tool_history_once(self):
+        """Streaming argument fragments must not repeatedly parse the same history."""
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(
+            messages=self._call_history("python", "python_7")
+            + [{"role": "user", "content": "Again"}],
+            tools=[{"type": "function", "function": {"name": "python"}}],
+        )
+        events = self._step_events(
+            self._TOOL_PIECES,
+            [[i] for i in range(len(self._TOOL_PIECES))],
+            finish={"type": "stop"},
+        )
+        with patch.object(
+            self.chat, "_k3_tool_history", wraps=self.chat._k3_tool_history
+        ) as scan_history:
+            frames = self._frames(self._stream(events, req))
+        ids = [
+            call["id"]
+            for frame in frames
+            for choice in frame["choices"]
+            for call in choice["delta"].get("tool_calls") or []
+            if call.get("id")
+        ]
+        self.assertEqual(ids, ["python_8", "python_9"])
+        scan_history.assert_called_once()
+
     def test_tool_wire_usage_and_internal_content_with_buffered_markers(self):
         self.chat.tool_call_parser = "kimi_k3"
         req = self._req(
@@ -8947,7 +9410,7 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                 self.assertTrue(choice["internal_content"][0]["token_ids"])
                 call = delta["tool_calls"][0]
                 if "id" in call:
-                    self.assertRegex(call["id"], r"^call_[0-9a-f]{24}$")
+                    self.assertEqual(call["id"], "python_0")
                     self.assertEqual(call["function"]["arguments"], "")
                     self.assertEqual(choice["internal_content"][0]["token_ids"], [101])
                 else:
@@ -9377,9 +9840,7 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
 
         end = [c for c in choices if self._is_end_frame(c)]
         self.assertEqual(len(end), 1)
-        self.assertEqual(
-            [e["token"] for e in end[0]["logprobs"]["content"]], ["t2"]
-        )
+        self.assertEqual([e["token"] for e in end[0]["logprobs"]["content"]], ["t2"])
         self._assert_no_logprobs_only_frame(frames)
 
     def test_end_frame_carries_an_empty_logprobs_object_when_nothing_is_left(self):
@@ -9532,6 +9993,40 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         end = [c for c in choices if self._is_end_frame(c)]
         self.assertEqual([e["token"] for e in end[-1]["logprobs"]["content"]], ["t4"])
         self._assert_k3_logprobs_frames(frames, [f"t{i}" for i in range(5)])
+
+    def test_literal_think_close_logprobs_stay_with_content(self):
+        """A literal close after reasoning must not defer its scores to the next frame."""
+        self.chat.reasoning_parser = "kimi_k3"
+        self.template_manager.force_reasoning = True
+        for thought in (["plan"], []):
+            with self.subTest(thought=thought):
+                req = self._req(logprobs=True)
+                pieces = thought + [THINK_CLOSE, RESPONSE_OPEN, THINK_CLOSE, " done"]
+                literal = len(pieces) - 2
+                steps = [list(range(literal)), [literal], [literal + 1]]
+                events = self._step_events(pieces, steps, finish={"type": "stop"})
+                frames = self._frames(self._stream(events, req))
+                choices = [c for f in frames for c in f["choices"]]
+                self.assertTrue(all("internal_content" not in c for c in choices))
+                self.assertEqual(
+                    sum(c["delta"].get("reasoning_content") == "" for c in choices),
+                    int(bool(thought)),
+                )
+                content = [c for c in choices if c["delta"].get("content")]
+                self.assertEqual(
+                    [c["delta"]["content"] for c in content], [THINK_CLOSE, " done"]
+                )
+                self.assertEqual(
+                    [e["token"] for e in content[0]["logprobs"]["content"]],
+                    [f"t{i}" for i in range(len(thought), literal + 1)],
+                )
+                self.assertEqual(
+                    [e["token"] for e in content[1]["logprobs"]["content"]],
+                    [f"t{literal + 1}"],
+                )
+                self._assert_k3_logprobs_frames(
+                    frames, [f"t{i}" for i in range(len(pieces))]
+                )
 
     def test_every_tool_frame_carries_a_logprobs_object_under_each_switch(self):
         """A tool slot and its arguments from one step, and two calls, through

@@ -1652,6 +1652,7 @@ class BufferModePipeline:
         it as host_hit_length and the adder consumes it via init_load_back.
         Always returns True (ready is a stable, revisited state)."""
         cache = self._cache
+        cache.prefetch_storage_kv_end_by_reqid.pop(request, None)
         info = cache.ongoing_prefetch.pop(request)
         host_indices = info.host_indices
         operation = info.operation
@@ -1706,6 +1707,10 @@ class BufferModePipeline:
         self.staged_prefetches[request] = staged
         cache.prefetch_loaded_tokens_by_reqid[request] = staged.num_tokens
         cache.prefetch_loaded_storage_start_by_reqid[request] = operation.storage_start
+        if operation.query_storage_kv_end is not None:
+            cache.prefetch_storage_kv_end_by_reqid[request] = (
+                operation.query_storage_kv_end
+            )
         return True
 
     def _build_staged_prefetch(
@@ -1773,6 +1778,7 @@ class BufferModePipeline:
         )
         self.release_staged_hold(request, reason="device_capacity")
         req.staged_prefetch_plan = None
+        req.storage_kv_end_hint = None
 
     def init_load_back(
         self, params: InitLoadBackParams
@@ -2068,6 +2074,7 @@ class BufferModePipeline:
         existed."""
         self.release_anchor_lock(request)
         self._staged_admission_defers.pop(request, None)
+        self._cache.prefetch_storage_kv_end_by_reqid.pop(request, None)
         staged = self.staged_prefetches.pop(request, None)
         if staged is None:
             return False

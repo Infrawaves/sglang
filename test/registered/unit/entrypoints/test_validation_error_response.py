@@ -11,6 +11,7 @@ field that failed.
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
@@ -68,6 +69,45 @@ class TestValidationErrorResponse(CustomTestCase):
             "image_url: Input should be a valid dictionary or object", message
         )
         self.assertNotIn("function-after[", message)
+
+    def test_chat_completions_nameless_tool_call_message(self):
+        """A nameless tool call in the history names the exact field, with no
+        Pydantic prefix and no failed user-message Union branch."""
+        # The handler reads the chat serving's encoding; no server is launched.
+        http_server.app.state.openai_serving_chat = SimpleNamespace(
+            chat_encoding_spec=None
+        )
+        self.addCleanup(delattr, http_server.app.state, "openai_serving_chat")
+        for label, function in {
+            "missing": {"arguments": "{}"},
+            "blank": {"name": "   ", "arguments": "{}"},
+        }.items():
+            with self.subTest(case=label):
+                body = {
+                    "model": "m",
+                    "messages": [
+                        {"role": "user", "content": "weather?"},
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": function,
+                                }
+                            ],
+                        },
+                    ],
+                }
+                response = TestClient(http_server.app).post(
+                    "/v1/chat/completions", json=body
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.json()["message"],
+                    "messages[1].tool_calls[0].function.name must be a non-empty string.",
+                )
 
     def test_responses_endpoint_uses_digest(self):
         errors = [

@@ -7,7 +7,7 @@ import tempfile
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
 import msgspec
 
@@ -31,6 +31,11 @@ from sglang.srt.observability.metrics_collector import (
     SchedulerMetricsCollectorContext,
     SchedulerStats,
     compute_routing_key_stats,
+)
+from sglang.srt.observability.perf_metrics import (
+    ModelPerfEstimator,
+    PerfEstimate,
+    format_perf_log_breakdown,
 )
 from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
@@ -67,6 +72,7 @@ _SPEC_DECODE_SNAPSHOT_ALGORITHMS = (
     SpeculativeAlgorithm.DSPARK,
 )
 ENABLE_METRICS_DEVICE_TIMER = envs.SGLANG_ENABLE_METRICS_DEVICE_TIMER.get()
+DEBUG_MFU_METRICS = envs.SGLANG_DEBUG_MFU_METRICS.get()
 CACHE_HIT_RATE_WINDOW_SECONDS = envs.SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS.get()
 # gen_throughput is computed only on decode-stats ticks; when decode is starved
 # (e.g. long chunked-prefill stretches) the last window's value would otherwise
@@ -226,6 +232,50 @@ class _ForwardOccupancyLogWindow(msgspec.Struct):
         )
 
 
+def _resolve_draft_model_config(draft_worker: Any, target_model_config: Any) -> Any:
+    """Resolve the true draft runner's ModelConfig without falling back to the target model.
+
+    Speculative workers vary in how they expose their draft runner:
+    - ``BaseSpecWorker`` (DSpark, DFlash, EAGLEv2, Standalone, Ngram) implements
+      ``weight_update_runners()`` returning ``[("draft", runner), ...]`` (or ``[]``
+      when no draft weights are hosted on this rank). Note that DSpark/DFlash
+      forward ``__getattr__`` to ``target_worker``, and MultiLayerEagle sets
+      ``self.model_config = target_worker.model_config``, so reading
+      ``draft_worker.model_config`` directly would mistakenly return the target model.
+    - ``EagleDraftWorkerBase`` exposes ``draft_runners``.
+    """
+    if draft_worker is None:
+        return None
+    from sglang.srt.speculative.base_spec_worker import (
+        BaseSpecWorker,
+        EagleDraftWorkerBase,
+    )
+
+    if isinstance(draft_worker, BaseSpecWorker):
+        for _, runner in draft_worker.weight_update_runners():
+            if runner is not None and runner.model_config is not target_model_config:
+                return runner.model_config
+        return None
+    if isinstance(draft_worker, EagleDraftWorkerBase):
+        for runner in draft_worker.draft_runners:
+            if runner is not None and runner.model_config is not target_model_config:
+                return runner.model_config
+        return None
+    # Non-BaseSpecWorker test doubles: probe explicit draft runner attributes only.
+    for attr in ("draft_model_runner", "draft_runner"):
+        runner = getattr(draft_worker, attr, None)
+        if runner is not None:
+            cfg = getattr(runner, "model_config", None)
+            if cfg is not None and cfg is not target_model_config:
+                return cfg
+    inner = getattr(draft_worker, "draft_worker", None)
+    if inner is not None and inner is not draft_worker:
+        cfg = getattr(inner, "model_config", None)
+        if cfg is not None and cfg is not target_model_config:
+            return cfg
+    return None
+
+
 @dataclass(kw_only=True)
 class SchedulerMetricsReporter:
     scheduler: Scheduler
@@ -233,6 +283,16 @@ class SchedulerMetricsReporter:
     metrics_collector: Optional[SchedulerMetricsCollector]
     num_retracted_reqs: int = 0
     num_paused_reqs: int = 0
+    # Class-level defaults keep __new__() test doubles safe without adding dataclass fields.
+    _perf_estimator = None
+    _mfu_decode_window = None
+    _mfu_decode_window_steps = 0
+    _mfu_prefill_gpu_s = 0.0
+    _mfu_decode_gpu_s = 0.0
+    _mfu_prefill_was_idle = False
+    _mfu_decode_was_idle = False
+    _mfu_is_idle = False
+    _mfu_active_resume_tic = None
 
     def __post_init__(self) -> None:
         self.enable_metrics = self.metrics_collector_context.enable_metrics
@@ -307,14 +367,20 @@ class SchedulerMetricsReporter:
 
         self.enable_mfu_metrics = False
         self.decode_log_interval = get_observability().decode_log_interval
+        self._perf_estimator = None
+        self._mfu_decode_window = None
+        self._mfu_decode_window_steps = 0
+        self._mfu_prefill_gpu_s = 0.0
+        self._mfu_decode_gpu_s = 0.0
+        self._mfu_prefill_was_idle = False
+        self._mfu_decode_was_idle = False
+        self._mfu_is_idle = False
+        self._mfu_active_resume_tic = time.perf_counter()
 
         if self.enable_metrics:
             self.enable_mfu_metrics = get_observability().enable_mfu_metrics
             if self.enable_mfu_metrics:
                 self._init_estimated_perf_constants()
-                self._mfu_log_flops = 0.0
-                self._mfu_log_read_bytes = 0.0
-                self._mfu_log_write_bytes = 0.0
 
         self.fwd_occupancy = float("nan")
         self._scheduler_time_accounting: Optional[_SchedulerTimeAccountingSnapshot] = (
@@ -333,8 +399,16 @@ class SchedulerMetricsReporter:
             )
 
             def _wrap_execution_reporter(**kwargs):
-                self._device_timer_window_gpu_time += kwargs["t"]
-                self._forward_occupancy_log_window.gpu_seconds += kwargs["t"]
+                t_s = kwargs["t"]
+                cat = kwargs.get("category", "")
+                self._device_timer_window_gpu_time += t_s
+                self._forward_occupancy_log_window.gpu_seconds += t_s
+                if cat in ("extend", "mixed", "split_prefill") or cat.startswith(
+                    "extend"
+                ):
+                    self._mfu_prefill_gpu_s += t_s
+                elif cat != "idle":
+                    self._mfu_decode_gpu_s += t_s
                 if self.enable_metrics:
                     self.metrics_collector.increment_forward_execution_seconds(**kwargs)
 
@@ -553,90 +627,93 @@ class SchedulerMetricsReporter:
         self.spec_num_cap_tokens += num_cap_tokens
 
     def _init_estimated_perf_constants(self) -> None:
-        model_config = self.scheduler.model_config
-        hf_text_config = model_config.hf_text_config
-
-        hidden_size = float(model_config.hidden_size)
-        num_layers = float(getattr(model_config, "num_attention_layers", 0))
-        head_dim = float(getattr(model_config, "head_dim", 0))
-        num_attn_heads = float(
-            model_config.get_num_attention_heads(get_parallel().tp_size)
-        )
-        num_kv_heads = float(model_config.get_num_kv_heads(get_parallel().tp_size))
-        intermediate_size = getattr(hf_text_config, "intermediate_size", None)
-        if intermediate_size is None:
-            intermediate_size = getattr(hf_text_config, "ffn_hidden_size", 0)
-        intermediate_size = float(intermediate_size)
-
-        dtype_num_bytes = getattr(model_config.dtype, "itemsize", None)
-        if dtype_num_bytes is None:
-            dtype_num_bytes = 2
-        # Keep this estimator lightweight and consistent with current server dtype.
-        # KV cache quantization-aware bytes can be added in a follow-up.
-        act_bytes = float(dtype_num_bytes)
-        w_bytes = float(dtype_num_bytes)
-        cache_bytes = float(dtype_num_bytes)
-
-        # Linear-layer FLOPs per token on one GPU.
-        attn_linear_flops = (
-            2.0 * hidden_size * head_dim * (num_attn_heads + 2.0 * num_kv_heads)
-            + 2.0 * hidden_size * head_dim * num_attn_heads
-        )
-        mlp_flops = (
-            6.0 * hidden_size * intermediate_size if intermediate_size > 0 else 0.0
-        )
-        self._linear_flops_per_token = max(
-            0.0, (attn_linear_flops + mlp_flops) * num_layers
+        model_config = getattr(self.scheduler, "model_config", None)
+        self._perf_estimator = None
+        self._mfu_decode_window = PerfEstimate(
+            components={} if DEBUG_MFU_METRICS else None
         )
 
-        # Attention dot-product FLOPs coefficient to multiply token-context product.
-        # attn_qk + attn_av = 4 * q * TC * d * L
-        self._attn_dot_flops_coeff = 4.0 * num_attn_heads * head_dim * num_layers
+        # Legacy scalar overrides (kept None unless a unit test overrides them directly).
+        self._linear_flops_per_token: Optional[float] = None
+        self._attn_dot_flops_coeff: Optional[float] = None
+        self._kv_cache_bytes_per_token: Optional[float] = None
+        self._weight_read_bytes_per_token: Optional[float] = None
+        self._qkv_act_bytes_per_token: Optional[float] = None
+        self._ffn_act_bytes_per_token: Optional[float] = None
+        self._prefill_attn_act_read_per_token: Optional[float] = None
+        self._decode_q_read_bytes_per_token: Optional[float] = None
 
-        # KV cache bytes (write one K and one V vector per generated token).
-        self._kv_cache_bytes_per_token = (
-            2.0 * num_layers * num_kv_heads * head_dim * cache_bytes
+        if (
+            model_config is None
+            or getattr(model_config, "hf_text_config", None) is None
+        ):
+            return
+
+        draft_model_config = None
+        spec_num_steps = 0
+        draft_worker = self.scheduler.draft_worker
+        if draft_worker is not None:
+            draft_model_config = _resolve_draft_model_config(draft_worker, model_config)
+            spec_snap = self._active_spec_config_snapshot()
+            spec_num_steps = (
+                spec_snap["num_draft_tokens"]
+                if spec_snap["num_draft_tokens"] > 1
+                else (spec_snap["num_steps"] + 1 if spec_snap["num_steps"] > 0 else 0)
+            )
+
+        estimator = ModelPerfEstimator(
+            model_config,
+            track_components=DEBUG_MFU_METRICS,
+            draft_model_config=draft_model_config,
+            spec_num_steps=spec_num_steps,
         )
+        if not estimator.supported:
+            self.enable_mfu_metrics = False
+            return
+        self._perf_estimator = estimator
 
-        # Weight read bytes per token.
-        self._weight_read_bytes_per_token = (
-            hidden_size
-            * head_dim
-            * (num_attn_heads + 2.0 * num_kv_heads)
-            * w_bytes
-            * num_layers
-            + hidden_size * head_dim * num_attn_heads * w_bytes * num_layers
-            + (
-                3.0 * hidden_size * intermediate_size * w_bytes * num_layers
-                if intermediate_size > 0
-                else 0.0
+    def _has_legacy_perf_overrides(self) -> bool:
+        return any(
+            getattr(self, attr, None) is not None
+            for attr in (
+                "_linear_flops_per_token",
+                "_attn_dot_flops_coeff",
+                "_kv_cache_bytes_per_token",
+                "_weight_read_bytes_per_token",
+                "_qkv_act_bytes_per_token",
+                "_ffn_act_bytes_per_token",
+                "_prefill_attn_act_read_per_token",
+                "_decode_q_read_bytes_per_token",
             )
         )
 
-        # Activation movement bytes per token (coarse approximation).
-        self._qkv_act_bytes_per_token = (
-            hidden_size * act_bytes * num_layers
-            + (num_attn_heads + 2.0 * num_kv_heads) * head_dim * act_bytes * num_layers
-            + head_dim * num_attn_heads * act_bytes * num_layers
-            + hidden_size * act_bytes * num_layers
-        )
-        self._ffn_act_bytes_per_token = (
-            3.0 * intermediate_size * act_bytes * num_layers
-            if intermediate_size > 0
-            else 0.0
-        )
+    def _estimate_prefill_perf_detail(self, batch) -> PerfEstimate:
+        if self._has_legacy_perf_overrides() or self._perf_estimator is None:
+            flops, read_bytes, write_bytes = self._estimate_prefill_perf_legacy(batch)
+            return PerfEstimate(
+                flops_bf16=flops,
+                read_bytes=read_bytes,
+                write_bytes=write_bytes,
+                scheduled_flops_total=flops,
+            )
+        return self._perf_estimator.estimate_prefill(batch)
 
-        # Prefill reads Q/K/V activations from on-device memory.
-        self._prefill_attn_act_read_per_token = (
-            (num_attn_heads + 2.0 * num_kv_heads) * head_dim * act_bytes * num_layers
-        )
+    def _estimate_decode_perf_detail(
+        self, batch: ScheduleBatch, num_tokens: int
+    ) -> PerfEstimate:
+        if self._has_legacy_perf_overrides() or self._perf_estimator is None:
+            flops, read_bytes, write_bytes = self._estimate_decode_perf_legacy(
+                batch, num_tokens
+            )
+            return PerfEstimate(
+                flops_bf16=flops,
+                read_bytes=read_bytes,
+                write_bytes=write_bytes,
+                scheduled_flops_total=flops,
+            )
+        return self._perf_estimator.estimate_decode(batch, num_tokens)
 
-        # Decode reads Q from activation memory; K/V reads are from KV cache.
-        self._decode_q_read_bytes_per_token = (
-            num_attn_heads * head_dim * act_bytes * num_layers
-        )
-
-    def _estimate_prefill_perf(self, batch) -> Tuple[float, float, float]:
+    def _estimate_prefill_perf_legacy(self, batch) -> Tuple[float, float, float]:
         if batch is None or batch.extend_lens is None:
             return 0.0, 0.0, 0.0
         tokens = max(0, int(sum(batch.extend_lens)))
@@ -645,27 +722,25 @@ class SchedulerMetricsReporter:
 
         context_product = float(_prefill_attention_pairs(batch))
         flops = (
-            tokens * self._linear_flops_per_token
-            + self._attn_dot_flops_coeff * context_product
+            tokens * (self._linear_flops_per_token or 0.0)
+            + (self._attn_dot_flops_coeff or 0.0) * context_product
         )
 
-        # The chunk's queries share one pass over the cached prefix, so charge the
-        # prefix KV once per chunk -- not once per query-key pair.
         prefix_kv_tokens = float(sum(batch.prefix_lens))
         read_bytes = (
-            tokens * self._weight_read_bytes_per_token
-            + tokens * self._qkv_act_bytes_per_token
-            + tokens * self._prefill_attn_act_read_per_token
-            + prefix_kv_tokens * self._kv_cache_bytes_per_token
+            tokens * (self._weight_read_bytes_per_token or 0.0)
+            + tokens * (self._qkv_act_bytes_per_token or 0.0)
+            + tokens * (self._prefill_attn_act_read_per_token or 0.0)
+            + prefix_kv_tokens * (self._kv_cache_bytes_per_token or 0.0)
         )
         write_bytes = (
-            tokens * self._kv_cache_bytes_per_token
-            + tokens * self._qkv_act_bytes_per_token
-            + tokens * self._ffn_act_bytes_per_token
+            tokens * (self._kv_cache_bytes_per_token or 0.0)
+            + tokens * (self._qkv_act_bytes_per_token or 0.0)
+            + tokens * (self._ffn_act_bytes_per_token or 0.0)
         )
         return flops, read_bytes, write_bytes
 
-    def _estimate_decode_perf(
+    def _estimate_decode_perf_legacy(
         self, batch: ScheduleBatch, num_tokens: int
     ) -> Tuple[float, float, float]:
         tokens = max(0, int(num_tokens))
@@ -674,21 +749,31 @@ class SchedulerMetricsReporter:
 
         total_context = float(_decode_total_seq_lens(batch))
         flops = (
-            tokens * self._linear_flops_per_token
-            + self._attn_dot_flops_coeff * total_context
+            tokens * (self._linear_flops_per_token or 0.0)
+            + (self._attn_dot_flops_coeff or 0.0) * total_context
         )
         read_bytes = (
-            tokens * self._weight_read_bytes_per_token
-            + tokens * self._qkv_act_bytes_per_token
-            + tokens * self._decode_q_read_bytes_per_token
-            + total_context * self._kv_cache_bytes_per_token
+            tokens * (self._weight_read_bytes_per_token or 0.0)
+            + tokens * (self._qkv_act_bytes_per_token or 0.0)
+            + tokens * (self._decode_q_read_bytes_per_token or 0.0)
+            + total_context * (self._kv_cache_bytes_per_token or 0.0)
         )
         write_bytes = (
-            tokens * self._kv_cache_bytes_per_token
-            + tokens * self._qkv_act_bytes_per_token
-            + tokens * self._ffn_act_bytes_per_token
+            tokens * (self._kv_cache_bytes_per_token or 0.0)
+            + tokens * (self._qkv_act_bytes_per_token or 0.0)
+            + tokens * (self._ffn_act_bytes_per_token or 0.0)
         )
         return flops, read_bytes, write_bytes
+
+    def _estimate_prefill_perf(self, batch) -> Tuple[float, float, float]:
+        est = self._estimate_prefill_perf_detail(batch)
+        return est.total_flops, est.read_bytes, est.write_bytes
+
+    def _estimate_decode_perf(
+        self, batch: ScheduleBatch, num_tokens: int
+    ) -> Tuple[float, float, float]:
+        est = self._estimate_decode_perf_detail(batch, num_tokens)
+        return est.total_flops, est.read_bytes, est.write_bytes
 
     def _prefill_sol_suffix(self, batch, elapsed_s: float) -> str:
         """Hook: model-specific speed-of-light % suffix for the prefill log line.
@@ -780,23 +865,42 @@ class SchedulerMetricsReporter:
         msg += f"{self._graph_backend_label}: {can_run_cuda_graph}, "
         msg += f"input throughput (token/s): {self.last_input_throughput:.2f}"
 
-        if self.enable_mfu_metrics and gap_latency > 0:
-            # Prefer the SoL suffix when it carries content: it scores FLOPs against
-            # each forward's actual GPU span (device timer). The wall-clock est.
-            # TFLOPS below divides FLOPs by gap_latency -- the inter-log interval on
-            # the async scheduler loop, which is decoupled from this forward's
-            # execution -- so it disagrees with the SoL. Omit it when SoL is present.
-            sol_suffix = self._prefill_sol_suffix(batch, gap_latency)
+        prefill_est: Optional[PerfEstimate] = None
+        if self.enable_mfu_metrics:
+            prefill_est = self._estimate_prefill_perf_detail(batch)
+
+        if ENABLE_METRICS_DEVICE_TIMER and self.forward_pass_device_timer is not None:
+            # Poll completed forward events before formatting, without synchronizing.
+            self.forward_pass_device_timer._report()
+
+        prefill_fwd_gpu_s = self._mfu_prefill_gpu_s
+        self._mfu_prefill_gpu_s = 0.0
+        mfu_gap_latency = gap_latency
+        if self._mfu_prefill_was_idle:
+            resume_tic = self._mfu_active_resume_tic
+            if resume_tic is not None and now > resume_tic:
+                mfu_gap_latency = min(gap_latency, now - resume_tic)
+            elif prefill_fwd_gpu_s > 0:
+                mfu_gap_latency = min(gap_latency, prefill_fwd_gpu_s)
+        self._mfu_prefill_was_idle = False
+
+        if self.enable_mfu_metrics and mfu_gap_latency > 0 and prefill_est is not None:
+            # Prefer the SoL suffix when a subclass overrides it; otherwise format
+            # wall-clock, precision breakdown, bandwidth, and optional forward-active rate.
+            sol_suffix = self._prefill_sol_suffix(batch, mfu_gap_latency)
             if sol_suffix:
                 msg += sol_suffix
             else:
-                flops, _, _ = self._estimate_prefill_perf(batch)
-                tflops_per_s = flops / gap_latency / 1e12
-                msg += f", est. prefill TFLOPS/s (per GPU): {tflops_per_s:.2f}"
+                msg += format_perf_log_breakdown(
+                    prefill_est,
+                    mfu_gap_latency,
+                    fwd_gpu_s=prefill_fwd_gpu_s
+                    if ENABLE_METRICS_DEVICE_TIMER
+                    else None,
+                    include_components=DEBUG_MFU_METRICS,
+                )
 
         if ENABLE_METRICS_DEVICE_TIMER:
-            # Poll completed forward events before formatting, without synchronizing.
-            self.forward_pass_device_timer._report()
             msg += ", " + self.forward_occupancy_log_string()
 
         if self.is_stats_logging_rank:
@@ -812,12 +916,17 @@ class SchedulerMetricsReporter:
                 prefill_cache_tokens=prefill_stats.log_hit_tokens,
                 dp_cooperation_info=dp_cooperation_info,
             )
-            if self.enable_mfu_metrics:
-                flops, read_bytes, write_bytes = self._estimate_prefill_perf(batch)
+            if self.enable_mfu_metrics and prefill_est is not None:
                 self.metrics_collector.increment_estimated_perf(
-                    num_flops_per_gpu=flops,
-                    num_read_bytes_per_gpu=read_bytes,
-                    num_write_bytes_per_gpu=write_bytes,
+                    num_flops_per_gpu=prefill_est.total_flops,
+                    num_read_bytes_per_gpu=prefill_est.read_bytes,
+                    num_write_bytes_per_gpu=prefill_est.write_bytes,
+                    flops_bf16=prefill_est.flops_bf16,
+                    flops_fp8=prefill_est.flops_fp8,
+                    flops_mxfp4=prefill_est.flops_mxfp4,
+                    equiv_bf16_flops=prefill_est.equiv_bf16_flops,
+                    scheduled_flops=prefill_est.scheduled_flops_total,
+                    components=prefill_est.components,
                 )
 
             priority_enabled = self.scheduler.enable_priority_scheduling
@@ -894,6 +1003,19 @@ class SchedulerMetricsReporter:
     ):
         batch = running_batch or self.scheduler.running_batch
 
+        decode_step_est: Optional[PerfEstimate] = None
+        if self.enable_mfu_metrics:
+            decode_step_est = self._estimate_decode_perf_detail(
+                batch, num_generated_tokens
+            )
+            if self._mfu_decode_window is None:
+                self._mfu_decode_window = PerfEstimate(
+                    components={} if DEBUG_MFU_METRICS else None
+                )
+                self._mfu_decode_window_steps = 0
+            self._mfu_decode_window.accumulate_from(decode_step_est)
+            self._mfu_decode_window_steps += 1
+
         # Every-iteration work: realtime token counting + status logger
         if self.current_scheduler_metrics_enabled:
             decode_tokens = num_generated_tokens
@@ -902,18 +1024,18 @@ class SchedulerMetricsReporter:
                 decode_tokens=decode_tokens,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
-            if self.enable_mfu_metrics:
-                flops, read_bytes, write_bytes = self._estimate_decode_perf(
-                    batch, decode_tokens
-                )
+            if self.enable_mfu_metrics and decode_step_est is not None:
                 self.metrics_collector.increment_estimated_perf(
-                    num_flops_per_gpu=flops,
-                    num_read_bytes_per_gpu=read_bytes,
-                    num_write_bytes_per_gpu=write_bytes,
+                    num_flops_per_gpu=decode_step_est.total_flops,
+                    num_read_bytes_per_gpu=decode_step_est.read_bytes,
+                    num_write_bytes_per_gpu=decode_step_est.write_bytes,
+                    flops_bf16=decode_step_est.flops_bf16,
+                    flops_fp8=decode_step_est.flops_fp8,
+                    flops_mxfp4=decode_step_est.flops_mxfp4,
+                    equiv_bf16_flops=decode_step_est.equiv_bf16_flops,
+                    scheduled_flops=decode_step_est.scheduled_flops_total,
+                    components=decode_step_est.components,
                 )
-                self._mfu_log_flops += flops
-                self._mfu_log_read_bytes += read_bytes
-                self._mfu_log_write_bytes += write_bytes
 
             if x := self.scheduler_status_logger:
                 x.maybe_dump(batch, self.scheduler.waiting_queue)
@@ -927,8 +1049,9 @@ class SchedulerMetricsReporter:
         ):
             return
 
-        gap_latency = time.perf_counter() - self.last_decode_stats_tic
-        self.last_decode_stats_tic = time.perf_counter()
+        now_decode = time.perf_counter()
+        gap_latency = now_decode - self.last_decode_stats_tic
+        self.last_decode_stats_tic = now_decode
         self.last_gen_throughput = self.num_generated_tokens / gap_latency
 
         self.num_generated_tokens = 0
@@ -1030,29 +1153,49 @@ class SchedulerMetricsReporter:
             f"#queue-req: {len(self.scheduler.waiting_queue)}"
         )
 
-        if self.enable_mfu_metrics and gap_latency > 0:
-            flops_per_s = self._mfu_log_flops / gap_latency
-            read_bytes_per_s = self._mfu_log_read_bytes / gap_latency
-            write_bytes_per_s = self._mfu_log_write_bytes / gap_latency
-            tflops_per_s = flops_per_s / 1e12
-            read_gb_per_s = read_bytes_per_s / 1e9
-            write_gb_per_s = write_bytes_per_s / 1e9
-            msg += (
-                f", est. decode TFLOPS/s (per GPU): {tflops_per_s:.2f}, "
-                f"est. read BW (GB/s per GPU): {read_gb_per_s:.2f}, "
-                f"est. write BW (GB/s per GPU): {write_gb_per_s:.2f}"
-            )
-            msg += self._decode_sol_suffix(
-                batch,
-                gap_latency / max(1, self.decode_log_interval),
-            )
-            self._mfu_log_flops = 0.0
-            self._mfu_log_read_bytes = 0.0
-            self._mfu_log_write_bytes = 0.0
-
-        if ENABLE_METRICS_DEVICE_TIMER:
+        if ENABLE_METRICS_DEVICE_TIMER and self.forward_pass_device_timer is not None:
             # Poll completed forward events before formatting, without synchronizing.
             self.forward_pass_device_timer._report()
+
+        decode_fwd_gpu_s = self._mfu_decode_gpu_s
+        self._mfu_decode_gpu_s = 0.0
+        mfu_decode_gap = gap_latency
+        if self._mfu_decode_was_idle:
+            # On colocated servers, prefill runs between idle->active and the first
+            # decode step; use the later of idle resume and last prefill completion.
+            resume_tic = self._mfu_active_resume_tic
+            if resume_tic is not None:
+                decode_resume_tic = max(resume_tic, self.last_prefill_stats_tic)
+            else:
+                decode_resume_tic = self.last_prefill_stats_tic
+            if now_decode > decode_resume_tic:
+                mfu_decode_gap = min(gap_latency, now_decode - decode_resume_tic)
+            elif decode_fwd_gpu_s > 0:
+                mfu_decode_gap = min(gap_latency, decode_fwd_gpu_s)
+        self._mfu_decode_was_idle = False
+
+        if self.enable_mfu_metrics and mfu_decode_gap > 0:
+            decode_win = self._mfu_decode_window
+            decode_win_steps = max(
+                1, self._mfu_decode_window_steps or self.decode_log_interval
+            )
+            if decode_win is not None:
+                msg += format_perf_log_breakdown(
+                    decode_win,
+                    mfu_decode_gap,
+                    fwd_gpu_s=decode_fwd_gpu_s if ENABLE_METRICS_DEVICE_TIMER else None,
+                    include_components=DEBUG_MFU_METRICS,
+                )
+            msg += self._decode_sol_suffix(
+                batch,
+                mfu_decode_gap / decode_win_steps,
+            )
+            self._mfu_decode_window = PerfEstimate(
+                components={} if DEBUG_MFU_METRICS else None
+            )
+            self._mfu_decode_window_steps = 0
+
+        if ENABLE_METRICS_DEVICE_TIMER:
             msg += ", " + self.forward_occupancy_log_string()
 
         if self.is_stats_logging_rank:
@@ -1345,12 +1488,16 @@ class SchedulerMetricsReporter:
 
     def record_scheduler_active(self, event_ns: int) -> None:
         """End CPU-side idle at event_ns (monotonic nanoseconds)."""
+        if self._mfu_is_idle:
+            self._mfu_active_resume_tic = time.perf_counter()
+        self._mfu_is_idle = False
         if self.scheduler.enable_fpm:
             self.scheduler._fpm_publisher.set_idle(False)
         self._record_scheduler_time(is_idle=False, event_ns=event_ns)
 
     def record_scheduler_idle(self) -> None:
         """Start CPU-side idle at the current monotonic time."""
+        self._mfu_is_idle = True
         if self.scheduler.enable_fpm:
             self.scheduler._fpm_publisher.set_idle(True)
         self._record_scheduler_time(is_idle=True, event_ns=time.monotonic_ns())
@@ -1371,6 +1518,9 @@ class SchedulerMetricsReporter:
                 self._forward_occupancy_log_window.reset(now_wall_ns)
             self.scheduler_stage_metrics.start(now_wall_ns)
             return
+
+        if accounting.is_idle and not is_idle:
+            self._mfu_active_resume_tic = time.perf_counter()
 
         # Clamp delayed events to the still-unaccounted wall-time range.
         event_ns = max(accounting.last_sample_ns, min(event_ns, now_wall_ns))
@@ -1410,6 +1560,16 @@ class SchedulerMetricsReporter:
 
     def _reset_device_timer_window(self):
         """Exclude idle time and invalidate the last forward-occupancy sample."""
+        self._mfu_prefill_was_idle = True
+        self._mfu_decode_was_idle = True
+        # Discard any pre-idle partial decode window and GPU forward time so the
+        # first post-idle log divides only post-idle work by post-idle elapsed time.
+        self._mfu_decode_window = PerfEstimate(
+            components={} if DEBUG_MFU_METRICS else None
+        )
+        self._mfu_decode_window_steps = 0
+        self._mfu_prefill_gpu_s = 0.0
+        self._mfu_decode_gpu_s = 0.0
         if ENABLE_METRICS_DEVICE_TIMER:
             self._device_timer_window_batch_count = 0
             self.fwd_occupancy = float("nan")

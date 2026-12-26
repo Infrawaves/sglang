@@ -260,10 +260,22 @@ class EagerRunner(BaseRunner):
         kwargs = model_runner._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
 
         forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
+        # is_cp_active returns a cached bool as is; never inherit one.
+        forward_batch.cp_active = None
+        try:
+            return self._execute_extend_loaded(forward_batch, kwargs)
+        finally:
+            forward_batch.cp_active = None
 
+    def _execute_extend_loaded(
+        self, forward_batch: ForwardBatch, kwargs: dict
+    ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
+        model_runner = self.model_runner
         cp_active = is_cp_active(forward_batch)
         if cp_active:
             prepare_cp_forward(forward_batch)
+        # The batch's mode and lengths stay fixed until this forward returns.
+        forward_batch.cp_active = cp_active
 
         # Target verify can arrive with ``forward_metadata_ready`` set by an
         # upstream/speculative planning step.  That mark does not initialize

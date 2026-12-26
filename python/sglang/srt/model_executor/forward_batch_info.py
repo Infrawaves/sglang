@@ -695,6 +695,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     tbo_children: Optional[List[ForwardBatch]] = None
 
     attn_cp_metadata: Optional[BaseContextParallelMetadata] = None
+    # is_cp_active() verdict, set by the eager extend runner for the duration
+    # of one forward; None means callers recompute it.
+    cp_active: Optional[bool] = None
 
     # For decode context parallel.
     # NOTE: DecodeContextParallelMetadata is imported under TYPE_CHECKING only (see the

@@ -12,7 +12,9 @@ def walle_installed() -> bool:
 
 
 class _PassthroughWallePool:
-    async def canonical(self, schema_text: str):
+    async def canonical(
+        self, schema_text: str, *, level: str, for_response: bool = False
+    ):
         from sglang.srt.function_call.kimi_k3_tool_schema import WalleReply
 
         return WalleReply(canonical=schema_text)

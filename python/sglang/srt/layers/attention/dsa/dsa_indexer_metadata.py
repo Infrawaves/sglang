@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsa.dcp_row_plan import DcpRowPlan
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
 
 
@@ -73,6 +74,39 @@ class BaseIndexerMetadata(ABC):
         """
         Return: batch idx for each token.
         """
+
+    def get_dcp_whole_batch(
+        self,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """
+        Return: (page table with page size 64, seq lens, CPU seq lens) of every
+                request in the batch, for the DCP index-K gather under prefill
+                CP; None where the indexer's own tables already hold every
+                request.
+        """
+        return None
+
+    def get_dcp_index_k_local(self) -> Optional[Tuple[torch.Tensor, int, int]]:
+        """
+        Return: (this rank's KV lengths on device, their sum, max(their max, 1))
+                for the DCP index-K gather, precomputed once per forward; None
+                where the indexer must compute them itself.
+        """
+        return None
+
+    def get_seq_lens_cpu_max(self) -> Optional[int]:
+        """
+        Return: max of the batch's CPU seq lens, precomputed once per forward;
+                None where it is not precomputed.
+        """
+        return None
+
+    def get_dcp_row_plan(self) -> Optional[DcpRowPlan]:
+        """
+        Return: the per-forward row maps of the DCP prefill gathers; None where
+                the index-K gather takes the per-request path.
+        """
+        return None
 
     @abstractmethod
     def topk_transform(
@@ -136,6 +170,30 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
 
     def get_token_to_batch_idx(self) -> torch.Tensor:
         return self.attn_metadata.token_to_batch_idx
+
+    def get_dcp_whole_batch(
+        self,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        attn = self.attn_metadata
+        if attn.dcp_real_page_table is None:
+            return None
+        return attn.dcp_real_page_table, attn.dcp_seq_lens, attn.dcp_seq_lens_cpu
+
+    def get_dcp_index_k_local(self) -> Optional[Tuple[torch.Tensor, int, int]]:
+        attn = self.attn_metadata
+        if attn.dcp_index_k_local_lens is None:
+            return None
+        return (
+            attn.dcp_index_k_local_lens,
+            attn.dcp_index_k_local_rows,
+            attn.dcp_index_k_local_max,
+        )
+
+    def get_seq_lens_cpu_max(self) -> Optional[int]:
+        return self.attn_metadata.seq_lens_cpu_max
+
+    def get_dcp_row_plan(self) -> Optional[DcpRowPlan]:
+        return self.attn_metadata.dcp_row_plan
 
     def topk_transform(
         self,

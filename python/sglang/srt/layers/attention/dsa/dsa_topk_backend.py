@@ -402,7 +402,11 @@ def _topk_transform_v2_packed(
     are masked); the caller must not reuse it. ``lengths`` must be NON-NEGATIVE,
     for the same reason as in :func:`_topk_transform_v2_paged`.
     """
-    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_packed_v2
+    from sglang.kernels.ops.attention.dsa.topk_order import order_topk_indices
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        topk_transform_packed_v2,
+        topk_transform_ragged_v2,
+    )
 
     num_rows = logits.shape[0]
     assert (
@@ -415,6 +419,25 @@ def _topk_transform_v2_packed(
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    if envs.SGLANG_ENABLE_DSA_CANONICAL_TOPK.get():
+        # Same selection through the ragged entry, which writes row-local
+        # positions; they are sorted before the page-table transform.
+        topk_transform_ragged_v2(
+            logits,
+            lengths,
+            out_offsets=torch.zeros_like(lengths, dtype=torch.int32),
+            out_indices=out,
+            row_starts=row_starts.to(torch.int32),
+            deterministic=True,
+        )
+        return order_topk_indices(
+            out,
+            page_table=attn_metadata.real_page_table,
+            row_to_batch=(
+                None if row_to_batch is None else row_to_batch.to(torch.int32)
+            ),
+            page_size=attn_metadata.page_size,
+        )
     topk_transform_packed_v2(
         logits,
         lengths,
@@ -445,8 +468,10 @@ def _topk_transform_v2_ragged(
     16B-aligned row stride (DeepGEMM's contiguous-KV output satisfies this by
     construction), int32 non-negative lengths, and ``0 < topk <= 2048``.
     """
+    from sglang.kernels.ops.attention.dsa.topk_order import order_topk_indices
     from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_v2
 
+    canonical = envs.SGLANG_ENABLE_DSA_CANONICAL_TOPK.get()
     out = logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
     topk_transform_ragged_v2(
         logits,
@@ -454,7 +479,11 @@ def _topk_transform_v2_ragged(
         out_offsets=topk_indices_offset,
         out_indices=out,
         row_starts=row_starts,
+        deterministic=canonical,
     )
+    if canonical:
+        # a row's offset is constant, so sorting the outputs sorts its positions
+        order_topk_indices(out)
     return out
 
 

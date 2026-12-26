@@ -114,11 +114,45 @@ class DeferredFinalize(msgspec.Struct, frozen=True):
         raise NotImplementedError
 
 
+class DeferredProjection(msgspec.Struct, frozen=True):
+    """An attention output whose output projection has not run yet, left for
+    the next input with the sum the projection's output owes. A fused kernel
+    there may run the projection together with that sum, its scatter onto this
+    rank's shard and the residual add; any other consumer projects it first
+    and completes the declared sum as for an ordinary partial output.
+
+    Fields:
+        projection_input: The attention's output before its output projection.
+        project: Callable(projection_input) running the unfused projection and
+            returning this rank's partial of the sum.
+        sum_group: The SumGroup that partial owes; it must match the group the
+            stage declares.
+    """
+
+    projection_input: torch.Tensor
+    project: Callable[[torch.Tensor], torch.Tensor]
+    sum_group: "SumGroup"  # noqa: F821  (layout imports this module's peers)
+
+    def project_partial(self) -> torch.Tensor:
+        """Run the unfused projection: this rank's partial of the sum."""
+        return self.project(self.projection_input)
+
+    def complete(self) -> torch.Tensor:
+        """Project, then complete the sum on the same token rows."""
+        from sglang.srt.layers.layer_boundary.layout import _sum_group
+
+        return _sum_group(self.sum_group).all_reduce(self.project_partial())
+
+
 def complete_owed(
-    hidden_states: Union[torch.Tensor, UnreducedOutput, DeferredFinalize, None],
+    hidden_states: Union[
+        torch.Tensor, UnreducedOutput, DeferredFinalize, DeferredProjection, None
+    ],
 ) -> Optional[torch.Tensor]:
-    """Run the work an UnreducedOutput or a DeferredFinalize still owes; pass
-    anything else through."""
-    if isinstance(hidden_states, (UnreducedOutput, DeferredFinalize)):
+    """Run the work an UnreducedOutput, a DeferredFinalize or a
+    DeferredProjection still owes; pass anything else through."""
+    if isinstance(
+        hidden_states, (UnreducedOutput, DeferredFinalize, DeferredProjection)
+    ):
         return hidden_states.complete()
     return hidden_states

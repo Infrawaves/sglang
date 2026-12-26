@@ -94,6 +94,12 @@ def _select_local_dcp_heads_for_autotune(
 ) -> torch.Tensor:
     """Select this rank's head shard without communicating dummy outputs."""
     rank = get_parallel().attn_dcp_rank
+    # Under prefill CP with DCP, num_local_heads must be the per-CP-rank decode
+    # slice; the full head count would select past the gathered heads.
+    assert (rank + 1) * num_local_heads <= attn_output.shape[1], (
+        f"DCP rank {rank} selects {num_local_heads} heads of "
+        f"{attn_output.shape[1]} gathered decode heads"
+    )
     return attn_output.narrow(1, rank * num_local_heads, num_local_heads)
 
 
@@ -120,9 +126,11 @@ def bcg_dcp_extend_kv_gather(
         forward_batch = get_forward_batch()
     metadata = forward_batch.attn_dcp_metadata
     if metadata.dcp_extend_prefix_lens_sum == 0:
-        # No prefix KV on any DCP rank: skip the collective.
-        metadata.dcp_kv_buffer[..., :kv_lora_rank] = k_nope
-        metadata.dcp_kv_buffer[..., kv_lora_rank:] = k_pe
+        # No prefix KV on any DCP rank: skip the collective. The buffer holds the
+        # real tokens; a replayed k_nope/k_pe is padded to the bucket.
+        num_tokens = metadata.dcp_kv_buffer.shape[0]
+        metadata.dcp_kv_buffer[..., :kv_lora_rank] = k_nope[:num_tokens]
+        metadata.dcp_kv_buffer[..., kv_lora_rank:] = k_pe[:num_tokens]
         return
     all_gather_kv_cache_for_mla_extend(
         token_to_kv_pool,
@@ -869,6 +877,7 @@ class DeepseekMLAForwardMixin:
                 k_nope,
                 k_pe,
                 defer_materialization=fuse_rope_for_trtllm_mla,
+                dsa_enable_prefill_cp=self.dsa_enable_prefill_cp,
             )
 
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.

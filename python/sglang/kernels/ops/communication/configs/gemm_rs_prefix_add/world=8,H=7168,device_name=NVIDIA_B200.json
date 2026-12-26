@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "match": {
+    "device_name": "NVIDIA_B200",
+    "world_size": 8,
+    "n": 7168,
+    "k": 1536,
+    "dtype": "bfloat16"
+  },
+  "selection": {
+    "rule": "floor_m",
+    "fallback": "baseline"
+  },
+  "source": {
+    "device": "NVIDIA B200",
+    "gpus_per_node": 8,
+    "note": "B200 TP8, K=1536, GEMM + RS + prefix, us (nccl / native baseline / fused pull): 2048 112.7/84.5/109.9; 4096 192.0/149.5/156.3; 8192 312.0/290.6/241.6; 12288 450.6/414.1/325.1; 16384 590.1/547.9/408.4. Native baseline below 8K, fused pull from 8K, as on B300."
+  },
+  "validation": {
+    "shared_workspace_gpu_validated": false,
+    "note": "Pull entries reuse the B300 kernel configuration. Push was not measured on B200."
+  },
+  "configs": {
+    "512": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline"
+    },
+    "1024": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline"
+    },
+    "2048": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline"
+    },
+    "4096": {
+      "mode": "baseline",
+      "enabled": true,
+      "status": "native_baseline"
+    },
+    "8192": {
+      "mode": "pull",
+      "enabled": true,
+      "status": "measured",
+      "tile_shape": [
+        256,
+        128
+      ],
+      "cluster_hidden": 2,
+      "tile_order": "common"
+    },
+    "12288": {
+      "mode": "pull",
+      "enabled": true,
+      "status": "measured",
+      "tile_shape": [
+        256,
+        128
+      ],
+      "cluster_hidden": 2,
+      "tile_order": "common"
+    },
+    "16384": {
+      "mode": "pull",
+      "enabled": true,
+      "status": "measured",
+      "tile_shape": [
+        256,
+        128
+      ],
+      "cluster_hidden": 2,
+      "tile_order": "common"
+    }
+  }
+}

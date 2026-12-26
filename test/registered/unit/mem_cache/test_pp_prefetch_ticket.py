@@ -101,6 +101,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
         cache.ongoing_prefetch = {}
         cache.prefetch_loaded_tokens_by_reqid = {}
         cache.prefetch_loaded_storage_start_by_reqid = {}
+        cache.prefetch_storage_kv_end_by_reqid = {}
         cache.storage_prefetch_retries = StoragePrefetchRetries()
         cache._storage_prefetch_wait = {}
         cache.linker = None
@@ -630,8 +631,15 @@ class TestPPPrefetchTicket(unittest.TestCase):
         self.assertIsNone(result.decision)
         self.assertEqual(result.operation.handle, CacheRequestHandle("hit", 3))
         self.assertTrue(result.operation.assume_stored)
+        self.assertFalse(result.operation.is_pp_broadcast)
         self.assertIs(c.prefetch_queue.get_nowait(), result.operation)
         c._storage_hit_query.assert_not_called()
+
+    def test_pp_ticket_marks_operation_before_the_query(self):
+        result = self.submit(attempt_id=3, assume_stored=True)
+        self.assertTrue(result.operation.is_pp_broadcast)
+        self.assertFalse(result.operation.assume_stored)
+        self.c._storage_hit_query.assert_not_called()
 
     def test_downstream_request_and_ticket_order_preserves_pp0_admission(self):
         c, cache = self.c, self.cache

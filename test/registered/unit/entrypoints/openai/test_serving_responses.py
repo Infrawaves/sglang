@@ -1148,6 +1148,8 @@ class AllowedToolsResponsesTestCase(CustomTestCase):
         )
         self.assertIsInstance(result, ResponsesResponse)
 
+    # With Walle on, a non-object root is a 400 before any grammar is built.
+    @envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False)
     def test_constraint_failure_uses_existing_fallback(self):
         for mode in ("auto", "required"):
             for stream in (False, True):
@@ -1326,7 +1328,7 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
             "<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>"
         )
 
-    def _respond(self, request, text):
+    def _respond(self, request, text, *, stream_events=None):
         async def generate(internal_request, raw_request):
             for end in ([len(text) // 2] if request.stream else []) + [len(text)]:
                 chunk = engine_chunk(text[:end])
@@ -1343,6 +1345,8 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                     await collect_stream_events(response.body_iterator)
                 )
                 self.assertEqual(events[-1]["type"], "response.completed")
+                if stream_events is not None:
+                    stream_events.extend(events)
                 return ResponsesResponse.model_validate(events[-1]["response"])
             return response
 
@@ -1465,6 +1469,120 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
                         [t["name"] for t in tools],
                     )
 
+    @staticmethod
+    def _lookup_history(*ids):
+        history = [{"role": "user", "content": "Hi"}]
+        for call_id in ids:
+            history.append(
+                {
+                    "type": "function_call",
+                    "name": "lookup",
+                    "arguments": "{}",
+                    "call_id": call_id,
+                }
+            )
+            history.append(
+                {"type": "function_call_output", "call_id": call_id, "output": "ok"}
+            )
+        return history
+
+    def test_k3_function_call_ids_across_replay_and_stored_responses(self):
+        history = self._lookup_history("lookup_2", "lookup_1", "call_abc")
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                events = []
+                first = self._respond(
+                    ResponsesRequest(
+                        model="x", input=history, tools=[self.TOOL], stream=stream
+                    ),
+                    self._call("Paris"),
+                    stream_events=events,
+                )
+                (call,) = first.output
+                self.assertEqual(call.call_id, "get_weather_3")
+                self.assertTrue(call.id.startswith("fc_"))
+                messages = self.render.call_args.args[0]
+                self.assertEqual(messages[-1]["tool_call_id"], "call_abc")
+                if stream:
+                    for kind in ("added", "done"):
+                        (item,) = [
+                            e["item"]
+                            for e in events
+                            if e["type"] == f"response.output_item.{kind}"
+                            and e["item"]["type"] == "function_call"
+                        ]
+                        self.assertEqual(
+                            (item["id"], item["call_id"]), (call.id, call.call_id)
+                        )
+                result = {
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": "Sunny",
+                }
+                followup = self._respond(
+                    ResponsesRequest(
+                        model="x",
+                        previous_response_id=first.id,
+                        input=[result],
+                        tools=[self.TOOL],
+                        stream=stream,
+                    ),
+                    self._call("Lyon"),
+                )
+                self.assertEqual(followup.output[0].call_id, "get_weather_4")
+
+    def test_k3_parallel_ids_ignore_lower_occupied_ids_for_other_calls(self):
+        """The first call to a different function leaves search_4 available."""
+        history = self._lookup_history("lookup_2", "search_3")
+        text = (
+            TOOLS_OPEN
+            + '<|open|>call tool="time" index="1"<|sep|><|close|>call<|sep|>'
+            + '<|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|>'
+            + TOOLS_CLOSE
+        )
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                response = self._respond(
+                    ResponsesRequest(
+                        model="x",
+                        input=history,
+                        tools=[
+                            dict(self.TOOL, name=name) for name in ("time", "search")
+                        ],
+                        stream=stream,
+                    ),
+                    text,
+                )
+                self.assertEqual(
+                    [call.call_id for call in response.output], ["time_3", "search_4"]
+                )
+
+    def test_k3_stored_replay_reserves_legacy_and_renamed_ids(self):
+        self.serving.msg_store["resp_prev"] = [
+            {
+                "type": "function_call",
+                "name": "lookup",
+                "id": "lookup_7",
+                "arguments": "{}",
+            },
+            {
+                "role": "Assistant",
+                "tool_calls": [
+                    {"id": "get_weather_8", "function": {"name": "lookup"}},
+                    {"id": "get_weather_10", "function": {"name": "lookup"}},
+                ],
+            },
+        ]
+        req = ResponsesRequest(model="x", previous_response_id="resp_prev", input="Hi")
+        calls = [
+            ToolCallItem(name="get_weather", tool_index=i, parameters="{}")
+            for i in range(2)
+        ]
+        items = self.serving._output_items(req, None, None, calls, set(), None)
+        self.assertEqual(
+            [i.call_id for i in items], ["get_weather_9", "get_weather_11"]
+        )
+
     def test_previous_response_keeps_declared_tools_callable(self):
         """Tools declared in a stored response stay callable in a follow-up."""
         first = self._respond(
@@ -1486,6 +1604,8 @@ class KimiK3AdditionalToolsTestCase(CustomTestCase):
         )
 
         (call,) = followup.output
+        self.assertEqual(first.output[0].call_id, "get_weather_0")
+        self.assertEqual(call.call_id, "get_weather_1")
         self.assertEqual(
             (call.name, orjson.loads(call.arguments)), ("get_weather", {"city": "Lyon"})
         )
@@ -2148,11 +2268,226 @@ class InputItemNormalizationTestCase(CustomTestCase):
             {"role": "tool", "tool_call_id": "call_abc", "content": "42"},
         )
 
-    def test_unknown_input_item_type_raises(self):
-        with self.assertRaises(ValueError):
-            OpenAIServingResponses._normalize_response_message_for_chat(
-                {"type": "web_search_call", "id": "ws_1"}
+    def test_web_search_call_renders_nothing(self):
+        """A replayed hosted search carries no results; every action shape,
+        status and a missing action are accepted and dropped."""
+        for action in (
+            {
+                "type": "search",
+                "query": "paris weather",
+                "queries": ["paris weather", "paris forecast"],
+                "sources": [{"type": "url", "url": "https://example.com/paris"}],
+            },
+            {"type": "open_page", "url": "https://example.com/paris"},
+            {
+                "type": "find_in_page",
+                "url": "https://example.com/paris",
+                "pattern": "sunny",
+            },
+            None,
+        ):
+            for status in ("completed", "failed"):
+                item = {"type": "web_search_call", "id": "ws_1", "status": status}
+                if action is not None:
+                    item["action"] = action
+                with self.subTest(action=action, status=status):
+                    self.assertIsNone(
+                        OpenAIServingResponses._normalize_response_message_for_chat(
+                            item
+                        )
+                    )
+
+    def test_other_hosted_tool_items_raise(self):
+        """Hosted tool items other than web_search_call stay rejected."""
+        for item_type in (
+            "file_search_call",
+            "code_interpreter_call",
+            "image_generation_call",
+            "computer_call",
+            "computer_call_output",
+            "mcp_list_tools",
+            "mcp_call",
+            "mcp_approval_request",
+            "mcp_approval_response",
+            "local_shell_call",
+            "local_shell_call_output",
+            "item_reference",
+        ):
+            with self.subTest(item_type=item_type):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"Unsupported Responses API input item type: '{item_type}'",
+                ):
+                    OpenAIServingResponses._normalize_response_message_for_chat(
+                        {"type": item_type, "id": "x_1"}
+                    )
+
+
+class ReplayedWebSearchCallTestCase(CustomTestCase):
+    """History replayed from a hosted-search turn must not 400 on either
+    transport, and the search item must not reach the prompt."""
+
+    _TURN = [
+        {"role": "user", "content": "Weather in Paris?"},
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "Search first."}],
+        },
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "paris weather",
+                "queries": ["paris weather"],
+                "sources": [{"type": "url", "url": "https://example.com/paris"}],
+            },
+        },
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Sunny.", "annotations": []}],
+        },
+        {"role": "user", "content": "And tomorrow?"},
+    ]
+
+    def setUp(self):
+        reset_context()
+        self.serving = make_serving()
+        self.serving.use_harmony = False
+        self.serving.default_chat_template_kwargs = {}
+        self.serving.template_manager.chat_template_name = None
+        self.serving.template_manager.jinja_template_content_format = "string"
+        self.serving.reasoning_parser = None
+        self.serving.tool_call_parser = None
+
+    def tearDown(self):
+        reset_context()
+
+    def _rendered_messages(self, items, *, stream):
+        rendered = []
+
+        def apply_chat_template(messages, **kwargs):
+            rendered.append(deepcopy(messages))
+            return [1, 2, 3]
+
+        self.serving.tokenizer_manager.tokenizer.apply_chat_template = Mock(
+            side_effect=apply_chat_template
+        )
+
+        async def generate(*args, **kwargs):
+            yield engine_chunk("ok", finish=True)
+
+        self.serving.tokenizer_manager.generate_request = generate
+
+        async def run():
+            result = await self.serving.create_responses(
+                ResponsesRequest(model="x", input=items, stream=stream, store=False)
             )
+            if stream:
+                self.assertIsInstance(result, StreamingResponse)
+                events = event_payloads(
+                    await collect_stream_events(result.body_iterator)
+                )
+                self.assertEqual(events[-1]["type"], "response.completed")
+            else:
+                self.assertIsInstance(result, ResponsesResponse)
+                self.assertEqual(result.status, "completed")
+
+        asyncio.run(run())
+        self.assertTrue(rendered)
+        return rendered[-1]
+
+    def test_replayed_web_search_call_is_accepted_and_renders_nothing(self):
+        without_search = [
+            item for item in self._TURN if item.get("type") != "web_search_call"
+        ]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                messages = self._rendered_messages(self._TURN, stream=stream)
+                self.assertEqual(
+                    messages, self._rendered_messages(without_search, stream=stream)
+                )
+                # Reasoning and answer still render as one assistant turn.
+                self.assertEqual(
+                    [m["role"] for m in messages], ["user", "assistant", "user"]
+                )
+                self.assertNotIn("paris weather", repr(messages))
+
+
+class NamelessToolCallInputTestCase(CustomTestCase):
+    """A replayed tool call without a name is a bounded 400, not a 500 or a
+    Pydantic dump that echoes the input."""
+
+    NAMES = {"missing": None, "null": None, "empty": "", "blank": "   "}
+
+    def _item(self, item_type, label):
+        item = {"type": item_type, "call_id": "call_1", "status": "completed"}
+        if item_type == "function_call":
+            item["arguments"] = '{"secret": "' + "A" * 4096 + '"}'
+        else:
+            item["input"] = "A" * 4096
+        if label != "missing":
+            item["name"] = self.NAMES[label]
+        return item
+
+    def _create(self, input_items):
+        serving = make_serving()
+        request = ResponsesRequest(model="x", input=input_items, store=False)
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.logger"
+        ) as mock_logger:
+            response = asyncio.run(serving.create_responses(request))
+        mock_logger.exception.assert_not_called()
+        serving.tokenizer_manager.generate_request.assert_not_called()
+        return response
+
+    def _assert_clean_400(self, response, expected):
+        self.assertEqual(response.status_code, 400)
+        message = orjson.loads(response.body)["error"]["message"]
+        self.assertIn(expected, message)
+        for leaked in ("errors.pydantic.dev", "input_value", "AAAA", " None"):
+            self.assertNotIn(leaked, message)
+
+    def test_nameless_tool_call_items_rejected(self):
+        for item_type in ("function_call", "custom_tool_call"):
+            for label in self.NAMES:
+                with self.subTest(item_type=item_type, case=label):
+                    response = self._create(
+                        [
+                            {"role": "user", "content": "hi"},
+                            self._item(item_type, label),
+                        ]
+                    )
+                    self._assert_clean_400(
+                        response,
+                        f"input {item_type} item: 'name' must be a non-empty string.",
+                    )
+
+    def test_nameless_raw_assistant_tool_call_rejected(self):
+        response = self._create(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "   ", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ]
+        )
+        self._assert_clean_400(
+            response, "tool_calls[0].function.name must be a non-empty string."
+        )
 
 
 class FullResponseUsageTestCase(CustomTestCase):
@@ -2292,6 +2627,57 @@ class MultimodalRequestTestCase(CustomTestCase):
             captured["adapted_request"].image_data, ["http://example.com/cat.png"]
         )
         self.assertEqual(captured["adapted_request"].modalities, ["image"])
+
+    def test_input_image_detail_original_is_accepted(self):
+        """An input_image with detail "original" used to get a 400 once converted
+        to a chat image part; an unknown detail must still 400 before generation."""
+        serving = make_serving(is_multimodal=True)
+        seen_details = []
+
+        def fake_process(chat_request, is_multimodal, **_):
+            seen_details.append(chat_request.messages[0].content[1].image_url.detail)
+            return MessageProcessingResult(
+                prompt="rendered multimodal prompt",
+                prompt_ids=[9, 9, 9],
+                image_data=["http://example.com/cat.png"],
+                audio_data=None,
+                video_data=None,
+                modalities=["image"],
+                stop=[],
+            )
+
+        serving._process_messages = Mock(side_effect=fake_process)
+
+        def request_with(detail):
+            return ResponsesRequest(
+                model="x",
+                input=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "describe it"},
+                            {
+                                "type": "input_image",
+                                "image_url": "http://example.com/cat.png",
+                                "detail": detail,
+                            },
+                        ],
+                    }
+                ],
+                store=False,
+            )
+
+        asyncio.run(
+            serving._make_request(
+                request_with("original"), None, serving.tokenizer_manager.tokenizer
+            )
+        )
+        self.assertEqual(seen_details, ["original"])
+
+        response = asyncio.run(serving.create_responses(request_with("foo")))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(seen_details, ["original"])
+        serving.tokenizer_manager.generate_request.assert_not_called()
 
     def test_multimodal_token_first_specs_route_through_prompt_ids(self):
         """Bug regression: token-first encoders leave prompt == "" with
@@ -3072,6 +3458,59 @@ class PhysicalCacheHeadersTestCase(CustomTestCase):
     def tearDown(self):
         reset_context()
 
+    def test_k3_stream_cache_write_header_matches_final_usage(self):
+        self.serving.chat_encoding_spec = "kimi_k3"
+
+        async def run(prompt_tokens, stop_excluded, expected_write):
+            async def generate(*args, **kwargs):
+                if stop_excluded:
+                    first = engine_chunk("", completion_tokens=0, finish=True)
+                    first["meta_info"]["finish_reason"]["stop_excluded"] = True
+                else:
+                    first = engine_chunk("a", completion_tokens=1)
+                first["meta_info"].update(
+                    prompt_tokens=prompt_tokens,
+                    cache_usage={
+                        "ttl_seconds": 300,
+                        "read_tokens": 256,
+                        "write_tokens": 68608,
+                    },
+                )
+                yield first
+                if not stop_excluded:
+                    last = engine_chunk("answer", completion_tokens=255, finish=True)
+                    last["meta_info"]["prompt_tokens"] = prompt_tokens
+                    yield last
+
+            self.serving.tokenizer_manager.generate_request = generate
+            request = ResponsesRequest(
+                model="x", input="hi", stream=True, store=False, cache_user_id="test"
+            )
+            result = await self.serving.create_responses(request)
+            self.assertIsInstance(result, StreamingResponse)
+            self.assertEqual(
+                result.headers["Msh-Usage-Cache-Write-Tokens-5m"], str(expected_write)
+            )
+            events = event_payloads(await collect_stream_events(result.body_iterator))
+            self.assertEqual(events[-1]["type"], "response.completed")
+            usage = events[-1]["response"]["usage"]
+            self.assertEqual(usage["input_tokens"], prompt_tokens - 3)
+            self.assertEqual(usage["input_tokens_details"]["cached_tokens"], 256)
+            self.assertEqual(
+                usage["input_tokens_details"]["cache_write_tokens"], expected_write
+            )
+
+        with get_serving().override(enable_cache_accounting=True):
+            for prompt_tokens, stop_excluded, expected_write in (
+                (68864, False, 68605),  # The template suffix falls in a billed page.
+                (68864, True, 68605),  # The first generated token was a stop.
+                (68867, False, 68608),  # The suffix falls after the billed pages.
+            ):
+                with self.subTest(
+                    prompt_tokens=prompt_tokens, stop_excluded=stop_excluded
+                ):
+                    asyncio.run(run(prompt_tokens, stop_excluded, expected_write))
+
     def test_physical_usage_preserves_models_and_is_independent_of_accounting(self):
         """HTTP metadata must not turn the internal response into serialized JSON."""
         for streaming in (False, True):
@@ -3268,7 +3707,7 @@ class PhysicalCacheHeadersTestCase(CustomTestCase):
                 Mock(),
                 {},
                 SimpleContext(),
-                physical_usage_headers=headers,
+                engine_usage_headers=headers,
             ):
                 outputs.append(context.last_output)
             self.assertEqual(len(outputs), 2)

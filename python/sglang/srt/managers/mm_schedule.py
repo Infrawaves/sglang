@@ -79,11 +79,16 @@ def _get_precomputed_embedding(
     prefix_length: List[int],
     extend_length: List[int],
     items_offset_list: List[List[Tuple[int, int]]],
+    *,
+    target_device: Optional[torch.device] = None,
 ) -> Optional[torch.Tensor]:
     """
-    If all items have precomputed_embeddings, return their concatenation.
-    If some but not all have precomputed_embeddings, raise NotImplementedError.
-    If none have precomputed_embeddings, return None.
+    If all extend-overlapping items have precomputed_embeddings, return their concatenation.
+    Items lying wholly outside [extend_prefix_len, extend_prefix_len + extend_seq_len)
+    are ignored (e.g. prefix-covered demand items that skipped encoder work).
+    If overlapping items mix precomputed_embeddings and local features (e.g. EPD canary
+    partial local fallback) or none have precomputed_embeddings, return None so callers
+    fall through to the per-item path which consumes precomputed_embeddings inline.
     """
     if host_offload_event is not None and any(
         isinstance(item.precomputed_embeddings, torch.Tensor)
@@ -100,50 +105,103 @@ def _get_precomputed_embedding(
 
         items_per_req = items[items_size[i] : items_size[i + 1]]
         extend_len = extend_length[i] if i < len(extend_length) else 0
+        if extend_len <= 0:
+            continue
+        chunk_start = prefix_length[i]
+        chunk_end = chunk_start + extend_len
 
-        if any(item.precomputed_embeddings is None for item in items_per_req):
+        active_items = [
+            item
+            for item in items_per_req
+            if _item_overlap(item, chunk_start, chunk_end) is not None
+        ]
+        if not active_items:
+            continue
+
+        if any(item.precomputed_embeddings is None for item in active_items):
             chunk = None
         else:
             chunk = [
                 get_embedding_chunk(
                     item.precomputed_embeddings,
-                    prefix_length[i],
+                    chunk_start,
                     extend_len,
                     item.offsets,
                 )[0]
-                for item in items_per_req
+                for item in active_items
             ]
 
-        if chunk is None and len(items_per_req) > 1:
+        if chunk is None and any(
+            item.precomputed_embeddings is not None for item in active_items
+        ):
+            # Mixed precomputed + local-feature items within one request (e.g.
+            # EPD canary partial local fallback): fall through to the per-item
+            # path which consumes precomputed_embeddings inline without calling
+            # ViT on already-encoded items.
             return None
         precomputed_embeddings.append(chunk)
 
     if any(feature is not None for feature in precomputed_embeddings):
         if not all(feature is not None for feature in precomputed_embeddings):
-            raise NotImplementedError(
-                "MM inputs where only some items are precomputed."
-            )
+            # Mixed precomputed and local-feature requests in one batch: fall
+            # through to the per-item path.
+            return None
 
         precomputed_embeddings = [
-            tensor for chunks in precomputed_embeddings for tensor in chunks
+            tensor.reshape(-1, tensor.shape[-1])
+            for chunks in precomputed_embeddings
+            for tensor in chunks
         ]
-        # Normalize device across chunks before concat.
-        target_device = next(
-            (t.device for t in precomputed_embeddings if t.is_cuda),
-            precomputed_embeddings[0].device,
+        # Prefer the caller's target device (typically input_ids.device on CUDA)
+        # so multi-item CPU embeddings copy directly into one contiguous GPU
+        # buffer instead of concatenating hundreds of MB on CPU per TP rank
+        # before a second pageable H2D copy in _scatter_mm_embedding.
+        resolved_device = (
+            target_device
+            if target_device is not None
+            else next(
+                (t.device for t in precomputed_embeddings if t.is_cuda),
+                precomputed_embeddings[0].device,
+            )
         )
+        if len(precomputed_embeddings) == 1:
+            only = precomputed_embeddings[0]
+            if only.device != resolved_device:
+                only = only.to(
+                    resolved_device,
+                    non_blocking=only.is_cpu and only.is_pinned(),
+                )
+            return only
+        if resolved_device.type == "cuda":
+            common_dtype = precomputed_embeddings[0].dtype
+            for t in precomputed_embeddings[1:]:
+                if t.dtype != common_dtype:
+                    common_dtype = torch.promote_types(common_dtype, t.dtype)
+            total_rows = sum(t.shape[0] for t in precomputed_embeddings)
+            hidden = precomputed_embeddings[0].shape[-1]
+            result = torch.empty(
+                (total_rows, hidden),
+                device=resolved_device,
+                dtype=common_dtype,
+            )
+            offset = 0
+            for t in precomputed_embeddings:
+                rows = t.shape[0]
+                if rows == 0:
+                    continue
+                src = t if t.dtype == common_dtype else t.to(dtype=common_dtype)
+                result[offset : offset + rows].copy_(
+                    src,
+                    non_blocking=(src.device == resolved_device)
+                    or (src.is_cpu and src.is_pinned()),
+                )
+                offset += rows
+            return result
         precomputed_embeddings = [
-            t if t.device == target_device else t.to(target_device, non_blocking=True)
+            t if t.device == resolved_device else t.to(resolved_device, non_blocking=True)
             for t in precomputed_embeddings
         ]
-        result = (
-            precomputed_embeddings[0]
-            if len(precomputed_embeddings) == 1
-            else torch.concat(precomputed_embeddings)
-        )
-        # some models embedding is 3-dim, reshape it to 2-dim (similar to get_embedding_chunk)
-        result = result.reshape(-1, result.shape[-1])
-        return result
+        return torch.concat(precomputed_embeddings)
     return None
 
 
@@ -417,6 +475,15 @@ def _batch_encode_per_image_misses(
             cache_key = (item.cache_key, expected_token_count)
             if cache_key in hash_to_embedding:
                 continue
+            if item.precomputed_embeddings is not None:
+                precomp = item.precomputed_embeddings
+                if precomp.device != device:
+                    precomp = precomp.to(device, non_blocking=True)
+                if precomp.ndim != 2:
+                    precomp = precomp.reshape(-1, precomp.shape[-1])
+                hash_to_embedding[cache_key] = precomp
+                unique_misses.pop(cache_key, None)
+                continue
             if prefetched is not None:
                 early = prefetched.prefetched(item.cache_key, expected_token_count)
                 if early is not None:
@@ -509,6 +576,14 @@ def _get_chunked_embedding_by_item(
     miss_items = []
     prefetched = _prefetched_source(data_embedding_func)
     for idx, item, expected_token_count in overlapping:
+        if item.precomputed_embeddings is not None:
+            precomp = item.precomputed_embeddings
+            if precomp.device != device:
+                precomp = precomp.to(device, non_blocking=True)
+            if precomp.ndim != 2:
+                precomp = precomp.reshape(-1, precomp.shape[-1])
+            cached_embeddings[idx] = precomp
+            continue
         if prefetched is not None:
             early = prefetched.prefetched(item.cache_key, expected_token_count)
             if early is not None:
@@ -802,7 +877,12 @@ def get_embedding_and_mask(
 
     # 1. Get embedding
     embedding = _get_precomputed_embedding(
-        embedding_items, items_size, prefix_length, extend_length, items_offset_list
+        embedding_items,
+        items_size,
+        prefix_length,
+        extend_length,
+        items_offset_list,
+        target_device=input_ids.device,
     )
     if embedding is None:
         embedding, input_ids = _get_chunked_prefill_embedding(

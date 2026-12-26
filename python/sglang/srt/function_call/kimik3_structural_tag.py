@@ -34,6 +34,7 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
+from sglang.srt.runtime_context import get_serving
 
 logger = logging.getLogger(__name__)
 
@@ -753,9 +754,9 @@ def _tool_calls_tag(call_tags: List[TagFormat], parallel_tool_calls: bool) -> Ta
     return TagFormat(begin=TOOLS_OPEN, content=content, end=TOOLS_CLOSE)
 
 
-# Response text admits no control token: an exclude list of known markers would
+# Channel text admits no control token: an exclude list of known markers would
 # miss the near-misses the model emits (<|close|>Message, a stray TOOLS_CLOSE).
-_RESPONSE_TEXT = AnyTextFormat(excludes=["<|open|>", _CLOSE_TOKEN])
+_CHANNEL_TEXT = AnyTextFormat(excludes=["<|open|>", _CLOSE_TOKEN])
 
 
 def _response(content: Format) -> OrFormat:
@@ -769,13 +770,11 @@ def _response(content: Format) -> OrFormat:
     )
 
 
-_RESPONSE = _response(_RESPONSE_TEXT)
+_RESPONSE = _response(_CHANNEL_TEXT)
 # A model that wanted a tool otherwise closes an empty response block when no
 # tool may be called, and the client gets no content.
 _NONEMPTY_RESPONSE = _response(
-    SequenceFormat(
-        elements=[RegexFormat(pattern=r"[^ \t\r\n<]|<[^|<]"), _RESPONSE_TEXT]
-    )
+    SequenceFormat(elements=[RegexFormat(pattern=r"[^ \t\r\n<]|<[^|<]"), _CHANNEL_TEXT])
 )
 
 # K3 emits MESSAGE_CLOSE before EOS, and EOS is masked until the grammar
@@ -831,37 +830,128 @@ def _nonempty_argument_format(key: str, xtml_type: str) -> Format:
     )
 
 
-def _auto_tool_arguments_format(tool: Tool) -> Format:
+_AUTO_KEY_PATTERN = rf"(?:{_ANY_KEY_CHAR}|&amp;|&quot;)+"
+_AUTO_SCALAR_TYPE_PATTERN = r"string|number|boolean|null"
+# Measured on Kimi's 164k vocab to bound compiled grammar size when
+# --constrained-json-max-whitespace-cnt is unset.
+_DEFAULT_AUTO_JSON_MAX_WHITESPACE_CNT = 16
+
+
+def _resolve_auto_json_max_whitespace_cnt(
+    max_whitespace_cnt: Optional[int] = None,
+) -> int:
+    if max_whitespace_cnt is not None:
+        return max(0, max_whitespace_cnt)
+    try:
+        configured = get_serving().constrained_json_max_whitespace_cnt
+    except ValueError:
+        configured = None
+    if configured is not None:
+        return max(0, configured)
+    return _DEFAULT_AUTO_JSON_MAX_WHITESPACE_CNT
+
+
+def _auto_json_container_format(
+    *, xtml_type: Literal["object", "array"], max_whitespace_cnt: int
+) -> JSONSchemaFormat:
+    return JSONSchemaFormat(
+        json_schema={"type": xtml_type},
+        style="json",
+        max_whitespace_cnt=max_whitespace_cnt,
+    )
+
+
+def _auto_argument_format(
+    *, key: str, xtml_type: str, max_whitespace_cnt: int
+) -> Format:
+    if xtml_type in ("object", "array"):
+        return TagFormat(
+            begin=(
+                f'<|open|>argument key="{_escape_attr(key)}" type="{xtml_type}"<|sep|>'
+            ),
+            content=_auto_json_container_format(
+                xtml_type=xtml_type, max_whitespace_cnt=max_whitespace_cnt
+            ),
+            end=ARGUMENT_CLOSE,
+        )
+    return _nonempty_argument_format(key=key, xtml_type=xtml_type)
+
+
+def _auto_extra_arguments_format(*, max_whitespace_cnt: int) -> Format:
+    variants: List[Format] = [
+        SequenceFormat(
+            elements=[
+                RegexFormat(pattern=_AUTO_KEY_PATTERN),
+                ConstStringFormat(value='" type="'),
+                RegexFormat(pattern=_AUTO_SCALAR_TYPE_PATTERN),
+                ConstStringFormat(value='"<|sep|>'),
+                AnyTextFormat(),
+            ]
+        ),
+        *(
+            SequenceFormat(
+                elements=[
+                    RegexFormat(pattern=_AUTO_KEY_PATTERN),
+                    ConstStringFormat(value=f'" type="{xtml_type}"<|sep|>'),
+                    _auto_json_container_format(
+                        xtml_type=xtml_type, max_whitespace_cnt=max_whitespace_cnt
+                    ),
+                ]
+            )
+            for xtml_type in ("object", "array")
+        ),
+    ]
+    return StarFormat(
+        content=TagFormat(
+            begin='<|open|>argument key="',
+            content=OrFormat(elements=variants),
+            end=ARGUMENT_CLOSE,
+        )
+    )
+
+
+def _auto_tool_arguments_format(tool: Tool, *, max_whitespace_cnt: int) -> Format:
+    fallback = _auto_extra_arguments_format(max_whitespace_cnt=max_whitespace_cnt)
     parameters = tool.function.parameters
     if not isinstance(parameters, dict):
-        return AnyTextFormat()
+        return fallback
     properties = parameters.get("properties", {})
     required = parameters.get("required", [])
     if not isinstance(properties, dict) or not isinstance(required, list):
-        return AnyTextFormat()
+        return fallback
 
     required_tags: List[Format] = []
     for key in required:
         schema = properties.get(key)
         if not isinstance(key, str) or not isinstance(schema, (bool, dict)):
-            return AnyTextFormat()
+            return fallback
         xtml_type = _single_xtml_type(schema, parameters)
         if xtml_type is None:
-            return AnyTextFormat()
-        required_tags.append(_nonempty_argument_format(key, xtml_type))
+            return fallback
+        required_tags.append(
+            _auto_argument_format(
+                key=key,
+                xtml_type=xtml_type,
+                max_whitespace_cnt=max_whitespace_cnt,
+            )
+        )
 
     if required_tags:
         elements = required_tags
     else:
         alternatives = [
-            _nonempty_argument_format(key, xtml_type)
+            _auto_argument_format(
+                key=key,
+                xtml_type=xtml_type,
+                max_whitespace_cnt=max_whitespace_cnt,
+            )
             for key, schema in properties.items()
             if isinstance(key, str)
             and isinstance(schema, (bool, dict))
             and (xtml_type := _single_xtml_type(schema, parameters)) is not None
         ]
         if not alternatives:
-            return AnyTextFormat()
+            return fallback
         elements = [
             (
                 alternatives[0]
@@ -871,7 +961,10 @@ def _auto_tool_arguments_format(tool: Tool) -> Format:
         ]
 
     return SequenceFormat(
-        elements=[*elements, AnyTextFormat(excludes=[CALL_OPEN, CALL_CLOSE])]
+        elements=[
+            *elements,
+            _auto_extra_arguments_format(max_whitespace_cnt=max_whitespace_cnt),
+        ]
     )
 
 
@@ -879,12 +972,18 @@ def get_kimik3_auto_tool_call_structural_tag(
     tools: List[Tool],
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
+    max_whitespace_cnt: Optional[int] = None,
 ) -> Optional[StructuralTag]:
     if not tools:
         return None
+    resolved_max_ws = _resolve_auto_json_max_whitespace_cnt(max_whitespace_cnt)
 
     call_tags = [
-        _tool_call_tag(tool, _auto_tool_arguments_format(tool)) for tool in tools
+        _tool_call_tag(
+            tool,
+            _auto_tool_arguments_format(tool, max_whitespace_cnt=resolved_max_ws),
+        )
+        for tool in tools
     ]
     suffix = _auto_suffix(
         _tool_calls_tag(call_tags, parallel_tool_calls), parallel_tool_calls
@@ -905,11 +1004,13 @@ def get_kimik3_json_response_structural_tag(
     answer = _response(
         JSONSchemaFormat(json_schema=json_schema, max_whitespace_cnt=max_whitespace_cnt)
     )
-    return StructuralTag(
-        format=_with_reasoning(
-            SequenceFormat(elements=[answer, _OPTIONAL_MESSAGE_CLOSE]), thinking_mode
-        )
-    )
+    elements: List[Format] = []
+    if thinking_mode:
+        # The prompt already opened think. A response close inside free
+        # reasoning would make the parser return that text as the answer.
+        elements.append(TagFormat(begin="", content=_CHANNEL_TEXT, end=THINK_CLOSE))
+    elements.extend([answer, _OPTIONAL_MESSAGE_CLOSE])
+    return StructuralTag(format=SequenceFormat(elements=elements))
 
 
 def _select_tools(

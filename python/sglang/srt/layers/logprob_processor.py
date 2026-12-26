@@ -383,6 +383,88 @@ def get_token_ids_logprobs_chunk(
     return next_split_pruned_len
 
 
+# Eligibility bounds for single-pass fused speculative-decoding verify logprobs
+# (expressed in total rows R = bs * max_accept):
+# - 0 <= max_k <= 16 (K_PAD <= 16): beats eager across all R (1.3-6.2x).
+# - 16 < max_k <= 32 (K_PAD = 32, e.g. top_logprobs=20): beats eager once
+#   R >= 100 (up to 1.46x); smaller R falls back to eager so single-CTA
+#   K_PAD=32 sorting never regresses against torch.topk.
+# - max_k > 32: falls back to eager log_softmax.
+_SPEC_FUSED_LOW_K_LIMIT = 16
+_SPEC_FUSED_MAX_K = 32  # Must stay <= logsumexp.FUSED_LOGPROBS_MAX_K.
+_SPEC_FUSED_HIGH_K_MIN_ROWS = 100
+_SPEC_FUSED_MAX_COLS = 2**31 - 1 - 16384
+
+
+def _can_use_fast_spec_logprobs(
+    gathered_logits: torch.Tensor,
+    temperatures_per_req: Optional[torch.Tensor],
+    bs: int,
+    max_k: int,
+    max_accept: int,
+    *,
+    has_token_ids_logprobs: bool,
+) -> bool:
+    if not envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.get():
+        return False
+    if has_token_ids_logprobs or _deterministic_inference_enabled():
+        return False
+    if max_accept < 1:
+        return False
+    if not gathered_logits.is_cuda or gathered_logits.ndim != 2:
+        return False
+    num_rows, num_cols = gathered_logits.shape
+    if num_rows != bs * max_accept:
+        return False
+    if gathered_logits.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    if num_cols < 1 or num_cols > _SPEC_FUSED_MAX_COLS:
+        return False
+    if max_k < 0 or max_k > min(_SPEC_FUSED_MAX_K, num_cols):
+        return False
+    if max_k > _SPEC_FUSED_LOW_K_LIMIT and num_rows < _SPEC_FUSED_HIGH_K_MIN_ROWS:
+        return False
+    if temperatures_per_req is not None and (
+        temperatures_per_req.device != gathered_logits.device
+        or temperatures_per_req.numel() != bs
+    ):
+        return False
+    return True
+
+
+def _compute_spec_logprobs_fast(
+    gathered_logits: torch.Tensor,
+    accepted_token_ids: torch.Tensor,
+    temperatures_per_req: Optional[torch.Tensor],
+    top_logprobs_nums_expanded: Optional[List[int]],
+    max_k: int,
+    bs: int,
+    max_accept: int,
+    logits_output: LogitsProcessorOutput,
+) -> None:
+    from sglang.srt.layers.logsumexp import fused_row_logprobs
+
+    selected_scores, top_vals, top_idx = fused_row_logprobs(
+        gathered_logits,
+        accepted_token_ids.reshape(-1),
+        temperatures=(
+            temperatures_per_req.reshape(-1).float()
+            if temperatures_per_req is not None
+            else None
+        ),
+        k=max_k,
+        temp_repeat=max_accept,
+    )
+    logits_output.next_token_logprobs = selected_scores.view(bs, max_accept)
+    if top_logprobs_nums_expanded is not None:
+        logits_output.next_token_top_logprobs_val = [
+            top_vals[i][:k] for i, k in enumerate(top_logprobs_nums_expanded)
+        ]
+        logits_output.next_token_top_logprobs_idx = [
+            top_idx[i][:k] for i, k in enumerate(top_logprobs_nums_expanded)
+        ]
+
+
 def compute_spec_logprobs(
     batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
@@ -414,7 +496,45 @@ def compute_spec_logprobs(
         gathered_logits = next_token_logits
         accepted_token_ids = predict
 
-    if batch.sampling_info.is_all_greedy or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get():
+    has_top_logprobs = bool(
+        batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums)
+    )
+    top_logprobs_nums_expanded = (
+        [num for num in batch.top_logprobs_nums for _ in range(max_accept)]
+        if has_top_logprobs
+        else None
+    )
+    max_k = max(top_logprobs_nums_expanded) if top_logprobs_nums_expanded else 0
+    has_token_ids_logprobs = bool(
+        batch.token_ids_logprobs
+        and any(x is not None for x in batch.token_ids_logprobs)
+    )
+    skip_temp = (
+        batch.sampling_info.is_all_greedy or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
+    )
+    temperatures_per_req = None if skip_temp else batch.sampling_info.temperatures
+
+    if _can_use_fast_spec_logprobs(
+        gathered_logits,
+        temperatures_per_req,
+        bs,
+        max_k,
+        max_accept,
+        has_token_ids_logprobs=has_token_ids_logprobs,
+    ):
+        _compute_spec_logprobs_fast(
+            gathered_logits=gathered_logits,
+            accepted_token_ids=accepted_token_ids,
+            temperatures_per_req=temperatures_per_req,
+            top_logprobs_nums_expanded=top_logprobs_nums_expanded,
+            max_k=max_k,
+            bs=bs,
+            max_accept=max_accept,
+            logits_output=logits_output,
+        )
+        return
+
+    if skip_temp:
         gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
     else:
         temperatures = torch.repeat_interleave(
@@ -431,10 +551,7 @@ def compute_spec_logprobs(
         1, accepted_token_ids.long().view(-1, 1)
     ).view(bs, max_accept)
 
-    if batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
-        top_logprobs_nums_expanded = [
-            num for num in batch.top_logprobs_nums for _ in range(max_accept)
-        ]
+    if top_logprobs_nums_expanded is not None:
         (
             logits_output.next_token_top_logprobs_val,
             logits_output.next_token_top_logprobs_idx,
@@ -442,9 +559,7 @@ def compute_spec_logprobs(
             gathered_logprobs, top_logprobs_nums_expanded, no_copy_to_cpu=True
         )
 
-    if batch.token_ids_logprobs and any(
-        x is not None for x in batch.token_ids_logprobs
-    ):
+    if has_token_ids_logprobs:
         token_ids_logprobs_expanded = [
             ids for ids in batch.token_ids_logprobs for _ in range(max_accept)
         ]

@@ -16,10 +16,12 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _PREFERRED_BLOCK_K,
     _as_scaled_fp8_kv,
     _cu_count,
+    _device_index,
     _gfx950_sparse_mla_kv_splits,
     _gfx950_sparse_mla_num_warps,
     _is_gfx950_sparse_mla_fp8,
     _kv_splits_heuristic,
+    _max_shared_memory,
     _next_pow2,
     _no_async_copy,
     _page_offsets_fit_i32,
@@ -127,6 +129,10 @@ def triton_sparse_mla_decode_splitk(
 
     BLOCK_H = 16
     BLOCK_K = _sparse_mla_block_k(kv)
+    if kv_scaled:
+        max_smem = _max_shared_memory(_device_index(kv.device))
+        if max_smem is not None and max_smem < 128 * 1024:
+            BLOCK_K = min(BLOCK_K, 32)
     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
     h_padded = n_head_blocks * BLOCK_H
 

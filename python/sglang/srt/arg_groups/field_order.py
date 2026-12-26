@@ -574,5 +574,13 @@ POSITIONAL_FIELD_ORDER = (
     "cache_redis_cluster",
     # Request log additions preserve all existing positional slots.
     "log_requests_logprobs",
+    # Theoretical prompt-cache ledger additions preserve all existing slots.
+    "cache_gt_redis_url",
+    "cache_gt_timeout",
+    "cache_gt_header_wait_ms",
+    # EPD canary local fallback addition preserves all existing positional slots.
+    "epd_enable_local_fallback",
+    # EPD control-plane encoder router addition preserves all existing positional slots.
+    "encoder_router_url",
 )
 # fmt: on

@@ -10,6 +10,9 @@ from sglang.kernels.ops.communication.inkling_all_reduce import STATE_SIZE, flag
 from sglang.kernels.ops.communication.sm100_peer_access import (
     check_sm100_peer_access,
 )
+from sglang.kernels.ops.communication.sm100_residency import (
+    reserve_resident_clusters,
+)
 from sglang.srt.utils.nvtx_utils import operations_nvtx_range
 
 from .tile_order import build_tile_m_order
@@ -28,10 +31,13 @@ class GemmRSPrefixAdd:
     """
 
     @torch.inference_mode(False)
-    def __init__(self, group, rank, world_size, max_m, n, device, configs):
+    def __init__(
+        self, group, rank, world_size, max_m, n, device, configs, reserved_sms=0
+    ):
         self.group, self.group_name = group, group.group_name
         self.rank, self.world_size = rank, world_size
         self.n, self.device = n, device
+        self.reserved_sms = max(int(reserved_sms), 0)
         self.layout = WorkspaceLayout(max_m, n, world_size, tuple(configs))
         self._prepared_kernel_grids = {}
 
@@ -110,9 +116,15 @@ class GemmRSPrefixAdd:
             config.tile_m,
             config.tile_n,
         )
+        # The cooperative launch requires every CTA of the grid to be resident.
         self._prepared_kernel_grids[key] = (
             torch.tensor(tile_m_order, device=self.device, dtype=torch.int32),
-            min(resident_capacity, self.layout.cluster_work(m, config)),
+            min(
+                reserve_resident_clusters(
+                    resident_capacity, self.reserved_sms, self.device
+                ),
+                self.layout.cluster_work(m, config),
+            ),
         )
 
     def forward(self, input, weight, prefix, output, dispatch):

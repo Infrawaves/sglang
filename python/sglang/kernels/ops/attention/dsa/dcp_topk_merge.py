@@ -14,8 +14,10 @@ if TYPE_CHECKING:
 
 
 @cache_once
-def _jit_dcp_topk_merge_module(num_ranks: int, topk: int, cand_k: int) -> Module:
-    args = make_cpp_args(num_ranks, topk, cand_k)
+def _jit_dcp_topk_merge_module(
+    num_ranks: int, topk: int, cand_k: int, ordered: bool
+) -> Module:
+    args = make_cpp_args(num_ranks, topk, cand_k, ordered)
     return load_jit(
         "dcp_topk_merge",
         *args,
@@ -47,6 +49,7 @@ def dcp_topk_merge(
     dcp_rank: int,
     span: int,
     cand_k: int,
+    ordered: bool = False,
 ) -> None:
     """Merge one batch of rows; every rank of the group must call it with the
     same rows, in the same order.
@@ -61,11 +64,11 @@ def dcp_topk_merge(
     buffer on every rank. ``union_scratch``: [max_rows, num_ranks * topk] int64
     working space of the fallback. ``out_slots``: [rows, topk] int32, this
     rank's selected keys as widened slots ``page_table[p // span] * span + p %
-    span``, -1 after them. ``out_fallback``: [rows] int32, 1 where a
-    certificate failed.
+    span``, -1 after them, in ascending global position when ``ordered``.
+    ``out_fallback``: [rows] int32, 1 where a certificate failed.
     """
     num_ranks = peer_ptrs.shape[0]
-    module = _jit_dcp_topk_merge_module(num_ranks, candidates.shape[1], cand_k)
+    module = _jit_dcp_topk_merge_module(num_ranks, candidates.shape[1], cand_k, ordered)
     module.dcp_topk_merge(
         candidates,
         buffer,

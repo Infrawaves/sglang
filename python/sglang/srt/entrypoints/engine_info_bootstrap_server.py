@@ -40,8 +40,8 @@ class EngineInfoBootstrapServer:
         self.host = host
         self.port = port
 
-        # Storage: {tp_rank: (session_id, weights_info_dict, protocol,
-        #                     fabric_identity, alternates)}
+        # Storage: {rank: (session_id, weights_info_dict, protocol,
+        #                  fabric_identity, alternates)}
         self.transfer_engine_info: Dict[int, Tuple] = {}
         self.lock = threading.Lock()
 
@@ -54,7 +54,8 @@ class EngineInfoBootstrapServer:
         @app.put("/register_transfer_engine_info")
         def register_transfer_engine_info(data: dict):
             try:
-                tp_rank = data["tp_rank"]
+                # Legacy key now carries the flattened PP and TP rank.
+                rank = data["tp_rank"]
                 info = data["transfer_engine_info"]
                 session_id = info["session_id"]
                 weights_info_dict = info["weights_info_dict"]
@@ -65,7 +66,7 @@ class EngineInfoBootstrapServer:
                 alternates = info.get("alternates") or []
 
                 with self.lock:
-                    self.transfer_engine_info[tp_rank] = (
+                    self.transfer_engine_info[rank] = (
                         session_id,
                         weights_info_dict,
                         protocol,
@@ -82,7 +83,7 @@ class EngineInfoBootstrapServer:
                     )
 
                 logger.info(
-                    f"Registered transfer engine info for tp_rank={tp_rank}, "
+                    f"Registered transfer engine info for rank={rank}, "
                     f"session_id={session_id}"
                 )
                 return PlainTextResponse("OK")
@@ -121,4 +122,5 @@ class EngineInfoBootstrapServer:
 
     def get_transfer_engine_info(self, rank: int) -> Optional[Tuple]:
         """Direct in-process access for co-located HTTP server (no HTTP round-trip)."""
-        return self.transfer_engine_info.get(rank)
+        with self.lock:
+            return self.transfer_engine_info.get(rank)

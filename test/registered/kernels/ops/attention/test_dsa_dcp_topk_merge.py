@@ -35,7 +35,7 @@ GRAPH_CHECKS, REPLAYS_PER_CHECK = 5, 20  # 3 * 100 calls per row slot > 255 tags
 
 
 @cache_once
-def _init_once() -> Optional[DcpTopKMerge]:
+def _init_once() -> dict[bool, Optional[DcpTopKMerge]]:
     local_rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(local_rank)
@@ -47,7 +47,12 @@ def _init_once() -> Optional[DcpTopKMerge]:
     get_parallel().override_permanently(world_group=ps._WORLD)
     atexit.register(dist.destroy_process_group)
     logging.disable(logging.INFO)
-    return DcpTopKMerge.create(ps._WORLD, MAX_ROWS, TOPK, ps._WORLD.rank_in_group)
+    return {
+        ordered: DcpTopKMerge.create(
+            ps._WORLD, MAX_ROWS, TOPK, ps._WORLD.rank_in_group, ordered=ordered
+        )
+        for ordered in (False, True)
+    }
 
 
 def _rows(kind: str, seed: int) -> list[torch.Tensor]:
@@ -128,7 +133,7 @@ class _Case:
             .to(device)
         )
 
-        self.expect, self.expect_local = [], []
+        self.expect, self.expect_ordered, self.expect_local = [], [], []
         for i, x in enumerate(glob):
             local_pos = torch.arange(x.numel())[rank::world]
             local_keys = _keys(x[rank::world], local_pos)
@@ -138,10 +143,11 @@ class _Case:
             self.expect_local.append(sorted(local_top.tolist()))
             pos = torch.arange(x.numel())
             top = pos[torch.topk(_keys(x, pos), min(TOPK, x.numel())).indices]
-            mine = top[top % world == rank]
+            mine = top[top % world == rank].sort().values
             pt = self.page_table[i].cpu().long()
             slots = pt[mine // span] * span + mine % span
             self.expect.append(sorted(slots.tolist()))
+            self.expect_ordered.append(slots.tolist())
 
         self.candidates = torch.empty(
             (self.rows, TOPK, 2), dtype=torch.int32, device=device
@@ -159,26 +165,32 @@ class _Case:
         )
         merge(self.candidates, self.global_lens, self.page_table, self.out, span)
 
-    def failures(self, rank: int) -> list[str]:
+    def failures(self, rank: int, ordered: bool) -> list[str]:
         bad = []
         for i in range(self.rows):
             got_local = self.candidates[i, :, 1]
             if sorted(got_local[got_local >= 0].tolist()) != self.expect_local[i]:
                 bad.append(f"rank {rank} row {i}: local candidates are not exact")
             n = len(self.expect[i])
-            if sorted(self.out[i, :n].tolist()) != self.expect[i]:
+            got = self.out[i, :n].tolist()
+            if ordered and got != self.expect_ordered[i]:
+                bad.append(f"rank {rank} row {i}: slots not in position order")
+            if sorted(got) != self.expect[i]:
                 bad.append(f"rank {rank} row {i}: merged slots differ")
             if not bool((self.out[i, n:] == -1).all()):
                 bad.append(f"rank {rank} row {i}: padding is not -1")
         return bad
 
 
+@pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.parametrize(
     "kind", ["random", "ties", "periodic", "signed_zeros", "short"]
 )
 @torch.inference_mode()
-def test_dcp_topk_merge(kind: str) -> None:
-    merge = _init_once()
+def test_dcp_topk_merge(kind: str, ordered: bool) -> None:
+    """Exact merge; ``ordered`` also writes each row in ascending global
+    position, as SGLANG_ENABLE_DSA_CANONICAL_TOPK selects."""
+    merge = _init_once()[ordered]
     world, rank = ps._WORLD.world_size, ps._WORLD.rank_in_group
     if world != 8:
         pytest.skip("the merge needs 8 ranks")
@@ -190,7 +202,7 @@ def test_dcp_topk_merge(kind: str) -> None:
     for case in cases:
         case.run(merge, world, rank, span)
         torch.cuda.synchronize()
-        bad = case.failures(rank)
+        bad = case.failures(rank, ordered)
         assert _all_ranks_ok(not bad), bad or "failed on another rank"
         fell_back = merge.fallback[: case.rows].tolist()
         if kind == "periodic":
@@ -206,7 +218,7 @@ def test_dcp_topk_merge(kind: str) -> None:
         for _ in range(REPLAYS_PER_CHECK):
             graph.replay()
         torch.cuda.synchronize()
-        bad = [msg for case in cases for msg in case.failures(rank)]
+        bad = [msg for case in cases for msg in case.failures(rank, ordered)]
         assert _all_ranks_ok(not bad), bad or "failed on another rank"
 
 

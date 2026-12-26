@@ -164,6 +164,42 @@ class MmItemMemoryPool:
             generation=proxy.generation,
         )
 
+    def clone_proxy(
+        self, proxy: "CudaIpcTensorTransportProxy"
+    ) -> "CudaIpcTensorTransportProxy | torch.Tensor":
+        """Allocate an independent lease (or CPU fallback) copying an active proxy."""
+        ipc_extra = proxy.proxy_state["ipc_extra"]
+        if tuple(ipc_extra["pool_handle"]) != tuple(self._pool_ipc_handle):
+            raise RuntimeError("CUDA IPC proxy does not belong to this pool")
+        lease, destination = self._pool.clone_lease(
+            ready_byte_offset=proxy.ready_byte_offset,
+            ack_byte_offset=proxy.ack_byte_offset,
+            generation=proxy.generation,
+        )
+        if lease is None or destination is None:
+            self._warn_pool_full_once(int(ipc_extra["nbytes"]))
+            return self._pool.copy_lease_to_cpu(
+                ready_byte_offset=proxy.ready_byte_offset,
+                ack_byte_offset=proxy.ack_byte_offset,
+                generation=proxy.generation,
+                shape=ipc_extra["recons_shape"],
+                dtype=ipc_extra["recons_dtype"],
+            )
+        cloned = CudaIpcTensorTransportProxy(
+            data=destination,
+            info_data=torch.empty(0, dtype=ipc_extra["recons_dtype"]),
+            pool_ipc_handle=self._pool_ipc_handle,
+            pool_byte_offset=lease.start,
+            ready_byte_offset=lease.ready_byte_offset,
+            ack_byte_offset=lease.ack_byte_offset,
+            generation=lease.generation,
+            total_consumer_count=self.consumer_count,
+            use_pool_handle_cache=ipc_extra["use_pool_handle_cache"],
+        )
+        cloned.proxy_state["ipc_extra"]["recons_shape"] = ipc_extra["recons_shape"]
+        cloned.proxy_state["ipc_extra"]["recons_dtype"] = ipc_extra["recons_dtype"]
+        return cloned
+
     def _warn_pool_full_once(self, nbytes: int):
         if self._pool_full_warned:
             return

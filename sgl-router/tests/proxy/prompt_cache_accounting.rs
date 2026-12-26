@@ -36,12 +36,17 @@ const SSE_PARTS: [&str; 4] = [
     "data: [DONE]\n\n",
 ];
 const SSE_WITHOUT_USAGE: [&str; 2] = [SSE_PARTS[0], SSE_PARTS[3]];
-// Prompt-side usage a worker sends as headers (SGLANG_USAGE_HEADER_PREFIX).
-const USAGE_HEADERS: [&str; 2] = ["X-Msh-Usage-Prompt-Tokens", "X-Msh-Usage-Cached-Tokens"];
-const DECODE_USAGE: [&str; 2] = ["1000", "200"];
-const PREFILL_USAGE: [&str; 2] = ["9999", "8888"];
+// Prompt-side usage a worker sends as headers (SGLANG_USAGE_HEADER_PREFIX),
+// and its internal theoretical 2-hour cache result.
+const USAGE_HEADERS: [&str; 3] = [
+    "X-Msh-Usage-Prompt-Tokens",
+    "X-Msh-Usage-Cached-Tokens",
+    "X-Sgl-Cache-Gt",
+];
+const DECODE_USAGE: [&str; 3] = ["1000", "200", "v=1;st=ok;p=1000;h=768;c=0;h1=768;m5=512"];
+const PREFILL_USAGE: [&str; 3] = ["9999", "8888", "v=1;st=ok;p=9999;h=0;c=0;h1=0;m5=0"];
 
-fn response_headers(writes: [&str; 2], usage: [&str; 2], mixed_case: bool) -> HeaderMap {
+fn response_headers(writes: [&str; 2], usage: [&str; 3], mixed_case: bool) -> HeaderMap {
     let names = if mixed_case {
         [
             "Msh-Usage-Cache-Write-Tokens-5m",
@@ -262,6 +267,7 @@ async fn send(ctx: Arc<AppContext>, body: &Value, writes: [&str; 2]) -> bytes::B
         // Decode's prompt-side usage, never prefill's.
         (USAGE_HEADERS[0], DECODE_USAGE[0]),
         (USAGE_HEADERS[1], DECODE_USAGE[1]),
+        (USAGE_HEADERS[2], DECODE_USAGE[2]),
     ] {
         assert_eq!(
             response.headers().get(name).and_then(|v| v.to_str().ok()),

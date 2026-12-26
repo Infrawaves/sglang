@@ -18,6 +18,7 @@
 
 #include <sgl_kernel/distributed/ptx.cuh>
 
+#include <cub/block/block_radix_sort.cuh>
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
@@ -246,6 +247,26 @@ SGL_DEVICE uint64_t fallback_kth(
   return select_kth(visit, min(n, kTopK), s);
 }
 
+// Selected entries to slots in ascending global position, -1 after them.
+template <int kThreads, int kN>
+SGL_DEVICE void emit_by_position(const bool (&sel)[kN], const int2 (&v)[kN], const int (&slot)[kN], int32_t* out) {
+  using BlockSort = cub::BlockRadixSort<uint32_t, kThreads, kN, int>;
+  __shared__ typename BlockSort::TempStorage storage;
+  uint32_t pos[kN];
+  int val[kN];
+#pragma unroll
+  for (int i = 0; i < kN; ++i) {
+    pos[i] = sel[i] ? static_cast<uint32_t>(v[i].y) : kEmptyPos;
+    val[i] = slot[i];
+  }
+  // positions stay below kEmptyPos (checked on the host), so 24 bits order them
+  BlockSort(storage).Sort(pos, val, 0, 24);
+  const int first = threadIdx.x * kN;
+#pragma unroll
+  for (int i = 0; i < kN; ++i)
+    out[first + i] = pos[i] == kEmptyPos ? -1 : val[i];
+}
+
 // Keys of rank q among the first L positions under the token interleave.
 template <int kNumRanks>
 SGL_DEVICE int local_len(int L, int q) {
@@ -254,7 +275,7 @@ SGL_DEVICE int local_len(int L, int q) {
 
 // Buffer layout (uint64_t entries): [2 parities][max_rows][kNumRanks * kCandK + kTopK],
 // the candidate block of every rank, then this rank's full local top-k.
-template <int kNumRanks, int kTopK, int kCandK>
+template <int kNumRanks, int kTopK, int kCandK, bool kOrdered>
 __global__ void __launch_bounds__(32 * kNumRanks) merge_kernel(const __grid_constant__ Params p) {
   static_assert(kNumRanks == 8 || kNumRanks == 16, "one warp per rank: 8 or 16 ranks");
   constexpr int kThreads = 32 * kNumRanks;
@@ -337,19 +358,23 @@ __global__ void __launch_bounds__(32 * kNumRanks) merge_kernel(const __grid_cons
   if (fail) t = fallback_kth<kNumRanks, kTopK, kCandK>(p, row, fail, full_off, tag, cand, s);
 
   int32_t* const out = p.out_slots + static_cast<int64_t>(row) * kTopK;
-  const auto pad = [&](int e) { out[e] = -1; };
   // ---- this rank's keys >= t*, compacted ----
   select_at_least(own, t, sel);
-  compact<kTopK, kThreads>(sel, [&](int e, int i) { out[e] = slot[i]; }, pad, s);
+  if constexpr (kOrdered) {
+    emit_by_position<kThreads>(sel, v, slot, out);
+  } else {
+    const auto pad = [&](int e) { out[e] = -1; };
+    compact<kTopK, kThreads>(sel, [&](int e, int i) { out[e] = slot[i]; }, pad, s);
+  }
   __syncthreads();
   if (tid == 0) p.counters[row] = c + 1;
 }
 
 }  // namespace dcp_topk_merge
 
-template <int64_t kNumRanks, int64_t kTopK, int64_t kCandK>
+template <int64_t kNumRanks, int64_t kTopK, int64_t kCandK, bool kOrdered>
 struct DcpTopKMergeKernel {
-  static constexpr auto kernel = dcp_topk_merge::merge_kernel<kNumRanks, kTopK, kCandK>;
+  static constexpr auto kernel = dcp_topk_merge::merge_kernel<kNumRanks, kTopK, kCandK, kOrdered>;
 
   /// \brief Merges one batch of decode rows; dcp_topk_merge.py holds the contract.
   static void

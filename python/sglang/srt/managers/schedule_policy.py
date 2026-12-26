@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 """Request scheduler policy"""
 
+import math
 import os
 import random
 from collections import Counter
@@ -239,8 +240,9 @@ class SchedulePolicy:
                     waiting_queue, self.priority_sign
                 )
         elif isinstance(policy, CacheAwarePolicy):
+            staged_cached_len: Dict[str, int] = {}
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy
+                waiting_queue, policy, staged_cached_len
             )
             if policy == CacheAwarePolicy.LPM:
                 SchedulePolicy._sort_by_longest_prefix(
@@ -250,7 +252,10 @@ class SchedulePolicy:
                 SchedulePolicy._sort_by_dfs_weight(waiting_queue, self.tree_cache)
             elif policy == CacheAwarePolicy.HRRN:
                 SchedulePolicy._sort_by_hrrn(
-                    waiting_queue, temporary_deprioritized, processed_tokens
+                    waiting_queue,
+                    temporary_deprioritized,
+                    processed_tokens,
+                    staged_cached_len,
                 )
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
                 SchedulePolicy._sort_by_shortest_prefill(
@@ -359,16 +364,29 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown schedule_policy: {policy=}")
 
     def _compute_prefix_matches(
-        self, waiting_queue: List[Req], policy: CacheAwarePolicy
+        self,
+        waiting_queue: List[Req],
+        policy: CacheAwarePolicy,
+        staged_cached_len: Optional[Dict[str, int]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
+        # Buffer-only parks finished L3 fetches outside the tree, so the match
+        # below cannot see them; HRRN reads the staged span per request.
+        staged = self._staged_prefetches() if policy == CacheAwarePolicy.HRRN else None
 
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             extra_key = r.extra_key
             cache_salt = r.cache_salt
             match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
+            is_staged = False
+            if staged:
+                cached = SchedulePolicy._staged_prefetch_cached_len(r, staged)
+                if cached > r.num_matched_prefix_tokens:
+                    if staged_cached_len is not None:
+                        staged_cached_len[r.rid] = cached
+                    is_staged = True
 
             # NOTE(sang): This logic is for in-batch prefix caching;
             # If there are more than 1 request that have small matching prefix from
@@ -394,6 +412,9 @@ class SchedulePolicy:
                 if (
                     match_result.device_prefix_len
                     >= IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+                    # A staged request loads its prefix from its own bounce;
+                    # waiting for a sibling to compute it only holds the buffer.
+                    and not is_staged
                 ):
                     temporary_deprioritized.add(r.rid)
                 else:
@@ -410,12 +431,46 @@ class SchedulePolicy:
                     )
         return temporary_deprioritized
 
+    def _staged_prefetches(self) -> Optional[dict]:
+        """Buffer-only staged L3 fetches, or None when there are none."""
+        if not self.enable_hierarchical_cache:
+            return None
+        pipeline = getattr(self.tree_cache, "buffer_pipeline", None)
+        if pipeline is None:
+            return None
+        return pipeline.staged_prefetches or None
+
+    @staticmethod
+    def _staged_prefetch_cached_len(r: Req, staged: dict) -> int:
+        """Prompt tokens r's staged L3 fetch covers, or 0 when it has none.
+
+        Read-only: admission (prepare_staged_prefetch) stays the authority.
+        The staged dict only changes at rank-synced drains, so every TP rank
+        reads the same value. A device prefix below the fetch's anchor means
+        the anchor may be gone and admission would refetch; give no credit.
+        prefix_len is the joint match, at most the FULL-device match, so
+        hybrid models can lose credit here but never gain a wrong one.
+        """
+        f = staged.get(r.cache_request_handle)
+        if f is None or r.prefix_len < f.matched_len:
+            return 0
+        return f.matched_len + f.num_tokens
+
     @staticmethod
     def _shortest_prefill_work(r: Req) -> int:
         return max(
             1,
             len(r.origin_input_ids) + len(r.output_ids) - r.num_matched_prefix_tokens,
         )
+
+    @staticmethod
+    def _hrrn_prefill_work(r: Req, staged: dict) -> int:
+        """_shortest_prefill_work, crediting r's staged span if it extends the match."""
+        cached = max(
+            r.num_matched_prefix_tokens,
+            SchedulePolicy._staged_prefetch_cached_len(r, staged),
+        )
+        return max(1, len(r.origin_input_ids) + len(r.output_ids) - cached)
 
     @staticmethod
     def _sort_by_shortest_prefill(
@@ -461,10 +516,15 @@ class SchedulePolicy:
             max_reserved = budget // 2 // page_size * page_size
         reserved = 0
         num_reserved = 0
+        staged = self._staged_prefetches() if hrrn_limited else None
         for req in waiting_queue:
             if max_reqs is not None and num_reserved >= max_reqs:
                 break
-            work = self._shortest_prefill_work(req)
+            work = (
+                self._hrrn_prefill_work(req, staged)
+                if staged is not None
+                else self._shortest_prefill_work(req)
+            )
             charge = _ceil_div(work, page_size) * page_size
             if work >= remaining or reserved + charge > max_reserved:
                 break
@@ -518,6 +578,7 @@ class SchedulePolicy:
         waiting_queue: List[Req],
         temporary_deprioritized: Set[int],
         processed_tokens: int,
+        staged_cached_len: Optional[Dict[str, int]] = None,
     ) -> None:
         """Highest Response Ratio Next, with token-based aging.
 
@@ -533,13 +594,21 @@ class SchedulePolicy:
 
         Call sites that omit `processed_tokens` (dllm, disagg decode)
         degrade to rid-lexicographic order; those queues carry no prefill work.
+
+        `staged_cached_len` (rid -> cached tokens) overrides the matched length
+        for buffer-only requests whose L3 fetch is staged outside the tree.
         """
+        staged_cached_len = staged_cached_len or {}
 
         def _key(r: Req):
             rid = r.rid
             if rid in temporary_deprioritized:
                 return (float("inf"), rid)
-            uncached = SchedulePolicy._uncached_len(r)
+            staged = staged_cached_len.get(rid)
+            if staged is None:
+                uncached = SchedulePolicy._uncached_len(r)
+            else:
+                uncached = max(0, len(r.origin_input_ids) - staged)
             if uncached <= 0:
                 # No prefill work; drain immediately.
                 return (-float("inf"), rid)
@@ -664,6 +733,20 @@ def mamba_prefill_chunk_grid() -> int:
     return mamba_cache_chunk_size()
 
 
+def prefill_cp_dcp_cut_grain(page_size: int, mamba_chunk_grid: int) -> Optional[int]:
+    """Grid a truncated prefill cut must land on under prefill CP with DCP, or None.
+
+    A cut becomes the next chunk's cached prefix, and prefill CP with DCP
+    asserts every cached prefix is dcp-aligned (layers/dcp/planner.py).
+    """
+    if not get_context().is_config_namespace_published("parallel"):
+        return None
+    parallel = get_parallel()
+    if not (parallel.dcp_enabled and parallel.attn_cp_size > 1):
+        return None
+    return math.lcm(page_size, parallel.dcp_size, mamba_chunk_grid)
+
+
 class PrefillAdder:
     def __init__(
         self,
@@ -692,6 +775,9 @@ class PrefillAdder:
         # Without DCP the prefix-relative depth rule already donates, and
         # rounding would only shorten the chunk.
         self.mamba_chunk_grid = mamba_prefill_chunk_grid()
+        self.prefill_cp_dcp_cut_grain = prefill_cp_dcp_cut_grain(
+            page_size, self.mamba_chunk_grid
+        )
         self.prefill_tile_block_m = prefill_tile_block_m
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -714,6 +800,8 @@ class PrefillAdder:
                 tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
             )
             and not get_exec().deterministic.enable_deterministic_inference
+            # Exact fill cuts off the page grid, which prefill CP with DCP rejects.
+            and self.prefill_cp_dcp_cut_grain is None
         )
 
         if self.dllm_config is not None:
@@ -908,6 +996,16 @@ class PrefillAdder:
         if self.mamba_chunk_grid <= 1 or trunc_len >= remaining:
             return trunc_len
         return trunc_len // self.mamba_chunk_grid * self.mamba_chunk_grid or trunc_len
+
+    def _align_prefill_cp_dcp_cut(
+        self, *, prefix_len: int, extend_len: int, remaining: int
+    ) -> int:
+        # The chunk that finishes the request may stop anywhere; a truncated one
+        # ends on the grain, and 0 means it must wait for a larger budget.
+        grain = self.prefill_cp_dcp_cut_grain
+        if grain is None or extend_len >= remaining:
+            return extend_len
+        return max((prefix_len + extend_len) // grain * grain - prefix_len, 0)
 
     def reservable_new_reqs(self, row_cap: int) -> int:
         """New requests this pass can admit next to the chunked continuation.
@@ -1248,6 +1346,14 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        aligned_len = self._align_prefill_cp_dcp_cut(
+            prefix_len=req.prefix_len,
+            extend_len=new_len,
+            remaining=cand_extend_input_len,
+        )
+        if aligned_len <= 0 < new_len:
+            return req
+        new_len = aligned_len
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1362,6 +1468,9 @@ class PrefillAdder:
         if not fits:
             return AddReqResult.NO_TOKEN
 
+        if req.mm_demand is not None and req.mm_demand.blocks(req.prefix_len):
+            return AddReqResult.WAIT_FOR_MM
+
         if not self._round_robin_can_admit(req):
             return AddReqResult.NO_TOKEN
 
@@ -1463,9 +1572,15 @@ class PrefillAdder:
                 return AddReqResult.OTHER
 
             # Chunked prefill
-            trunc_len = self.floor_chunked_tokens(
-                self.rem_chunk_tokens, cand_extend_input_len
+            trunc_len = self._align_prefill_cp_dcp_cut(
+                prefix_len=req.prefix_len,
+                extend_len=self.floor_chunked_tokens(
+                    self.rem_chunk_tokens, cand_extend_input_len
+                ),
+                remaining=cand_extend_input_len,
             )
+            if trunc_len <= 0:
+                return AddReqResult.OTHER
 
             if (tile_stop := self._check_prefill_tile_budget(trunc_len)) is not None:
                 return tile_stop

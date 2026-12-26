@@ -523,8 +523,14 @@ def multimodal_encoder_runs_here() -> bool:
     from sglang.srt.runtime_context import get_disagg
 
     disagg = get_disagg()
+    local_fallback = bool(
+        getattr(disagg, "epd_enable_local_fallback", False)
+        or envs.SGLANG_EPD_ENABLE_LOCAL_FALLBACK.get()
+    )
     offloaded_to_an_encoder_instance = (
-        disagg.language_only and not disagg.enable_adaptive_dispatch_to_encoder
+        disagg.language_only
+        and not disagg.enable_adaptive_dispatch_to_encoder
+        and not local_fallback
     )
     return not (
         offloaded_to_an_encoder_instance

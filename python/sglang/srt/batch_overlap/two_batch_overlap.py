@@ -864,6 +864,8 @@ class TboForwardBatchPreparer:
                 forward_metadata_planned_bs=None,
                 forward_metadata_planned_num_tokens=None,
                 forward_metadata_replan_equivalent=False,
+                # Children re-derive the CP verdict from their own lengths.
+                cp_active=None,
             )
         )
 

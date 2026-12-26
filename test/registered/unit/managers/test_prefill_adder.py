@@ -372,6 +372,52 @@ class TestPrefillAdder(CustomTestCase):
                         64 if chunk and not prefix else 100 - prefix,
                     )
 
+    def _prefill_cp_dcp_adder(self, *, chunk_tokens):
+        adder = self.create_shortest_prefill_adder(
+            chunk_tokens=chunk_tokens, schedule_policy="fcfs"
+        )
+        # lcm(page_size=256, dcp_size=8, mamba grid=1).
+        adder.prefill_cp_dcp_cut_grain = 256
+        return adder
+
+    def test_prefill_cp_dcp_continuation_cut_lands_on_the_grain(self):
+        """An off-grid budget must not end a prefill CP + DCP chunk off the
+        dcp grid: that end is the next chunk's prefix, which the planner rejects."""
+        adder = self._prefill_cp_dcp_adder(chunk_tokens=4100)
+        req = self.create_shared_req("continuation")
+        req.full_untruncated_fill_ids = list(range(8192))
+        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertEqual(req.extend_len, 4096)
+
+    def test_prefill_cp_dcp_continuation_waits_below_one_grain(self):
+        # Flooring a 100-token budget empties the chunk; it must not fall back
+        # to the unaligned cut.
+        adder = self._prefill_cp_dcp_adder(chunk_tokens=100)
+        req = self.create_shared_req("continuation")
+        req.full_untruncated_fill_ids = list(range(8192))
+        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertNotIn(req, adder.can_run_list)
+        self.assertIsNone(req.extend_end)
+
+    def test_prefill_cp_dcp_last_chunk_may_stop_anywhere(self):
+        # No chunk follows the one that finishes the request.
+        adder = self._prefill_cp_dcp_adder(chunk_tokens=4100)
+        req = self.create_shared_req("continuation")
+        req.full_untruncated_fill_ids = list(range(4000))
+        adder.add_chunked_req(req)
+        self.assertEqual(req.extend_len, 4000)
+
+    def test_prefill_cp_dcp_ignore_eos_first_chunk_lands_on_the_grain(self):
+        # The radix-less ignore_eos path cuts at the remaining chunk budget.
+        adder = self._prefill_cp_dcp_adder(chunk_tokens=4100)
+        req = self.create_shared_req("ignore-eos")
+        req.sampling_params.ignore_eos = True
+        req.full_untruncated_fill_ids = list(range(8192))
+        req.origin_input_ids = req.full_untruncated_fill_ids
+        adder.add_one_req_ignore_eos(req)
+        self.assertIs(adder.new_chunked_req, req)
+        self.assertEqual(req.extend_len, 4096)
+
     def test_continuation_without_limit_keeps_normal_chunk_size(self):
         adder = self.create_shortest_prefill_adder()
         req = self.create_shared_req("continuation")

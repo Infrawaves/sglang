@@ -11,7 +11,14 @@ large common offset.
 (k <= FUSED_TOPK_MAX_K) in registers during the same pass, so callers that
 need both the normalizer and the top-k tokens pay for a single read of the
 input.
+
+``fused_row_logprobs`` extends this into a single-pass kernel with optional
+fused per-row temperature scaling and direct clamped emission of both
+selected-token and top-k (k <= FUSED_LOGPROBS_MAX_K) logprobs, without
+materializing any ``[R, V]`` intermediate tensor.
 """
+
+from typing import Optional
 
 import torch
 import triton
@@ -22,6 +29,12 @@ import triton.language as tl
 # at vocab=151936 the fused kernel beats a separate logsumexp + top-k up to
 # k~6 and drops below plain torch.topk near k=32.
 FUSED_TOPK_MAX_K = 8
+
+# Maximum k supported by fused_row_logprobs (K_PAD <= 32).
+FUSED_LOGPROBS_MAX_K = 32
+_FUSED_MAX_BLOCK_N = 16384
+# Keeps start + BLOCK_N within int32 (column indices are packed as int32).
+_FUSED_MAX_COLS = 2**31 - 1 - _FUSED_MAX_BLOCK_N
 
 
 @triton.jit
@@ -296,3 +309,206 @@ def row_logsumexp_topk(
         num_warps=8,
     )
     return out_max, out_log_sum, top_vals, top_idx
+
+
+@triton.jit
+def _fused_row_logprobs_kernel(
+    x_ptr,
+    temp_ptr,
+    sel_ptr,
+    out_sel_ptr,
+    out_top_scores_ptr,
+    out_top_ids_ptr,
+    row_stride,
+    col_stride,
+    num_cols,
+    temp_repeat,
+    k,
+    HAS_TEMP: tl.constexpr,
+    HAS_TOPK: tl.constexpr,
+    K_PAD: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    row_ptr = x_ptr + row * row_stride
+    if HAS_TEMP:
+        temp = tl.load(temp_ptr + (row // temp_repeat)).to(tl.float32)
+
+    m_i = float("-inf")
+    l_i = 0.0
+    if HAS_TOPK:
+        slots = tl.arange(0, K_PAD)
+        run_keys = _pack_key(
+            tl.full((K_PAD,), float("-inf"), tl.float32),
+            tl.full((K_PAD,), 2147483647, tl.int32),
+        )
+        kth_key = tl.min(run_keys)
+
+    for start in range(0, num_cols, BLOCK_N):
+        offs = start + tl.arange(0, BLOCK_N)
+        in_row = offs < num_cols
+        x = tl.load(
+            row_ptr + offs.to(tl.int64) * col_stride,
+            mask=in_row,
+            other=float("-inf"),
+        ).to(tl.float32)
+        if HAS_TEMP:
+            y = tl.div_rn(x, temp)
+        else:
+            y = x
+        block_has_nan = tl.sum((in_row & (y != y)).to(tl.int32)) > 0
+        m_i, l_i, m_blk = _accumulate_block_lse(y, m_i, l_i)
+        # Preserve NaN even when +/-inf appears in the same block (since
+        # _accumulate_block_lse resets l_blk to 1.0 on infinite block max).
+        l_i = tl.where(block_has_nan, float("nan"), l_i)
+
+        if HAS_TOPK:
+            # Columns are visited in ascending order. Once slot k-1 holds a
+            # genuine index, every running entry has a lower index than this
+            # block's lanes, so a NaN-free block whose max does not strictly
+            # beat the k-th value cannot change the top-k.
+            SEG: tl.constexpr = BLOCK_N // K_PAD
+            y2 = tl.reshape(y, (K_PAD, SEG))
+            i2 = (
+                start
+                + tl.arange(0, K_PAD)[:, None] * SEG
+                + tl.arange(0, SEG)[None, :]
+            )
+            avail2 = i2 < num_cols
+            go = (
+                (_unpack_idx(kth_key) == 2147483647)
+                | (m_blk > _unpack_val(kth_key))
+                | block_has_nan
+            )
+            while go:
+                avail_nan = avail2 & (y2 != y2)
+                has_nan = tl.sum(avail_nan.to(tl.int32), axis=1) > 0
+                ya2 = tl.where(avail2, y2, float("-inf"))
+                # Triton's tl.max uses maxNum (returns -inf when a segment mixes
+                # NaN with -inf padding), and -NaN (0xFFC00000) would sort below
+                # the sentinel (-inf, 2147483647) under _fpval_to_key. Detect
+                # available NaNs explicitly and canonicalize them to positive
+                # qNaN so every NaN lane surfaces with its genuine column id.
+                cand_vals = tl.where(has_nan, float("nan"), tl.max(ya2, axis=1))
+                attain = tl.where(
+                    has_nan[:, None],
+                    avail_nan,
+                    avail2 & (ya2 == cand_vals[:, None]),
+                )
+                cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
+                avail2 = avail2 & (i2 != cand_idxs[:, None])
+
+                cand_keys = _pack_key(cand_vals, cand_idxs)
+                go = tl.max(cand_keys) > kth_key
+                if go:
+                    cand_sorted = tl.sort(cand_keys, descending=True)
+                    merged = tl.maximum(run_keys, tl.flip(cand_sorted, 0))
+                    run_keys = tl.sort(merged, descending=True)
+                    kth_key = tl.max(tl.where(slots == k - 1, run_keys, -1))
+
+    log_sum = tl.log(l_i)
+
+    sel = tl.load(sel_ptr + row).to(tl.int64)
+    xs = tl.load(row_ptr + sel * col_stride).to(tl.float32)
+    if HAS_TEMP:
+        ys = tl.div_rn(xs, temp)
+    else:
+        ys = xs
+    tl.store(
+        out_sel_ptr + row,
+        tl.maximum(
+            (ys - m_i) - log_sum,
+            -3.4028234663852886e38,
+            propagate_nan=tl.PropagateNan.ALL,
+        ),
+    )
+
+    if HAS_TOPK:
+        # run_keys is already sorted descending with lowest-index tie-breaking.
+        out_mask = slots < k
+        scores = tl.maximum(
+            (_unpack_val(run_keys) - m_i) - log_sum,
+            -3.4028234663852886e38,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
+        tl.store(out_top_scores_ptr + row * k + slots, scores, mask=out_mask)
+        tl.store(
+            out_top_ids_ptr + row * k + slots,
+            _unpack_idx(run_keys).to(tl.int64),
+            mask=out_mask,
+        )
+
+
+def fused_row_logprobs(
+    x: torch.Tensor,
+    selected_ids: torch.Tensor,
+    temperatures: Optional[torch.Tensor] = None,
+    k: int = 0,
+    temp_repeat: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Selected-token and top-k logprobs in a single pass over ``x``.
+
+    Computes per-row ``y = x.float() / temperatures[row // temp_repeat]`` (or
+    ``y = x.float()`` when ``temperatures is None``), normalizes with online
+    ``(max, log_sum)``, and returns ``(selected_scores [R], top_scores [R, k],
+    top_ids [R, k])`` clamped to ``finfo(float32).min`` (preserving NaN).
+    Top-k is sorted descending with value ties broken by the lowest index.
+
+    ``selected_ids`` must contain valid column indices in ``[0, V)``, and
+    ``temperatures`` (when provided) must be strictly positive and finite;
+    neither is value-checked on device.
+    """
+    assert x.ndim == 2, x.shape
+    assert x.dtype in (torch.float16, torch.bfloat16, torch.float32), x.dtype
+    num_rows, num_cols = x.shape
+    assert 1 <= num_cols <= _FUSED_MAX_COLS, x.shape
+    assert selected_ids.shape == (num_rows,), selected_ids.shape
+    assert selected_ids.dtype in (torch.int32, torch.int64), selected_ids.dtype
+    assert selected_ids.device == x.device
+    assert 0 <= k <= min(FUSED_LOGPROBS_MAX_K, num_cols), (k, num_cols)
+    assert temp_repeat >= 1, temp_repeat
+
+    has_temp = temperatures is not None
+    if has_temp:
+        assert temperatures.ndim == 1, temperatures.shape
+        assert num_rows % temp_repeat == 0, (num_rows, temp_repeat)
+        assert temperatures.shape == (num_rows // temp_repeat,), (
+            temperatures.shape,
+            num_rows,
+            temp_repeat,
+        )
+        assert temperatures.dtype == torch.float32, temperatures.dtype
+        assert temperatures.device == x.device
+
+    selected_scores = torch.empty(num_rows, device=x.device, dtype=torch.float32)
+    top_scores = torch.empty((num_rows, k), device=x.device, dtype=torch.float32)
+    top_ids = torch.empty((num_rows, k), device=x.device, dtype=torch.int64)
+    if num_rows == 0:
+        return selected_scores, top_scores, top_ids
+
+    has_topk = k > 0
+    # K_PAD floor 2: K_PAD=1 degenerates the [K_PAD, SEG] view and flip/sort.
+    k_pad = max(2, triton.next_power_of_2(k)) if has_topk else 1
+    block_n = max(triton.next_power_of_2(min(num_cols, _FUSED_MAX_BLOCK_N)), k_pad, 16)
+
+    temps = temperatures.contiguous() if has_temp else x
+    sel_ids = selected_ids.contiguous()
+    _fused_row_logprobs_kernel[(num_rows,)](
+        x,
+        temps,
+        sel_ids,
+        selected_scores,
+        top_scores if has_topk else selected_scores,
+        top_ids if has_topk else sel_ids,
+        x.stride(0),
+        x.stride(1),
+        num_cols,
+        temp_repeat,
+        k,
+        HAS_TEMP=has_temp,
+        HAS_TOPK=has_topk,
+        K_PAD=k_pad,
+        BLOCK_N=block_n,
+        num_warps=8,
+    )
+    return selected_scores, top_scores, top_ids

@@ -64,6 +64,9 @@ def moe_layer(*, bank, sp_moe, all_reduce_fusion):
     layer.is_block_write_layer = False
     layer._sp_moe = sp_moe
     layer.all_reduce_fusion = all_reduce_fusion
+    layer._fused_attn_input_gather = None
+    layer._fused_attn_input_gather_axis = None
+    layer._output_projection_fusion = None
     layer.input_layernorm = fixture.Norm()
     layer.post_attention_layernorm = fixture.Norm()
     for name in (
@@ -303,14 +306,16 @@ class TestKimiK3BankOnShards(CustomTestCase):
 
     def test_the_shard_mode_is_decided_at_construction(self):
         # A rank holds only its own rows of the bank: no pipeline rank after
-        # it and no dense layer after an MoE layer. DSpark can capture by
-        # gathering the mixture; other aux-capture paths need the whole bank.
+        # it and no dense layer after an MoE layer. DSpark and DFlash can
+        # capture by gathering the mixture; other aux-capture paths need the
+        # whole bank.
         cases = {
             (None, 1, 1): True,
             ("EAGLE", 1, 1): True,
             (None, 2, 1): False,
             ("EAGLE3", 1, 1): False,
-            ("DFLASH", 1, 1): False,
+            ("DFLASH", 1, 1): True,
+            ("DFLASH", 2, 1): False,
             ("DSPARK", 1, 1): True,
             ("DSPARK", 2, 1): False,
             ("DSPARK", 1, 2): False,

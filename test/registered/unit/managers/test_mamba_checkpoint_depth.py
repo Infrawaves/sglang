@@ -28,6 +28,7 @@ from sglang.srt.server_args import (
     set_global_server_args_for_scheduler,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -41,6 +42,8 @@ def _prepare_extend(
     extend_len: int,
     dcp_enabled: bool = False,
     next_idx: int = 0,
+    storage_kv_end_hint: int | None = None,
+    prompt_len: int | None = None,
 ) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
@@ -53,7 +56,7 @@ def _prepare_extend(
     req = Req(
         rid="req",
         origin_input_text="",
-        origin_input_ids=array("q", [1] * (prefix_len + extend_len)),
+        origin_input_ids=array("q", [1] * (prompt_len or prefix_len + extend_len)),
         sampling_params=sampling_params,
         vocab_size=128,
     )
@@ -61,6 +64,17 @@ def _prepare_extend(
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
     req.mamba_branching_seqlen = None
+
+    if storage_kv_end_hint is not None:
+        req.storage_kv_end_hint = storage_kv_end_hint
+        tree = SimpleNamespace(page_size=tree_page, supports_mamba=lambda: True)
+        with patch(
+            "sglang.srt.managers.schedule_batch.match_kv_cache",
+            return_value=SimpleNamespace(
+                mamba_branching_seqlen=None, cache_protected_len=None
+            ),
+        ):
+            req.init_next_round_input(tree)
 
     batch = ScheduleBatch(reqs=[req])
     batch.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
@@ -244,6 +258,42 @@ class TestMambaTrackPosition(unittest.TestCase):
                 self.assertTrue(entry.track_mask)
                 self.assertEqual(entry.track_position, next_idx)
                 self.assertEqual(req.kv.mamba_next_track_idx, 1 - next_idx)
+
+
+class TestStorageBranchCheckpointTracking(CustomTestCase):
+    def test_l3_hint_selects_the_intermediate_state_at_its_actual_depth(self):
+        entry, req = _prepare_extend(
+            tree_page=512,
+            prefix_len=1536,
+            extend_len=2464,
+            dcp_enabled=True,
+            storage_kv_end_hint=2624,
+        )
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(req.mamba_branching_seqlen, 2560)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 2560)
+        # The +1 selects intermediate h, not the end-of-extend recurrent state.
+        self.assertEqual(entry.track_seqlen, 2561)
+
+    def test_l3_hint_waits_for_its_chunk_and_handles_exact_chunk_end(self):
+        for prefix, end, depth, kernel_end in (
+            (1536, 2048, 2048, 2048),  # target is in the next chunk
+            (2048, 3072, 2560, 2561),  # next chunk crosses the target
+            (1536, 2560, 2560, 2560),  # exact end uses final recurrent state
+            (3072, 4000, 3584, 3585),  # target already covered; use normal track
+        ):
+            with self.subTest(prefix=prefix, end=end):
+                entry, req = _prepare_extend(
+                    tree_page=512,
+                    prefix_len=prefix,
+                    extend_len=end - prefix,
+                    dcp_enabled=True,
+                    storage_kv_end_hint=2624,
+                    prompt_len=4000,
+                )
+                self.assertTrue(entry.track_mask)
+                self.assertEqual(req.kv.mamba_last_track_seqlen, depth)
+                self.assertEqual(entry.track_seqlen, kernel_end)
 
 
 class TestMambaTrackGrid(unittest.TestCase):

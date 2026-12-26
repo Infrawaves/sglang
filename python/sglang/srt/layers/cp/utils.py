@@ -30,6 +30,8 @@ from sglang.srt.layers.cp.base import (
 from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     InterleaveCPStrategy,
+    cp_sequence_to_interleave_order,
+    writes_owned_kv_only,
 )
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
 from sglang.srt.layers.cp.zigzag import (
@@ -242,6 +244,10 @@ def get_layer_owner(local_layer_idx: int, shard_size: int, total_layers: int) ->
 
 def is_cp_active(forward_batch) -> bool:
     """Return whether the current forward batch is running through CP."""
+    # Duck-typed batches (graph capture stubs, tests) may lack the field.
+    cached = getattr(forward_batch, "cp_active", None)
+    if isinstance(cached, bool):
+        return cached
     forward_mode = getattr(forward_batch, "forward_mode", None)
     if forward_mode is None or not forward_mode.is_context_parallel_extend():
         return False
@@ -302,6 +308,14 @@ def prepare_cp_forward(forward_batch) -> None:
 
     if getattr(forward_batch, "out_cache_loc", None) is not None:
         forward_batch.out_cache_loc = forward_batch.out_cache_loc[:num_tokens]
+        if writes_owned_kv_only(forward_batch):
+            metadata = forward_batch.attn_cp_metadata
+            # Position sharding computes the tokens this rank owns, so its KV
+            # writes take their own slots. Logits and the rest still read the
+            # full out_cache_loc.
+            metadata.local_out_cache_loc = forward_batch.out_cache_loc.index_select(
+                0, metadata.local_sequence_rows
+            )
 
 
 def cp_split_before_forward(
@@ -356,12 +370,40 @@ def cp_local_rope_positions(forward_batch, positions: Any, local_k: Any) -> Any:
     result is padded to the same physical rows as the local K shard.
     """
     assert is_cp_active(forward_batch)
+    cached = _cached_local_positions(forward_batch, positions)
+    if cached is not None and cached.shape[0] == local_k.shape[0]:
+        return cached
     positions = cp_shard_position_ids(positions, forward_batch)
     assert positions.shape[0] == local_k.shape[0], (
         "CP prefill: rope positions do not match the local K shard "
         f"(positions={positions.shape[0]}, k={local_k.shape[0]})"
     )
     return positions
+
+
+def _in_prefill_graph_scope() -> bool:
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph,
+    )
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+        is_in_tc_piecewise_cuda_graph,
+    )
+
+    return is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph()
+
+
+def _cached_local_positions(forward_batch, positions: Any) -> Optional[Any]:
+    """The eager shard of forward_batch.positions; None inside a prefill graph,
+    where BCG rewrites the CP metadata to the captured geometry."""
+    metadata = forward_batch.attn_cp_metadata
+    if (
+        not isinstance(metadata, InterleaveContextParallelMetadata)
+        or metadata.local_positions is None
+        or positions is not forward_batch.positions
+        or _in_prefill_graph_scope()
+    ):
+        return None
+    return metadata.local_positions
 
 
 def cp_live_store_rows(forward_batch, gathered_rows: int, what: str) -> int:
@@ -389,7 +431,13 @@ def cp_interleave_input_ids(input_ids: Any, forward_batch):
     if not get_moe_a2a_backend().is_none():
         return cp_shard_hidden_states(input_ids, forward_batch)
 
-    physical_tokens = sum(forward_batch.attn_cp_metadata.per_rank_actual_token)
+    metadata = forward_batch.attn_cp_metadata
+    physical_tokens = sum(metadata.per_rank_actual_token)
+    if writes_owned_kv_only(forward_batch):
+        # Rank-major rows of the position layout, as the boundary gather lays them.
+        return cp_sequence_to_interleave_order(
+            input_ids[: metadata.total_seq_lens], forward_batch, physical_tokens
+        )
     padded_input_ids = input_ids.new_zeros(physical_tokens)
     padded_input_ids[: input_ids.shape[0]] = input_ids
     return padded_input_ids.view(-1, get_parallel().attn_cp_size).T.flatten()
@@ -443,6 +491,14 @@ def cp_shard_model_inputs(
         else None
     )
     sharded_positions = cp_shard_position_ids(complete_position_ids, forward_batch)
+    metadata = forward_batch.attn_cp_metadata
+    cache_positions = (
+        isinstance(metadata, InterleaveContextParallelMetadata)
+        and complete_position_ids is forward_batch.positions
+        and not _in_prefill_graph_scope()
+    )
+    if cache_positions:
+        metadata.local_positions = sharded_positions
     model_input_ids = (
         cp_shard_hidden_states(complete_input_ids, forward_batch)
         if complete_input_ids is not None
@@ -472,6 +528,8 @@ def cp_shard_model_inputs(
     try:
         yield sharded_hidden_states, sharded_positions, model_input_ids
     finally:
+        if cache_positions:
+            metadata.local_positions = None
         if spec_hidden_states_backup is not None:
             spec_info.hidden_states = spec_hidden_states_backup
         if had_input_ids_global:

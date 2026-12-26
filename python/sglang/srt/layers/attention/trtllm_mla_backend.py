@@ -131,6 +131,14 @@ def make_persistent_multi_ctas_kv_counter_buffer(
     return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
 
 
+def multi_ctas_kv_counter_fits(
+    buffer: torch.Tensor, device: torch.device, num_q_heads: int, batch_size: int
+) -> bool:
+    return buffer.numel() >= _multi_ctas_kv_counter_bytes(
+        device, num_q_heads, batch_size
+    )
+
+
 def grow_multi_ctas_kv_counter_buffer_if_needed(
     buffer: torch.Tensor, device: torch.device, num_q_heads: int, batch_size: int
 ) -> torch.Tensor:

@@ -216,6 +216,36 @@ class ReadoutFusion(msgspec.Struct, frozen=True):
     carried: bool = False
 
 
+class ProjectionFusion(msgspec.Struct, frozen=True):
+    """A kernel a stage's read supplies (its ``projection_fusions``) that runs
+    an attention's DeferredProjection together with the sum its partial owes,
+    the scatter onto this rank's shard of the rows and the residual add.
+
+    ``run(deferred_projection, residual, forward_batch)`` returns the written
+    stream on this rank's shard, which the read then reads, or None before
+    any collective or mutation when it does not take the batch."""
+
+    # The group whose sum it completes.
+    completes: SumGroup
+    # The token axis whose shard it leaves on this rank.
+    scatters_over: TokenAxis
+    run: Callable[..., Optional[torch.Tensor]]
+
+
+class GatheringReadFusion(msgspec.Struct, frozen=True):
+    """A kernel an attention stage supplies (its ``gathering_read_fusions``)
+    that reads this rank's shard of its input and gathers it over
+    ``gathers_over`` in one step, tried before the read's own gathering reads.
+
+    ``run(contribution, residual, norm)`` returns ``(normed, residual)`` with
+    ``normed`` on every row, or None before any collective or mutation when it
+    does not take the batch."""
+
+    # The token axis whose shards it gathers.
+    gathers_over: TokenAxis
+    run: Callable[..., Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]]
+
+
 class CpMoves(msgspec.Struct, frozen=True):
     """How a CP extend's rows reach an FFN that needs all of them and come back,
     chosen once for the kind of prefill CP: ``gather`` gathers the FFN input

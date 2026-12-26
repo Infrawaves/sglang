@@ -21,6 +21,7 @@ Everything else falls back to the unfused chain.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -51,6 +52,11 @@ def _jit_kda_fused_decode_module() -> Module:
     )
 
 
+@functools.cache
+def _cuda_device_capability(device_index: int) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
+
+
 def covered(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -66,6 +72,12 @@ def covered(
     kernel reads the real slot stride), one token per request."""
     if ssm_states.ndim < 4:
         return False
+    if mixed_qkv.is_cuda:
+        dev_idx = mixed_qkv.device.index
+        if dev_idx is None:
+            dev_idx = torch.cuda.current_device()
+        if _cuda_device_capability(dev_idx) < (9, 0):
+            return False
     H, V, K = ssm_states.shape[-3:]
     if H not in SUPPORTED_HEADS:
         return False

@@ -12,6 +12,8 @@ Covers:
   - Resubmission succeeds after cleanup
   - Handler failures clean up pending and dispatched requests
   - _handle_batch_output takes non-streaming first_token_time from the scheduler
+  - The shadow-ledger (cache GT) decision starts at the first received output
+    and reaches only the outputs returned to the caller
 """
 
 import asyncio
@@ -29,6 +31,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.cache_accounting.gt import CacheGtAccountant  # noqa: E402
 from sglang.srt.cache_accounting.page_cache import CacheUsage  # noqa: E402
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
@@ -426,6 +429,162 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
         self.tm.abort_request.assert_called_once_with(self.state.obj.rid)
 
 
+class _GtStore:
+    """Shadow-ledger store that answers once released and counts decisions."""
+
+    def __init__(self):
+        self.called = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def account(self, keys, *, elapsed_ms, window_ms):
+        self.calls += 1
+        self.called.set()
+        await self.release.wait()
+        return (len(keys), len(keys), 0, len(keys), len(keys), 0)
+
+    async def aclose(self):
+        pass
+
+
+class _GtMetrics:
+    def __init__(self):
+        self.late = 0
+
+    def observe_result(self, result):
+        pass
+
+    def observe_redis(self, outcome, seconds):
+        pass
+
+    def observe_late(self):
+        self.late += 1
+
+
+class TestCacheGtWiring(unittest.IsolatedAsyncioTestCase):
+    """One decision starts at the first output the tokenizer receives and
+    reaches only the outputs returned to the caller."""
+
+    def setUp(self):
+        self.tm = _make_tokenizer_manager(self)
+        self.tm.request_logger = Mock()
+        self.tm.request_metrics_exporter_manager = Mock()
+        self.tm.request_metrics_exporter_manager.exporter_enabled.return_value = False
+        self.store = _GtStore()
+        self.metrics = _GtMetrics()
+
+    def _track(self, rid, *, stream, wait_seconds):
+        self.tm._cache_gt = CacheGtAccountant(
+            self.store, wait_seconds=wait_seconds, metrics=self.metrics
+        )
+        state = _make_req_state(rid)
+        state.obj.stream = stream
+        state.cache_gt = self.tm._cache_gt.track(
+            arrival=None, supported=True, multimodal=False, namespace="ns"
+        )
+        self.tm._cache_gt.prepare_text(state.cache_gt, array("q", range(512)))
+        self.tm.rid_to_state[rid] = state
+        return state
+
+    async def _publish(self, state, completion_tokens, finished_reason):
+        batch = _make_batch_str_output(state.obj.rid, finished_reason)
+        batch.completion_tokens = [completion_tokens]
+        batch.request_stats = [_request_stats(prompt_tokens=512)]
+        await self.tm._handle_batch_output(batch)
+
+    async def test_first_stream_chunk_waits_for_the_decision(self):
+        state = self._track("gt_stream", stream=True, wait_seconds=30)
+        stream = self.tm._wait_one_response(state.obj)
+        self.addAsyncCleanup(stream.aclose)
+        self.store.release.set()
+        await self._publish(state, 1, _NOT_FINISHED)
+        first = await anext(stream)
+        self.assertEqual(
+            first["meta_info"]["cache_gt"],
+            {
+                "st": "ok",
+                "p": 512,
+                "h": 512,
+                "c": 0,
+                "h1": 512,
+                "m5": 0,
+                "w": 6,
+                "hw": 512,
+            },
+        )
+        await self._publish(state, 2, {"type": "length"})
+        final = await anext(stream)
+        self.assertEqual(final["meta_info"]["cache_gt"], first["meta_info"]["cache_gt"])
+        self.assertEqual((self.store.calls, self.metrics.late), (1, 0))
+
+    async def test_non_stream_decides_at_the_forced_output_without_returning_it(self):
+        # With no wait, attaching to any output before the decision counts late.
+        state = self._track("gt_non_stream", stream=False, wait_seconds=0)
+        stream = self.tm._wait_one_response(state.obj)
+        self.addAsyncCleanup(stream.aclose)
+        pending = asyncio.create_task(anext(stream))
+        # The Scheduler's forced output every SGLANG_FORCE_STREAM_INTERVAL tokens.
+        await self._publish(state, 50, _NOT_FINISHED)
+        await asyncio.wait_for(self.store.called.wait(), timeout=5)
+        await asyncio.sleep(0)
+        self.assertFalse(pending.done())
+        self.assertEqual(self.metrics.late, 0)
+        self.store.release.set()
+        await state.cache_gt.task
+        await self._publish(state, 60, {"type": "length"})
+        final = await pending
+        self.assertEqual(final["meta_info"]["cache_gt"]["st"], "ok")
+        self.assertEqual((self.store.calls, self.metrics.late), (1, 0))
+
+    async def test_aborted_first_output_decides_nothing(self):
+        state = self._track("gt_abort", stream=True, wait_seconds=30)
+        stream = self.tm._wait_one_response(state.obj)
+        self.addAsyncCleanup(stream.aclose)
+        await self._publish(state, 3, {"type": "abort", "message": "client gone"})
+        out = await anext(stream)
+        self.assertEqual(out["meta_info"]["finish_reason"]["type"], "abort")
+        self.assertNotIn("cache_gt", out["meta_info"])
+        self.assertIsNone(state.cache_gt.task)
+        self.assertEqual(self.store.calls, 0)
+
+    async def test_billing_ledger_closes_before_the_shadow_ledger(self):
+        """The shadow ledger closes last, even after a billing-ledger close
+        error, and a stuck decision does not hold the shutdown."""
+        closed = []
+
+        class _BillingStore:
+            async def aclose(self):
+                closed.append("billing")
+                raise RuntimeError("billing ledger close failed")
+
+        class _ShadowStore(_GtStore):
+            async def aclose(self):
+                closed.append("shadow")
+
+        self.tm._cache_store = _BillingStore()
+        self.tm._cache_tasks = set()
+        self.tm._cache_renewal_tasks = {}
+        store = _ShadowStore()
+        self.tm._cache_gt = CacheGtAccountant(
+            store, wait_seconds=0, close_wait_seconds=0.01
+        )
+        request = self.tm._cache_gt.track(
+            arrival=None, supported=True, multimodal=False, namespace="ns"
+        )
+        self.tm._cache_gt.prepare_text(request, array("q", range(512)))
+        self.tm._cache_gt.start(
+            request, prompt_tokens=512, completion_tokens=1, finish_reason=None
+        )
+        await asyncio.wait_for(store.called.wait(), timeout=5)
+
+        with self.assertRaisesRegex(RuntimeError, "billing ledger close failed"):
+            await asyncio.wait_for(self.tm.close_cache_accounting(), timeout=5)
+        self.assertEqual(closed, ["billing", "shadow"])
+        self.assertFalse(request.task.done())
+        store.release.set()
+        self.assertEqual((await request.task).status, "ok")
+
+
 class TestRidToStateCleanupOnAbort(CustomTestCase):
     """Test that _handle_abort_req removes rid from rid_to_state."""
 
@@ -533,8 +692,8 @@ class TestAbortOutputPayload(CustomTestCase):
         self.assertNotIn("prompt_token_ids", without_ids.out_list[0])
 
     def test_abort_output_ids_match_the_streaming_mode(self):
-        """Only incremental streaming collapses the abort chunk to the last
-        token; cumulative chunks supersede, so they carry the whole generation.
+        """Incremental streaming emits only the unsent suffix on abort;
+        cumulative chunks carry the whole generation.
         """
         cases = [
             ("incremental stream", True, True, [7]),
@@ -549,6 +708,8 @@ class TestAbortOutputPayload(CustomTestCase):
                 state = _make_req_state(rid)
                 state.obj.stream = is_stream
                 state.output_ids = [5, 6, 7]
+                if is_stream:
+                    state.last_output_offset = 2  # Already emitted [5, 6].
                 tm.rid_to_state[rid] = state
 
                 tm._handle_abort_req(_make_abort_req(rid))
@@ -1490,6 +1651,7 @@ class TestDisconnectAfterDispatchAbortsRequest(CustomTestCase):
         tm._dispatch_to_scheduler = Mock()
         rid = "disconnect_zombie"
         obj = _make_generate_obj(rid, is_single=True)
+        obj.cache_ttl_seconds = None  # Don't request cache accounting via MagicMock.
         obj.return_prompt_token_ids = False
         tokenized = MagicMock()
         tokenized.rid = rid

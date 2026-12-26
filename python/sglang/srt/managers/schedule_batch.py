@@ -111,6 +111,7 @@ from sglang.srt.managers.req_types import (
     SamplingLogprobsMode,
     get_request_return_hidden_states_mode,
     get_return_hidden_states_mode,
+    padded_prompt_binds_media,
 )
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
@@ -625,6 +626,8 @@ class Req(ReqDllmMixin):
 
         # For multimodal inputs
         self.multimodal_inputs: Optional[MultimodalInputs] = None
+        # Client ids or inherited session history may carry sentinels without media.
+        self.bind_multimodal_cache_namespace()
         # Image readiness when the tokenizer sent feature-less image items
         # (ImageDemandState, SGLANG_K3_IMAGE_DEMAND_PREPROCESS).
         self.mm_demand = None
@@ -652,6 +655,9 @@ class Req(ReqDllmMixin):
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
         self.mamba_branching_seqlen: Optional[int] = None
+        # L3 KV extent from a completed prefetch, used to place a branching
+        # snapshot when L3 fell back to an earlier Mamba state.
+        self.storage_kv_end_hint: Optional[int] = None
         # Total cached prefix length (on-device prefix_len + host_hit_length),
         # capped at the max allowed prefix. Set during prefix matching at schedule
         # time and used to estimate uncached tokens / sort by longest prefix for
@@ -1046,24 +1052,34 @@ class Req(ReqDllmMixin):
         self.bind_multimodal_cache_namespace()
 
     def bind_multimodal_cache_namespace(self) -> None:
-        """Protect KV lookup with full identities, not partial pad-token matches.
+        """Scope KV by ordered media identities unless the padded prompt binds them.
 
-        A media span can contain only one token, so even wide pad sentinels
-        cannot carry its entire digest. Scope both the radix tree and storage
-        to the ordered media identities. This deliberately gives up text-prefix
-        sharing across different media while preserving same-media reuse.
+        Only the user salt is kept when every pad-sentinel id lies in a span of
+        this request's own items padded from that item's identity, so KV under
+        sentinel ids always comes from the media they name; text prefixes and
+        earlier media then stay shareable when a turn appends media. Sentinel ids
+        without matching items get a namespace no item-bearing request produces.
         SGLANG_MM_DISABLE_REQUEST_CACHE_NAMESPACE keeps the caller's salt.
         """
         if envs.SGLANG_MM_DISABLE_REQUEST_CACHE_NAMESPACE.get():
+            self.cache_salt = self._user_cache_salt
             return
-        if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
-            identities = tuple(
-                item.cache_key for item in self.multimodal_inputs.mm_items
-            )
-            self.cache_salt = (
-                "sglang-mm-v1:"
-                + structured_digest((self._user_cache_salt, identities)).hex()
-            )
+        mm_items = (
+            self.multimodal_inputs.mm_items
+            if self.multimodal_inputs is not None
+            else []
+        )
+        force = bool(mm_items) and envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+        if not force and padded_prompt_binds_media(
+            input_ids=self.origin_input_ids, mm_items=mm_items
+        ):
+            self.cache_salt = self._user_cache_salt
+            return
+        identities = tuple(item.cache_key for item in mm_items)
+        self.cache_salt = (
+            "sglang-mm-v1:"
+            + structured_digest((self._user_cache_salt, identities)).hex()
+        )
 
     def _extend_session_image_inputs(self, image_inputs):
         """Append media while preserving the saved session and its position history."""
@@ -1122,6 +1138,7 @@ class Req(ReqDllmMixin):
             for item in self._session_mm_items:
                 item.release_transport_proxies()
                 item.feature = None
+                item.precomputed_embeddings = None
             self._session_mm_items.clear()
         self.multimodal_inputs = None
 
@@ -1222,6 +1239,20 @@ class Req(ReqDllmMixin):
                 max_prefix_len=key_limit,
             )
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
+            if (
+                self.storage_kv_end_hint is not None
+                and self.positional_embed_overrides is None
+                and tree_cache.supports_mamba()
+            ):
+                max_pos = (
+                    key_limit if key_limit is not None else len(token_ids_to_match) - 1
+                )
+                if max_pos > 0:
+                    grid = mamba_checkpoint_grid(tree_cache.page_size)
+                    aligned = min(self.storage_kv_end_hint, max_pos) // grid * grid
+                    boundary = self.prefix_len + self.host_hit_length
+                    if aligned > max(boundary, self.mamba_branching_seqlen or 0):
+                        self.mamba_branching_seqlen = aligned
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
@@ -1680,6 +1711,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
+        self.storage_kv_end_hint = None
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
@@ -3540,6 +3572,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
+        # Temporary: free the dense logit_bias with the last biased request;
+        # removed with upstream's per-slot logit_bias (sgl-project/sglang#53695).
+        if self.sampling_info.logit_bias is not None and not any(
+            req.sampling_params.logit_bias is not None for req in self.reqs
+        ):
+            logger.info(
+                "Dense logit_bias released: no biased request left (bs=%d)",
+                len(self.reqs),
+            )
+            self.sampling_info.logit_bias = None
+
         self.sampling_info.filter_batch(keep_indices, keep_indices_device)
         if self.spec_info:
             self.spec_info.filter_batch(
@@ -3629,6 +3672,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             chunked_req=self.chunked_req,
             extend_lens=self.extend_lens,
             prefix_lens=self.prefix_lens,
+            multimodal_inputs=self.multimodal_inputs,
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             req_pool_indices=self.req_pool_indices,

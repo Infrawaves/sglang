@@ -133,6 +133,7 @@ class LoadConfig:
     # collective loading. Other distributed loaders, such as fastsafetensors
     # and runai_model_streamer, could also benefit from honoring this group.
     load_group: LoadGroup = field(default=_DEFAULT_LOAD_GROUP, repr=False)
+    remote_instance_weight_loader_start_seed_via_transfer_engine: bool = False
 
     def __post_init__(self):
         model_loader_extra_config = self.model_loader_extra_config or {}

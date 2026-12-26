@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
+    PrefetchOperation,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
@@ -82,6 +83,7 @@ def _staged_fixture(full_match=2):
     cache._storage_prefetch_wait = {}
     cache.prefetch_loaded_tokens_by_reqid = {_REQ: 6}
     cache.prefetch_loaded_storage_start_by_reqid = {_REQ: 2}
+    cache.prefetch_storage_kv_end_by_reqid = {}
     cache._storage_prefetch_hit_remaining_by_reqid = {}
     cache.enable_storage_metrics = False
     cache.enable_diagnostic_metrics = False
@@ -423,6 +425,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
                 cache.cache_controller.prefetch_tokens_occupied = 100
                 cache.prefetch_loaded_tokens_by_reqid = {}
                 cache.prefetch_loaded_storage_start_by_reqid = {}
+                cache.prefetch_storage_kv_end_by_reqid = {}
                 cache.tree_core.insert_host.return_value = SimpleNamespace(
                     cache_actions=[],
                     prefix_len=prefix_len,
@@ -433,6 +436,9 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
                     completed_tokens=8,
                     hash_value=[f"h{i}" for i in range(8)],
                     storage_start=2,
+                    start_page=2,
+                    query_pool_hit_pages={},
+                    query_storage_kv_end=None,
                     pool_storage_result=None,
                 )
                 cache.ongoing_prefetch = {
@@ -1622,6 +1628,7 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
         cache._storage_prefetch_wait = {}
         cache.prefetch_loaded_tokens_by_reqid = {}
         cache.prefetch_loaded_storage_start_by_reqid = {}
+        cache.prefetch_storage_kv_end_by_reqid = {}
         cache.storage_prefetch_retries = Mock()
         cache._storage_prefetch_hit_remaining_by_reqid = {}
         cache.ongoing_prefetch = {
@@ -1654,6 +1661,582 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
         )
         self.assertEqual(len(released), 2)
         self.assertEqual(released[1][1], [mamba_xfer])
+
+
+class TestStorageKvEndBranchCheckpoint(CustomTestCase):
+    def _make_cache_for_prefetch_result(self, *, page_size=64, dropped=False):
+        cache = Mock()
+        cache.page_size = page_size
+        cache.enable_storage_metrics = False
+        cache.buffer_pipeline = None
+        cache.kda_l3_stats = None
+        cache._check_hybrid_prefetch_result.return_value = True
+        cache.cache_controller.prefetch_tokens_occupied = 1024
+        cache.prefetch_loaded_tokens_by_reqid = {}
+        cache.prefetch_loaded_storage_start_by_reqid = {}
+        cache.prefetch_storage_kv_end_by_reqid = {}
+        cache.tree_core.insert_host.return_value = SimpleNamespace(
+            cache_actions=[],
+            prefix_len=0,
+            host_insert_dropped=dropped,
+        )
+        return cache
+
+    def _run_handle_prefetch_result(
+        self,
+        *,
+        page_size=64,
+        start_page=16,
+        kv_pages=25,
+        completed_tokens=512,
+        dropped=False,
+    ):
+        cache = self._make_cache_for_prefetch_result(
+            page_size=page_size, dropped=dropped
+        )
+        num_pages = completed_tokens // page_size
+        operation = SimpleNamespace(
+            handle=_REQ,
+            completed_tokens=completed_tokens,
+            hash_value=[f"h{i}" for i in range(num_pages)],
+            storage_start=start_page * page_size,
+            start_page=start_page,
+            query_pool_hit_pages={PoolName.KV: kv_pages} if kv_pages else {},
+            query_storage_kv_end=(start_page + kv_pages) * page_size
+            if kv_pages
+            else None,
+            pool_storage_result=None,
+        )
+        cache.ongoing_prefetch = {
+            _REQ: _OngoingPrefetch(
+                0,
+                list(range(completed_tokens)),
+                torch.arange(completed_tokens),
+                operation,
+                None,
+                {},
+            )
+        }
+        UnifiedRadixCache._handle_prefetch_result(cache, operation)
+        return cache
+
+    def _make_req_for_match(
+        self,
+        *,
+        prompt_len,
+        storage_kv_end_hint,
+        prefix_len=512,
+        host_hit_length=512,
+        local_branching=None,
+        positional_embed_overrides=None,
+    ):
+        from sglang.srt.managers.schedule_batch import Req
+
+        req = Req.__new__(Req)
+        req.rid = "r-branch"
+        req.is_dllm = lambda: False
+        req.refresh_fill_ids = lambda: None
+        req.full_untruncated_fill_ids = array("q", range(prompt_len))
+        req._compute_max_prefix_len = lambda input_len: input_len - 1
+        req.session = None
+        req.return_logprob = False
+        req.logprob_start_len = -1
+        req.positional_embed_overrides = positional_embed_overrides
+        req.prefix_len = prefix_len
+        req.host_hit_length = host_hit_length
+        req.mamba_branching_seqlen = None
+        req.storage_kv_end_hint = storage_kv_end_hint
+        req.is_retracted = False
+        req.multimodal_inputs = None
+        req.kv = Mock()
+
+        tree_cache = SimpleNamespace(
+            page_size=512,
+            supports_mamba=lambda: True,
+        )
+        match_result = SimpleNamespace(
+            mamba_branching_seqlen=local_branching,
+            cache_protected_len=None,
+        )
+        return req, tree_cache, match_result
+
+    def test_prefetch_records_kv_end_and_clears_on_drop_or_abandon(self):
+        """A completed cache-mode prefetch must record the L3 KV extent, pop it
+        once, and drop it on host-insert drop or request abandon."""
+        cache = self._run_handle_prefetch_result(
+            page_size=64, start_page=16, kv_pages=25, completed_tokens=512
+        )
+        self.assertEqual(
+            UnifiedRadixCache.pop_prefetch_storage_kv_end(cache, _REQ),
+            (16 + 25) * 64,
+        )
+        self.assertIsNone(UnifiedRadixCache.pop_prefetch_storage_kv_end(cache, _REQ))
+
+        dropped_cache = self._run_handle_prefetch_result(
+            page_size=64, start_page=16, kv_pages=25, completed_tokens=512, dropped=True
+        )
+        self.assertNotIn(_REQ, dropped_cache.prefetch_storage_kv_end_by_reqid)
+
+        cache.prefetch_storage_kv_end_by_reqid[_REQ] = 4096
+        cache._storage_prefetch_wait = {}
+        cache.linker = None
+        cache.storage_prefetch_retries = StoragePrefetchRetries()
+        cache.discard_storage_prefetch_accounting = Mock()
+        UnifiedRadixCache._abandon_attempt(cache, _REQ)
+        self.assertNotIn(_REQ, cache.prefetch_storage_kv_end_by_reqid)
+
+    def test_revoked_l3_miss_keeps_kv_end_unless_deadline_expired(self):
+        """A KV hit with no restorable Mamba checkpoint still seeds the next
+        Mamba checkpoint when the storage prefetch is revoked for a miss or a
+        below-threshold hit."""
+        cases = [
+            ("full_miss", 0, True, False, 2560),
+            ("below_threshold", 2, False, False, 2560),
+            ("deadline", 0, True, True, None),
+        ]
+        for name, hit_tokens, terminated, deadline, expected in cases:
+            with self.subTest(name=name):
+                cache = _hit_drain_fixture()
+                cache.prefetch_threshold = 4
+                cache.prefetch_storage_kv_end_by_reqid = {}
+                cache._invalidate_absent_from_hit_query = Mock()
+                handle = CacheRequestHandle(name, 0)
+                operation = SimpleNamespace(
+                    request_id=name,
+                    handle=handle,
+                    storage_start=0,
+                    storage_hit_count=hit_tokens,
+                    stats_requested_tokens=4096,
+                    all_hash_values=None,
+                    deadline_expired=deadline,
+                    query_storage_kv_end=2560,
+                    query_rank_spread=None,
+                    assume_stored=False,
+                    is_terminated=lambda: terminated,
+                )
+                cache.ongoing_prefetch[handle] = _OngoingPrefetch(
+                    0, RadixKey(array("q", range(8))), None, operation, None, {}
+                )
+                cache.cache_controller.prefetch_hit_queue.put(operation)
+
+                cache._drain_storage_control_queues_impl(
+                    n_storage_hit=1,
+                    n_ack_prefetch=0,
+                    n_backup=0,
+                    n_release=0,
+                    extra_release_counts={},
+                    log_metrics=False,
+                )
+
+                actual = cache.prefetch_storage_kv_end_by_reqid.get(handle)
+                self.assertEqual(actual, expected)
+                cache.revoke_pending_prefetch.assert_called_once_with(handle)
+
+    def test_late_query_from_superseded_op_does_not_overwrite_or_revoke_retry(self):
+        """A late hit-query result from a revoked op must not publish its stale
+        KV endpoint, touch accounting, or revoke a newer retry under the same
+        request handle."""
+        cache = _hit_drain_fixture()
+        cache.prefetch_threshold = 4
+        cache.prefetch_storage_kv_end_by_reqid = {}
+        cache._invalidate_absent_from_hit_query = Mock()
+        cache.discard_storage_prefetch_accounting = Mock()
+        handle = CacheRequestHandle("stale_after_retry", 0)
+        stale_op = SimpleNamespace(
+            request_id=handle.rid,
+            handle=handle,
+            storage_start=0,
+            storage_hit_count=8,
+            stats_requested_tokens=4096,
+            all_hash_values=None,
+            deadline_expired=False,
+            query_storage_kv_end=2560,
+            query_rank_spread=None,
+            assume_stored=False,
+            is_terminated=lambda: True,
+        )
+        new_op = SimpleNamespace(
+            request_id=handle.rid,
+            handle=handle,
+            storage_start=0,
+            storage_hit_count=0,
+            stats_requested_tokens=4096,
+            all_hash_values=None,
+            deadline_expired=False,
+            query_storage_kv_end=None,
+            query_rank_spread=None,
+            assume_stored=False,
+            is_terminated=lambda: False,
+        )
+        cache.ongoing_prefetch[handle] = _OngoingPrefetch(
+            0, RadixKey(array("q", range(8))), None, new_op, None, {}
+        )
+        cache.cache_controller.prefetch_hit_queue.put(stale_op)
+
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=1,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=False,
+        )
+
+        self.assertNotIn(handle, cache.prefetch_storage_kv_end_by_reqid)
+        cache.revoke_pending_prefetch.assert_not_called()
+        cache.discard_storage_prefetch_accounting.assert_not_called()
+        self.assertIs(cache.ongoing_prefetch[handle].operation, new_op)
+
+    def test_parked_superseded_op_does_not_revoke_retry(self):
+        """A parked hit from an earlier attempt must not revoke a newer retry
+        installed under the same handle."""
+        cache = _hit_drain_fixture()
+        cache.host_memory_mode = "buffer_only"
+        handle = CacheRequestHandle("parked_after_retry", 0)
+        stale_op = SimpleNamespace(
+            request_id=handle.rid,
+            handle=handle,
+            storage_start=0,
+            storage_hit_count=8,
+            is_terminated=lambda: True,
+        )
+        new_op = SimpleNamespace(
+            request_id=handle.rid,
+            handle=handle,
+            storage_start=0,
+            storage_hit_count=0,
+            is_terminated=lambda: False,
+        )
+        cache.buffer_pipeline = SimpleNamespace(pending_hit_allocs=deque([stale_op]))
+        cache.ongoing_prefetch[handle] = _OngoingPrefetch(
+            0, RadixKey(array("q", range(8))), None, new_op, None, {}
+        )
+
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=0,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=False,
+        )
+
+        self.assertFalse(cache.buffer_pipeline.pending_hit_allocs)
+        cache.revoke_pending_prefetch.assert_not_called()
+        self.assertIs(cache.ongoing_prefetch[handle].operation, new_op)
+
+    def test_storage_prefetch_retry_discards_unconsumed_kv_end(self):
+        """A reissued lookup must not reuse the preceding attempt's endpoint."""
+        from sglang.srt.managers.scheduler import Scheduler
+
+        cache = _hit_drain_fixture()
+        handle = CacheRequestHandle("retry", 0)
+        cache.prefetch_storage_kv_end_by_reqid = {handle: 2560}
+        cache.pop_prefetch_storage_kv_end = lambda request: (
+            cache.prefetch_storage_kv_end_by_reqid.pop(request, None)
+        )
+        req = SimpleNamespace(
+            rid=handle.rid,
+            cache_request_handle=handle,
+            storage_kv_end_hint=2560,
+            storage_prefetch_retry_attempts=0,
+        )
+        scheduler = SimpleNamespace(
+            tree_cache=cache,
+            _prefetch_kvcache=Mock(),
+        )
+        memory = SimpleNamespace(hicache_storage_prefetch_retry_max_attempts=8)
+
+        with patch("sglang.srt.managers.scheduler.get_memory", return_value=memory):
+            Scheduler._retry_storage_prefetch(scheduler, req)
+
+        self.assertNotIn(handle, cache.prefetch_storage_kv_end_by_reqid)
+        self.assertIsNone(req.storage_kv_end_hint)
+        scheduler._prefetch_kvcache.assert_called_once_with(req, None)
+
+    def test_init_next_round_input_places_and_bounds_l3_branch_checkpoint(self):
+        """L3 fallback past an earlier Mamba state must align the KV extent to
+        the checkpoint grid, cap it inside the prompt, keep deeper local
+        branches, and skip non-advancing or embed-override cases."""
+        from sglang.srt.managers import schedule_batch as sb
+
+        cases = [
+            # kv_end=2624 -> floor512(2624)=2560 > boundary=1024
+            ("fallback_sets_aligned_branch", 4000, 2624, 512, 512, None, None, 2560),
+            # kv_end == boundary -> no branch checkpoint
+            ("no_fallback_stays_none", 4000, 1024, 512, 512, None, None, None),
+            # local branch (3072) deeper than L3 hint (2560) -> preserve local
+            ("deeper_local_branch_kept", 4000, 2624, 512, 512, 3072, None, 3072),
+            # kv_end beyond prompt -> clamp to len(prompt) - 1 then align
+            ("hint_clamped_to_prompt", 2100, 4096, 512, 512, None, None, 2048),
+            # positional_embed_overrides disables prefix cache -> ignore hint
+            ("embed_overrides_ignored", 4000, 2624, 512, 512, None, object(), None),
+        ]
+        for (
+            name,
+            prompt_len,
+            hint,
+            prefix_len,
+            host_hit,
+            local_branch,
+            embed_overrides,
+            expected,
+        ) in cases:
+            with self.subTest(name=name):
+                req, tree_cache, match_result = self._make_req_for_match(
+                    prompt_len=prompt_len,
+                    storage_kv_end_hint=hint,
+                    prefix_len=prefix_len,
+                    host_hit_length=host_hit,
+                    local_branching=local_branch,
+                    positional_embed_overrides=embed_overrides,
+                )
+                with (
+                    patch.object(sb, "match_kv_cache", return_value=match_result),
+                    patch.object(sb, "mamba_checkpoint_grid", return_value=512),
+                ):
+                    req.init_next_round_input(tree_cache)
+                self.assertEqual(req.mamba_branching_seqlen, expected)
+
+    def test_base_prefix_cache_default_and_retract_clear_storage_kv_end(self):
+        """Non-unified caches must return None by default, and retraction must
+        clear any prior L3 KV-end hint."""
+        self.assertIsNone(BasePrefixCache.pop_prefetch_storage_kv_end(object(), _REQ))
+
+        from sglang.srt.managers.schedule_batch import Req
+
+        req = Req.__new__(Req)
+        req.retraction_count = 0
+        req.input_embeds = None
+        req.kv = Mock()
+        req.storage_kv_end_hint = 2560
+        req.mamba_branching_seqlen = 2560
+        req.reset_for_retract()
+        self.assertIsNone(req.storage_kv_end_hint)
+        self.assertIsNone(req.mamba_branching_seqlen)
+
+    def _sync_query(self, *, kv_pages=30, peer_pages=25, ticketed=False, assumed=False):
+        ctrl = HybridCacheController.__new__(HybridCacheController)
+        ctrl.page_size = 64
+        ctrl.storage_page_group = 1
+        ctrl.enable_diagnostic_metrics = False
+        ctrl._kda_l3_stats_enabled = False
+        ctrl.prefetch_hits_sync_groups = []
+        mamba = PoolTransfer(
+            name=PoolName.MAMBA, hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        op = PrefetchOperation(
+            _REQ,
+            list(range(2048)),
+            start_page=16,
+            pool_transfers=[mamba],
+            assume_stored=assumed,
+        )
+        self.assertFalse(op.is_pp_broadcast)
+        op.pool_storage_result.restorable_prefix_pages = [8]
+        if ticketed:
+            op.is_pp_broadcast = True
+        op.query_pool_hit_pages = {} if kv_pages is None else {PoolName.KV: kv_pages}
+
+        def peer_min(packed, reduce_op, groups):
+            self.assertEqual(reduce_op, torch.distributed.ReduceOp.MIN)
+            if peer_pages is not None:
+                i = (
+                    len(op.token_ids) // ctrl.page_size
+                    + 1
+                    + list(PoolName).index(PoolName.KV)
+                )
+                packed[i] = min(int(packed[i]), peer_pages)
+
+        ctrl._all_reduce = peer_min
+        self.assertEqual(ctrl._sync_prefetch_hit_query(op, 512), 512)
+        op.hash_value = [f"h{i}" for i in range(8)]
+        op.storage_hit_count = 512
+        op.storage_start = 1024
+        return ctrl, op
+
+    def _stage_buffer_result(self, *, trim_tokens=0, drop=False):
+        ctrl, op = self._sync_query()
+        ctrl.trim_prefetch_full_head(op, trim_tokens)
+        remaining = 512 - trim_tokens
+        op.completed_tokens = remaining
+        op.host_indices = torch.arange(remaining)
+        op.buffer_host_occupied_units = remaining
+        mamba = PoolTransfer(
+            name=PoolName.MAMBA, keys=["h7"], host_indices=torch.tensor([4])
+        )
+        op.pool_transfers = [mamba]
+        cache = self._make_cache_for_prefetch_result()
+        cache.cache_controller.prefetch_tokens_occupied = remaining
+        cache.cache_controller.pp_prefetch_command_group = None
+        cache.ongoing_prefetch = {
+            _REQ: _OngoingPrefetch(
+                0,
+                RadixKey(array("q", range(1024 + trim_tokens, 1536))),
+                op.host_indices,
+                op,
+                None,
+                {ComponentType.MAMBA: [mamba]},
+            )
+        }
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        pipeline._cache = cache
+        pipeline.reset()
+        pipeline._free_staging_now = Mock()
+        cache.buffer_pipeline = pipeline
+        if not drop:
+            pipeline.set_prefix_ctx(_REQ, list(range(1024 + trim_tokens)))
+        else:
+            # No prefix context means the completed bounce cannot be spliced.
+            cache.prefetch_storage_kv_end_by_reqid[_REQ] = 4096
+        UnifiedRadixCache._handle_prefetch_result(cache, op)
+        return cache, pipeline, op
+
+    def test_query_kv_endpoint_uses_rank_min_and_survives_head_trim(self):
+        for trim in (0, 256, 512):
+            with self.subTest(trim=trim):
+                ctrl, op = self._sync_query()
+                self.assertEqual(op.query_pool_hit_pages[PoolName.KV], 25)
+                self.assertEqual(op.query_storage_kv_end, 2624)
+                ctrl.trim_prefetch_full_head(op, trim)
+                self.assertEqual(op.start_page, 16 + trim // 64)
+                self.assertEqual(op.query_storage_kv_end, 2624)
+
+    def test_unverified_or_ticketed_query_has_no_checkpoint_endpoint(self):
+        for args in (
+            {"kv_pages": None, "peer_pages": None},
+            {"kv_pages": None, "peer_pages": None, "assumed": True},
+            {"kv_pages": 0, "peer_pages": 0},
+            {"ticketed": True},
+        ):
+            with self.subTest(args=args):
+                _, op = self._sync_query(**args)
+                self.assertIsNone(op.query_storage_kv_end)
+
+    def test_assumed_query_skips_backend_and_has_no_checkpoint_endpoint(self):
+        ctrl = HybridCacheController.__new__(HybridCacheController)
+        ctrl.page_size = 64
+        ctrl.storage_page_group = 1
+        ctrl.enable_diagnostic_metrics = False
+        ctrl._kda_l3_stats_enabled = False
+        ctrl.prefetch_hits_sync_groups = []
+        ctrl._all_reduce = Mock()
+        ctrl.storage_backend = Mock()
+        op = PrefetchOperation(
+            _REQ, list(range(2048)), assume_stored=True, start_page=16
+        )
+        self.assertFalse(op.is_pp_broadcast)
+        _, hit = ctrl._storage_hit_query(op)
+        self.assertEqual(hit, 2048)
+        self.assertEqual(op.query_pool_hit_pages, {})
+        ctrl.storage_backend.batch_exists.assert_not_called()
+        ctrl.storage_backend.batch_exists_v2.assert_not_called()
+        self.assertEqual(ctrl._sync_prefetch_hit_query(op, hit), hit)
+        self.assertIsNone(op.query_storage_kv_end)
+
+    def test_buffer_staging_keeps_original_endpoint_with_aux_only_tail(self):
+        for trim in (0, 256, 512):
+            with self.subTest(trim=trim):
+                cache, pipeline, op = self._stage_buffer_result(trim_tokens=trim)
+                held = pipeline.staged_prefetches[_REQ]
+                self.assertEqual(held.matched_len + held.num_tokens, 1536)
+                self.assertEqual(held.num_tokens, 512 - trim)
+                self.assertEqual(len(held.aux_xfers), 1)
+                hint = UnifiedRadixCache.pop_prefetch_storage_kv_end(cache, _REQ)
+                self.assertEqual(hint, 2624)
+                self.assertIsNone(
+                    UnifiedRadixCache.pop_prefetch_storage_kv_end(cache, _REQ)
+                )
+                req, tree, match = self._make_req_for_match(
+                    prompt_len=4000,
+                    storage_kv_end_hint=hint,
+                    prefix_len=1536,
+                    host_hit_length=0,
+                )
+                with (
+                    patch(
+                        "sglang.srt.managers.schedule_batch.match_kv_cache",
+                        return_value=match,
+                    ),
+                    patch(
+                        "sglang.srt.managers.schedule_batch.mamba_checkpoint_grid",
+                        return_value=512,
+                    ),
+                ):
+                    req.init_next_round_input(tree)
+                self.assertEqual(req.mamba_branching_seqlen, 2560)
+                self.assertEqual(op.query_storage_kv_end, 2624)
+
+    def test_buffer_drop_and_release_clear_unconsumed_endpoint(self):
+        cache, pipeline, _ = self._stage_buffer_result(drop=True)
+        self.assertNotIn(_REQ, pipeline.staged_prefetches)
+        self.assertNotIn(_REQ, cache.prefetch_storage_kv_end_by_reqid)
+        for cleanup in ("release", "refetch", "abandon"):
+            with self.subTest(cleanup=cleanup):
+                cache, pipeline, _ = self._stage_buffer_result()
+                self.assertEqual(cache.prefetch_storage_kv_end_by_reqid[_REQ], 2624)
+                if cleanup == "release":
+                    pipeline.release_staged_hold(_REQ, reason="device_capacity")
+                elif cleanup == "refetch":
+                    pipeline._refetch_staged(pipeline.staged_prefetches[_REQ])
+                    cache.storage_prefetch_retries.refetch.assert_called_once_with(
+                        _REQ.rid, 1536
+                    )
+                else:
+                    UnifiedRadixCache._abandon_attempt(cache, _REQ)
+                self.assertNotIn(_REQ, cache.prefetch_storage_kv_end_by_reqid)
+                self.assertNotIn(_REQ, pipeline.staged_prefetches)
+                pipeline._free_staging_now.assert_called_once()
+
+    def test_admission_deferral_preserves_hint_until_hold_is_dropped(self):
+        # Match scheduler handoff order: _get_new_batch_prefill_raw pops the
+        # hint onto req before adder.add_one_req can trigger deferral.
+        cache, pipeline, _ = self._stage_buffer_result()
+        req = SimpleNamespace(
+            rid=_REQ.rid,
+            cache_request_handle=_REQ,
+            staged_prefetch_plan=object(),
+            storage_kv_end_hint=UnifiedRadixCache.pop_prefetch_storage_kv_end(
+                cache, _REQ
+            ),
+        )
+        self.assertEqual(req.storage_kv_end_hint, 2624)
+        self.assertNotIn(_REQ, cache.prefetch_storage_kv_end_by_reqid)
+        pipeline.max_staged_admission_defers = 2
+        pipeline.defer_staged_admission(req, "mamba")
+        self.assertIn(_REQ, pipeline.staged_prefetches)
+        self.assertEqual(req.storage_kv_end_hint, 2624)
+        pipeline._free_staging_now.assert_not_called()
+        pipeline.defer_staged_admission(req, "mamba")
+        self.assertNotIn(_REQ, pipeline.staged_prefetches)
+        self.assertNotIn(_REQ, cache.prefetch_storage_kv_end_by_reqid)
+        self.assertIsNone(req.staged_prefetch_plan)
+        self.assertIsNone(req.storage_kv_end_hint)
+
+    def test_pop_prefetch_loaded_tokens_clears_storage_kv_end(self):
+        """Callers that only consume pop_prefetch_loaded_tokens (such as
+        decode HiCache restore) must not leak prefetch_storage_kv_end_by_reqid."""
+        cache = self._run_handle_prefetch_result(
+            page_size=64, start_page=16, kv_pages=25, completed_tokens=512
+        )
+        self.assertEqual(cache.prefetch_storage_kv_end_by_reqid[_REQ], (16 + 25) * 64)
+        self.assertEqual(UnifiedRadixCache.pop_prefetch_loaded_tokens(cache, _REQ), 512)
+        self.assertNotIn(_REQ, cache.prefetch_storage_kv_end_by_reqid)
+        self.assertNotIn(_REQ, cache.prefetch_loaded_storage_start_by_reqid)
+
+    def test_device_covered_release_does_not_erase_consumed_request_hint(self):
+        cache, pipeline, _ = self._stage_buffer_result()
+        req = SimpleNamespace(
+            rid=_REQ.rid,
+            cache_request_handle=_REQ,
+            storage_kv_end_hint=UnifiedRadixCache.pop_prefetch_storage_kv_end(
+                cache, _REQ
+            ),
+        )
+        pipeline._resolve_device_covered(req)
+        self.assertEqual(req.storage_kv_end_hint, 2624)
+        self.assertNotIn(_REQ, cache.prefetch_storage_kv_end_by_reqid)
+        self.assertNotIn(_REQ, pipeline.staged_prefetches)
 
 
 if __name__ == "__main__":

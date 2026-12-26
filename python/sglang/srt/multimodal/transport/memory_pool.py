@@ -416,6 +416,107 @@ class StreamOrderedMmFeaturePool:
                         self.transport_name,
                     )
 
+    def _get_active_lease_locked(
+        self,
+        *,
+        ready_byte_offset: int,
+        ack_byte_offset: int,
+        generation: int,
+    ) -> PoolLease:
+        slot_stride = self.control_words_per_slot * CONTROL_WORD_BYTES
+        if (
+            ready_byte_offset % slot_stride != 0
+            or ack_byte_offset != ready_byte_offset + CONTROL_WORD_BYTES
+        ):
+            raise RuntimeError(f"Invalid {self.transport_name} pool lease offsets")
+        slot = ready_byte_offset // slot_stride
+        lease = self._occupied.get(slot)
+        if (
+            lease is None
+            or lease.generation != generation
+            or lease.ready_byte_offset != ready_byte_offset
+            or lease.ack_byte_offset != ack_byte_offset
+        ):
+            raise InactivePoolLeaseError(
+                f"Cannot access inactive {self.transport_name} pool lease "
+                f"(slot={slot}, generation={generation})"
+            )
+        return lease
+
+    def clone_lease(
+        self,
+        *,
+        ready_byte_offset: int,
+        ack_byte_offset: int,
+        generation: int,
+    ) -> tuple[Optional[PoolLease], Optional[torch.Tensor]]:
+        """Allocate a fresh independent lease copying bytes from an active lease."""
+        with self._lock:
+            src_lease = self._get_active_lease_locked(
+                ready_byte_offset=ready_byte_offset,
+                ack_byte_offset=ack_byte_offset,
+                generation=generation,
+            )
+            dst_lease = self._allocate_locked(src_lease.nbytes)
+            if dst_lease is None:
+                return None, None
+            src_start, src_nbytes = src_lease.start, src_lease.nbytes
+
+        try:
+            with torch.cuda.device(self.device_id):
+                stream_wait_value32(
+                    self.device_id,
+                    self.base_address + ready_byte_offset,
+                    generation,
+                    self.transport_name,
+                )
+                source = self.byte_tensor[src_start : src_start + src_nbytes]
+                destination = self.byte_tensor[
+                    dst_lease.start : dst_lease.start + dst_lease.nbytes
+                ]
+                destination.copy_(source, non_blocking=True)
+                stream_write_value32(
+                    self.device_id,
+                    self.base_address + dst_lease.ready_byte_offset,
+                    dst_lease.generation,
+                    self.transport_name,
+                )
+        except Exception:
+            with self._lock:
+                self._release_locked(dst_lease)
+                self._merge_ranges_locked()
+            raise
+        return dst_lease, destination
+
+    def copy_lease_to_cpu(
+        self,
+        *,
+        ready_byte_offset: int,
+        ack_byte_offset: int,
+        generation: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Materialize a CPU copy of an active lease (fallback when pool is full)."""
+        with self._lock:
+            src_lease = self._get_active_lease_locked(
+                ready_byte_offset=ready_byte_offset,
+                ack_byte_offset=ack_byte_offset,
+                generation=generation,
+            )
+            src_start, src_nbytes = src_lease.start, src_lease.nbytes
+
+        with torch.cuda.device(self.device_id):
+            stream_wait_value32(
+                self.device_id,
+                self.base_address + ready_byte_offset,
+                generation,
+                self.transport_name,
+            )
+            source = self.byte_tensor[src_start : src_start + src_nbytes]
+            cpu_bytes = source.to(device="cpu", non_blocking=False)
+            return cpu_bytes.view(dtype).reshape(shape).contiguous()
+
     def shutdown(self) -> None:
         self._recycler_stop_event.set()
         if self._recycle_thread.is_alive():

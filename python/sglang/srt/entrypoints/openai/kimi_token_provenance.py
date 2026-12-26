@@ -169,6 +169,9 @@ class KimiTokenProvenance:
         segments = []
         offset = 0
         for marker in _CHANNEL_MARKERS.finditer(tail) if strip_channels else []:
+            # Markers returned as visible text by the parser are literals.
+            if marker.group() in value:
+                continue
             segments.append((self.cursor + offset, self.cursor + marker.start()))
             offset = marker.end()
         segments.append((self.cursor + offset, len(self.raw)))
@@ -186,6 +189,16 @@ class KimiTokenProvenance:
             position += b - a
         self.cursor = ranges[-1][1]
         return ranges
+
+    def take_think_close(self):
+        # Match the parser-confirmed close in place, never a later literal.
+        start = self.cursor
+        if start == 0 and self.raw.startswith(THINK_OPEN.encode()):
+            start += len(THINK_OPEN.encode())
+        if self.raw.startswith(THINK_CLOSE.encode(), start):
+            self.cursor = start
+            return self.take(THINK_CLOSE)
+        return None
 
     def take(self, source, *, text=False, reasoning=False, replay_chars=0):
         self.last_prefix_len = 0

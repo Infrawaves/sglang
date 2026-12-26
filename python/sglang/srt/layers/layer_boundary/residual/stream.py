@@ -19,7 +19,11 @@ import msgspec
 import torch
 
 from sglang.srt.layers.layer_boundary.layout import SumGroup, _sum_group
-from sglang.srt.layers.layer_boundary.output import DeferredFinalize, UnreducedOutput
+from sglang.srt.layers.layer_boundary.output import (
+    DeferredFinalize,
+    DeferredProjection,
+    UnreducedOutput,
+)
 from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
 
 
@@ -45,22 +49,40 @@ class Contribution(msgspec.Struct):
             for an opaque finalize handoff.
         update: Producer operation to apply before the consumer reads input.
         owed: The exit's unreduced output, a declared sum, a producer-specific
-            finalize, or None.
+            finalize, an attention's deferred output projection, or None.
+        deferred_sum: The declared sum a deferred projection's partial owes
+            once projected; None otherwise.
 
     Completing owed work clears owed but does not apply the residual update.
     """
 
     value: Optional[torch.Tensor]
     update: Optional[ResidualUpdate]
-    owed: Union[UnreducedOutput, DeclaredSum, DeferredFinalize, None] = None
+    owed: Union[
+        UnreducedOutput, DeclaredSum, DeferredFinalize, DeferredProjection, None
+    ] = None
+    deferred_sum: Optional[DeclaredSum] = None
 
     def for_boundary(self):
         # These forms are private inputs to the existing fused-kernel adapters.
-        if isinstance(self.owed, (UnreducedOutput, DeferredFinalize)):
+        if isinstance(
+            self.owed, (UnreducedOutput, DeferredFinalize, DeferredProjection)
+        ):
             return self.owed
         return self.value
 
+    def project_deferred(self) -> torch.Tensor:
+        """Run a deferred output projection unfused; the partial then owes the
+        declared sum, as an ordinary attention output does."""
+        if not isinstance(self.owed, DeferredProjection):
+            raise RuntimeError("no deferred output projection to run")
+        self.value = self.owed.project_partial()
+        self.owed, self.deferred_sum = self.deferred_sum, None
+        return self.value
+
     def complete(self):
+        if isinstance(self.owed, DeferredProjection):
+            self.project_deferred()
         if isinstance(self.owed, DeclaredSum):
             value = self.owed.complete(self.value)
         elif self.owed is not None:
@@ -74,6 +96,7 @@ class Contribution(msgspec.Struct):
         """Drop a consumed contribution and its per-invocation update state."""
         self.value = None
         self.owed = None
+        self.deferred_sum = None
         self.update = None
 
 
@@ -139,11 +162,13 @@ class ResidualStream:
         """Record one producer contribution without applying its residual update.
 
         Args:
-            output: Complete tensor, UnreducedOutput, or producer-specific DeferredFinalize.
+            output: Complete tensor, UnreducedOutput, producer-specific
+                DeferredFinalize, or an attention's DeferredProjection.
             update: Producer operation that the next boundary must apply.
             declared_sum: The producer's outstanding sum contract,
-                statically owed by a raw tensor; None when complete. Cannot
-                be combined with another output wrapper's completion contract.
+                statically owed by a raw tensor or by a DeferredProjection's
+                partial; None when complete. Cannot be combined with another
+                output wrapper's completion contract.
 
         Returns:
             The tensor when complete, otherwise an opaque OwedOutput. Replacing an
@@ -152,14 +177,23 @@ class ResidualStream:
         if self.pending is not None:
             raise RuntimeError("cannot replace an unconsumed producer contribution")
         if declared_sum is not None:
-            if not isinstance(output, torch.Tensor):
-                raise RuntimeError("a declared sum cannot carry another completion")
             owed = (
                 declared_sum
                 if isinstance(declared_sum, DeclaredSum)
                 else DeclaredSum(declared_sum)
             )
-            contribution = Contribution(output, update, owed)
+            if isinstance(output, DeferredProjection):
+                if output.sum_group is not owed.group:
+                    raise RuntimeError(
+                        "a deferred projection owes a sum other than the declared one"
+                    )
+                contribution = Contribution(None, update, output, deferred_sum=owed)
+            elif not isinstance(output, torch.Tensor):
+                raise RuntimeError("a declared sum cannot carry another completion")
+            else:
+                contribution = Contribution(output, update, owed)
+        elif isinstance(output, DeferredProjection):
+            raise RuntimeError("a deferred projection needs the sum its stage declares")
         elif isinstance(output, UnreducedOutput):
             contribution = Contribution(output.partial, update, output)
         elif isinstance(output, DeferredFinalize):
@@ -211,6 +245,8 @@ class ResidualStream:
         pending = self.pending
         if pending is None:
             return hidden.clone()
+        if isinstance(pending.owed, DeferredProjection):
+            pending.project_deferred()
         if not pending.update.is_plain_add:
             raise NotImplementedError("snapshot requires a plain residual update")
         if pending.owed is None:

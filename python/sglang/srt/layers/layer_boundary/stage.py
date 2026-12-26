@@ -33,6 +33,7 @@ from sglang.srt.layers.layer_boundary.contracts import (
 )
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.ops import sum_output
+from sglang.srt.layers.layer_boundary.output import DeferredProjection
 from sglang.srt.layers.layer_boundary.residual import bind_update
 from sglang.srt.layers.layer_boundary.residual.access import buffer, from_pp
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
@@ -199,12 +200,21 @@ class StageBoundary:
         """Hand this stage's output to the following stage: an attention's
         actual contribution, or an FFN's or a mixer's output with its sum
         completed or carried on. An FFN whose boundary has fusions (which may
-        take a MoE finalize handoff) finishes through exit() instead."""
+        take a MoE finalize handoff) finishes through exit() instead. An
+        attention's DeferredProjection is carried on only to an input that owes
+        its declared sum; anywhere else it is projected here."""
         if self.declaration.row_transport is not None:
+            if isinstance(hidden_states, DeferredProjection):
+                hidden_states = hidden_states.project_partial()
             with self.exit(forward_batch, update_context=update_context) as output:
                 return output.finish(hidden_states)
         if self.kind is StageKind.ATTENTION and self.plan.finishes_directly:
             produced = self.plan.path_for(forward_batch).output
+            if isinstance(hidden_states, DeferredProjection) and (
+                not produced.always_partial
+                or produced.group is not hidden_states.sum_group
+            ):
+                hidden_states = hidden_states.project_partial()
             completion = (
                 partial(produced.sum_impl.run, forward_batch=forward_batch)
                 if produced.sum_impl is not None
@@ -225,6 +235,8 @@ class StageBoundary:
             raise RuntimeError(
                 "an FFN whose boundary has fusions finishes through exit()"
             )
+        if isinstance(hidden_states, DeferredProjection):
+            hidden_states = hidden_states.project_partial()
         return self.exit(forward_batch, update_context=update_context).finish(
             hidden_states
         )
@@ -321,7 +333,9 @@ class StageBoundary:
             storage = buffer(hidden_states)
             if storage is not None and storage.shape[0] == 0:
                 return hidden_states, None
-        if stream.pending is None or not isinstance(stream.pending.owed, DeclaredSum):
+        if stream.pending is None or not isinstance(
+            stream.pending.owed, (DeclaredSum, DeferredProjection)
+        ):
             hidden_states = stream.complete(hidden_states)
         return hidden_states, stream.snapshot(hidden_states)
 

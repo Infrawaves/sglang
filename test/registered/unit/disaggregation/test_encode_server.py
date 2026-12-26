@@ -94,7 +94,13 @@ class TestEncoderDPErrorHandling(CustomTestCase):
             future = asyncio.get_running_loop().create_future()
             dispatcher.pending_futures[0]["req"] = future
             dispatcher.req_id_to_rank["req"] = 0
-            valid = {"req_id": "req", "_dp_type": "encode", "content": None}
+            dispatcher._record_inflight_patches(0, "req", 1)
+            valid = {
+                "req_id": "req",
+                "_dp_type": "encode",
+                "_dp_generation": dispatcher.req_id_to_patches["req"].generation,
+                "content": None,
+            }
             recv = AsyncMock(
                 side_effect=[
                     ["not", "an", "envelope"],
@@ -491,13 +497,15 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
 
             self.assertEqual(result["_error_type"], "TimeoutError")
             self.assertIs(sent[0][0], dispatcher.dispatch_sockets[0])
-            self.assertEqual(sent[0][1], request)
+            generation = sent[0][1]["_dp_generation"]
+            self.assertEqual(sent[0][1], dict(request, _dp_generation=generation))
             self.assertIs(sent[1][0], dispatcher.release_sockets[0])
             self.assertEqual(
                 sent[1][1],
                 {
                     "_dp_type": _DP_RELEASE_AFTER_ENCODE,
                     "req_id": "timed-out",
+                    "_dp_generation": generation,
                 },
             )
             self.assertEqual(dispatcher.pending_counts, [0])
@@ -533,6 +541,44 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
 
             self.assertEqual(dispatcher.pending_counts, [0])
             self.assertNotIn("cancelled", dispatcher.req_id_to_rank)
+
+        asyncio.run(run())
+
+    def test_control_request_waits_until_encode_is_pushed(self):
+        async def run():
+            dispatcher = self._make_dispatcher()
+            sent = []
+
+            async def send(_socket, payload):
+                sent.append(unwrap_from_pickle(payload)["_dp_type"])
+
+            # Mapped but still being pushed: a destination registration must
+            # not reach the worker's PUSH socket ahead of the encode.
+            dispatcher.req_id_to_rank["req"] = 0
+            dispatcher._encode_pushing["req"] = 1
+            with patch(
+                "sglang.srt.disaggregation.encoder.runtime.async_sock_send",
+                side_effect=send,
+            ):
+                task = asyncio.create_task(
+                    dispatcher.dispatch_register_destinations(
+                        {
+                            "req_id": "req",
+                            "receive_url": "tcp://127.0.0.1:5000",
+                            "receive_count": 1,
+                        }
+                    )
+                )
+                await asyncio.sleep(0.01)
+                self.assertEqual(sent, [])
+
+                async with dispatcher._mapping_condition:
+                    dispatcher._encode_pushing.pop("req")
+                    dispatcher._mapping_condition.notify_all()
+                await asyncio.sleep(0.01)
+                self.assertEqual(sent, ["register_destinations"])
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
         asyncio.run(run())
 

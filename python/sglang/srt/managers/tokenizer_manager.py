@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import hashlib
 import itertools
 import json
 import logging
@@ -28,6 +29,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +39,7 @@ from datetime import datetime
 from enum import Enum
 from functools import partial
 from http import HTTPStatus
+from types import SimpleNamespace
 from typing import (
     Any,
     Awaitable,
@@ -73,11 +76,21 @@ from sglang.srt.cache_accounting import (
     RedisPageCacheStore,
     build_page_cache_plan,
 )
-from sglang.srt.cache_accounting.metrics import CacheAccountingMetrics
+from sglang.srt.cache_accounting.gt import (
+    CacheGtAccountant,
+    GtRequest,
+    RedisGtStore,
+)
+from sglang.srt.cache_accounting.metrics import CacheAccountingMetrics, CacheGtMetrics
 from sglang.srt.cache_accounting.multimodal import prepare_media_digests
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+from sglang.srt.disaggregation.encoder import stage_metrics as epd_stage_metrics
+from sglang.srt.disaggregation.encoder.receiver import (
+    EncodeItemSpec,
+    EncoderItemError,
+    create_mm_receiver,
+)
 from sglang.srt.disaggregation.mode import (
     MAX_DISAGGREGATION_TOP_LOGPROBS,
     DisaggregationMode,
@@ -158,6 +171,7 @@ from sglang.srt.managers.request_validation import (
     validate_input_ids,
 )
 from sglang.srt.managers.req_types import (
+    MultimodalProcessorOutput,
     get_request_return_hidden_states_mode,
 )
 from sglang.srt.managers.scheduler_components.prefill_work_admission import (
@@ -174,7 +188,9 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.multimodal.demand_preprocess import DemandImageSources
+from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.processors.base_processor import defer_cuda_ipc_wrap
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
@@ -239,7 +255,10 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.srt.utils.crash_dump import write_crash_dump
-from sglang.srt.utils.cuda_vmm_transport_utils import CudaVmmFeatureTransport
+from sglang.srt.utils.cuda_vmm_transport_utils import (
+    CudaVmmFeatureTransport,
+    CudaVmmTensorTransportProxy,
+)
 from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     collect_scheduler_processes,
     pyspy_dump_schedulers,
@@ -307,6 +326,20 @@ def _wrap_shm_with_pending(obj, pending_handles: list):
     return wrap_shm_features(obj)
 
 
+def _external_encoder_error_status(status_code: int) -> int:
+    """Map internal encoder status codes to external HTTP status codes.
+
+    The inference engine must never emit HTTP 429 externally — 429 is reserved
+    exclusively for gateway / manual request-level RPM rate limiting. Any
+    unexpected upstream 429 is surfaced as 503 Service Unavailable, while
+    client media errors (400/422) and 5xx codes are preserved verbatim.
+    """
+    code = int(status_code)
+    if code == int(HTTPStatus.TOO_MANY_REQUESTS):
+        return int(HTTPStatus.SERVICE_UNAVAILABLE)
+    return code
+
+
 def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
     """Do not silently turn a failed EPD request into local vision work."""
     disagg = get_disagg()
@@ -367,6 +400,8 @@ class ReqState:
     cache_usage: Optional[CacheUsage] = None
     cache_finished_event: Optional[asyncio.Event] = None
     cache_renewal_task: Optional[asyncio.Task] = None
+    # Shared theoretical prompt-cache ledger; observation only.
+    cache_gt: Optional[GtRequest] = None
     last_completion_tokens: int = 1
     # The latest stats the scheduler sent; see RequestOutputStats for when.
     request_stats: Optional[RequestOutputStats] = None
@@ -713,6 +748,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init running status
         self.init_running_status()
         self._init_cache_accounting()
+        self._init_cache_gt()
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -957,6 +993,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Demand image preprocessing (SGLANG_K3_IMAGE_DEMAND_PREPROCESS)
         self._mm_demand_supported: Optional[bool] = None
         self._mm_demand_tickets = itertools.count(1)
+        self._epd_instance_id = uuid.uuid4().hex[:8]
         self._mm_demand_tasks: Set[asyncio.Task] = set()
         self._mm_demand_tasks_by_rid: Dict[str, Set[asyncio.Task]] = {}
 
@@ -1088,16 +1125,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # list.  Pre-populated with static --encoder-urls so the legacy
             # CLI flag still works (alongside dynamic registrations).
             self.encoder_urls: List[str] = list(get_disagg().encoder_urls)
-            self.encoder_bootstrap_server = EncoderBootstrapServer(
-                host=get_serving().host,
-                port=get_disagg().encoder_bootstrap_port,
-                urls=self.encoder_urls,
-            )
+            # With --encoder-router-url, encoders register with the router and
+            # only the router runs continuous /health probes; no per-P HTTP
+            # bootstrap server is started. MMReceiverHTTP maintains a local
+            # sliding-window circuit breaker + lazy /health revival loop for
+            # static --encoder-urls fallback when the router is unavailable.
+            if not get_disagg().encoder_router_url:
+                self.encoder_bootstrap_server = EncoderBootstrapServer(
+                    host=get_serving().host,
+                    port=get_disagg().encoder_bootstrap_port,
+                    urls=self.encoder_urls,
+                )
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
                 hf_config=self.model_config.hf_config,
                 encode_urls=self.encoder_urls,
+                bootstrap_server=self.encoder_bootstrap_server,
             )
 
     def init_metric_collector_watchdog(self):
@@ -1217,6 +1261,42 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "cluster" if getattr(cfg, "cache_redis_cluster", False) else "standalone",
         )
 
+    def _init_cache_gt(self) -> None:
+        cfg = get_serving()
+        role = get_disagg().disaggregation_mode
+        self._cache_gt = None
+        if not getattr(cfg, "cache_gt_redis_url", None) or role == "prefill":
+            return
+        role = "standalone" if role == "null" else role
+        window_hours = envs.SGLANG_CACHE_GT_WINDOW_HOURS.get()
+        self._cache_gt = CacheGtAccountant(
+            RedisGtStore(
+                cfg.cache_gt_redis_url,
+                timeout_seconds=cfg.cache_gt_timeout,
+                username=os.environ.get("SGLANG_CACHE_GT_REDIS_USERNAME"),
+                password=os.environ.get("SGLANG_CACHE_GT_REDIS_PASSWORD"),
+            ),
+            wait_seconds=cfg.cache_gt_header_wait_ms / 1000,
+            window_hours=window_hours,
+            close_wait_seconds=cfg.cache_gt_timeout,
+            metrics=(
+                CacheGtMetrics(role=role, window_hours=window_hours)
+                if self.enable_metrics
+                else None
+            ),
+        )
+        # Every worker of one cluster must report the same namespace digest
+        # and window.
+        logger.info(
+            "Cache GT startup enabled=True role=%s block_size=%d window_s=%d "
+            "header_wait_ms=%d namespace_digest=%s",
+            role,
+            CACHE_BLOCK_SIZE,
+            window_hours * 3600,
+            cfg.cache_gt_header_wait_ms,
+            hashlib.sha256(self._cache_namespace().encode()).hexdigest()[:8],
+        )
+
     def _validate_cache_request(self, obj: GenerateReqInput) -> None:
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             obj.cache_ttl_seconds = None
@@ -1235,27 +1315,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # access Redis, including shapes unsupported by the Redis plan.
             obj.cache_user_id = None
             return
-        params = obj.sampling_params or {}
-        if isinstance(params, dict):
-            params = {
-                **(getattr(self, "preferred_sampling_params", None) or {}),
-                **params,
-            }
-        if (
-            not isinstance(params, dict)
-            or params.get("n", 1) != 1
-            or (params.get("beam_width") or 1) != 1
-            or params.get("use_beam_search", False)
-            or params.get("max_new_tokens") == 0
-            or isinstance(obj.text, list)
-            or (obj.input_ids and isinstance(obj.input_ids[0], list))
-            or obj.input_embeds is not None
-            or obj.session_params is not None
-            or obj.positional_embed_overrides is not None
-            or obj.lora_path is not None
-            or obj.lora_id is not None
-            or not self.is_generation
-        ):
+        if not self._cache_request_shape_supported(obj):
             if not obj.cache_required:
                 # Optional accounting: serve the request without cache usage
                 # instead of rejecting shapes the accountant cannot price.
@@ -1272,6 +1332,47 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "generation without sessions, adapters, embeddings, or beam search"
             )
 
+    def _cache_request_shape_supported(self, obj: GenerateReqInput) -> bool:
+        """A single generation without sessions, adapters, embeddings, or beams."""
+        params = obj.sampling_params or {}
+        if isinstance(params, dict):
+            params = {
+                **(getattr(self, "preferred_sampling_params", None) or {}),
+                **params,
+            }
+        return not (
+            not isinstance(params, dict)
+            or params.get("n", 1) != 1
+            or (params.get("beam_width") or 1) != 1
+            or params.get("use_beam_search", False)
+            or params.get("max_new_tokens") == 0
+            or isinstance(obj.text, list)
+            or (obj.input_ids and isinstance(obj.input_ids[0], list))
+            or obj.input_embeds is not None
+            or obj.session_params is not None
+            or obj.positional_embed_overrides is not None
+            or obj.lora_path is not None
+            or obj.lora_id is not None
+            or not self.is_generation
+        )
+
+    def _cache_namespace(self) -> str:
+        """Deployment, model, weights, tokenizer, and templates of prompt KV."""
+        cfg = get_serving()
+        return json.dumps(
+            {
+                "deployment": cfg.cache_namespace,
+                "model": self.model_path,
+                "weights": self.config_value("weight_version"),
+                "tokenizer": cfg.tokenizer_path,
+                "tokenizer_template": getattr(self.tokenizer, "chat_template", None),
+                "chat_template": cfg.chat_template,
+                "hf_chat_template_name": cfg.hf_chat_template_name,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
     async def _prepare_cache_plan(
         self, obj: GenerateReqInput, input_ids: Optional[List[int]]
     ) -> None:
@@ -1285,22 +1386,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 obj.rid
             ].cache_physical_ttl_seconds = obj.cache_ttl_seconds
             return
-        cfg = get_serving()
         # Accounting uses 256-token blocks independently of GPU KV page size.
         # Keep all namespace inputs fixed before Scheduler dispatch.
-        namespace = json.dumps(
-            {
-                "deployment": cfg.cache_namespace,
-                "model": self.model_path,
-                "weights": self.config_value("weight_version"),
-                "tokenizer": cfg.tokenizer_path,
-                "tokenizer_template": getattr(self.tokenizer, "chat_template", None),
-                "chat_template": cfg.chat_template,
-                "hf_chat_template_name": cfg.hf_chat_template_name,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        namespace = self._cache_namespace()
         if obj.contains_mm_input():
             self.rid_to_state[obj.rid].cache_plan_context = (
                 obj.cache_user_id,
@@ -1323,6 +1411,51 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             mode=obj.cache_mode,
         )
         state.cache_plan = plan
+
+    def _track_cache_gt(self, obj: GenerateReqInput) -> None:
+        """Register a request with the theoretical ledger before dispatch."""
+        accountant = getattr(self, "_cache_gt", None)
+        if accountant is None:
+            return
+        state = self.rid_to_state.get(obj.rid)
+        # Health checks (log_metrics=False) are not traffic. Startup warmups
+        # are counted: a few short prompts per DP rank.
+        if state is None or not obj.log_metrics:
+            return
+        try:
+            state.cache_gt = accountant.track(
+                arrival=obj.received_time,
+                supported=self._cache_request_shape_supported(obj),
+                multimodal=obj.contains_mm_input(),
+                namespace=self._cache_namespace(),
+            )
+        except Exception as exc:  # observation only; never fail the request
+            logger.warning(
+                "Cache GT tracking failed rid=%s error_type=%s",
+                obj.rid,
+                type(exc).__name__,
+            )
+
+    def _prepare_cache_gt_keys(
+        self,
+        obj: GenerateReqInput,
+        tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+    ) -> None:
+        """Hash a tracked text prompt from its dispatched input, off the loop."""
+        if getattr(self, "_cache_gt", None) is None:
+            return
+        state = self.rid_to_state.get(obj.rid)
+        cache_gt = getattr(state, "cache_gt", None)
+        if cache_gt is None:
+            return
+        try:
+            self._cache_gt.prepare_text(cache_gt, tokenized_obj.input_ids)
+        except Exception as exc:
+            logger.warning(
+                "Cache GT hashing failed rid=%s error_type=%s",
+                obj.rid,
+                type(exc).__name__,
+            )
 
     def _start_cache_accounting(
         self,
@@ -1580,30 +1713,45 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         out["meta_info"]["cache_usage"] = state.cache_usage.to_dict()
 
     async def close_cache_accounting(self) -> None:
-        if self._cache_store is not None:
-            self._cache_accounting_closing = True
-            if self._cache_tasks:
-                # In-flight confirmations may still register a final renewal.
-                await asyncio.gather(*tuple(self._cache_tasks), return_exceptions=True)
-            renewals = getattr(self, "_cache_renewal_tasks", {})
-            renewal_tasks = tuple(renewals)
-            # Let a terminal response finish its bounded Redis renewal. Cancelling
-            # it would also interrupt a response awaiting that task via shield.
-            # Signal active maintainers too, so forced shutdown never waits for
-            # another engine output.
-            for finished_event in tuple(renewals.values()):
-                finished_event.set()
-            if renewal_tasks:
-                await asyncio.gather(*renewal_tasks, return_exceptions=True)
-            await self._cache_store.aclose()
+        try:
+            if self._cache_store is not None:
+                self._cache_accounting_closing = True
+                if self._cache_tasks:
+                    # In-flight confirmations may still register a final renewal.
+                    await asyncio.gather(
+                        *tuple(self._cache_tasks), return_exceptions=True
+                    )
+                renewals = getattr(self, "_cache_renewal_tasks", {})
+                renewal_tasks = tuple(renewals)
+                # Let a terminal response finish its bounded Redis renewal.
+                # Cancelling it would also interrupt a response awaiting that
+                # task via shield. Signal active maintainers too, so forced
+                # shutdown never waits for another engine output.
+                for finished_event in tuple(renewals.values()):
+                    finished_event.set()
+                if renewal_tasks:
+                    await asyncio.gather(*renewal_tasks, return_exceptions=True)
+                await self._cache_store.aclose()
+        finally:
+            # The observation goes last, even if the billing ledger failed to
+            # close; it never raises and waits at most --cache-gt-timeout for
+            # its decisions in flight.
+            if getattr(self, "_cache_gt", None) is not None:
+                await self._cache_gt.aclose()
 
     async def _prepare_cache_media_digests(self, obj, mm_inputs) -> None:
-        if (
-            not isinstance(obj, GenerateReqInput)
-            or obj.cache_ttl_seconds is None
-            or obj.cache_user_id is None
-            or mm_inputs is None
-        ):
+        if not isinstance(obj, GenerateReqInput) or mm_inputs is None:
+            return
+        needs_ledger = (
+            obj.cache_ttl_seconds is not None and obj.cache_user_id is not None
+        )
+        # Only requests the theoretical ledger will decide (see _track_cache_gt).
+        needs_gt = (
+            getattr(self, "_cache_gt", None) is not None
+            and obj.log_metrics
+            and self._cache_request_shape_supported(obj)
+        )
+        if not needs_ledger and not needs_gt:
             return
         try:
             # Hash real processor payloads before transport/release, off the
@@ -1611,7 +1759,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.to_thread(prepare_media_digests, mm_inputs)
         except Exception as exc:
             logger.warning(
-                "Cache accounting multimodal identity unavailable rid=%s error_type=%s",
+                "%s multimodal identity unavailable rid=%s error_type=%s",
+                "Cache accounting" if needs_ledger else "Cache GT",
                 obj.rid,
                 type(exc).__name__,
             )
@@ -2035,47 +2184,32 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             contains_mm_input or is_mossvl
         )
 
-        if should_run_mm_processor:
-            if obj.image_data is not None and not isinstance(obj.image_data, list):
-                obj.image_data = [obj.image_data]
-            if obj.video_data is not None and not isinstance(obj.video_data, list):
-                obj.video_data = [obj.video_data]
-            if obj.audio_data is not None and not isinstance(obj.audio_data, list):
-                obj.audio_data = [obj.audio_data]
-            if contains_mm_input:
-                self._validate_mm_limits(obj)
-                # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
-                # has no such attribute.
-                if isinstance(obj, GenerateReqInput):
-                    self._normalize_mm_content_hashes(obj)
+        mm_inputs = None
+        mm_demand = None
+        try:
+            if should_run_mm_processor:
+                if obj.image_data is not None and not isinstance(obj.image_data, list):
+                    obj.image_data = [obj.image_data]
+                if obj.video_data is not None and not isinstance(obj.video_data, list):
+                    obj.video_data = [obj.video_data]
+                if obj.audio_data is not None and not isinstance(obj.audio_data, list):
+                    obj.audio_data = [obj.audio_data]
+                with media_budget():
+                    if contains_mm_input:
+                        self._validate_mm_limits(obj)
+                        # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
+                        # has no such attribute.
+                        if isinstance(obj, GenerateReqInput):
+                            self._normalize_mm_content_hashes(obj)
 
-            mm_inputs = None
-            mm_demand = None
-            mm_processor_input = (
-                input_ids
-                if self.mm_processor.prefer_tokenized_input and input_ids is not None
-                else (input_text or input_ids)
-            )
-
-            if (
-                not get_disagg().language_only
-                or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
-            ):
-                if get_disagg().language_only:
-                    mm_inputs = await self.mm_receiver.recv_mm_data(
-                        request_obj=obj,
-                        mm_processor=self.mm_processor,
-                        prompt=mm_processor_input,
-                        need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
+                    mm_processor_input = (
+                        input_ids
+                        if self.mm_processor.prefer_tokenized_input
+                        and input_ids is not None
+                        else (input_text or input_ids)
                     )
-                    _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
-                if mm_inputs is None:
-                    if get_disagg().language_only:
-                        logger.warning(
-                            "Encoder embedding not available, "
-                            "falling back to local mm processing"
-                        )
-                    if self._decode_mm_metadata_only_eligible(obj):
+                    decode_metadata_only = self._decode_mm_metadata_only_eligible(obj)
+                    if decode_metadata_only:
                         mm_inputs = (
                             await self.mm_processor.process_mm_metadata_only_async(
                                 image_data=obj.image_data,
@@ -2084,79 +2218,142 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 max_req_input_len=self.max_req_input_len,
                             )
                         )
-                    elif self._mm_demand_eligible(obj):
-                        demand_result = (
-                            await self.mm_processor.process_mm_metadata_async(
+                        if mm_inputs is not None:
+                            obj.need_wait_for_mm_inputs = False
+
+                    if mm_inputs is None and (
+                        not get_disagg().language_only
+                        or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
+                    ):
+                        epd_demand_attempted = False
+                        if (
+                            get_disagg().language_only
+                            and self._epd_demand_enabled()
+                            and obj.need_wait_for_mm_inputs is not False
+                        ):
+                            if self._mm_demand_eligible(obj):
+                                epd_demand_attempted = True
+                                demand_result = await self.mm_processor.process_mm_metadata_async(
+                                    image_data=obj.image_data,
+                                    input_text=mm_processor_input,
+                                    request_obj=obj,
+                                    ticket=next(self._mm_demand_tickets),
+                                    max_req_input_len=self.max_req_input_len,
+                                    require_preprocess_cache=False,
+                                    allow_video=True,
+                                    raise_on_corrupt_media=True,
+                                )
+                                if demand_result is not None:
+                                    mm_inputs, mm_demand = demand_result
+                                    obj.need_wait_for_mm_inputs = False
+                            elif not has_valid_data(obj.audio_data) and obj.input_embeds is None:
+                                epd_demand_attempted = True
+                                mm_inputs = await self._encode_epd_sync(
+                                    obj, mm_processor_input
+                                )
+                                if mm_inputs is not None:
+                                    obj.need_wait_for_mm_inputs = False
+                        if mm_inputs is None and get_disagg().language_only:
+                            mm_inputs = await self.mm_receiver.recv_mm_data(
+                                request_obj=obj,
+                                mm_processor=self.mm_processor,
+                                prompt=mm_processor_input,
+                                need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
+                            )
+                            _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
+                        if mm_inputs is None:
+                            if get_disagg().language_only:
+                                if decode_metadata_only:
+                                    logger.warning(
+                                        "Decode metadata-only preprocessing returned None, "
+                                        "falling back to local mm processing"
+                                    )
+                                else:
+                                    logger.warning(
+                                        "Encoder embedding not available, "
+                                        "falling back to local mm processing"
+                                    )
+                            if not epd_demand_attempted and self._mm_demand_eligible(obj):
+                                demand_result = (
+                                    await self.mm_processor.process_mm_metadata_async(
+                                        image_data=obj.image_data,
+                                        input_text=mm_processor_input,
+                                        request_obj=obj,
+                                        ticket=next(self._mm_demand_tickets),
+                                        max_req_input_len=self.max_req_input_len,
+                                    )
+                                )
+                                if demand_result is not None:
+                                    mm_inputs, mm_demand = demand_result
+                        if mm_inputs is None:
+                            mm_inputs = await self.mm_processor.process_mm_data_async(
                                 image_data=obj.image_data,
+                                audio_data=obj.audio_data,
                                 input_text=mm_processor_input,
                                 request_obj=obj,
-                                ticket=next(self._mm_demand_tickets),
                                 max_req_input_len=self.max_req_input_len,
                             )
+                    elif (
+                        mm_inputs is None
+                        and get_disagg().language_only
+                        and get_disagg().encoder_transfer_backend
+                        in ["zmq_to_scheduler", "mooncake"]
+                        and not obj.need_wait_for_mm_inputs
+                    ):
+                        # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
+                        # to encoder (e.g., only one image), process locally like non-language_only mode
+                        mm_inputs = await self.mm_processor.process_mm_data_async(
+                            image_data=obj.image_data,
+                            audio_data=obj.audio_data,
+                            input_text=mm_processor_input,
+                            request_obj=obj,
+                            max_req_input_len=self.max_req_input_len,
                         )
-                        if demand_result is not None:
-                            mm_inputs, mm_demand = demand_result
-                if mm_inputs is None:
-                    mm_inputs = await self.mm_processor.process_mm_data_async(
-                        image_data=obj.image_data,
-                        audio_data=obj.audio_data,
-                        input_text=mm_processor_input,
-                        request_obj=obj,
-                        max_req_input_len=self.max_req_input_len,
-                    )
-            elif (
-                get_disagg().language_only
-                and get_disagg().encoder_transfer_backend
-                in ["zmq_to_scheduler", "mooncake"]
-                and not obj.need_wait_for_mm_inputs
-            ):
-                # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
-                # to encoder (e.g., only one image), process locally like non-language_only mode
-                mm_inputs = await self.mm_processor.process_mm_data_async(
-                    image_data=obj.image_data,
-                    audio_data=obj.audio_data,
-                    input_text=mm_processor_input,
-                    request_obj=obj,
-                    max_req_input_len=self.max_req_input_len,
-                )
 
-            if mm_inputs and mm_inputs.input_ids is not None:
-                input_ids = mm_inputs.input_ids
-            if mm_inputs and mm_inputs.token_type_ids is not None:
-                token_type_ids = mm_inputs.token_type_ids
-                if not isinstance(token_type_ids, list):
-                    token_type_ids = token_type_ids.flatten().tolist()
-            # Routing hints are not proof of feature identity. Actual contents
-            # remain authoritative even if a caller reuses a stale hash.
-            if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
-                logger.warning(
-                    "mm_hashes no longer override multimodal cache identities; "
-                    "the server hashes actual encoder inputs."
-                )
-            if mm_inputs and mm_inputs.mm_items:
-                self.mm_processor.finalize_cache_identities(mm_inputs)
-            if (
-                (envs.SGLANG_MM_PRECOMPUTE_HASH.get() or self._drop_decode_mm_features)
-                and mm_inputs
-                and mm_inputs.mm_items
-            ):
-                await self.mm_processor.hash_executor.set_pad_values(mm_inputs.mm_items)
-            await self._prepare_cache_media_digests(obj, mm_inputs)
-            if self._drop_decode_mm_features and mm_inputs and mm_inputs.mm_items:
-                drop_mm_features_for_decode(mm_inputs.mm_items)
-        else:
+                    if mm_inputs and mm_inputs.input_ids is not None:
+                        input_ids = mm_inputs.input_ids
+                    if mm_inputs and mm_inputs.token_type_ids is not None:
+                        token_type_ids = mm_inputs.token_type_ids
+                        if not isinstance(token_type_ids, list):
+                            token_type_ids = token_type_ids.flatten().tolist()
+                    # Routing hints are not proof of feature identity. Actual contents
+                    # remain authoritative even if a caller reuses a stale hash.
+                    if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
+                        logger.warning(
+                            "mm_hashes no longer override multimodal cache identities; "
+                            "the server hashes actual encoder inputs."
+                        )
+                    if mm_inputs and mm_inputs.mm_items:
+                        self.mm_processor.finalize_cache_identities(mm_inputs)
+                    if (
+                        (envs.SGLANG_MM_PRECOMPUTE_HASH.get() or self._drop_decode_mm_features)
+                        and mm_inputs
+                        and mm_inputs.mm_items
+                    ):
+                        await self.mm_processor.hash_executor.set_pad_values(
+                            mm_inputs.mm_items
+                        )
+                    await self._prepare_cache_media_digests(obj, mm_inputs)
+                    if self._drop_decode_mm_features and mm_inputs and mm_inputs.mm_items:
+                        drop_mm_features_for_decode(mm_inputs.mm_items)
+
+            self._validate_one_request(obj, input_ids)
+            if isinstance(obj, GenerateReqInput):
+                await self._prepare_cache_plan(obj, input_ids)
+                self._track_cache_gt(obj)
+            tokenized_obj = self._create_tokenized_object(
+                obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
+            )
             mm_inputs = None
-            mm_demand = None
-
-        self._validate_one_request(obj, input_ids)
-        if isinstance(obj, GenerateReqInput):
-            await self._prepare_cache_plan(obj, input_ids)
-        tokenized_obj = self._create_tokenized_object(
-            obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
-        )
-        if mm_demand is not None:
-            self._register_mm_demand(tokenized_obj, mm_demand)
-        return tokenized_obj
+            if mm_demand is not None:
+                self._register_mm_demand(tokenized_obj, mm_demand)
+            if isinstance(obj, GenerateReqInput):
+                self._prepare_cache_gt_keys(obj, tokenized_obj)
+            return tokenized_obj
+        except BaseException:
+            if mm_inputs is not None:
+                self._cleanup_mm_inputs_proxies(mm_inputs)
+            raise
 
     @staticmethod
     def _normalize_mm_content_hashes(obj: GenerateReqInput) -> None:
@@ -2472,10 +2669,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bootstrap_room = self.fake_bootstrap_room_counter
                 self.fake_bootstrap_room_counter += 1
 
+            req_state = self.rid_to_state[obj.rid]
+            cache_gt = getattr(req_state, "cache_gt", None)
             tokenized_obj = self.tokenized_generate_req_type(
                 input_text=input_text,
                 return_cache_input=(
-                    self.rid_to_state[obj.rid].cache_plan_context is not None
+                    req_state.cache_plan_context is not None
+                    or (cache_gt is not None and cache_gt.needs_input_metadata)
                 ),
                 input_ids=input_ids_arr,
                 mm_inputs=mm_inputs,
@@ -2583,7 +2783,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # so lets construct the return object
         if not self._batch_has_text(batch_size, obj):
             # All requests already have input_ids, no need to tokenize
-            return [await self._tokenize_one_request(obj[i]) for i in range(batch_size)]
+            tokenized_objs = []
+            try:
+                for i in range(batch_size):
+                    tokenized_objs.append(await self._tokenize_one_request(obj[i]))
+            except BaseException:
+                for tok in tokenized_objs:
+                    self._cleanup_mm_inputs_proxies(getattr(tok, "mm_inputs", None))
+                raise
+            return tokenized_objs
 
         self._validate_batch_tokenization_constraints(batch_size, obj)
 
@@ -2608,6 +2816,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_one_request(obj[i], input_ids_list[i])
             if isinstance(req, GenerateReqInput):
                 await self._prepare_cache_plan(req, input_ids_list[i])
+                self._track_cache_gt(req)
             token_type_ids = (
                 token_type_ids_list[i] if token_type_ids_list is not None else None
             )
@@ -2616,6 +2825,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     req, req.text, input_ids_list[i], None, None, token_type_ids
                 )
             )
+            if isinstance(req, GenerateReqInput):
+                self._prepare_cache_gt_keys(req, tokenized_objs[-1])
         logger.debug(f"Completed batch processing for {batch_size} requests")
         return tokenized_objs
 
@@ -2665,6 +2876,68 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         )
 
+    def _epd_local_fallback_enabled(self) -> bool:
+        """Whether EPD --language-only canary local fallback is enabled."""
+        try:
+            disagg = get_disagg()
+        except Exception:
+            return False
+        if not disagg.language_only:
+            return False
+        return bool(
+            getattr(disagg, "epd_enable_local_fallback", False)
+            or envs.SGLANG_EPD_ENABLE_LOCAL_FALLBACK.get()
+        )
+
+    def _inc_epd_local_fallback_metric(self, reason: str, count: int = 1) -> None:
+        if not getattr(self, "enable_metrics", False):
+            return
+        collector = getattr(self, "metrics_collector", None)
+        if collector is not None and hasattr(collector, "observe_epd_local_fallback"):
+            collector.observe_epd_local_fallback(reason, count)
+            return
+        # Fallback for unit tests that instantiate TokenizerManager without
+        # calling init_metric_collector_watchdog().
+        counter = getattr(self, "_epd_local_fallback_counter", None)
+        if counter is None:
+            from prometheus_client import REGISTRY, Counter
+
+            existing = REGISTRY._names_to_collectors.get(
+                "sglang:epd_local_fallback_total"
+            )
+            if existing is not None:
+                counter = existing
+            else:
+                counter = Counter(
+                    "sglang:epd_local_fallback_total",
+                    "Total demand items that fell back from remote EPD encoders to local P-side vision.",
+                    ["reason"],
+                )
+            self._epd_local_fallback_counter = counter
+        counter.labels(reason=reason).inc(count)
+
+    def _epd_demand_enabled(self) -> bool:
+        """Whether EPD language-only mode uses demand metadata-first encoding."""
+        try:
+            disagg = get_disagg()
+        except Exception:
+            return False
+        if not disagg.language_only:
+            return False
+        if disagg.encoder_transfer_backend != "zmq_to_tokenizer":
+            return False
+        if not envs.SGLANG_K3_EPD_DEMAND_ENCODE.get():
+            return False
+        return (
+            hasattr(self, "mm_processor")
+            and self.mm_processor is not None
+            and hasattr(self.mm_processor, "process_mm_metadata_async")
+            and hasattr(self.mm_processor, "build_precomputed_demand_output")
+            and hasattr(self, "mm_receiver")
+            and self.mm_receiver is not None
+            and hasattr(self.mm_receiver, "encode_and_recv_items")
+        )
+
     def _check_mm_demand_disaggregation_mode(self) -> None:
         """Fail startup when demand image preprocessing runs without PD.
 
@@ -2687,29 +2960,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _mm_demand_unsupported_reason(self) -> Optional[str]:
         # Non-PD mode never gets here: _check_mm_demand_disaggregation_mode
         # fails startup. The reasons below only warn and keep the full path.
-        if not envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.get():
+        epd_demand = self._epd_demand_enabled()
+        if not epd_demand and not envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.get():
             return "disabled"
         if not hasattr(self.mm_processor, "process_mm_metadata_async"):
             return "the multimodal processor has no metadata path"
-        if (
+        if not epd_demand and (
             get_mm().mm_feature_transport != "cuda_vmm"
             or not self.mm_processor.keep_mm_features_on_device
         ):
             return "it requires --mm-feature-transport cuda_vmm"
         parallel = get_parallel()
-        # Readiness is replicated by the TP request broadcast; DP attention and
-        # PP route requests and control messages through other channels.
-        if (
-            parallel.attn_dp_enabled
-            or parallel.num_dp_ranks != 1
-            or parallel.pp_size != 1
-        ):
-            return "it requires TP-only scheduling (no DP attention, dp 1, pp 1)"
+        # PP0 attaches the features and relays its readiness result downstream.
+        if parallel.attn_dp_enabled or parallel.num_dp_ranks != 1:
+            return "it requires no DP attention and dp 1"
         if self.disaggregation_mode == DisaggregationMode.DECODE:
             return "PD decode receives KV cache, not images"
-        if get_disagg().language_only:
+        if epd_demand and self.disaggregation_mode == DisaggregationMode.NULL:
+            return "EPD demand encoding requires PD prefill (--disaggregation-mode prefill)"
+        if not epd_demand and get_disagg().language_only:
             return "EPD language-only receives embeddings from the encoder"
-        if get_memory().disable_radix_cache:
+        if not epd_demand and get_memory().disable_radix_cache:
             return "without the radix cache no image is ever covered by a prefix"
         if get_exec().features.enable_encoder_swa_bounded_replay:
             return "encoder SWA bounded replay needs every image feature"
@@ -2730,21 +3001,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self._mm_demand_supported is None:
             reason = self._mm_demand_unsupported_reason()
             if reason is not None and reason != "disabled":
-                logger.warning(
-                    "SGLANG_K3_IMAGE_DEMAND_PREPROCESS is ignored: %s.", reason
+                setting_name = (
+                    "SGLANG_K3_EPD_DEMAND_ENCODE"
+                    if self._epd_demand_enabled()
+                    else "SGLANG_K3_IMAGE_DEMAND_PREPROCESS"
                 )
+                logger.warning("%s is ignored: %s.", setting_name, reason)
             self._mm_demand_supported = reason is None
         if not self._mm_demand_supported:
             return False
         if not isinstance(obj, GenerateReqInput) or not isinstance(obj.rid, str):
             return False
-        if (
-            not obj.image_data
-            or has_valid_data(obj.video_data)
-            or has_valid_data(obj.audio_data)
-            or obj.input_embeds is not None
-        ):
-            return False
+        epd_demand = self._epd_demand_enabled()
+        has_images = has_valid_data(obj.image_data)
+        has_videos = has_valid_data(obj.video_data)
+        if epd_demand:
+            if (
+                (not has_images and not has_videos)
+                or has_valid_data(obj.audio_data)
+                or obj.input_embeds is not None
+            ):
+                return False
+        else:
+            if (
+                not obj.image_data
+                or has_videos
+                or has_valid_data(obj.audio_data)
+                or obj.input_embeds is not None
+            ):
+                return False
         # Sessions reuse mm_inputs across turns, and cache accounting hashes the
         # processor payloads before dispatch; both need features up front.
         if (
@@ -2768,14 +3053,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _decode_mm_metadata_only_eligible(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> bool:
-        """Whether a PD decode request can skip image decode/preprocessing.
+        """Whether a PD decode request can skip image/video decode/preprocessing.
 
         When ``SGLANG_DISAGG_DECODE_DROP_MM_FEATURES`` is on, decode discards
         feature tensors before dispatch anyway; processors with a header-only
         metadata path can produce the identical tokens, grids, and cache
         identities directly without decoding pixels or touching the GPU.
-        Only pure-image requests use this fast path; video and mixed
-        image+video requests fall back to the full path.
         """
         if not self._drop_decode_mm_features:
             return False
@@ -2786,8 +3069,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not isinstance(obj, GenerateReqInput):
             return False
         if (
-            not has_valid_data(obj.image_data)
-            or has_valid_data(obj.video_data)
+            (not has_valid_data(obj.image_data) and not has_valid_data(obj.video_data))
             or has_valid_data(obj.audio_data)
             or obj.input_embeds is not None
         ):
@@ -2883,6 +3165,490 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "Failed to send the demand image error reply rid=%s", recv_req.rid
             )
 
+    @staticmethod
+    def _resolve_epd_video_group_max_patches() -> int:
+        configured = int(envs.SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES.get())
+        if configured > 0:
+            return configured
+        return 90000
+
+    def _build_epd_encode_specs(
+        self,
+        demand: DemandImageSources,
+        indices: List[int],
+    ) -> tuple[List[EncodeItemSpec], Dict[int, List[int]]]:
+        """Group demand indices into per-image and per-video-slice EncodeItemSpecs.
+
+        Returns ``(specs, spec_item_index_to_demand_indices)``. Each image gets
+        one spec (1:1). Missing chunks of the same video are grouped into one
+        spec (1x MP4 transfer + 1x demux on E) and auto-sliced into contiguous
+        sub-groups whenever cumulative patches exceed the per-card cap.
+        """
+        from sglang.srt.multimodal.modality import Modality
+
+        specs: List[EncodeItemSpec] = []
+        spec_to_indices: Dict[int, List[int]] = {}
+        video_groups: Dict[int, List[int]] = {}
+
+        for idx in indices:
+            if demand.item_modality_at(idx) == "video":
+                chunk_meta = demand.video_chunk_at(idx)
+                vid_id = chunk_meta.video_id if chunk_meta is not None else idx
+                video_groups.setdefault(vid_id, []).append(idx)
+                continue
+
+            artifact = demand.artifacts[idx]
+            payload = demand.raw_bytes_at(idx)
+            preprocess_kwargs = (
+                dict(demand.preprocess_kwargs_list[idx])
+                if demand.preprocess_kwargs_list is not None
+                and idx < len(demand.preprocess_kwargs_list)
+                else {}
+            )
+            grid_thw = tuple(int(v) for v in artifact.grid_thw)
+            spec_id = len(specs)
+            specs.append(
+                EncodeItemSpec(
+                    item_index=spec_id,
+                    modality=Modality.IMAGE,
+                    payload=payload,
+                    content_hash=demand.content_digests[idx],
+                    expected_grid_thw=grid_thw,
+                    original_size=tuple(int(v) for v in artifact.original_size),
+                    patch_count=grid_thw[0] * grid_thw[1] * grid_thw[2],
+                    preprocess_kwargs=preprocess_kwargs,
+                )
+            )
+            spec_to_indices[spec_id] = [idx]
+
+        max_video_patches = self._resolve_epd_video_group_max_patches()
+        for _vid_id, chunk_indices in video_groups.items():
+            # Slice into contiguous sub-groups bounded by max_video_patches
+            # while never splitting a single chunk.
+            slices: List[List[int]] = []
+            cur_slice: List[int] = []
+            cur_patches = 0
+            for idx in chunk_indices:
+                grid = demand.artifacts[idx].grid_thw
+                c_patches = int(grid[0]) * int(grid[1]) * int(grid[2])
+                if cur_slice and cur_patches + c_patches > max_video_patches:
+                    slices.append(cur_slice)
+                    cur_slice = [idx]
+                    cur_patches = c_patches
+                else:
+                    cur_slice.append(idx)
+                    cur_patches += c_patches
+            if cur_slice:
+                slices.append(cur_slice)
+
+            for sub_indices in slices:
+                first_idx = sub_indices[0]
+                payload = demand.raw_bytes_at(first_idx)
+                video_chunks_payload = []
+                total_patches = 0
+                for idx in sub_indices:
+                    chunk_meta = demand.video_chunk_at(idx)
+                    if chunk_meta is None:
+                        raise RuntimeError(
+                            f"Missing DemandVideoChunkMeta for video item index={idx}"
+                        )
+                    g = chunk_meta.expected_grid_thw
+                    orig_w, orig_h = demand.artifacts[idx].original_size
+                    total_patches += int(g[0]) * int(g[1]) * int(g[2])
+                    video_chunks_payload.append(
+                        {
+                            "chunk_idx": int(chunk_meta.chunk_idx),
+                            "frame_indices": list(chunk_meta.frame_indices),
+                            "in_patch_limit": int(chunk_meta.in_patch_limit),
+                            "expected_grid_thw": [int(v) for v in g],
+                            "expected_frame_size": [int(orig_w), int(orig_h)],
+                            "expected_num_tokens": int(chunk_meta.num_tokens),
+                        }
+                    )
+                spec_id = len(specs)
+                specs.append(
+                    EncodeItemSpec(
+                        item_index=spec_id,
+                        modality=Modality.VIDEO,
+                        payload=payload,
+                        content_hash=demand.content_digests[first_idx],
+                        patch_count=total_patches,
+                        video_chunks=video_chunks_payload,
+                    )
+                )
+                spec_to_indices[spec_id] = list(sub_indices)
+
+        return specs, spec_to_indices
+
+    @staticmethod
+    def _normalize_grid_rows(raw_grid: Any, expected_count: int) -> List[tuple[int, int, int]]:
+        if isinstance(raw_grid, torch.Tensor):
+            raw_grid = raw_grid.detach().cpu().tolist()
+        elif hasattr(raw_grid, "tolist"):
+            raw_grid = raw_grid.tolist()
+        if isinstance(raw_grid, list) and raw_grid and not isinstance(raw_grid[0], list):
+            rows = [raw_grid]
+        elif isinstance(raw_grid, list):
+            rows = raw_grid
+        else:
+            raise RuntimeError(f"Invalid grid_thw returned by encoder: {raw_grid!r}")
+        if len(rows) != expected_count:
+            raise RuntimeError(
+                f"EPD encoder returned {len(rows)} grid row(s), expected {expected_count}"
+            )
+        return [tuple(int(v) for v in row) for row in rows]
+
+    async def _encode_epd_sync(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        mm_processor_input: Any,
+    ) -> Optional[MultimodalProcessorOutput]:
+        """Synchronously encode non-demand-eligible EPD requests via ``/encode_bin``.
+
+        Reuses Stage-1 header metadata (origin-based identities + video chunk
+        planning) and ``_materialize_images_epd`` (retry, circuit-breaker,
+        video chunk grouping, and ``--epd-enable-local-fallback``) for requests
+        that cannot use the two-stage scheduler demand handshake (e.g. ``n > 1``,
+        ``beam_width > 1``, sessions, ``cache_ttl_seconds``, or non-PD mode).
+        """
+        ticket = (
+            next(self._mm_demand_tickets)
+            if hasattr(self, "_mm_demand_tickets")
+            else 0
+        )
+        demand_result = await self.mm_processor.process_mm_metadata_async(
+            image_data=obj.image_data,
+            input_text=mm_processor_input,
+            request_obj=obj,
+            ticket=ticket,
+            max_req_input_len=self.max_req_input_len,
+            require_preprocess_cache=False,
+            allow_video=True,
+            raise_on_corrupt_media=True,
+        )
+        if demand_result is None:
+            return None
+        meta_output, demand = demand_result
+        all_indices = list(range(len(demand.artifacts)))
+        if not all_indices:
+            return meta_output
+        req_rid = (
+            obj.rid
+            if isinstance(getattr(obj, "rid", None), str) and obj.rid
+            else uuid.uuid4().hex
+        )
+        synthetic_req = MaterializeImagesReq(
+            rid=req_rid,
+            ticket=demand.ticket,
+            materialization_id=0,
+            image_indices=all_indices,
+        )
+        try:
+            materialized = await self._materialize_images_epd(synthetic_req, demand)
+        except EncoderItemError as error:
+            raise fastapi.HTTPException(
+                status_code=_external_encoder_error_status(error.status_code),
+                detail=str(error),
+            ) from error
+        return MultimodalProcessorOutput(
+            input_ids=meta_output.input_ids,
+            mm_items=materialized.mm_items,
+            im_token_id=meta_output.im_token_id,
+        )
+
+    async def _materialize_images_epd(
+        self,
+        recv_req: MaterializeImagesReq,
+        demand: DemandImageSources,
+    ) -> MultimodalProcessorOutput:
+        """Encode only missing demand items (images & video chunks) on remote EPD encoders."""
+        indices = list(recv_req.image_indices)
+        specs, spec_to_indices = self._build_epd_encode_specs(demand, indices)
+
+        time_stats_json = None
+        if getattr(self, "enable_trace", False):
+            state = self.rid_to_state.get(recv_req.rid)
+            if state is not None and state.time_stats is not None:
+                time_stats_json = state.time_stats.encode_json()
+
+        cfg_hash = None
+        cfg_hash_fn = getattr(self.mm_processor, "media_proc_cfg_hash", None)
+        if callable(cfg_hash_fn):
+            cfg_hash = cfg_hash_fn()
+
+        instance_id = getattr(self, "_epd_instance_id", None)
+        if not instance_id:
+            instance_id = uuid.uuid4().hex[:8]
+            self._epd_instance_id = instance_id
+        req_key = (
+            f"{instance_id}:{recv_req.rid}:{recv_req.ticket}:"
+            f"{recv_req.materialization_id}:{uuid.uuid4().hex[:8]}"
+        )
+        local_fallback_enabled = self._epd_local_fallback_enabled()
+        early_fallback_tasks: Dict[int, asyncio.Task] = {}
+        item_by_index: Dict[int, Any] = {}
+        owned_local_items: List[Any] = []
+        out: Optional[MultimodalProcessorOutput] = None
+
+        def _cleanup_abandoned_items(items: List[Any]) -> None:
+            if not items:
+                return
+            self._cleanup_mm_inputs_proxies(
+                MultimodalProcessorOutput(mm_items=list(items))
+            )
+
+        async def _materialize_sub_indices_locally(
+            sub_indices: List[int],
+        ) -> Dict[int, Any]:
+            local_items: Dict[int, Any] = {}
+            try:
+                img_idxs = [
+                    idx for idx in sub_indices if demand.item_modality_at(idx) != "video"
+                ]
+                vid_idxs = [
+                    idx for idx in sub_indices if demand.item_modality_at(idx) == "video"
+                ]
+                if img_idxs:
+                    img_out = await self.mm_processor.materialize_images_async(
+                        demand, img_idxs
+                    )
+                    for idx, item in zip(img_idxs, img_out.mm_items):
+                        local_items[idx] = item
+                        owned_local_items.append(item)
+                if vid_idxs:
+                    vid_out = await self.mm_processor.materialize_video_chunks_async(
+                        demand, vid_idxs
+                    )
+                    for idx, item in zip(vid_idxs, vid_out.mm_items):
+                        local_items[idx] = item
+                        owned_local_items.append(item)
+                return local_items
+            except BaseException:
+                _cleanup_abandoned_items(list(local_items.values()))
+                raise
+
+        def _on_item_error(spec: EncodeItemSpec, exc: Exception) -> None:
+            if not local_fallback_enabled:
+                return
+            status_code = getattr(exc, "status_code", None)
+            if status_code in (
+                int(HTTPStatus.BAD_REQUEST),
+                int(HTTPStatus.UNPROCESSABLE_ENTITY),
+            ):
+                return
+            if spec.item_index in early_fallback_tasks:
+                return
+            sub_indices = spec_to_indices[spec.item_index]
+            early_fallback_tasks[spec.item_index] = asyncio.create_task(
+                _materialize_sub_indices_locally(sub_indices)
+            )
+
+        expected_embedding_dim = getattr(
+            self.mm_processor, "_expected_embedding_dim", None
+        )
+        encode_kwargs: Dict[str, Any] = {
+            "media_proc_cfg_hash": cfg_hash,
+            "time_stats_json": time_stats_json,
+            "return_exceptions": local_fallback_enabled,
+            "allow_overflow_reject": local_fallback_enabled,
+            "on_item_error": _on_item_error if local_fallback_enabled else None,
+        }
+        if expected_embedding_dim is not None:
+            encode_kwargs["expected_embedding_dim"] = expected_embedding_dim
+
+        try:
+            raw_results = await self.mm_receiver.encode_and_recv_items(
+                req_key,
+                specs,
+                **encode_kwargs,
+            )
+
+            emb_by_index: Dict[int, torch.Tensor] = {}
+            grid_by_index: Dict[int, tuple[int, int, int]] = {}
+            fallback_specs: List[int] = []
+            fallback_indices: List[int] = []
+
+            for spec, res in zip(specs, raw_results):
+                sub_indices = spec_to_indices[spec.item_index]
+                if isinstance(res, BaseException):
+                    # Never swallow CancelledError / KeyboardInterrupt / SystemExit.
+                    if not isinstance(res, Exception):
+                        raise res
+                    status_code = getattr(res, "status_code", None)
+                    # Client media errors (400 / 422) never fall back locally.
+                    if status_code in (
+                        int(HTTPStatus.BAD_REQUEST),
+                        int(HTTPStatus.UNPROCESSABLE_ENTITY),
+                    ):
+                        raise res
+                    if not local_fallback_enabled:
+                        raise res
+                    fallback_specs.append(spec.item_index)
+                    fallback_indices.extend(sub_indices)
+                    reason = (
+                        getattr(res, "fallback_reason", None)
+                        or (
+                            f"http_{status_code}"
+                            if status_code is not None
+                            else type(res).__name__
+                        )
+                    )
+                    self._inc_epd_local_fallback_metric(reason, len(sub_indices))
+                    logger.warning(
+                        "EPD remote encode failed for rid=%s indices=%s (%s); "
+                        "falling back to local P-side vision",
+                        recv_req.rid,
+                        sub_indices,
+                        res,
+                    )
+                    continue
+
+                grid_rows = self._normalize_grid_rows(res.grid_thw, len(sub_indices))
+                if len(sub_indices) == 1:
+                    idx = sub_indices[0]
+                    emb_by_index[idx] = res.embedding
+                    grid_by_index[idx] = grid_rows[0]
+                    continue
+
+                # Split concatenated video-group embedding back into per-chunk tensors.
+                emb = res.embedding
+                if emb.ndim != 2:
+                    emb = emb.reshape(-1, emb.shape[-1])
+                expected_counts = [
+                    int(demand.artifacts[idx].resize_config.num_tokens)
+                    for idx in sub_indices
+                ]
+                if emb.shape[0] != sum(expected_counts):
+                    raise RuntimeError(
+                        f"EPD video group embedding rows {emb.shape[0]} != "
+                        f"expected sum {sum(expected_counts)} for rid={recv_req.rid}"
+                    )
+                splits = emb.split(expected_counts, dim=0)
+                for idx, chunk_emb, chunk_grid in zip(sub_indices, splits, grid_rows):
+                    emb_by_index[idx] = chunk_emb.contiguous()
+                    grid_by_index[idx] = chunk_grid
+
+            if not fallback_indices:
+                embeddings = [emb_by_index[idx] for idx in indices]
+                grid_thws = [grid_by_index[idx] for idx in indices]
+                out = self.mm_processor.build_precomputed_demand_output(
+                    demand, indices, embeddings, grid_thws
+                )
+                return out
+
+            # Partial or full local fallback: keep succeeded remote embeddings and
+            # materialize only the failed indices locally on P. Items whose local
+            # materialization started early via _on_item_error overlap with
+            # in-flight remote encodings and are collected here.
+            succeeded_indices = [idx for idx in indices if idx in emb_by_index]
+            if succeeded_indices:
+                remote_out = self.mm_processor.build_precomputed_demand_output(
+                    demand,
+                    succeeded_indices,
+                    [emb_by_index[idx] for idx in succeeded_indices],
+                    [grid_by_index[idx] for idx in succeeded_indices],
+                )
+                for idx, item in zip(succeeded_indices, remote_out.mm_items):
+                    item_by_index[idx] = item
+
+            remaining_fallback_indices: List[int] = []
+            for spec_idx in fallback_specs:
+                early_task = early_fallback_tasks.get(spec_idx)
+                if early_task is not None:
+                    res_map = await early_task
+                    item_by_index.update(res_map)
+                    early_fallback_tasks.pop(spec_idx, None)
+                else:
+                    remaining_fallback_indices.extend(spec_to_indices[spec_idx])
+
+            if remaining_fallback_indices:
+                item_by_index.update(
+                    await _materialize_sub_indices_locally(remaining_fallback_indices)
+                )
+
+            out = MultimodalProcessorOutput(
+                mm_items=[item_by_index[idx] for idx in indices],
+                im_token_id=self.mm_processor.mm_tokens.image_token_id,
+            )
+            return out
+        finally:
+            # Each local item is registered at creation, not when its task is
+            # awaited. A second cancellation during drain must not skip cleanup
+            # or leave a prepared but unreturned output owning IPC leases.
+            returned = None
+            try:
+                if early_fallback_tasks:
+                    pending = list(early_fallback_tasks.values())
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                returned = out
+            finally:
+                if returned is None:
+                    items = out.mm_items if out is not None else item_by_index.values()
+                    _cleanup_abandoned_items([*owned_local_items, *items])
+                elif early_fallback_tasks:
+                    returned_ids = {id(item) for item in returned.mm_items}
+                    _cleanup_abandoned_items(
+                        [
+                            item
+                            for item in owned_local_items
+                            if id(item) not in returned_ids
+                        ]
+                    )
+
+    @staticmethod
+    def _is_cuda_ipc_only_proxy(obj: Any) -> bool:
+        """True for CUDA IPC pool proxies, excluding CUDA VMM transport proxies.
+
+        ``CudaVmmTensorTransportProxy`` subclasses ``CudaIpcTensorTransportProxy``;
+        VMM dispatch leases are owned by ``self.cuda_vmm_feature_transport`` and
+        must not be mutated or cancelled by CUDA IPC cleanup paths.
+        """
+        return isinstance(obj, CudaIpcTensorTransportProxy) and not isinstance(
+            obj, CudaVmmTensorTransportProxy
+        )
+
+    def _cleanup_mm_inputs_proxies(self, mm_inputs) -> None:
+        """Release CUDA IPC pool slices for un-dispatched mm_inputs.
+
+        Preserves non-IPC values (including ``CudaVmmTensorTransportProxy``) so
+        in-flight VMM publish/rollback paths retain all published slices.
+        """
+        if mm_inputs is None:
+            return
+        unwrapped = (
+            unwrap_object_fields_from_pickle(mm_inputs)
+            if hasattr(mm_inputs, "map_object_fields")
+            else mm_inputs
+        )
+        items = getattr(unwrapped, "mm_items", None)
+        if not items:
+            return
+        unique_items: List[Any] = []
+        seen_ids: Set[int] = set()
+        for item in items:
+            obj_id = id(item)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+            unique_items.append(item)
+        if hasattr(self, "_cancel_cuda_ipc_features"):
+            self._cancel_cuda_ipc_features(
+                (
+                    SimpleNamespace(
+                        mm_inputs=MultimodalProcessorOutput(mm_items=unique_items)
+                    ),
+                )
+            )
+        for item in unique_items:
+            if self._is_cuda_ipc_only_proxy(getattr(item, "feature", None)):
+                item.feature = None
+            if self._is_cuda_ipc_only_proxy(
+                getattr(item, "precomputed_embeddings", None)
+            ):
+                item.precomputed_embeddings = None
+
     async def _materialize_images(self, recv_req: MaterializeImagesReq) -> None:
         """Answer one MaterializeImagesReq with features or an error, exactly once.
 
@@ -2895,33 +3661,49 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             materialization_id=recv_req.materialization_id,
             image_indices=list(recv_req.image_indices),
         )
+        mm_inputs = None
         prepared = []
         pending_handles = []
+        # Stage timings (SGLANG_EPD_STAGE_METRICS=1): same breakdown for the
+        # remote EPD path and the local P-side path, so G0 and G1 compare 1:1.
+        stage = epd_stage_metrics.new_record()
+        t_start = time.perf_counter()
+        t_materialized = t_finalized = t_prepared = t_start
         try:
             demand = self._live_mm_demand(recv_req)
             if demand is None:
                 raise _MMDemandGone()
-            mm_inputs = await self.mm_processor.materialize_images_async(
-                demand, list(recv_req.image_indices)
-            )
+            if self._epd_demand_enabled():
+                mm_inputs = await self._materialize_images_epd(recv_req, demand)
+            else:
+                mm_inputs = await self.mm_processor.materialize_images_async(
+                    demand, list(recv_req.image_indices)
+                )
+            t_materialized = time.perf_counter()
             # Same identity finalization as the full path in _tokenize_one_request.
             self.mm_processor.finalize_cache_identities(mm_inputs)
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
                 await self.mm_processor.hash_executor.set_pad_values(
                     mm_inputs.mm_items
                 )
+            t_finalized = time.perf_counter()
             prepared = await self.cuda_vmm_feature_transport.prepare_for_dispatch_async(
                 (mm_inputs,)
             )
+            t_prepared = time.perf_counter()
             if self._live_mm_demand(recv_req) is None:
                 raise _MMDemandGone()
             reply.mm_inputs = mm_inputs
+            mm_inputs = None
             # Same as _send_one_request: CPU features (e.g. a VMM pool fallback)
             # travel through shared memory instead of the pickle.
             _wrap_shm_with_pending(reply, pending_handles)
         except _MMDemandGone:
             reply.error_msg = "Request finished before its images were preprocessed."
             reply.status_code = int(HTTPStatus.BAD_REQUEST)
+        except EncoderItemError as error:
+            reply.error_msg = str(error)
+            reply.status_code = _external_encoder_error_status(error.status_code)
         except ValueError as error:
             # Includes the full path's "Could not decode image: ..." rejection.
             reply.error_msg = str(error)
@@ -2936,6 +3718,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for pointer in pending_handles:
                 pointer.close_and_unlink()
             self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared)
+            if mm_inputs is not None:
+                self._cleanup_mm_inputs_proxies(mm_inputs)
+                mm_inputs = None
             self._cancel_cuda_ipc_features((reply,))
             raise
         if reply.error_msg is not None and reply.mm_inputs is not None:
@@ -2944,7 +3729,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 pointer.close_and_unlink()
             pending_handles.clear()
             discard_shm_features(reply)
-            self._cancel_cuda_ipc_features((reply,))
+            self._cleanup_mm_inputs_proxies(reply.mm_inputs)
             reply.mm_inputs = None
         if reply.mm_inputs is None:
             for pointer in pending_handles:
@@ -2952,6 +3737,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             pending_handles.clear()
             self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared)
             prepared = []
+            if mm_inputs is not None:
+                self._cleanup_mm_inputs_proxies(mm_inputs)
+                mm_inputs = None
 
         dispatched = False
 
@@ -2960,6 +3748,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             dispatched = True
 
         try:
+            t_send = time.perf_counter()
             reply.wrap_pickle_fields()
             send_future = self._dispatch_to_scheduler(reply)
             await await_zmq_send(
@@ -2969,6 +3758,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
                 ),
             )
+            if stage is not None:
+                t_end = time.perf_counter()
+                ms = epd_stage_metrics.ms
+                stage.update(
+                    rid=recv_req.rid,
+                    mode="epd" if self._epd_demand_enabled() else "local",
+                    n_items=len(recv_req.image_indices),
+                    ok=reply.error_msg is None,
+                    p_materialize_ms=ms(t_materialized - t_start),
+                    p_finalize_ms=ms(t_finalized - t_materialized),
+                    p_transport_prepare_ms=ms(t_prepared - t_finalized),
+                    p_send_scheduler_ms=ms(t_end - t_send),
+                    p_demand_total_ms=ms(t_end - t_start),
+                )
+                epd_stage_metrics.emit("p_tok", stage)
         finally:
             if not dispatched:
                 try:
@@ -3043,12 +3847,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_embeds = []
         pending_handles = []
         dispatched = False
+        orig_tok_key = id(tokenized_obj)
         state = self.rid_to_state.get(tokenized_obj.rid)
         dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
 
         def mark_dispatched():
             nonlocal dispatched
             dispatched = True
+            cb_map = getattr(self, "_dispatch_ownership_callbacks", None)
+            if cb_map is not None:
+                cb = cb_map.pop(orig_tok_key, None)
+                if cb is not None:
+                    cb()
             self._mark_request_dispatched(tokenized_obj.rid, state, dispatch_ready)
 
         try:
@@ -3143,17 +3953,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _cancel_cuda_ipc_features(self, tokenized_objs) -> None:
         """Return the CUDA IPC feature slices preprocessing published for
         requests that are never dispatched: no scheduler acknowledges them."""
-        pool = getattr(self.mm_processor, "cudaipc_mmfeature_pool", None)
+        pool = getattr(getattr(self, "mm_processor", None), "cudaipc_mmfeature_pool", None)
         if pool is None:
             return
         seen = set()
         for tokenized_obj in tokenized_objs:
-            if tokenized_obj.mm_inputs is None:
+            raw_mm_inputs = getattr(tokenized_obj, "mm_inputs", None)
+            if raw_mm_inputs is None:
                 continue
-            mm_inputs = unwrap_object_fields_from_pickle(tokenized_obj.mm_inputs)
-            for item in mm_inputs.mm_items:
-                for tensor in (item.feature, item.precomputed_embeddings):
-                    if isinstance(tensor, CudaIpcTensorTransportProxy):
+            mm_inputs = (
+                unwrap_object_fields_from_pickle(raw_mm_inputs)
+                if hasattr(raw_mm_inputs, "map_object_fields")
+                else raw_mm_inputs
+            )
+            mm_items = getattr(mm_inputs, "mm_items", None)
+            if not mm_items:
+                continue
+            for item in mm_items:
+                for tensor in (
+                    getattr(item, "feature", None),
+                    getattr(item, "precomputed_embeddings", None),
+                ):
+                    if self._is_cuda_ipc_only_proxy(tensor):
                         proxy_state = getattr(tensor, "proxy_state", None)
                         if isinstance(proxy_state, dict) and isinstance(
                             proxy_state.get("ipc_extra"), dict
@@ -3173,6 +3994,100 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             pool.cancel_proxy(tensor)
                         except InactivePoolLeaseError:
                             continue
+
+    async def _gather_tokenize_requests(
+        self,
+        objs: List[Any],
+        *,
+        defer_cuda_ipc: bool = False,
+    ) -> List[Any]:
+        """Tokenize a batch concurrently, releasing CUDA IPC leases on partial failure."""
+
+        async def _tokenize_one(req_obj):
+            if defer_cuda_ipc:
+                with defer_cuda_ipc_wrap():
+                    return await self._tokenize_one_request(req_obj)
+            return await self._tokenize_one_request(req_obj)
+
+        tasks = [asyncio.create_task(_tokenize_one(req_obj)) for req_obj in objs]
+        try:
+            return await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if not isinstance(res, BaseException):
+                    self._cleanup_mm_inputs_proxies(getattr(res, "mm_inputs", None))
+            raise
+
+    def _clone_tokenized_obj_for_parallel_dispatch(self, template):
+        """Clone a tokenized template so each parallel dispatch owns independent IPC leases."""
+        cloned_obj = copy.copy(template)
+        raw_mm_inputs = getattr(cloned_obj, "mm_inputs", None)
+        if raw_mm_inputs is None:
+            return cloned_obj
+
+        mm_inputs = copy.copy(raw_mm_inputs)
+        raw_items = getattr(mm_inputs, "mm_items", None)
+        if raw_items is None:
+            cloned_obj.mm_inputs = mm_inputs
+            return cloned_obj
+
+        cloned_items = []
+        for item in raw_items:
+            item_copy = copy.copy(item)
+            msd = getattr(item_copy, "model_specific_data", None)
+            if isinstance(msd, dict):
+                item_copy.model_specific_data = dict(msd)
+            cloned_items.append(item_copy)
+        mm_inputs.mm_items = cloned_items
+        cloned_obj.mm_inputs = mm_inputs
+
+        mm_processor = getattr(self, "mm_processor", None)
+        pool = (
+            getattr(mm_processor, "cudaipc_mmfeature_pool", None)
+            if mm_processor is not None
+            else None
+        )
+        cloned_proxies: List[Any] = []
+        has_raw_cuda_tensor = False
+        try:
+            for item in cloned_items:
+                for field in ("feature", "precomputed_embeddings"):
+                    val = getattr(item, field, None)
+                    if self._is_cuda_ipc_only_proxy(val):
+                        if pool is None or not hasattr(pool, "clone_proxy"):
+                            raise RuntimeError(
+                                "Cannot clone CUDA IPC proxy for parallel sampling "
+                                "without MmItemMemoryPool.clone_proxy"
+                            )
+                        new_val = pool.clone_proxy(val)
+                        setattr(item, field, new_val)
+                        if self._is_cuda_ipc_only_proxy(new_val):
+                            cloned_proxies.append(new_val)
+                    elif isinstance(val, torch.Tensor) and val.is_cuda:
+                        has_raw_cuda_tensor = True
+            if (
+                has_raw_cuda_tensor
+                and mm_processor is not None
+                and getattr(mm_processor, "use_cuda_ipc", False)
+                and hasattr(mm_processor, "_prepare_mm_items_for_transport")
+            ):
+                mm_processor._prepare_mm_items_for_transport(cloned_items)
+        except BaseException:
+            if pool is not None:
+                for proxy in cloned_proxies:
+                    try:
+                        pool.cancel_proxy(proxy)
+                    except InactivePoolLeaseError:
+                        pass
+                    except Exception:
+                        pass
+            self._cleanup_mm_inputs_proxies(mm_inputs)
+            raise
+        return cloned_obj
 
     def _mark_state_dispatched(self, rid: str):
         """Record that *rid* reached the scheduler.
@@ -3474,6 +4389,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                     detail="Cache accounting is temporarily unavailable",
                 ) from exc
+            cache_gt = getattr(state, "cache_gt", None)
+            if cache_gt is not None and getattr(self, "_cache_gt", None):
+                try:
+                    await self._cache_gt.attach(cache_gt, out.get("meta_info"))
+                except Exception as exc:  # cancellation still propagates
+                    logger.warning(
+                        "Cache GT attach failed rid=%s error_type=%s",
+                        obj.rid,
+                        type(exc).__name__,
+                    )
 
             # Flattened so the downstream finished/logging/metrics logic is shared.
             if out.get("beam_results"):
@@ -3597,95 +4522,164 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "many threads to send them one by one with parallel sampling (n > 1)."
                 )
 
-            # Tokenize all requests
+            # Tokenize all requests under defer_cuda_ipc_wrap() so raw GPU
+            # features stay unwrapped on templates and each dispatch (1 warmup
+            # + n samples) acquires its own independent CUDA IPC lease.
             objs = [obj[i] for i in range(batch_size)]
-            tokenized_objs = await asyncio.gather(
-                *(self._tokenize_one_request(obj) for obj in objs)
+            tokenized_objs = await self._gather_tokenize_requests(
+                objs, defer_cuda_ipc=True
             )
+            cb_map = getattr(self, "_dispatch_ownership_callbacks", None)
+            if cb_map is None:
+                cb_map = {}
+                self._dispatch_ownership_callbacks = cb_map
+            pending_dispatch_clones: Dict[int, Tuple[Any, Any]] = {}
+            sample_requests: List[List[Tuple[Any, Any, Any]]] = []
+            tokenized_obj = None
+            sample_shell = None
 
-            # Cache the common prefix for parallel sampling
-            for i in range(batch_size):
-                tmp_obj = copy.copy(objs[i])
-                # Warmup borrows the samples' LoRA references; only samples release
-                # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
-                tmp_obj.lora_path = None
-                tmp_obj.lora_id = None
-                tokenized_obj = copy.copy(tokenized_objs[i])
-                # Ensure independent mm_items so wrap_shm_features won't mutate the original
-                if hasattr(tokenized_obj, "mm_inputs") and tokenized_obj.mm_inputs:
-                    tokenized_obj.mm_inputs = copy.copy(tokenized_obj.mm_inputs)
-                    tokenized_obj.mm_inputs.mm_items = [
-                        copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
-                    ]
-                tokenized_obj.rid = tmp_obj.regenerate_rid()
-                tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
-                tokenized_obj.sampling_params.max_new_tokens = 0
-                tokenized_obj.stream = False
-                # This is an internal warmup, not one of the user's samples.
-                tmp_obj.cache_ttl_seconds = None
-                tmp_obj.cache_user_id = None
-                tmp_obj.cache_required = False
-                self._init_req_state(tmp_obj)
-                state = self.rid_to_state[tmp_obj.rid]
-                request_states[tmp_obj.rid] = state
-                await self._send_with_disconnect_monitor(
-                    self._send_one_request(tokenized_obj), tmp_obj, request
-                )
-                await self._wait_one_response(tmp_obj, request, state=state).__anext__()
+            def _track_pending_clone(clone_obj, clone_state) -> int:
+                tok_key = id(clone_obj)
+                pending_dispatch_clones[tok_key] = (clone_obj, clone_state)
+                # Transfer ownership synchronously inside _send_one_request's
+                # mark_dispatched() callback so cancellation between successful
+                # ZMQ enqueue and parent resume never cancels a dispatched lease.
+                cb_map[tok_key] = lambda k=tok_key: pending_dispatch_clones.pop(k, None)
+                return tok_key
 
-            initial_req_states = {}
-            for initial_rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:
-                initial_state = request_states[initial_rid]
-                if self.rid_to_state.get(initial_rid) is initial_state:
-                    initial_req_states[initial_rid] = initial_state
+            def _untrack_pending_clone(tok_key: int) -> None:
+                pending_dispatch_clones.pop(tok_key, None)
+                cb_map.pop(tok_key, None)
 
-            sample_requests = []
-            for i in range(batch_size):
-                samples = []
-                for _ in range(obj.parallel_sample_num):
+            def _release_template(tmpl) -> None:
+                if tmpl is None:
+                    return
+                mm_in = getattr(tmpl, "mm_inputs", None)
+                if mm_in is not None:
+                    self._cleanup_mm_inputs_proxies(mm_in)
+                    if hasattr(tmpl, "mm_inputs"):
+                        tmpl.mm_inputs = None
+
+            try:
+                # Cache the common prefix for parallel sampling
+                for i in range(batch_size):
                     tmp_obj = copy.copy(objs[i])
-                    tokenized_obj = copy.copy(tokenized_objs[i])
-                    # Ensure independent mm_items so wrap_shm_features won't mutate the original
-                    if hasattr(tokenized_obj, "mm_inputs") and tokenized_obj.mm_inputs:
-                        tokenized_obj.mm_inputs = copy.copy(tokenized_obj.mm_inputs)
-                        tokenized_obj.mm_inputs.mm_items = [
-                            copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
-                        ]
+                    # Warmup borrows the samples' LoRA references; only samples release
+                    # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
+                    tmp_obj.lora_path = None
+                    tmp_obj.lora_id = None
+                    tokenized_obj = self._clone_tokenized_obj_for_parallel_dispatch(
+                        tokenized_objs[i]
+                    )
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
+                    tokenized_obj.sampling_params = copy.copy(
+                        tokenized_obj.sampling_params
+                    )
+                    tokenized_obj.sampling_params.max_new_tokens = 0
+                    tokenized_obj.stream = False
+                    # This is an internal warmup, not one of the user's samples.
+                    tmp_obj.cache_ttl_seconds = None
+                    tmp_obj.cache_user_id = None
+                    tmp_obj.cache_required = False
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
-                    # Initial states own the references until every sample exists.
-                    state.lora_released = True
                     request_states[tmp_obj.rid] = state
-                    if state.cache_physical_ttl_seconds is not None:
-                        # The initial rid has left rid_to_state; its state is kept here.
-                        state.cache_metrics_parent = request_states[objs[i].rid]
-                    tokenized_obj.time_stats = state.time_stats
-                    if tmp_obj.return_prompt_token_ids:
-                        state.prompt_token_ids = list(tokenized_objs[i].input_ids)
-                    samples.append((tmp_obj, tokenized_obj, state))
-                sample_requests.append(samples)
-
-            for initial_rid, initial_state in initial_req_states.items():
-                if self.rid_to_state.get(initial_rid) is initial_state:
-                    del self.rid_to_state[initial_rid]
-                initial_state.lora_released = True
-            for samples in sample_requests:
-                for _, _, state in samples:
-                    state.lora_released = False
-
-            for i, samples in enumerate(sample_requests):
-                for tmp_obj, tokenized_obj, state in samples:
+                    tok_key = _track_pending_clone(tokenized_obj, state)
                     await self._send_with_disconnect_monitor(
                         self._send_one_request(tokenized_obj), tmp_obj, request
                     )
-                    generators.append(
-                        self._wait_one_response(tmp_obj, request, state=state)
-                    )
-                    rids.append(tmp_obj.rid)
+                    _untrack_pending_clone(tok_key)
+                    tokenized_obj = None
+                    await self._wait_one_response(
+                        tmp_obj, request, state=state
+                    ).__anext__()
 
-                if objs[i].rid in initial_req_states:
-                    initial_req_states[objs[i].rid].time_stats.set_finished_time()
+                initial_req_states = {}
+                for initial_rid in (
+                    obj.rid if isinstance(obj.rid, list) else [obj.rid]
+                ):
+                    initial_state = request_states[initial_rid]
+                    if self.rid_to_state.get(initial_rid) is initial_state:
+                        initial_req_states[initial_rid] = initial_state
+
+                for i in range(batch_size):
+                    samples = []
+                    for _ in range(obj.parallel_sample_num):
+                        tmp_obj = copy.copy(objs[i])
+                        sample_shell = copy.copy(tokenized_objs[i])
+                        # Drop template mm_inputs from the shell immediately so
+                        # shells never pin raw GPU features during generation.
+                        if hasattr(sample_shell, "mm_inputs"):
+                            sample_shell.mm_inputs = None
+                        sample_shell.rid = tmp_obj.regenerate_rid()
+                        self._init_req_state(tmp_obj)
+                        state = self.rid_to_state[tmp_obj.rid]
+                        # Initial states own the references until every sample exists.
+                        state.lora_released = True
+                        request_states[tmp_obj.rid] = state
+                        if state.cache_physical_ttl_seconds is not None:
+                            # The initial rid has left rid_to_state; its state is kept here.
+                            state.cache_metrics_parent = request_states[objs[i].rid]
+                        sample_shell.time_stats = state.time_stats
+                        if tmp_obj.return_prompt_token_ids:
+                            state.prompt_token_ids = list(tokenized_objs[i].input_ids)
+                        samples.append((tmp_obj, sample_shell, state))
+                    sample_requests.append(samples)
+
+                for initial_rid, initial_state in initial_req_states.items():
+                    if self.rid_to_state.get(initial_rid) is initial_state:
+                        del self.rid_to_state[initial_rid]
+                    initial_state.lora_released = True
+                for samples in sample_requests:
+                    for _, _, state in samples:
+                        state.lora_released = False
+
+                for i, samples in enumerate(sample_requests):
+                    for tmp_obj, sample_shell, state in samples:
+                        # Clone mm_inputs right before dispatch so every sample
+                        # acquires its own fresh CUDA IPC lease and peak pool
+                        # occupancy stays bounded.
+                        tokenized_obj = self._clone_tokenized_obj_for_parallel_dispatch(
+                            tokenized_objs[i]
+                        )
+                        tokenized_obj.rid = sample_shell.rid
+                        tokenized_obj.time_stats = sample_shell.time_stats
+                        tok_key = _track_pending_clone(tokenized_obj, state)
+                        await self._send_with_disconnect_monitor(
+                            self._send_one_request(tokenized_obj), tmp_obj, request
+                        )
+                        _untrack_pending_clone(tok_key)
+                        tokenized_obj = None
+                        generators.append(
+                            self._wait_one_response(tmp_obj, request, state=state)
+                        )
+                        rids.append(tmp_obj.rid)
+
+                    # Release template raw GPU features as soon as all n samples
+                    # for batch item i have been dispatched.
+                    _release_template(tokenized_objs[i])
+                    tokenized_objs[i] = None
+
+                    if objs[i].rid in initial_req_states:
+                        initial_req_states[objs[i].rid].time_stats.set_finished_time()
+            finally:
+                for tok_key, (clone, clone_state) in list(
+                    pending_dispatch_clones.items()
+                ):
+                    cb_map.pop(tok_key, None)
+                    if clone_state is None or not getattr(
+                        clone_state, "dispatched", False
+                    ):
+                        self._cleanup_mm_inputs_proxies(
+                            getattr(clone, "mm_inputs", None)
+                        )
+                pending_dispatch_clones.clear()
+                for template in tokenized_objs:
+                    _release_template(template)
+                tokenized_objs.clear()
+                sample_requests.clear()
+                tokenized_obj = None
+                sample_shell = None
 
         # Wait for all requests
         is_stream = hasattr(obj, "stream") and obj.stream
@@ -3751,8 +4745,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if state.abort_sent:
                     return
                 state.abort_sent = True
-            elif get_serving().tokenizer_worker_num == 1:
-                return
+            else:
+                workers = get_serving().tokenizer_worker_num
+                logger.info(
+                    "abort_local_rid_miss rid=%r workers=%d action=%s",
+                    rid,
+                    workers,
+                    "ignore" if workers == 1 else "forward",
+                )
+                if workers == 1:
+                    return
         req = AbortReq(rid=rid, abort_all=abort_all)
         try:
             self._dispatch_to_scheduler(req)
@@ -4124,18 +5126,37 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
 
             if not isinstance(recv_obj, BatchEmbeddingOutput):
+                cache_input_metadata = (
+                    recv_obj.cache_input_metadata[i]
+                    if recv_obj.cache_input_metadata is not None
+                    else None
+                )
                 self._start_cache_accounting(
                     state,
                     request_stats.prompt_tokens,
                     recv_obj.completion_tokens[i],
                     recv_obj.finished_reasons[i],
                     cached_tokens=request_stats.cached_tokens,
-                    cache_input_metadata=(
-                        recv_obj.cache_input_metadata[i]
-                        if recv_obj.cache_input_metadata is not None
-                        else None
-                    ),
+                    cache_input_metadata=cache_input_metadata,
                 )
+                cache_gt = getattr(state, "cache_gt", None)
+                if cache_gt is not None and getattr(self, "_cache_gt", None):
+                    # Reads the same one-time snapshot as the ledger, read-only.
+                    try:
+                        self._cache_gt.start(
+                            cache_gt,
+                            prompt_tokens=request_stats.prompt_tokens,
+                            completion_tokens=recv_obj.completion_tokens[i],
+                            finish_reason=recv_obj.finished_reasons[i],
+                            input_metadata=cache_input_metadata,
+                            rid=state.obj.rid,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Cache GT start failed rid=%s error_type=%s",
+                            state.obj.rid,
+                            type(exc).__name__,
+                        )
                 meta_info.update(
                     {
                         "reasoning_tokens": recv_obj.reasoning_tokens[i],
@@ -5075,6 +6096,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 break
 
         await self.close_cache_accounting()
+        mm_receiver = getattr(self, "mm_receiver", None)
+        if mm_receiver is not None and hasattr(mm_receiver, "close_tokenizer_receiver"):
+            try:
+                await mm_receiver.close_tokenizer_receiver()
+            except Exception:
+                logger.warning("Failed to close EPD tokenizer receiver", exc_info=True)
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:
             self._subprocess_watchdog.stop()
@@ -5479,6 +6506,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         """Handle EPD-disaggregation mode encoding request."""
         if isinstance(obj, GenerateReqInput) and obj.contains_mm_input():
+            if self._decode_mm_metadata_only_eligible(obj):
+                obj.need_wait_for_mm_inputs = False
+                return
             # dispatch to encoder by default
             should_dispatch = True
             if get_disagg().enable_adaptive_dispatch_to_encoder:
@@ -5507,6 +6537,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         self.encoder_dispatch_ready[obj.rid] = dispatch_ready
             else:
                 obj.need_wait_for_mm_inputs = False
+
+            # _init_req_state cached the sub-requests before this decision.
+            # Only children that can use the tokenizer-side receiver should
+            # wait; marking text-only children would disable auto truncation.
+            if (
+                get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
+                and self.mm_processor is not None
+                and not obj.is_single
+            ):
+                for i in range(len(obj.rid)):
+                    child = obj[i]
+                    child.need_wait_for_mm_inputs = (
+                        obj.need_wait_for_mm_inputs and child.contains_mm_input()
+                    )
 
     def convert_to_span_attrs(
         self,

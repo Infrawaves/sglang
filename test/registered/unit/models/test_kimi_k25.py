@@ -1247,6 +1247,7 @@ def _bare_k3_processor():
     processor = object.__new__(KimiK3ImageProcessor)
     processor._image_preprocess_mode = "auto"
     processor._gpu_preprocess_budget_bytes = None
+    processor._preprocess_release_threshold_bytes = 512 * 1024 * 1024
     processor._log_preprocess_backend = False
     processor._video_gpu_frame_budget = None
     processor._video_gpu_queue_depth_limit = None
@@ -1604,7 +1605,7 @@ def test_kimi_k3_output_affecting_media_options_do_not_share_artifacts():
     )
 
 
-def test_kimi_k3_rejects_changed_feature_hash_for_same_artifact():
+def test_kimi_k3_replaces_changed_feature_hash_for_same_artifact():
     processor = _bare_k3_processor()
     processor.processor_fingerprint = "processor"
     processor.trust_mm_content_hashes = False
@@ -1623,12 +1624,13 @@ def test_kimi_k3_rejects_changed_feature_hash_for_same_artifact():
 
     processor._run_preprocess_and_build_artifact_batch = prepare
     try:
-        with pytest.raises(RuntimeError, match="feature hash changed"):
-            asyncio.run(processor.prepare_media_artifacts([image]))
+        (resolved,) = asyncio.run(processor.prepare_media_artifacts([image]))
     finally:
         processor.io_executor.shutdown()
 
-    assert key not in processor.mm_preprocess_cache
+    assert resolved == new
+    assert processor.mm_preprocess_cache.stats()["drifts"] == 1
+    assert processor.mm_preprocess_cache.pop(key) == new.cache_value()
 
 
 def test_kimi_k3_artifact_and_data_item_share_hash_resolution():
@@ -1992,7 +1994,9 @@ def test_kimi_k3_rejects_silently_dropped_images():
     processor = _bare_k3_processor()
     processor.mm_tokens = Mock()
     processor.mm_preprocess_cache = MultimodalPreprocessCache(0)
-    processor.load_mm_data = AsyncMock(return_value=SimpleNamespace(images=[object()]))
+    processor.load_mm_data = AsyncMock(
+        return_value=SimpleNamespace(images=[object()], videos=[])
+    )
 
     with pytest.raises(ValueError, match=r"expected 2 image\(s\).*loaded 1 image\(s\)"):
         asyncio.run(
@@ -2013,7 +2017,7 @@ def test_kimi_k3_uses_token_ids_to_preserve_media_boundaries():
     processor.use_cuda_ipc = True
     processor.fast_load_mm_data = AsyncMock(
         return_value=SimpleNamespace(
-            images=[object(), object()], input_ids=[1, 99, 2, 99, 3]
+            images=[object(), object()], videos=[], input_ids=[1, 99, 2, 99, 3]
         )
     )
     processor.load_mm_data = AsyncMock()
@@ -2074,7 +2078,7 @@ def test_kimi_k3_loads_mixed_media_and_preserves_source_order():
             image_data=["image-1"],
             input_text=[1, 99, 2, 99, 3],
             request_obj=SimpleNamespace(
-                video_data=["video-1"], modalities=["video", "image"]
+                rid="mixed-media", video_data=["video-1"], modalities=["video", "image"]
             ),
         )
     )

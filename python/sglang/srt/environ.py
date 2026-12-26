@@ -331,6 +331,11 @@ class Envs:
     # Overrides whether the reader frees its registration. Unset, the transport
     # decides (see deregister_memory_region).
     SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE = EnvBool(True)
+    # CUDA RDMA readers can trade a local copy per batch for one reusable
+    # registration of up to 256 MiB. Persistent reader registrations
+    # (SGLANG_ENABLE_REMOTE_INSTANCE_MR_RELEASE=0) and the NVLINK weight
+    # memory pool use direct registration even when staging is enabled.
+    SGLANG_ENABLE_REMOTE_INSTANCE_RDMA_STAGING = EnvBool(False)
     # HCAs for remote-instance weight transfers, same formats MOONCAKE_DEVICE
     # takes and falling back to it when unset. Separate because mooncake store
     # has to match the HCA the rest of the cluster handshakes on, while this
@@ -370,6 +375,10 @@ class Envs:
     # Name prefix of the usage accounting response headers on the kimi_k3 chat
     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
+    # Statistics window, in whole hours from 2 to 24, of the theoretical
+    # prompt-cache ledger (--cache-gt-redis-url). Workers sharing that Redis
+    # must use the same value; each window keeps its own keys.
+    SGLANG_CACHE_GT_WINDOW_HOURS = EnvInt(6)
     DISABLE_OPENAPI_DOC = EnvBool(False)
     SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is
@@ -397,10 +406,9 @@ class Envs:
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
     SGLANG_LOG_REQUEST_EXCEEDED_MS = EnvInt(-1)
-    # WARNING when chat tool schema validation (on the tokenizer worker's event
-    # loop) or request conversion on the in-process preprocessing thread
-    # (queueing excluded) takes at least this many ms; either delays the next
-    # token of every stream on that worker. <= 0 disables.
+    # Warn when tool schema validation or conversion takes at least this many ms.
+    # Set to 0 or less to disable warnings.
+    # Thread timing excludes queueing; process timing includes queueing and IPC.
     SGLANG_LOG_SLOW_PREPROCESSING_MS = EnvInt(200)
     # WARNING (with the blocking call's stack) when a tokenizer worker's event
     # loop stops running callbacks for at least this many ms. <= 0 disables.
@@ -540,6 +548,7 @@ class Envs:
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
+    SGLANG_DEBUG_MFU_METRICS = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E_SYNC = EnvBool(False)
@@ -938,6 +947,9 @@ class Envs:
     # K3 skips the Walle startup check and schema validation and passes raw
     # schemas directly to grammar construction.
     SGLANG_ENABLE_KIMI_K3_WALLE = EnvBool(True)
+    # Walle validateLevel (loose, lite, strict or ultra) for requests whose
+    # schema_validation_level is unset or unknown; prefill and decode must agree.
+    SGLANG_KIMI_K3_WALLE_LEVEL = EnvStr("lite")
     # Walle worker subprocesses per tokenizer worker process.
     SGLANG_KIMI_K3_WALLE_WORKERS = EnvInt(2)
     # A schema walle has not finished within this many seconds returns 503
@@ -1734,6 +1746,11 @@ class Envs:
     # materializing the full-vocab log-softmax. Escape hatch only; the two
     # paths are mathematically identical.
     SGLANG_ENABLE_FAST_INPUT_LOGPROBS = EnvBool(True)
+    # Compute speculative-decoding verify logprobs via a single-pass fused
+    # logsumexp/top-k Triton kernel instead of materializing full-vocab
+    # log-softmax. Opt-in (default False); deterministic inference always uses
+    # the eager log-softmax path.
+    SGLANG_ENABLE_FAST_SPEC_LOGPROBS = EnvBool(False)
 
     # ===================================================================
     # Deterministic inference and all-reduce
@@ -1947,6 +1964,9 @@ class Envs:
     # told apart only by their 62-bit pad sentinels: a match ending within the
     # first 3 tokens of a span is not collision-proof. Trusted traffic only.
     SGLANG_MM_DISABLE_REQUEST_CACHE_NAMESPACE = EnvBool(False)
+    # Namespace every multimodal request's KV by its media identities, even when
+    # its padding already carries them; disables text-prefix sharing across media.
+    SGLANG_FORCE_MM_KV_NAMESPACE = EnvBool(False)
     # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)
     # PD decode only: drop multimodal feature tensors in the tokenizer before
@@ -2093,22 +2113,90 @@ class Envs:
     SGLANG_ENCODER_MM_RECEIVER_MODE = EnvStr("http")
     SGLANG_ENCODER_RECV_TIMEOUT = EnvFloat(180.0)
     SGLANG_ENCODER_SEND_TIMEOUT = EnvFloat(180.0)
+    # Shorter per-send ZMQ timeout for zmq_to_tokenizer so a vanished P tokenizer
+    # cannot pin an encoder send-pool thread for the full 180s mooncake sweep TTL.
+    SGLANG_ENCODER_TOKENIZER_SEND_TIMEOUT = EnvFloat(15.0)
     SGLANG_ENCODER_HTTP_TIMEOUT = EnvFloat(1800.0)
     SGLANG_ENCODER_REQ_TIMEOUT = EnvFloat(180.0)
     SGLANG_ENCODER_DISPATCH_MIN_ITEMS = EnvInt(2)
     SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU = EnvBool(False)
+    # Video decode device on E: when unset, follows SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU
+    # (uses NVDEC via TorchCodec with automatic runtime CUDA->CPU fallback).
+    SGLANG_ENCODER_VIDEO_DECODE_USE_GPU = EnvBool(False)
     SGLANG_ENCODER_MAX_BATCH_SIZE = EnvInt(8)
     SGLANG_ENCODER_PREPROC_WORKERS = EnvInt(8)
     SGLANG_ENCODER_MM_LOAD_WORKERS = EnvInt(4)
     # EncoderBootstrapServer health-check tuning.  Interval == 0 disables it.
     SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL = EnvFloat(10.0)
-    SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT = EnvFloat(2.0)
+    SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_TIMEOUT = EnvFloat(5.0)
     # Seconds before permanently dropping an unhealthy encoder (0 = keep probing).
     SGLANG_ENCODER_BOOTSTRAP_EVICTED_TTL = EnvFloat(600.0)
     # Persistent receiver-side GPU embedding pool size for mooncake EPD transport.
     # 0 disables (per-request register/deregister). 4096 = 4GB default per TP
     SGLANG_EMBEDDING_POOL_SIZE_MB = EnvInt(4096)
     SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT = EnvInt(64)
+    # Binary EPD flow control. Each tokenizer bounds uploads across requests;
+    # the smaller per-materialization window keeps one large prompt from
+    # monopolizing it. Byte limits are logical encoded media in MiB, not RSS.
+    SGLANG_ENCODER_DISPATCH_WINDOW = EnvInt(8)
+    SGLANG_ENCODER_UPLOAD_MAX_ITEMS = EnvInt(64)
+    SGLANG_ENCODER_UPLOAD_MAX_MB = EnvInt(2048)
+    # Per encoder HTTP process, shared by all DP ranks. A timed-out forward
+    # remains charged until its worker finishes or the rank is retired.
+    SGLANG_ENCODER_INGRESS_MAX_MB = EnvInt(4096)
+    # P-side remote budget across all items, queue waits, allocations and
+    # retries in one materialization. Local fallback is outside this budget.
+    SGLANG_ENCODER_MATERIALIZE_TIMEOUT_S = EnvFloat(45.0)
+    # Encoder plain inflight-patch LB, fixed per-item timeout, retry, and
+    # request-level failure circuit breaker.
+    # Fixed per-item / video-slice encode timeout (seconds); bounded on P by
+    # SGLANG_ENCODER_RECV_TIMEOUT and on E by SGLANG_ENCODER_REQ_TIMEOUT and
+    # client_timeout_s + 1.0.
+    SGLANG_ENCODER_ITEM_TIMEOUT_S = EnvFloat(30.0)
+    # Binary demand items share this many extra attempts per materialization.
+    SGLANG_ENCODER_MAX_RETRIES = EnvInt(2)
+    SGLANG_ENCODER_FAIL_EVICT_THRESHOLD = EnvInt(5)
+    SGLANG_ENCODER_FAIL_EVICT_WINDOW_S = EnvFloat(30.0)
+    # Maximum patches per grouped video /encode_bin task before slicing into
+    # sub-groups across multiple E ranks/instances (<= 0 falls back to 90000).
+    SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES = EnvInt(90000)
+    # Control-plane encoder router (--encoder-router-url). P calls /allocate and
+    # /report_outcome with this timeout; after FAIL_THRESHOLD consecutive router
+    # failures P bypasses the router for COOLDOWN_S and dials --encoder-urls.
+    SGLANG_ENCODER_ROUTER_TIMEOUT_S = EnvFloat(0.5)
+    SGLANG_ENCODER_ROUTER_FAIL_THRESHOLD = EnvInt(3)
+    SGLANG_ENCODER_ROUTER_COOLDOWN_S = EnvFloat(10.0)
+    # Deprecated (kept for backwards compatibility; stateless multi-replica router
+    # uses engine-reported load + time-decayed local delta rather than leases).
+    SGLANG_ENCODER_ROUTER_LEASE_GRACE_S = EnvFloat(5.0)
+    # Router /health functionality probe interval (seconds; 0 disables).
+    SGLANG_ENCODER_ROUTER_HEALTH_CHECK_INTERVAL = EnvFloat(2.0)
+    # Router lightweight pure-memory GET /load polling interval (seconds; 0 disables).
+    SGLANG_ENCODER_ROUTER_LOAD_POLL_INTERVAL_S = EnvFloat(0.25)
+    # Exponential time-decay constant (seconds) for router-local sub-poll
+    # optimistic patch delta between engine load reports (<= 0 disables).
+    SGLANG_ENCODER_ROUTER_LOCAL_DELTA_TAU_S = EnvFloat(0.35)
+    # Stateless encoder router selection policy: "p2c" (Power-of-Two-Choices,
+    # prevents cross-replica thundering herd) or "min_load".
+    SGLANG_ENCODER_ROUTER_POLICY = EnvStr("p2c")
+    SGLANG_ENCODER_ROUTER_POLICY_CHOICES = EnvInt(2)
+    # E-side ZMQ PUB load publisher port (0 = auto ephemeral port advertised via
+    # GET /load and /health; > 0 = explicit TCP port; < 0 = disable publisher).
+    SGLANG_ENCODER_LOAD_PUB_PORT = EnvInt(0)
+    # Soft per-encoder inflight patch watermark for proactive router overflow
+    # shedding (enabled by default at 1_000_000 patches/E; set 0 to disable).
+    # When every healthy candidate encoder has load >= this threshold and P
+    # signals allow_overflow_reject=True (i.e. --epd-enable-local-fallback is
+    # on), /allocate immediately returns 503 (error="encoder_overloaded") so P
+    # falls back locally without waiting.
+    SGLANG_ENCODER_ROUTER_MAX_INFLIGHT_PATCHES = EnvInt(1_000_000)
+    # Opt-in EPD per-stage timing on E and P: one "EPD_STAGE <json>" log line
+    # per encode request / item / materialization plus the
+    # sglang:epd_stage_seconds histogram. Off: no extra work on any path.
+    SGLANG_EPD_STAGE_METRICS = EnvBool(False)
+    # Linked opt-in local fallback for EPD --language-only canary rollout.
+    # Default False omits vision_tower/mm_projector (~0.9 GiB/rank saved).
+    SGLANG_EPD_ENABLE_LOCAL_FALLBACK = EnvBool(False)
 
     # ===================================================================
     # Native gRPC server
@@ -2404,6 +2492,15 @@ class Envs:
     SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION = EnvBool(True)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
+    # Opt-in: the v2 indexer top-k takes the smallest positions among scores
+    # tied at the k-th place and writes positions in ascending order, -1 last,
+    # so its output depends on the scores only. Covers the ragged and packed
+    # prefill entries and the DCP decode merge, not the paged entry without DCP.
+    SGLANG_ENABLE_DSA_CANONICAL_TOPK = EnvBool(False)
+    # Opt-in: eager DCP prefill packs and unpacks the KV and index-K gathers
+    # with one per-forward row plan instead of per-request loops; every rank
+    # sends the same collective either way.
+    SGLANG_OPT_DSA_DCP_BATCHED_GATHER = EnvBool(False)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
@@ -2541,17 +2638,23 @@ class Envs:
     # kernels/ops/attention/dcp_push_combine.py.
     SGLANG_DCP_PUSH_COMBINE = EnvBool(True)
     SGLANG_DCP_PUSH_COMBINE_MAX_ROWS = EnvInt(_k31_gb_best(1536, 1024))
-    # Fuse the dense BF16 K3 o_proj with SP reduce-scatter and prefix addition,
-    # and the next layer's SP all-gather with its qkv_proj; keeps the residual
-    # stream token-sharded like SGLANG_K3_SP_ATTN_RES, whose fused collectives
-    # it replaces. Only enable with SGLANG_K3_SP_COLLECTIVE.
-    # NOTE: not wired into K3's layer_boundary path yet (v0.5.22+); has no
-    # effect on the model forward until re-integrated.
+    # Fuse the dense BF16 K3 o_proj with its reduce-scatter and prefix addition,
+    # and the next attention's all-gather with its qkv_proj: under SP (with
+    # SGLANG_K3_SP_COLLECTIVE) on every SP-MoE layer, under prefill CP with
+    # CP-TP group sharing on the KDA layers. Turns SGLANG_K3_SP_ATTN_RES on;
+    # batches the fused kernels do not take fall back to its fused collectives
+    # under SP, and to the CP collectives under prefill CP.
     SGLANG_K3_SP_GEMM_FUSION = EnvBool(False)
+    # The fused AG + qkv_proj (exit grid barrier) and o_proj + RS (cooperative
+    # launch) kernels need their whole grid co-resident. Keep a residency
+    # margin so every cluster can launch beside kernels on other streams
+    # (e.g. the PP stage NCCL send/recv).
+    SGLANG_K3_GEMM_RESERVED_SMS = EnvInt(2)
     # Keep K3's post-MoE residual stream token-sharded between consecutive
     # SP-MoE layers. The next attention-residual aggregation and snapshot
     # bank write run on the local shard, then only the normalized attention
     # input is all-gathered. Works with NCCL or SGLANG_K3_SP_COLLECTIVE.
+    # Also on when SGLANG_K3_SP_GEMM_FUSION is set.
     SGLANG_K3_SP_ATTN_RES = EnvBool(False)
     # Merge the router gate and routed_expert_down_proj weights so the K3 MoE
     # front reads hidden_states once, and run the top-k plus the bf16 cast in one
@@ -2729,6 +2832,10 @@ class Envs:
     # Per-source pixel limit above which Kimi GPU bicubic resize falls back to
     # CPU to avoid OOM on a GPU shared with weights/KV cache. Set <= 0 to disable.
     SGLANG_K3_MAX_GPU_RESIZE_PIXELS = EnvInt(512 * 1024 * 1024 // (4 * (1 + 4)))
+    # Use the two-stage demand metadata path on EPD language-only prefill
+    # (zmq_to_tokenizer) so K3 images/videos get origin-based identities and
+    # skip encoder calls when wholly covered by device/host/L3 prefix cache.
+    SGLANG_K3_EPD_DEMAND_ENCODE = EnvBool(True)
     # MiB of idle preprocessing cache the Kimi-K3 tokenizer may keep on its GPU,
     # which it shares with TP rank 0; above this, all of it goes back to the driver.
     SGLANG_K3_PREPROCESS_RELEASE_THRESHOLD_MB = EnvInt(512)

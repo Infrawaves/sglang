@@ -518,6 +518,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
+        # L3 KV extent of a completed prefetch; may exceed the loaded span when
+        # the hit was cut back to an earlier KDA state.
+        self.prefetch_storage_kv_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
@@ -2796,6 +2799,13 @@ class UnifiedRadixCache(BasePrefixCache):
         return handle in self.ongoing_prefetch
 
     def get_prefetch_prefix_hint(self, handle: CacheRequestHandle) -> Optional[int]:
+        if (
+            self.cache_controller is not None
+            and hasattr(self.cache_controller, "get_pp_prefetch_prefix_hint")
+            and self.cache_controller.pp_prefetch_decisions.get(handle.rid)
+            is PPPrefetchDecision.TICKETED
+        ):
+            return self.cache_controller.get_pp_prefetch_prefix_hint(handle.rid)
         info = self.ongoing_prefetch.get(handle)
         if info is not None:
             return info.operation.scheduler_prefix_hint
@@ -3034,6 +3044,11 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         else:
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
+        kv_end = operation.query_storage_kv_end
+        if kv_end is not None and not insert_result.host_insert_dropped:
+            self.prefetch_storage_kv_end_by_reqid[request] = kv_end
+        else:
+            self.prefetch_storage_kv_end_by_reqid.pop(request, None)
         if self.kda_l3_stats is not None:
             kda_l3_stats.log_load(
                 operation,
@@ -3150,6 +3165,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             self.prefetch_loaded_tokens_by_reqid[request] = 0
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
+            self.prefetch_storage_kv_end_by_reqid.pop(request, None)
             logger.warning(
                 "HiCache hybrid prefetch discarded req=%s reason=%s completed=%d "
                 "requested=%d kv_beliefs_kept_pages=%s kind=%s assume_stored=%d "
@@ -3310,6 +3326,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def pop_prefetch_loaded_tokens(self, request: CacheRequestHandle) -> int:
         self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
+        self.prefetch_storage_kv_end_by_reqid.pop(request, None)
         return self.prefetch_loaded_tokens_by_reqid.pop(request, 0)
 
     def pop_prefetch_loaded_span(
@@ -3321,6 +3338,15 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None),
         )
 
+    def pop_prefetch_storage_kv_end(self, request: CacheRequestHandle) -> Optional[int]:
+        return self.prefetch_storage_kv_end_by_reqid.pop(request, None)
+
+    def _preserve_revoked_query_kv_end(self, request, operation) -> None:
+        """Keep a rank-agreed KV endpoint when a Mamba miss revokes the read."""
+        kv_end = operation.query_storage_kv_end
+        if kv_end is not None and not operation.deadline_expired:
+            self.prefetch_storage_kv_end_by_reqid[request] = kv_end
+
     @rank_consensus(same_params=True)
     def _abandon_attempt(self, request: CacheRequestHandle) -> None:
         rid = request.rid
@@ -3329,6 +3355,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.linker.release_request(rid)
         self.prefetch_loaded_tokens_by_reqid.pop(request, None)
         self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
+        self.prefetch_storage_kv_end_by_reqid.pop(request, None)
         self.storage_prefetch_retries.cancel(rid)
         if (
             self.buffer_pipeline is not None
@@ -3606,8 +3633,8 @@ class UnifiedRadixCache(BasePrefixCache):
             request = operation.handle
             info = self.ongoing_prefetch.get(request)
             hit_tokens = operation.storage_hit_count
-            if info is None:
-                return True  # aborted/cleaned; nothing to retry
+            if info is None or info.operation is not operation:
+                return True  # aborted/cleaned/superseded; nothing to retry
             if operation.is_terminated():
                 self.revoke_pending_prefetch(request)
                 return True
@@ -3747,6 +3774,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     if hit_tokens > 0:
                         self.discard_storage_prefetch_accounting(request)
                     continue
+                if info.operation is not operation:
+                    continue
                 operation.scheduler_prefix_hint = operation.storage_start + hit_tokens
                 if hit_tokens > 0:
                     self._record_storage_prefetch_hit(request, hit_tokens)
@@ -3761,6 +3790,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         self._finish_storage_prefetch(
                             request, fulfilled_tokens=0, reason=reason
                         )
+                    self._preserve_revoked_query_kv_end(request, operation)
                     # The published (rank-agreed) hit count is the L3 verdict;
                     # without this, store misses never reach l3_miss_tokens.
                     self._account_prefetch_outcome(operation, revoked=True)
@@ -3770,6 +3800,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     continue
                 if hit_tokens < self.prefetch_threshold:
                     # Below-threshold hits are not worth the transfer.
+                    self._preserve_revoked_query_kv_end(request, operation)
                     self._account_prefetch_outcome(operation, revoked=True)
                     self._finish_storage_prefetch(
                         request, fulfilled_tokens=0, reason="below_threshold"

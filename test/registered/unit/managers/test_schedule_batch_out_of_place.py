@@ -462,5 +462,40 @@ class TestPrepareEncoderInfoExtendOutOfPlace(unittest.TestCase):
         _assert_snapshot_not_mutated(self, snapshot)
 
 
+def _biased_batch(bias_rows):
+    reqs = [
+        types.SimpleNamespace(
+            rid=str(i),
+            sampling_params=types.SimpleNamespace(
+                logit_bias={"5": -100.0} if i in bias_rows else None
+            ),
+            return_logprob=False,
+            grammar=None,
+            return_hidden_states_mode=CaptureHiddenMode.NULL,
+        )
+        for i in range(3)
+    ]
+    sampling_info = MagicMock(logit_bias=torch.zeros(3, 32))
+    return make_schedule_batch(
+        3,
+        reqs=reqs,
+        model_config=types.SimpleNamespace(is_encoder_decoder=False),
+        sampling_info=sampling_info,
+        device="cpu",
+    )
+
+
+class TestFilterBatchLogitBias(CustomTestCase):
+    def test_drops_logit_bias_with_the_last_biased_request(self):
+        batch = _biased_batch({0})
+        batch.filter_batch(keep_indices=[1, 2])
+        self.assertIsNone(batch.sampling_info.logit_bias)
+
+    def test_keeps_logit_bias_while_a_biased_request_remains(self):
+        batch = _biased_batch({0})
+        batch.filter_batch(keep_indices=[0, 2])
+        self.assertIsNotNone(batch.sampling_info.logit_bias)
+
+
 if __name__ == "__main__":
     unittest.main()

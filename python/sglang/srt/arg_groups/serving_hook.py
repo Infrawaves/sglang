@@ -902,9 +902,12 @@ def handle_multimodal_feature_transport(server_args: Any):
     if requested_transport == "cuda_vmm":
         if not get_platform().is_cuda:
             raise ValueError("--mm-feature-transport=cuda_vmm requires NVIDIA CUDA.")
-        if cfg.pp_size != 1:
+        if cfg.pp_size > 1 and (
+            cfg.dp_size != 1 or cfg.use_ray or cfg.pp_size % cfg.nnodes != 0
+        ):
             raise ValueError(
-                "--mm-feature-transport=cuda_vmm does not support pipeline parallelism."
+                "--mm-feature-transport=cuda_vmm with pipeline parallelism requires "
+                "PP0-local CUDA VMM consumers (dp=1, no Ray, pp_size divisible by nnodes)."
             )
         pool_budget_mb = envs.SGLANG_MM_FEATURE_CACHE_MB.get()
         handle_kind = "CUDA FABRIC" if cfg.nnodes > 1 else "POSIX FD"

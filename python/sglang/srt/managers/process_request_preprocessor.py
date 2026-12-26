@@ -21,18 +21,18 @@ still holds the GIL for most of its runtime, so a 300k-token prompt stalls the
 loop -- and with it the next token of every other request this worker streams
 -- by hundreds of milliseconds.
 
-``SGLANG_REQUEST_PREPROCESSOR_MODE=process`` runs the same conversion in
-dedicated child processes. Each child rebuilds the tokenizer, chat template and
-serving handler from the worker's config, so the loop only pays for handing the
-request over and taking the result back.
+With ``SGLANG_REQUEST_PREPROCESSOR_MODE=process``, each child rebuilds the tokenizer,
+chat template and serving handlers from the worker's config.
+Children replay the config overrides recorded when the pool started;
+later overrides stay in the parent.
 
-Fallbacks keep requests working rather than failing them: handlers that do not
-opt in (``supports_process_preprocessing``), a conversion that reads more of the
-HTTP request than its headers, a pool that fails to start or breaks, and a child
-whose tokenizer/template fingerprint differs from the parent's all use the
-in-process thread path. Children replay the config overrides the parent had
-recorded when the pool started (e.g. parsers resolved from the chat template);
-later overrides are not propagated.
+Handlers that opt in via ``supports_process_preprocessing`` offload request conversion.
+Non-Harmony Responses requests use the child's ``OpenAIServingChat`` handler
+for ``_process_messages`` only. Beam's lazy tool constraint cannot cross IPC,
+so the parent repeats that step on the in-process thread.
+
+Conversions also fall back to the thread if they need more than HTTP headers,
+if the pool or handler is unavailable, or if tokenizer or template fingerprints differ.
 """
 
 from __future__ import annotations
@@ -52,9 +52,15 @@ import traceback
 from array import array
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.protocol import (
+        ChatCompletionRequest,
+        MessageProcessingResult,
+    )
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
@@ -102,9 +108,10 @@ class _RemoteError(Exception):
 
 
 class _RemoteTraceback(Exception):
-    def __init__(self, tb: str):
+    def __init__(self, tb: str, original_cause: Optional[str] = None):
         super().__init__(tb)
         self.tb = tb
+        self.original_cause = original_cause
 
     def __str__(self) -> str:
         return self.tb
@@ -386,7 +393,19 @@ def _child_warmup(handler_classes: Sequence[type]):
     return fingerprint, os.getpid()
 
 
-def _child_convert(handler_cls: type, request: Any, raw_headers):
+def _child_error(exc: Exception) -> Tuple[Any, ...]:
+    original_cause = str(exc.__cause__) if exc.__cause__ is not None else None
+    return ("error", _portable_exception(exc), traceback.format_exc(), original_cause)
+
+
+def _timed_child_call(fn, *args):
+    # Local workers share the parent's monotonic clock. Include packing in execution.
+    started = time.monotonic_ns()
+    result = fn(*args)
+    return result, started, time.monotonic_ns()
+
+
+def _child_convert(handler_cls: type, request: Any, raw_headers=None):
     handler = _CHILD_STATE.handler(handler_cls)
     raw_request = None if raw_headers is None else _HeadersOnlyRequest(raw_headers)
     snapshot = _snapshot_request_state(request, _replayed_private_attrs(handler_cls))
@@ -395,7 +414,7 @@ def _child_convert(handler_cls: type, request: Any, raw_headers):
     except NeedsInProcessConversion as e:
         return ("fallback", str(e))
     except Exception as e:
-        return ("error", _portable_exception(e), traceback.format_exc())
+        return _child_error(e)
 
     if processed is request and snapshot is not None:
         processed_payload = ("changes", _collect_request_changes(request, snapshot))
@@ -408,13 +427,42 @@ def _child_convert(handler_cls: type, request: Any, raw_headers):
     return ("ok", adapted, packed_ids, processed_payload)
 
 
+def _child_process_messages(
+    handler_cls: type,
+    chat_request: Any,
+    is_multimodal: bool,
+    output_constrained: bool,
+):
+    handler = _CHILD_STATE.handler(handler_cls)
+    try:
+        result = handler._process_messages(
+            chat_request,
+            is_multimodal,
+            output_constrained=output_constrained,
+        )
+    except Exception as e:
+        return _child_error(e)
+
+    # Beam's lazy constraint cannot cross IPC, so the thread renders again.
+    # KimiK3Detector is not a ResponseTemplateToolDetector and skips this closure.
+    if result.message_start_tool_call_constraint is not None:
+        return (
+            "fallback",
+            "response_template message_start_tool_call_constraint is not picklable",
+        )
+
+    packed_ids = pack_token_ids(result.prompt_ids)
+    result.prompt_ids = []
+    return ("ok", result, packed_ids, chat_request.chat_template_kwargs)
+
+
 # ----------------------------------------------------------------------------
 # Parent (tokenizer worker) side
 # ----------------------------------------------------------------------------
 
 
 class ProcessRequestPreprocessor:
-    """Runs serving handlers' ``_convert_to_internal_request`` in child processes."""
+    """Runs serving handlers' ``_convert_to_internal_request`` and ``_process_messages`` in child processes."""
 
     def __init__(
         self,
@@ -481,7 +529,9 @@ class ProcessRequestPreprocessor:
             try:
                 fingerprint, pid = future.result()
             except BaseException as e:
-                self._disable(f"a preprocessor process failed to start: {e!r}")
+                self._disable(
+                    f"a preprocessor process failed to start: {e!r}", warmup_pool=pool
+                )
                 return
             if fingerprint != self._expected_fingerprint:
                 mismatched = sorted(
@@ -491,7 +541,8 @@ class ProcessRequestPreprocessor:
                 )
                 self._disable(
                     f"process {pid} built a different tokenizer/template than the "
-                    f"tokenizer worker (mismatched: {mismatched})"
+                    f"tokenizer worker (mismatched: {mismatched})",
+                    warmup_pool=pool,
                 )
                 return
             with self._lock:
@@ -513,8 +564,12 @@ class ProcessRequestPreprocessor:
                 on_warmup_done
             )
 
-    def _disable(self, reason: str) -> None:
+    def _disable(
+        self, reason: str, *, warmup_pool: ProcessPoolExecutor | None = None
+    ) -> None:
         with self._lock:
+            if warmup_pool is not None and warmup_pool is not self._pool:
+                return
             if self._disabled_reason is not None:
                 return
             self._disabled_reason = reason
@@ -524,6 +579,11 @@ class ProcessRequestPreprocessor:
             "Request preprocessor disabled, falling back to the in-process thread: %s",
             reason,
         )
+        # When CPython marks a pool broken, its manager owns teardown.
+        # It runs callbacks under the shutdown lock, so shutdown would deadlock.
+        # A warmup task can raise BrokenProcessPool on a healthy executor.
+        if warmup_pool is not None and warmup_pool._broken:
+            return
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -535,6 +595,9 @@ class ProcessRequestPreprocessor:
                 return
             self._restarts += 1
             restarts = self._restarts
+            self._pool = None
+            self._ready = False
+        pool.shutdown(wait=False, cancel_futures=True)
         if restarts > _MAX_POOL_RESTARTS:
             self._disable(
                 f"the process pool broke {restarts} times; last error: {exc!r}"
@@ -547,8 +610,10 @@ class ProcessRequestPreprocessor:
             restarts,
             _MAX_POOL_RESTARTS,
         )
-        pool.shutdown(wait=False, cancel_futures=True)
-        self._start_pool()
+        try:
+            self._start_pool()
+        except Exception as e:  # noqa: BLE001 - restart is best effort
+            self._disable(f"failed to restart the process pool: {e!r}")
 
     def shutdown(self) -> None:
         with self._lock:
@@ -565,29 +630,34 @@ class ProcessRequestPreprocessor:
 
     # -- requests ----------------------------------------------------------------
 
-    async def convert(
-        self, handler: Any, request: Any, raw_request: Any
-    ) -> Optional[Tuple[Any, Any]]:
-        """``handler._convert_to_internal_request(request, raw_request)`` in a child.
-
-        Returns None when the caller should run the conversion in-process instead.
-        Conversion errors are re-raised here with the same type the in-process
-        path would raise (ValueError, HTTPException, ...).
-        """
+    async def _run_in_pool(
+        self,
+        fn: Callable,
+        handler_cls: type,
+        request: Any,
+        *args: Any,
+        api: str,
+        raw_request: Any = None,
+    ) -> Optional[Tuple[Any, ...]]:
         pool = self._pool
-        if pool is None or not self.accepts(handler):
-            if pool is not None and type(handler) in self._handler_classes:
-                self._warn_once(
-                    "not-ready",
-                    "Request preprocessor processes are not ready yet; converting "
-                    "on the in-process thread until they are.",
-                )
+        if pool is None or handler_cls not in self._handler_classes:
+            return None
+        if not self.ready:
+            self._warn_once(
+                "not-ready",
+                "Request preprocessor processes are not ready yet; converting "
+                "on the in-process thread until they are.",
+            )
             return None
         try:
-            headers = snapshot_headers(raw_request)
-            result = await asyncio.get_running_loop().run_in_executor(
-                pool, _child_convert, type(handler), request, headers
+            if raw_request is not None:
+                args += (snapshot_headers(raw_request),)
+            loop = asyncio.get_running_loop()
+            submitted = time.monotonic_ns()
+            result, started, finished = await loop.run_in_executor(
+                pool, _timed_child_call, fn, handler_cls, request, *args
             )
+            received = time.monotonic_ns()
         except BrokenProcessPool as e:
             self._handle_broken_pool(pool, e)
             return None
@@ -595,9 +665,10 @@ class ProcessRequestPreprocessor:
             raise
         except Exception as e:
             self._warn_once(
-                ("convert-error", type(e)),
-                "Out-of-process request conversion failed (%r); using the "
+                (api, type(e)),
+                "Out-of-process %s failed (%r); using the "
                 "in-process thread for this request.",
+                "request conversion" if api == "chat" else "message processing",
                 e,
             )
             return None
@@ -611,8 +682,45 @@ class ProcessRequestPreprocessor:
             )
             return None
         if status == "error":
-            _, exc, remote_tb = result
-            raise _local_exception(exc) from _RemoteTraceback(remote_tb)
+            _, exc, remote_tb, original_cause = result
+            raise _local_exception(exc) from _RemoteTraceback(
+                remote_tb, original_cause=original_cause
+            )
+
+        threshold_ms = envs.SGLANG_LOG_SLOW_PREPROCESSING_MS.get()
+        total_ms = (received - submitted) / 1_000_000
+        if threshold_ms > 0 and total_ms >= threshold_ms:
+            logger.warning(
+                "Slow request conversion in process pool: "
+                "total_ms=%.3f ms, api=%s, rid=%s, queue_ms=%.3f, "
+                "execution_ms=%.3f, return_ms=%.3f",
+                total_ms,
+                api,
+                getattr(request, "rid", None),
+                (started - submitted) / 1_000_000,
+                (finished - started) / 1_000_000,
+                (received - finished) / 1_000_000,
+            )
+        return result
+
+    async def convert(
+        self, handler: Any, request: Any, raw_request: Any
+    ) -> Optional[Tuple[Any, Any]]:
+        """``handler._convert_to_internal_request(request, raw_request)`` in a child.
+
+        Returns None when the caller should run the conversion in-process instead.
+        Conversion errors are re-raised here with the same type the in-process
+        path would raise (ValueError, HTTPException, ...).
+        """
+        result = await self._run_in_pool(
+            _child_convert,
+            type(handler),
+            request,
+            raw_request=raw_request,
+            api="chat",
+        )
+        if result is None:
+            return None
 
         _, adapted, packed_ids, (kind, value) = result
         if packed_ids is not None:
@@ -624,3 +732,29 @@ class ProcessRequestPreprocessor:
         else:
             processed = value
         return adapted, processed
+
+    async def process_messages(
+        self,
+        chat_request: ChatCompletionRequest,
+        is_multimodal: bool,
+        *,
+        output_constrained: bool = False,
+    ) -> Optional[MessageProcessingResult]:
+        """Replay template defaults on the request, or return None for thread fallback."""
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+
+        result = await self._run_in_pool(
+            _child_process_messages,
+            OpenAIServingChat,
+            chat_request,
+            is_multimodal,
+            output_constrained,
+            api="responses",
+        )
+        if result is None:
+            return None
+
+        _, processed, packed_ids, chat_template_kwargs = result
+        processed.prompt_ids = unpack_token_ids(packed_ids)
+        chat_request.chat_template_kwargs = chat_template_kwargs
+        return processed

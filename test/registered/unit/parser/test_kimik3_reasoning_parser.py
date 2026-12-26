@@ -319,6 +319,24 @@ def _stream_with_finish(detector: KimiK3Detector, chunks: list[str]) -> tuple[st
     return reasoning + result.reasoning_text, content + result.normal_text
 
 
+@pytest.mark.parametrize("stream_reasoning", [False, True])
+@pytest.mark.parametrize(
+    ("text", "reasoning", "content"),
+    [
+        ("plan<|close|>", "plan", ""),
+        ("plan" + THINK_CLOSE + RESPONSE_OPEN[:8], "plan", ""),
+        ("plan" + THINK_CLOSE + '["a<|close|>', "plan", '["a<|close|>'),
+        (THINK_CLOSE + "42" + RESPONSE_CLOSE[:6], "", "42"),
+        (THINK_CLOSE + RESPONSE_OPEN + "null" + RESPONSE_CLOSE, "", "null"),
+    ],
+)
+def test_json_channel_boundaries(text, reasoning, content, stream_reasoning):
+    detector = KimiK3Detector(json_answer=True, stream_reasoning=stream_reasoning)
+    assert _stream_with_finish(detector, list(text)) == (reasoning, content)
+    result = KimiK3Detector(json_answer=True).detect_and_parse(text)
+    assert (result.reasoning_text, result.normal_text) == (reasoning, content)
+
+
 @pytest.mark.parametrize(
     ("text", "reasoning", "content"),
     [
