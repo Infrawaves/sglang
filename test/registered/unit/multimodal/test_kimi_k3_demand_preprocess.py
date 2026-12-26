@@ -511,3 +511,9 @@ def test_process_mm_data_async_offloads_video_sha256_to_io_executor(processor):
     hash_tid, hashed_obj = observed_hashes[0]
     assert hash_tid != loop_tid
     assert hashed_obj is payload
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

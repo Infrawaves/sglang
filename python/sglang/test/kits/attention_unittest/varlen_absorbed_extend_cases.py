@@ -6,9 +6,6 @@ use_varlen_absorbed predicate (is_in_tc_piecewise_cuda_graph() vs
 is_in_breakable_cuda_graph()). Only the capture-mode kwarg and the case-name
 prefix differ, so both files import from here instead of maintaining two
 copies of the same case list and assertions.
-
-Leading underscore keeps this out of the test collector: it has no
-TestCase subclasses of its own.
 """
 
 from __future__ import annotations

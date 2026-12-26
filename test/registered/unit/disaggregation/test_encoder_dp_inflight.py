@@ -27,8 +27,9 @@ from sglang.srt.managers.io_struct import (
     async_sock_send,
     wrap_as_pickle,
 )
-from sglang.srt.utils.common import safe_pickle_loads
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.network import get_zmq_socket
+from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -265,14 +266,14 @@ def test_encode_bin_scheduled_delivery(dp, backend, modality):
             stack.callback(enc.context.destroy, linger=0)
             stack.callback(enc._get_zmq_wait_executor().shutdown)
             stack.push_async_callback(sched.stop)
-            config = SimpleNamespace(encoder_transfer_backend=backend)
             stack.enter_context(
-                patch.multiple(
+                get_context().override_server_args(encoder_transfer_backend=backend)
+            )
+            stack.enter_context(
+                patch.object(
                     encoder_server,
-                    get_disagg=lambda: config,
-                    meta_registry=encoder_server.EncoderMetaRegistry(
-                        wait_timeout=2, sweep_timeout=2
-                    ),
+                    "meta_registry",
+                    encoder_server.EncoderMetaRegistry(wait_timeout=2, sweep_timeout=2),
                 )
             )
             dispatcher = None
@@ -296,7 +297,6 @@ def test_encode_bin_scheduled_delivery(dp, backend, modality):
                     encoder=enc,
                     encoder_scheduler=sched,
                     dp_dispatcher=dispatcher,
-                    get_disagg=lambda: config,
                 )
             )
             pulls = [
@@ -720,3 +720,9 @@ def test_dp_worker_generation_scopes_release_and_result():
                 assert not reply.get("_error")
 
     asyncio.run(run())
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

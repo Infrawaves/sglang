@@ -4800,3 +4800,9 @@ def test_exhausted_retry_skips_upload_queue():
             await receiver.close_tokenizer_receiver()
 
     asyncio.run(run())
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

@@ -1378,3 +1378,9 @@ def test_t1_fb_01_no_encoder_available_does_not_reset_or_reopen_breaker():
             await e_runner.cleanup()
 
     asyncio.run(run())
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

@@ -850,3 +850,7 @@ def test_52502_kimi_k3_architectures_in_language_model_only():
         "KimiK31ForConditionalGeneration",
     ):
         assert arch in ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

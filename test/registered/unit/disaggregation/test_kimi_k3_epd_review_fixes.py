@@ -2134,3 +2134,9 @@ def test_r5_08_parallel_sampling_releases_template_gpu_features_before_generatio
         assert alive_during_wait[1:] == [False, False]
 
     asyncio.run(run())
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

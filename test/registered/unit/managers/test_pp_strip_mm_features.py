@@ -208,3 +208,11 @@ def test_pp_strip_text_only_fast_path_returns_same_list():
     req = _make_tokenized_req("req-text", None)
     reqs = [req]
     assert strip_mm_features_for_pp_next_stage(reqs) is reqs
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__]))

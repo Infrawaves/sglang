@@ -1,5 +1,6 @@
 """DFLASH verify probability bucketing and padded-row semantics."""
 
+import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -179,3 +180,7 @@ class TestDflashVerifyProbsBuckets(CustomTestCase):
         expected = dflash_verify_bs_bucket(bs) * draft * vocab * 4
         self.assertEqual(seen["target"].untyped_storage().nbytes(), expected)
         self.assertEqual(seen["draft"].untyped_storage().nbytes(), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,7 @@ Kimi-K3.1 implements it, on the flashmla_kv or prims_ts DSA backend.
 HiCache storage must isolate each DCP shard.
 """
 
+import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -398,3 +399,7 @@ class TestMegaMoeBudgetWithPrefillCpAndDcp(CustomTestCase):
 
     def test_prefill_cp_without_dcp_keeps_the_even_split(self):
         self._validate(2048, dcp_size=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

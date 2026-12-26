@@ -927,3 +927,9 @@ def test_router_overloaded_item_overlaps_local_fallback_with_remote_item(monkeyp
             reset_context()
 
     asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

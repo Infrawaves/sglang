@@ -1266,3 +1266,9 @@ def test_encoder_preprocessor_video_decode_follows_gpu_flag_and_defaults():
     assert TokenizerManager._resolve_epd_video_group_max_patches() == 90000
     with envs.SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES.override(0):
         assert TokenizerManager._resolve_epd_video_group_max_patches() == 90000
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

@@ -916,3 +916,9 @@ def test_stale_reply_releases_precomputed_embeddings_proxies():
     scheduler.handle_images_ready(reply)
     stale_item.release_transport_proxies.assert_called_once_with()
     assert stale_item.precomputed_embeddings is None
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

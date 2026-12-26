@@ -191,3 +191,11 @@ def test_p_attaches_item_stages_and_logs_one_record(caplog):
     assert record["side"] == "p" and record["req_id"] == "req"
     assert record["n_items"] == 1 and record["critical_item"] == 0
     assert record["items"][0]["e"] == E_STAGE
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__]))

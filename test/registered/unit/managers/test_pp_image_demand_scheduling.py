@@ -996,3 +996,9 @@ def test_pp0_tp_ranks_sync_staggered_storage_hint_via_broadcast():
     assert r1.mm_demand.pending == {0: (0,)}
     assert r0.mm_demand.status == r1.mm_demand.status == [ImageDemandStatus.REQUESTED]
     assert r0.mm_demand.next_materialization_id == r1.mm_demand.next_materialization_id == 1
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))
