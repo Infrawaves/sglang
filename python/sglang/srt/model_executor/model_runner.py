@@ -46,6 +46,7 @@ from sglang.srt.configs.model_execution import (
     build_moe_backends,
     entry_leaf_values,
     model_execution_config,
+    resolve_role_load_format,
 )
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
@@ -1660,7 +1661,10 @@ class ModelRunner:
             from sglang.srt.model_loader.loader import resolve_model_shared_experts
 
             moe_backends = build_moe_backends(self.model_role)
-            with get_model().override(moe_backends=moe_backends):
+            with (
+                self._load_format_scope(draft_load_format),
+                get_model().override(moe_backends=moe_backends),
+            ):
                 shared_experts = resolve_model_shared_experts(
                     self.model_config, self.load_config
                 )
@@ -1668,6 +1672,7 @@ class ModelRunner:
                 moe_backends=moe_backends,
                 shared_experts=shared_experts,
                 quantization=self.model_config.quantization,
+                load_format=draft_load_format,
             )
         try:
             with self._load_format_scope(draft_load_format), self.model_context():
@@ -1929,27 +1934,13 @@ class ModelRunner:
         return get_model().override(load_format=load_format)
 
     def _resolve_draft_load_format(self) -> Optional[str]:
-        """``--speculative-draft-load-format``, for a draft runner only.
-
-        The draft loads its own checkpoint, so its load format is this runner's
-        own resolved value; the target keeps ``--load-format``.
-        """
+        """Use the draft's selection, including when no scheduler built a table."""
         if not self.is_draft_worker:
             return None
-        load_format = get_spec().speculative_draft_load_format
-        if load_format is not None:
-            logger.info(f"Using draft model load_format: '{load_format}'")
-            return load_format
-        if get_model().load_format == "remote_instance":
-            # Inheriting it would send the draft to the seed for weights that
-            # are not there: the seed publishes the target's, keyed by a tp_rank
-            # the draft shares. Its own checkpoint is on disk.
-            logger.info(
-                "Draft model falls back to load_format 'auto': the target's "
-                "'remote_instance' does not carry the draft's weights."
-            )
-            return "auto"
-        return load_format
+        entry = self._execution_config()
+        if entry is not None and entry.load_format is not None:
+            return entry.load_format
+        return resolve_role_load_format(self.model_role)
 
     def configure_kv_cache_dtype(self):
         spec_algorithm = getattr(self, "spec_algorithm", None)

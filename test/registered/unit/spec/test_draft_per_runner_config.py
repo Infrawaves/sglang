@@ -10,7 +10,16 @@ one constructor each — so they travel as arguments to the runner that owns the
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
+import torch
+
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    resolve_model_execution_configs,
+)
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.layers.moe.utils import initialize_moe_config
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.model_runner import (
     ModelRunner,
@@ -22,6 +31,7 @@ from sglang.srt.model_executor.model_runner_components.attention_backend_setup i
 from sglang.srt.runtime_context import (
     get_context,
     get_model,
+    install_model_execution_configs,
     remote_instance_transfer_engine_enabled,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -39,16 +49,81 @@ class TestDraftPerRunnerConfig(CustomTestCase):
 
     # -- the draft load format is the draft runner's own resolved value --------
 
-    def _load_format_of(self, *, is_draft_worker: bool):
-        runner = ModelRunner.__new__(ModelRunner)
-        runner.is_draft_worker = is_draft_worker
-        return runner._resolve_draft_load_format()
+    def test_remote_target_draft_loader_and_weight_guard_agree(self):
+        """A local draft must not inherit the target's remote weight registration."""
+        from transformers import LlamaConfig
+
+        from sglang.srt.kernel_plugins.nvidia.binding import _weight_addresses_published
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            build_load_config,
+        )
+
+        hf_config = LlamaConfig(architectures=["LlamaForCausalLM"])
+        config = SimpleNamespace(
+            dtype=torch.bfloat16,
+            quantization=None,
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+            linear_attn_registry_result=None,
+        )
+        for target, draft, seed, expected, protected in (
+            ("remote_instance", None, False, "auto", False),
+            ("remote_instance", "auto", False, "auto", False),
+            ("remote_instance", "safetensors", False, "safetensors", False),
+            ("remote_instance", "runai_streamer", False, "runai_streamer", False),
+            ("remote_instance", "remote_instance", False, "remote_instance", True),
+            ("safetensors", None, False, "safetensors", False),
+            ("auto", "remote_instance", False, "remote_instance", True),
+            ("remote_instance", None, True, "auto", True),
+            ("auto", None, True, "auto", True),
+        ):
+            with (
+                self.subTest(target=target, draft=draft, seed=seed),
+                get_context().override_server_args(
+                    device="cpu",
+                    load_format=target,
+                    speculative_draft_load_format=draft,
+                    remote_instance_weight_loader_start_seed_via_transfer_engine=seed,
+                ) as args,
+                mock.patch(
+                    "sglang.srt.model_loader.loader.resolve_model_shared_experts",
+                    return_value=SharedExpertsConfig(),
+                ) as select,
+            ):
+                initialize_moe_config()
+                entries = resolve_model_execution_configs(
+                    {ModelRole.TARGET: config, ModelRole.DRAFT: config}
+                )
+                self.assertEqual(
+                    [call.args[1].load_format for call in select.call_args_list],
+                    [target, expected],
+                )
+                install_model_execution_configs(entries)
+                runner = self._runner(is_draft_worker=True)
+                load = build_load_config(
+                    server_args=args,
+                    tp_rank=0,
+                    load_format=runner._resolve_draft_load_format(),
+                    remote_instance_weight_transporter_engine=None,
+                    remote_instance_weight_transporter_session_id="",
+                    draft_model_idx=None,
+                    weight_cache_mode="off",
+                    weight_cache_socket=None,
+                )
+                self.assertEqual(load.load_format, expected)
+                with runner.model_context():
+                    self.assertEqual(get_model().load_format, expected)
+                    self.assertEqual(_weight_addresses_published("draft"), protected)
+                self.assertEqual(get_model().load_format, target)
+                self.assertEqual(
+                    _weight_addresses_published("target"),
+                    seed or target == "remote_instance",
+                )
 
     def test_the_draft_format_is_published_while_the_draft_loads(self):
         """Model code reads the load format off the bag as it builds."""
         self._seed(load_format="auto", speculative_draft_load_format="dummy")
-        runner = ModelRunner.__new__(ModelRunner)
-        runner.is_draft_worker = True
+        runner = self._runner(is_draft_worker=True)
 
         with runner._load_format_scope(runner._resolve_draft_load_format()):
             self.assertEqual(get_model().load_format, "dummy")
@@ -56,8 +131,7 @@ class TestDraftPerRunnerConfig(CustomTestCase):
 
     def test_the_target_load_never_shifts_the_published_format(self):
         self._seed(load_format="auto", speculative_draft_load_format="dummy")
-        runner = ModelRunner.__new__(ModelRunner)
-        runner.is_draft_worker = False
+        runner = self._runner(is_draft_worker=False)
 
         with runner._load_format_scope(runner._resolve_draft_load_format()):
             self.assertEqual(get_model().load_format, "auto")

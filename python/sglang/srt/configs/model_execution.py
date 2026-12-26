@@ -12,6 +12,7 @@ import contextlib
 import copy
 import enum
 import functools
+import logging
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping, Optional
 
@@ -37,6 +38,8 @@ from sglang.srt.layers.moe.utils import (
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+logger = logging.getLogger(__name__)
 
 
 class ModelRole(enum.Enum):
@@ -64,6 +67,9 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     # This model's resolved quantization method, bound as
     # ``get_model().quantization`` in its scope (None when unquantized).
     quantization: Optional[str] = None
+    # Checkpoint format before any IPC cache wrapper. Native backends and
+    # partial entries may have no loader to select.
+    load_format: Optional[str] = None
 
 
 def resolve_model_execution_configs(
@@ -133,20 +139,47 @@ def _recurrent_state_config(
     return {role: target for role in model_configs}
 
 
+def resolve_role_load_format(role: ModelRole) -> str:
+    """Choose the checkpoint format before probing or constructing the loader."""
+    from sglang.srt.runtime_context import get_model, get_spec
+
+    if role is ModelRole.DRAFT:
+        draft_format = get_spec().speculative_draft_load_format
+        if draft_format is not None:
+            logger.info("Using draft model load_format: '%s'", draft_format)
+            return draft_format
+        if get_model().load_format == "remote_instance":
+            # The seed publishes only target weights under the shared TP rank.
+            logger.info(
+                "Draft model falls back to load_format 'auto': the target's "
+                "'remote_instance' does not carry the draft's weights."
+            )
+            return "auto"
+    return get_model().load_format
+
+
 def _with_moe_and_layout(
     role: ModelRole, model_config: ModelConfig, entry: ModelExecutionConfig
 ) -> ModelExecutionConfig:
     moe_backends = build_moe_backends(role)
+    load_format = resolve_role_load_format(role)
     return msgspec.structs.replace(
         entry,
         moe_backends=moe_backends,
-        shared_experts=resolve_role_shared_experts(role, model_config, moe_backends),
+        load_format=load_format,
+        shared_experts=resolve_role_shared_experts(
+            role, model_config, moe_backends, load_format=load_format
+        ),
         quantization=model_config.quantization,
     )
 
 
 def resolve_role_shared_experts(
-    role: ModelRole, model_config: ModelConfig, moe_backends: MoeBackends
+    role: ModelRole,
+    model_config: ModelConfig,
+    moe_backends: MoeBackends,
+    *,
+    load_format: Optional[str] = None,
 ) -> SharedExpertsConfig:
     """The role's shared-expert layout, asked of its model class under the MoE
     choices its layers are built with, with the quant config its loader builds
@@ -156,18 +189,17 @@ def resolve_role_shared_experts(
         legacy_gpu_dtype,
     )
     from sglang.srt.model_loader.loader import resolve_model_shared_experts
-    from sglang.srt.runtime_context import get_device, get_model, get_spec
+    from sglang.srt.runtime_context import get_device, get_model
 
-    load_format = (
-        get_spec().speculative_draft_load_format if role is ModelRole.DRAFT else None
-    )
+    if load_format is None:
+        load_format = resolve_role_load_format(role)
     # The runner builds the model in the dtype this device supports; its quant
     # config is validated against that dtype, so resolve with the same one.
     runner_dtype = legacy_gpu_dtype(get_device().device)
     if runner_dtype is not None:
         model_config = copy.copy(model_config)
         model_config.dtype = runner_dtype
-    with get_model().override(moe_backends=moe_backends):
+    with get_model().override(moe_backends=moe_backends, load_format=load_format):
         return resolve_model_shared_experts(
             model_config, build_model_selection_load_config(load_format)
         )
@@ -271,6 +303,8 @@ def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
     }
     if entry is not None:
         values["quantization"] = entry.quantization
+        if entry.load_format is not None:
+            values["load_format"] = entry.load_format
     if entry is not None and entry.shared_experts is not None:
         values["shared_experts"] = entry.shared_experts
     if entry is not None and entry.moe_backends is not None:
