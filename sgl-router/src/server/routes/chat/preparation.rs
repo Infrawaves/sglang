@@ -953,6 +953,25 @@ fn caller_token_rows(input: &Value) -> Option<Vec<Vec<u32>>> {
     }
 }
 
+/// Pydantic's lax bool for JSON values, matching the processor's crate-private
+/// pydantic_bool. An invalid value is distinct from false and from omission.
+fn worker_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => match n.as_f64()? {
+            0.0 => Some(false),
+            1.0 => Some(true),
+            _ => None,
+        },
+        Value::String(s) if s.len() <= 5 => match s.to_ascii_lowercase().as_str() {
+            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
+            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Routing and sampling fields retained by the lightweight request parser.
 #[derive(Debug, Default)]
 pub(super) struct RoutingFields {
@@ -1134,6 +1153,7 @@ enum RequestKey {
     /// The Responses API request ID (`request_id`).
     RequestId,
     CacheAccounting,
+    TopLogprobs,
     StreamOptions,
     Prompt,
     Messages,
@@ -1155,6 +1175,7 @@ impl RequestKey {
                 | Self::Prompt
                 | Self::Messages
                 | Self::CacheAccounting
+                | Self::TopLogprobs
                 | Self::StreamOptions
                 | Self::ReturnRoutedExperts
                 | Self::RoutedExpertsStartLen
@@ -1180,6 +1201,7 @@ impl<'de> Deserialize<'de> for RequestKey {
                 Ok(match v {
                     "stream" => RequestKey::Routing(RoutingKey::Stream),
                     "stream_options" => RequestKey::StreamOptions,
+                    "top_logprobs" => RequestKey::TopLogprobs,
                     "cache_user_id" | "prompt_cache_options" => RequestKey::CacheAccounting,
                     "model" => RequestKey::Routing(RoutingKey::Model),
                     "max_tokens" => RequestKey::Routing(RoutingKey::MaxTokens),
@@ -1205,7 +1227,7 @@ impl<'de> Deserialize<'de> for RequestKey {
 
 struct RoutingFieldsVisitor {
     read_sampling: bool,
-    responses: bool,
+    path: &'static str,
 }
 
 impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
@@ -1221,8 +1243,10 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
     ) -> Result<RoutingFields, M::Error> {
         let mut fields = RoutingFields::default();
         let mut seen_routing_keys = 0u8;
+        let mut has_top_logprobs = false;
+        let mut coerced_off = false;
         while let Some(key) = map.next_key::<RequestKey>()? {
-            match key.for_responses(self.responses) {
+            match key.for_responses(self.path == RESPONSES_PATH) {
                 RequestKey::Routing(field) => {
                     if seen_routing_keys & field.bit() != 0 {
                         return Err(serde::de::Error::custom(format_args!(
@@ -1280,14 +1304,23 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                         fields.worker_only = Some("cache_accounting");
                     }
                 }
+                RequestKey::TopLogprobs => {
+                    has_top_logprobs = map.next_value::<Option<IgnoredAny>>()?.is_some();
+                }
                 RequestKey::StreamOptions => {
                     let options = map.next_value::<Value>()?;
-                    // Leave coercion and validation of non-boolean values to the worker.
                     for key in [
                         "include_internal_content",
                         "include_internal_token_positions",
                     ] {
-                        if !options[key].is_null() && options[key] != false {
+                        let value = &options[key];
+                        if value.is_null() || value == false {
+                            continue;
+                        }
+                        if self.path == CHAT_PATH && worker_bool(value) == Some(false) {
+                            coerced_off = true;
+                        } else {
+                            // True needs the native stream. Invalid input needs worker validation.
                             fields.worker_only.get_or_insert(key);
                             break;
                         }
@@ -1299,6 +1332,11 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                 }
             }
         }
+        // A coerced false can now lower, except when the worker must still check
+        // top_logprobs against its vocabulary (unavailable in OpenAiSettings).
+        if coerced_off && has_top_logprobs {
+            fields.worker_only.get_or_insert("top_logprobs");
+        }
         Ok(fields)
     }
 }
@@ -1307,7 +1345,7 @@ impl<'de> Deserialize<'de> for RoutingFields {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         d.deserialize_map(RoutingFieldsVisitor {
             read_sampling: true,
-            responses: false,
+            path: GENERATE_PATH,
         })
     }
 }
@@ -1315,14 +1353,14 @@ impl<'de> Deserialize<'de> for RoutingFields {
 fn parse_fields(
     body: &[u8],
     read_sampling: bool,
-    responses: bool,
+    path: &'static str,
 ) -> Result<RoutingFields, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_slice(body);
     let fields = serde::Deserializer::deserialize_map(
         &mut de,
         RoutingFieldsVisitor {
             read_sampling,
-            responses,
+            path,
         },
     )?;
     de.end()?;
@@ -1552,19 +1590,24 @@ pub(super) fn append_fields(body: &Bytes, fields: &[(&str, String)]) -> Option<B
 /// decode only when prefill computed one. Decode returns logprobs for
 /// `stream_options.include_internal_content` even when the client did not ask
 /// for them, so prefill is asked too -- for the selected logprob only, as decode.
-pub(super) fn pd_prefill_body(body: &Bytes) -> Result<Bytes, ApiError> {
+pub(super) fn pd_prefill_body(path: &str, body: &Bytes) -> Result<Bytes, ApiError> {
     let mut value: Value = serde_json::from_slice(body).map_err(|_| invalid_request())?;
     let Some(fields) = value.as_object_mut() else {
         return Ok(body.clone());
     };
-    fields.insert("stream".into(), Value::Bool(false));
+    let stream = fields.insert("stream".into(), Value::Bool(false));
     let stream_options = fields.remove("stream_options");
-    let internal_content = stream_options
-        .as_ref()
-        .and_then(|options| options.get("include_internal_content"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    if internal_content && fields.get("logprobs").and_then(Value::as_bool) != Some(true) {
+    // Completions uses an integer logprobs count. Only streaming Chat has
+    // selected-only internal logprobs, and only a missing flag defaults to false.
+    if path == CHAT_PATH
+        && stream == Some(Value::Bool(true))
+        && stream_options
+            .as_ref()
+            .and_then(|o| o.get("include_internal_content"))
+            .and_then(worker_bool)
+            == Some(true)
+        && fields.get("logprobs").map_or(Some(false), worker_bool) == Some(false)
+    {
         fields.insert("logprobs".into(), Value::Bool(true));
         fields.remove("top_logprobs");
     }
@@ -2134,13 +2177,12 @@ pub(super) fn parse_request_fields(
     body: &Bytes,
     path: &'static str,
 ) -> Result<RoutingFields, ApiError> {
-    let responses = path == RESPONSES_PATH;
-    let err = match parse_fields(body, true, responses) {
+    let err = match parse_fields(body, true, path) {
         Ok(fields) => return Ok(fields),
         Err(e) => e,
     };
     // Retry without numeric conversion so sampling rules can handle values such as 1e400.
-    if let Ok(fields) = parse_fields(body, false, responses) {
+    if let Ok(fields) = parse_fields(body, false, path) {
         return Ok(fields);
     }
     // Keep deserialization details out of the client-visible error.
@@ -2224,7 +2266,7 @@ mod tests {
     fn pd_prefill_body_asks_for_the_first_token_logprob_behind_internal_content() {
         let prefill = |body: Value| -> Value {
             let bytes = Bytes::from(serde_json::to_vec(&body).unwrap());
-            serde_json::from_slice(&pd_prefill_body(&bytes).unwrap()).unwrap()
+            serde_json::from_slice(&pd_prefill_body(CHAT_PATH, &bytes).unwrap()).unwrap()
         };
         // Internal content without client logprobs: selected logprob only.
         let v = prefill(json!({
@@ -2254,6 +2296,22 @@ mod tests {
             let v = prefill(body.clone());
             assert_eq!(v.get("logprobs"), body.get("logprobs"), "{body}");
             assert_eq!(v.get("top_logprobs"), body.get("top_logprobs"), "{body}");
+        }
+    }
+
+    #[test]
+    fn internal_logprobs_are_specific_to_streaming_chat() {
+        for (path, stream) in [(CHAT_PATH, false), (COMPLETIONS_PATH, true)] {
+            let body = json!({
+                "stream": stream, "stream_options": {"include_internal_content": 1},
+                "logprobs": 0, "top_logprobs": 5,
+            });
+            let p = pd_prefill_body(path, &Bytes::from(body.to_string())).unwrap();
+            let p: Value = serde_json::from_slice(&p).unwrap();
+            assert_eq!(p["logprobs"], 0);
+            assert_eq!(p["top_logprobs"], 5);
+            assert_eq!(p["stream"], false);
+            assert!(p.get("stream_options").is_none());
         }
     }
 

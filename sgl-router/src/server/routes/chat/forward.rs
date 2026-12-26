@@ -303,7 +303,7 @@ async fn dispatch_once<T: Transport>(
     // Without PD, "prefill" is the only worker and gets the client's body.
     // gRPC carries no JSON body; its prefill is already called non-streaming.
     let first_body = if pd.is_some() && !body.is_empty() {
-        pd_prefill_body(&body)?
+        pd_prefill_body(path, &body)?
     } else {
         body.clone()
     };

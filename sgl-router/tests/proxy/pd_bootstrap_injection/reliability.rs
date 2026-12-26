@@ -668,14 +668,76 @@ async fn prefill_sse_client_error_passes_through() {
     }
 }
 
+/// The decode worker owns validation, including its model's vocabulary limit.
+#[tokio::test]
+async fn internal_content_preserves_decode_validation_errors() {
+    for (options, logprobs, top) in [
+        (
+            json!({"include_internal_content":"invalid"}),
+            json!(false),
+            json!(5),
+        ),
+        (json!({"include_internal_content":1}), Value::Null, json!(5)),
+        (
+            json!({"include_internal_content":"yes"}),
+            json!(0),
+            json!(-1),
+        ),
+        (
+            json!({"include_internal_content":true}),
+            json!(1),
+            json!(9999999),
+        ),
+    ] {
+        let error = json!({"error":{"message":"invalid request field", "type":"BadRequest", "param":null, "code":400}});
+        let prefill = MockWorker::start(vec![]).await;
+        let decode =
+            MockWorker::start_returning_error(StatusCode::BAD_REQUEST, error.clone()).await;
+        let ctx = pd_ctx(&prefill.url, &decode.url, false);
+        let body = json!({"model":"tiny","messages":[{"role":"user","content":"hi"}],
+            "stream":true,"stream_options":options,"logprobs":logprobs,"top_logprobs":top});
+        let req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let reply = build_router(ctx).oneshot(req).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        assert!(!reply.headers().contains_key("x-router-error-code"));
+        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), error);
+        let d = decode.captured_json().await;
+        for key in ["stream_options", "logprobs", "top_logprobs"] {
+            assert_eq!(d.get(key), body.get(key), "{key}: {body}");
+        }
+    }
+}
+
 /// Internal content needs the first token's logprob from prefill. The decode
 /// request must keep the caller's streaming and logprob options unchanged.
 #[tokio::test]
 async fn internal_content_requests_selected_logprob_only_on_prefill() {
-    for (internal, explicit, prefill_logprobs, prefill_top) in [
-        (true, false, true, None),
-        (true, true, true, Some(json!(5))),
-        (false, false, false, Some(json!(5))),
+    // Only implicit logprobs on an internal stream use width zero. An explicit
+    // true must keep the candidate width; invalid booleans must reach validation.
+    for (internal, explicit, selected_only) in [
+        (Some(json!(true)), Some(json!(false)), true),
+        (Some(json!(true)), Some(json!(true)), false),
+        (Some(json!(false)), Some(json!(false)), false),
+        (Some(json!(true)), Some(json!(1)), false),
+        (Some(json!(true)), Some(json!("TrUe")), false),
+        (Some(json!(true)), Some(json!(1.0)), false),
+        (Some(json!("on")), Some(json!("yes")), false),
+        (Some(json!(1)), None, true),
+        (Some(json!("true")), Some(json!(0)), true),
+        (Some(json!(1.0)), Some(json!("FALSE")), true),
+        (Some(json!("Y")), Some(json!("off")), true),
+        (Some(json!(0)), None, false),
+        (Some(json!("false")), Some(json!(1)), false),
+        (Some(Value::Null), None, false),
+        (None, None, false),
+        (Some(json!(true)), Some(Value::Null), false),
+        (Some(json!(true)), Some(json!(2)), false),
+        (Some(json!(true)), Some(json!(" true ")), false),
+        (Some(json!("invalid")), Some(json!(false)), false),
     ] {
         let prefill = MockWorker::start(vec![]).await;
         let decode = MockWorker::start(vec![
@@ -684,12 +746,18 @@ async fn internal_content_requests_selected_logprob_only_on_prefill() {
         ])
         .await;
         let ctx = pd_ctx(&prefill.url, &decode.url, false);
-        let options = json!({"include_internal_content": internal, "include_usage": true});
-        let body = json!({
+        let mut body = json!({
             "model": "tiny", "messages": [{"role": "user", "content": "hi"}],
-            "stream": true, "stream_options": options,
-            "logprobs": explicit, "top_logprobs": 5
+            "stream": true, "stream_options": {"include_usage": true}, "top_logprobs": 5
         });
+        if let Some(internal) = internal {
+            body["stream_options"]["include_internal_content"] = internal;
+        } else {
+            body.as_object_mut().unwrap().remove("stream_options");
+        }
+        if let Some(explicit) = explicit {
+            body["logprobs"] = explicit;
+        }
         let request = Request::post("/v1/chat/completions")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
@@ -700,10 +768,16 @@ async fn internal_content_requests_selected_logprob_only_on_prefill() {
         let (p, d) = (prefill.captured_json().await, decode.captured_json().await);
         assert_eq!(p["stream"], false);
         assert!(p.get("stream_options").is_none());
-        assert_eq!(p["logprobs"], prefill_logprobs);
-        assert_eq!(p.get("top_logprobs"), prefill_top.as_ref());
+        // This mock records the wire body. Validation belongs to the real worker.
+        if selected_only {
+            assert_eq!(p["logprobs"], true, "{body}");
+            assert!(p.get("top_logprobs").is_none(), "{body}");
+        } else {
+            assert_eq!(p.get("logprobs"), body.get("logprobs"), "{body}");
+            assert_eq!(p["top_logprobs"], 5, "{body}");
+        }
         for key in ["stream", "stream_options", "logprobs", "top_logprobs"] {
-            assert_eq!(d[key], body[key], "{key}");
+            assert_eq!(d.get(key), body.get(key), "{key}: {body}");
         }
     }
 }

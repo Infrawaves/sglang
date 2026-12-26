@@ -609,6 +609,57 @@ async fn kimi_accounting_internal_stream_keeps_worker_prefix_and_caller_ids() {
 }
 
 #[tokio::test]
+async fn kimi_internal_flags_gate_lowering_like_the_worker() {
+    let mock = MockWorker::start(vec![]).await;
+    let ctx = kimi_accounting_ctx(&mock, true, true);
+    for (flag, lowers) in [
+        (json!(false), true),
+        (json!(0), true),
+        (json!("OFF"), true),
+        (json!("false"), true),
+        (Value::Null, true),
+        (json!(true), false),
+        (json!(1), false),
+        (json!("t"), false),
+        (json!("true"), false),
+        (json!(2), false),
+        (json!(" false"), false),
+    ] {
+        let body = json!({
+            "model": MODEL, "messages": [{"role":"user", "content":"hi"}],
+            "stream": true, "stream_options": {"include_internal_content": flag},
+        });
+        let status = send(ctx.clone(), body).await;
+        if lowers {
+            assert_eq!(status, StatusCode::OK, "{flag}");
+            assert!(captured(&mock).get("sampling_params").is_some());
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{flag}");
+        }
+    }
+}
+
+/// The worker knows the vocabulary limit. A coerced false must not bypass
+/// its top_logprobs validation by moving the request to /generate.
+#[tokio::test]
+async fn kimi_internal_flags_keep_native_top_logprobs_validation() {
+    let mock = MockWorker::start(vec![]).await;
+    let ctx = kimi_accounting_ctx(&mock, false, true);
+    for (internal, top) in [
+        (json!("false"), json!(9999999)),
+        (json!(0), json!(5)),
+        (json!(1), json!(-1)),
+    ] {
+        let body = json!({
+            "model": MODEL, "messages":[{"role":"user", "content":"hi"}],
+            "stream":true, "stream_options":{"include_internal_content":internal},
+            "logprobs":true, "top_logprobs":top,
+        });
+        assert_forwarded_unchanged(&ctx, &mock, &body).await;
+    }
+}
+
+#[tokio::test]
 async fn kimi_accounting_strict_lowering_rejects_before_dispatch() {
     let mock = MockWorker::start(vec![]).await;
     let ctx = kimi_accounting_ctx(&mock, true, true);
