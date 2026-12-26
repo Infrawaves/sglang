@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Mapping, Optional
 
 # GPU Memory Types
 GPU_MEMORY_TYPE_KV_CACHE = "kv_cache"
@@ -16,6 +16,11 @@ HEALTH_CHECK_RID_PREFIX = "HEALTH_CHECK"
 # Request header carrying the routing key; must equal ROUTING_KEY_HEADER in
 # rust/sglang-processor/src/openai/mod.rs, which sgl-router's sticky policy reads.
 ROUTING_KEY_HEADER = "x-sgl-routing-key"
+
+
+def routing_key_from_headers(headers: Mapping[str, str]) -> Optional[str]:
+    """Accept the pre-rename header without overriding an explicit new key."""
+    return headers.get(ROUTING_KEY_HEADER, headers.get("x-smg-routing-key"))
 
 
 def is_health_check_request(rid: Optional[str]) -> bool:

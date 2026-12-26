@@ -141,6 +141,19 @@ class TestHelpers(CustomTestCase):
         self.assertEqual(prp.pack_token_ids(mixed), ("raw", mixed))
         self.assertEqual(prp.unpack_token_ids(prp.pack_token_ids(None)), None)
 
+    def test_routing_header_accepts_legacy_key_and_prefers_canonical(self):
+        for headers, expected in (
+            ({"x-smg-routing-key": "old"}, "old"),
+            ({"x-sgl-routing-key": "new"}, "new"),
+            ({"x-smg-routing-key": "old", "x-sgl-routing-key": "new"}, "new"),
+            ({}, None),
+        ):
+            with self.subTest(headers=headers):
+                request = _RawRequest(headers)
+                self.assertEqual(
+                    OpenAIServingChat.extract_routing_key(None, request), expected
+                )
+
     def test_snapshot_headers(self):
         self.assertIsNone(prp.snapshot_headers(None))
         raw = [(b"x-a", b"1"), (b"x-a", b"2"), (b"x-b", b"3")]
@@ -504,6 +517,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                     out_of_process, raw_request
                 )
                 self.assertIs(processed, out_of_process)
+                self.assertEqual(adapted.routing_key, "rk")
                 self.assertEqual(adapted.__dict__, expected.__dict__, kwargs)
                 self.assertEqual(processed.model_dump(), expected_request.model_dump())
                 self.assertEqual(
