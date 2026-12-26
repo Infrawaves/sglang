@@ -1073,6 +1073,7 @@ def test_kimi_k25_fingerprint_includes_gpu_preprocessing_options():
 def test_kimi_processor_workers_clone_the_gpu_wrapper(processor_cls, wrapper_cls):
     with get_context().override_server_args(
         mm_feature_transport="cpu",
+        mm_process_config={},
         mm_processor_worker_num=2,
         mm_preprocess_cache_size_mb=0,
         tokenizer_worker_num=1,
