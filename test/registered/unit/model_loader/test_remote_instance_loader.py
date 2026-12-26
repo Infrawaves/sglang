@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
@@ -162,6 +162,7 @@ class TestRemoteInstanceFallback(CustomTestCase):
     def test_disk_fallback_preserves_load_group(self):
         cfg = _load_config("transfer_engine")
         cfg.load_group = Mock()
+        cfg.draft_model_idx = 1
         loader = loader_mod.RemoteInstanceModelLoader(cfg)
         with (
             patch.object(loader_mod, "get_model_loader") as get_loader,
@@ -171,6 +172,35 @@ class TestRemoteInstanceFallback(CustomTestCase):
                 model_config=Mock(spec=ModelConfig), device_config=DeviceConfig("cpu")
             )
         self.assertIs(get_loader.call_args.args[0].load_group, cfg.load_group)
+        self.assertEqual(get_loader.call_args.args[0].draft_model_idx, 1)
+
+    def test_only_draft_stage_votes_before_disk_fallback(self):
+        # Other PP stages never construct the draft, so they cannot join a vote.
+        world = Mock(world_size=4)
+        stage = Mock(world_size=2)
+        cfg = _load_config("transfer_engine")
+        cfg.load_group = stage
+        stage.all_gather_object.side_effect = lambda ok: [ok, ok]
+        world.all_gather_object.side_effect = lambda ok: [ok] * 4
+        loader = loader_mod.RemoteInstanceModelLoader(cfg)
+        with (
+            get_context().override_server_args(tp_size=2, pp_size=2),
+            get_parallel().override(world_group=world, tp_rank=0, pp_rank=1),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+            patch.object(
+                loader_mod, "_initialize_model", return_value=torch.nn.Identity()
+            ),
+            patch.object(loader, "_fallback_to_disk") as fallback,
+        ):
+            loaded = loader.load_model(
+                model_config=Mock(spec=ModelConfig, dtype=torch.float32),
+                device_config=DeviceConfig("cpu"),
+            )
+        self.assertIs(loaded, fallback.return_value)
+        world.all_gather_object.assert_not_called()
+        self.assertEqual(
+            stage.all_gather_object.call_args_list, [call(False), call(True)]
+        )
 
     def test_peer_failure_skips_collective_post_load(self):
         """K3 cannot exchange IPC handles with a peer already loading from disk."""
@@ -309,7 +339,9 @@ class TestRemoteInstanceFallback(CustomTestCase):
             get_parallel().override(world_group=group),
             self.assertRaisesRegex(RuntimeError, r"ranks \[1\]"),
         ):
-            loader_mod.RemoteInstanceModelLoader._all_ranks_succeeded(True)
+            loader_mod.RemoteInstanceModelLoader(
+                _load_config("transfer_engine")
+            )._all_ranks_succeeded(True)
 
     def test_legacy_failure_does_not_assume_dma_finished(self):
         engine = Mock(spec=["batch_transfer_sync_read"])

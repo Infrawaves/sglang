@@ -97,7 +97,7 @@ from torch import nn
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.connector import (
     ConnectorType,
@@ -3803,8 +3803,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         )
         return True
 
-    @staticmethod
-    def _all_ranks_succeeded(local_success: bool | None) -> bool:
+    def _all_ranks_succeeded(self, local_success: bool | None) -> bool:
         """True only if every rank loaded from the seed.
 
         SGLang is SPMD, so a rank falling back alone leaves the group serving a
@@ -3813,10 +3812,14 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         """
         # None means a worker still owns live RDMA buffers. No rank may enter
         # post-load collectives or start a disk load in that case.
-        try:
-            group = get_parallel().world_group
-        except (AssertionError, AttributeError, RuntimeError):
-            group = None
+        # Only the last PP stage loads the draft. Use the group captured
+        # before the draft overrides the target's parallel topology.
+        group = self.load_config.load_group
+        if group is _DEFAULT_LOAD_GROUP:
+            try:
+                group = get_parallel().world_group
+            except (AssertionError, AttributeError, RuntimeError):
+                group = None
         all_success = (
             group.all_gather_object(local_success)
             if group is not None and group.world_size > 1
@@ -3870,6 +3873,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             download_dir=self.load_config.download_dir,
             tp_rank=self.load_config.tp_rank,
             load_group=self.load_config.load_group,
+            draft_model_idx=self.load_config.draft_model_idx,
         )
         return get_model_loader(fallback_config, model_config).load_model(
             model_config=model_config, device_config=device_config
