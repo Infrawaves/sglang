@@ -12,19 +12,20 @@ import numpy as np
 import torch
 import zmq
 
-from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common import conn as common_mod
 from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingStrategy
 from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
-from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -44,6 +45,8 @@ def _manager():
     mgr.defer_decode_allocation = False
     mgr.connection_lock = threading.Lock()
     mgr.request_status = {}
+    mgr.exchange_aux_item_lens = False
+    mgr.customized_info_enabled = False
     mgr.state_layout_rejections = {}
     mgr.bootstrap_port = 7000
     mgr.failure_lock = threading.Lock()
@@ -119,7 +122,11 @@ def _staging_worker_case(*, local_fit=True, dst_size=1024, oversized=False):
     mgr.is_hybrid_mla_backend = False
     mgr.bootstrap_port = 7000
     mgr.kv_args = SimpleNamespace(
-        kv_data_ptrs=[100, 200], total_kv_head_num=8, engine_rank=0, gpu_id=0
+        kv_data_ptrs=[100, 200],
+        total_kv_head_num=8,
+        engine_rank=0,
+        gpu_id=0,
+        main_kv_page_row=False,
     )
     mgr.kv_buffer_tensors = {
         "k_buffers": [torch.zeros((2, 2, 4), dtype=torch.bfloat16)],
@@ -129,7 +136,9 @@ def _staging_worker_case(*, local_fit=True, dst_size=1024, oversized=False):
     mgr.session_lock = threading.Lock()
     mgr.session_failures = defaultdict(int)
     mgr.failed_sessions = set()
-    mgr.engine = SimpleNamespace(batch_transfer_sync=Mock(return_value=0))
+    mgr.engine = SimpleNamespace(
+        batch_register=Mock(return_value=None), batch_transfer_sync=Mock(return_value=0)
+    )
     mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
     mgr._is_watermark_ready = Mock(return_value=True)
     staging_buffer = SimpleNamespace(
@@ -141,9 +150,13 @@ def _staging_worker_case(*, local_fit=True, dst_size=1024, oversized=False):
     strategy.full_chunk_pages = 2
     mgr._try_create_staging_strategy = Mock(return_value=strategy)
     session = "127.0.0.1:7101"
+    attach_mooncake_transport(
+        mgr, mgr.engine, staging=[400], peer_staging=800, sessions=[session]
+    )
     mgr.transfer_infos[7] = {
         session: SimpleNamespace(
             room=7,
+            registration_epoch=0,
             is_dummy=False,
             endpoint="127.0.0.1",
             dst_port=7101,
@@ -160,6 +173,11 @@ def _staging_worker_case(*, local_fit=True, dst_size=1024, oversized=False):
     }
     mgr.decode_kv_args_table = {
         session: SimpleNamespace(
+            dst_dcp_size=1,
+            registration_epoch=0,
+            num_draft_entries=0,
+            dst_aux_ptrs=[],
+            dst_aux_item_lens=None,
             requires_dcp_relayout=False,
             dst_tp_rank=0,
             dst_attn_tp_size=8,
@@ -241,6 +259,7 @@ class TestMooncakeTransferLifetime(CustomTestCase):
             mgr.transfer_infos[7][session] = SimpleNamespace(
                 room=7,
                 is_dummy=False,
+                registration_epoch=0,
                 endpoint="127.0.0.1",
                 dst_port=7101 + index,
                 mooncake_session_id=session,
@@ -249,6 +268,11 @@ class TestMooncakeTransferLifetime(CustomTestCase):
                 required_dst_info_num=2,
             )
             mgr.decode_kv_args_table[session] = SimpleNamespace(
+                dst_dcp_size=1,
+                registration_epoch=0,
+                dst_tp_rank=0,
+                num_draft_entries=0,
+                dst_aux_item_lens=None,
                 requires_dcp_relayout=False,
                 dst_attn_tp_size=tp_size,
                 dst_kv_ptrs=[200],
@@ -434,7 +458,7 @@ class TestMooncakeTransferLifetime(CustomTestCase):
     def test_receiver_arms_before_send_and_duplicate_abort_preserves_ack(self):
         mgr = _manager()
         mgr.disaggregation_mode = DisaggregationMode.DECODE
-        mgr.engine = SimpleNamespace(get_session_id=lambda: "decode-session")
+        mgr.transport = SimpleNamespace(session_id="decode-session")
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.required_prefill_response_num_table = {}
         mgr.prefill_response_tracker = {}

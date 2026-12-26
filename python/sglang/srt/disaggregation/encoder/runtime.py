@@ -26,20 +26,20 @@ import zmq
 import zmq.asyncio
 
 import sglang.srt.disaggregation.encoder.server as server_module
-from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.disaggregation.encoder.flow_control import MediaReservation
 from sglang.srt.disaggregation.encoder.server import (
     ENCODER_MAX_BATCH_SIZE,
     ENCODER_MAX_BATCH_SIZE_EXPLICIT,
     EncoderCancelledError,
-    EncoderProfiler,
     MMEncoder,
     MMError,
     await_task_completion_on_cancel,
     launch_encoder,
 )
 from sglang.srt.disaggregation.encoder.wire import extract_expected_grid_thws
+from sglang.srt.entrypoints.server_utils import set_prometheus_multiproc_dir
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     ProfileReq,
@@ -64,8 +64,8 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs
-from sglang.srt.utils import configure_logger, random_uuid, set_prometheus_multiproc_dir
-from sglang.srt.utils.common import maybe_reindex_device_id
+from sglang.srt.utils import configure_logger, random_uuid
+from sglang.srt.utils.device import maybe_reindex_device_id
 from sglang.srt.utils.network import NetworkAddress, get_free_port, get_zmq_socket
 
 logger = logging.getLogger(__name__)
@@ -381,8 +381,8 @@ def validate_encode_request(
         return f"part_idx must be in [0, {num_parts})"
 
     hashes = request.get("hashes")
-    if hashes is not None and not isinstance(hashes, (list, tuple, str, int, bytes)):
-        return f"hashes must be list/scalar, got {type(hashes).__name__}"
+    if hashes is not None and not isinstance(hashes, (list, tuple)):
+        return f"hashes must be a list, got {type(hashes).__name__}"
 
     if "patch_count" in request and request["patch_count"] is not None:
         patch_count = request["patch_count"]
@@ -2741,15 +2741,11 @@ async def _dp_worker_handle_profile(
     if dp_type == "start_profile":
         req = request.get("profile_req") or ProfileReq()
         req.req_type = ProfileReqType.START_PROFILE
-        if enc.profiler is None:
-            enc.profiler = EncoderProfiler(dp_rank)
         ok, msg = enc.profiler.start(req)
         detail = (
             f"started profiling, output_dir={enc.profiler.output_dir}" if ok else msg
         )
     else:  # stop_profile
-        if enc.profiler is None:
-            return {"ok": False, "msg": prefix + "profiling not initialized"}
         ok, msg = enc.profiler.stop()
         detail = "stopped profiling" if ok else msg
     return {"ok": ok, "msg": prefix + detail}
@@ -3265,7 +3261,6 @@ async def run_dp_worker(
         if get_observability().extra_metric_labels:
             labels.update(get_observability().extra_metric_labels)
         server_module.encoder_metrics_collector = EncoderMetricsCollector(labels)
-        enc.dp_rank = dp_rank
 
     max_batch_size, coalesce_same_turn = _resolve_encoder_batch_policy(
         enc.model_type,

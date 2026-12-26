@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import slot_of, tree_slots_of
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -105,7 +106,7 @@ def insert(p, is_request_end, length=4, node=7):
     p.end_insert_walk()
 
 
-class TestMambaSelectiveBackup(unittest.TestCase):
+class TestMambaSelectiveBackup(CustomTestCase):
     def test_default_off_preserves_intermediate_and_endpoint(self):
         for source in (False, True, None):
             p, _ = pipeline(False)
@@ -144,6 +145,7 @@ class TestMambaSelectiveBackup(unittest.TestCase):
                     insert(p, False)
                 cache.disable = False
                 cache.buffer_pipeline = p
+                cache.linker = None
                 cache.is_write_back = write_back
                 cache.write_through_threshold = threshold
                 cache.tree_core.node_hit_count.return_value = hits
@@ -248,11 +250,14 @@ class TestMambaSelectiveBackup(unittest.TestCase):
                     finished=lambda: finished,
                     full_untruncated_fill_ids=array("q", range(4)),
                     origin_input_ids=array("q", range(4)),
+                    bidir_prefix_len=-1,
                     priority=0,
                     session_id=None,
                     kv_rotation_base=None,
                     extra_key=None,
                     cache_salt=None,
+                    _user_cache_salt=None,
+                    media_prefix_identity=None,
                     kv=SimpleNamespace(
                         req_pool_idx=0, cache_protected_len=0, cache_inserted_len=0
                     ),

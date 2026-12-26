@@ -11,20 +11,22 @@ from array import array
 from itertools import product
 from types import SimpleNamespace
 
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.function_call.kimik3_format import RESPONSE_OPEN
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.incremental_detokenize import DetokenizeStateTable
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.output_streamer import (
+    SchedulerOutputStreamer,
     _GenerationStreamAccumulator,
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 GPT_OSS_CALL_TOKEN = 200012
 
@@ -39,7 +41,7 @@ def _trim(output, matched, no_stop_trim, *, gpt_oss=False, tool_close=()):
     )
 
 
-class TestTrimMatchedStop(unittest.TestCase):
+class TestTrimMatchedStop(CustomTestCase):
     def test_no_matched_returns_output(self):
         stub = SimpleNamespace(is_tool_call_parser_gpt_oss=False)
         self.assertEqual(
@@ -196,7 +198,10 @@ class TestReasoningStop(CustomTestCase):
         _accept_token(req, 1)
         self.assertFalse(req.finished())
         _accept_token(req, 2)
-        self.assertEqual(req.finished_reason.to_json(), {"type": "length", "length": 2})
+        self.assertEqual(
+            req.finished_reason.to_json(),
+            {"type": "length", "length": 2, "ignored_stop": None},
+        )
 
     def test_stream_withholds_content_stop_prefix(self):
         """Thinking can stream a quoted stop; an incomplete content stop must wait."""
@@ -215,6 +220,16 @@ class TestReasoningStop(CustomTestCase):
 
     def test_kimi_stop_keeps_thinking_and_answer_prefix(self):
         """Stop trimming must preserve thinking and stop at the first content match."""
+        enter_scope(self, published_topology())
+        streamer = SchedulerOutputStreamer(
+            send_to_detokenizer=None,
+            tree_cache=None,
+            server_args=None,
+            is_generation=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            skip_tokenizer_init=False,
+            enable_hicache_storage=lambda: False,
+        )
         for stream, no_stop_trim, decoder, (answer_tokens, answer_prefix) in product(
             (False, True),
             (False, True),
@@ -239,7 +254,9 @@ class TestReasoningStop(CustomTestCase):
                 detokenizer = DetokenizerManager.__new__(DetokenizerManager)
                 detokenizer.tokenizer = req.tokenizer
                 detokenizer.vocab_size = req.vocab_size
-                detokenizer.decode_status = {}
+                detokenizer.detokenize_state_table = DetokenizeStateTable(capacity=1)
+                detokenizer.output_updates = None
+                detokenizer.tool_close_token_ids = frozenset()
                 detokenizer.disable_tokenizer_batch_decode = decoder == "single"
                 detokenizer.is_tool_call_parser_gpt_oss = False
                 emitted = []
@@ -255,7 +272,8 @@ class TestReasoningStop(CustomTestCase):
                         disaggregation_mode=DisaggregationMode.NULL,
                         default_stream_interval=1,
                         default_force_stream_interval=1000,
-                        get_cached_tokens_details=lambda req: None,
+                        build_request_stats=streamer.build_request_stats,
+                        output_sink=streamer.output_sink,
                         is_request_level_customized_info_key=lambda key: False,
                         current_weight_version=None,
                     )
@@ -265,6 +283,7 @@ class TestReasoningStop(CustomTestCase):
                         output = detokenizer.handle_batch_token_id_out(payload)
                         emitted.extend(output.output_strs)
 
+                self.assertIsNone(detokenizer.detokenize_state_table.get(req.rid))
                 parser = ReasoningParser(model_type="kimi_k3", force_reasoning=True)
                 if stream:
                     reasoning, content = "", ""

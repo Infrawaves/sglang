@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import io
+import sys
 import threading
 import unittest
 from array import array
@@ -36,16 +37,17 @@ from sglang.srt.managers.io_struct import (
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.mm_utils import ShmPointerMMData, wrap_shm_features
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
     padded_prompt_binds_media,
 )
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
 from sglang.srt.models import kimi_k3
+from sglang.srt.multimodal import media_io
 from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
@@ -66,11 +68,11 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.kimi_k25 import _resize_bicubic_if_needed
 from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
 from sglang.srt.runtime_context import get_context, get_disagg, get_parallel, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import common
 from sglang.srt.utils import video_decoder
 from sglang.srt.utils.network import await_zmq_send
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
@@ -154,6 +156,7 @@ def test_54198_video_decoder_runtime_cuda_fallback_and_guarded_pin():
 
     def _tc_decoder(fail_decode=False):
         dec = Mock()
+        dec.metadata = SimpleNamespace(height=2, width=3)
         if fail_decode:
             dec.get_frames_at.side_effect = RuntimeError("CUDA decode error")
         else:
@@ -173,7 +176,7 @@ def test_54198_video_decoder_runtime_cuda_fallback_and_guarded_pin():
 
         def construct(source, **kwargs):
             constructor_kwargs.append(dict(kwargs))
-            if kwargs.get("device") == "cuda":
+            if kwargs.get("device") == "cuda:0":
                 return _tc_decoder(fail_decode=True)
             return _tc_decoder(fail_decode=False)
 
@@ -186,6 +189,7 @@ def test_54198_video_decoder_runtime_cuda_fallback_and_guarded_pin():
             patch.object(torch.version, "cuda", "12.4"),
             patch.object(torch.version, "hip", None),
             patch.object(torch.cuda, "is_initialized", return_value=True),
+            patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "current_device", return_value=0),
             patch.object(torch.cuda, "set_device"),
         ):
@@ -195,7 +199,7 @@ def test_54198_video_decoder_runtime_cuda_fallback_and_guarded_pin():
             assert torch.equal(out, torch.from_numpy(frames))
             # CPU fallback from CUDA request must not call pin_memory.
             pin_mock.assert_not_called()
-            assert constructor_kwargs[0]["device"] == "cuda"
+            assert constructor_kwargs[0]["device"] == "cuda:0"
             assert "device" not in dec._tc_kwargs
 
     # pyav path also goes through _maybe_pin_cpu_frames (uninitialized CUDA -> no pin).
@@ -205,6 +209,8 @@ def test_54198_video_decoder_runtime_cuda_fallback_and_guarded_pin():
     dec._num_decode_threads = 1
     dec._tc_kwargs = {}
     dec._decoder = SimpleNamespace(
+        height=2,
+        width=3,
         get_frames_at=lambda idxs: frames[idxs],
         close=lambda: None,
     )
@@ -216,7 +222,7 @@ def test_54198_video_decoder_runtime_cuda_fallback_and_guarded_pin():
         patch.object(torch.cuda, "is_initialized", return_value=False),
     ):
         pin_mock.reset_mock()
-        out = dec.get_frames_as_tensor([0, 2])
+        out = dec.get_frames_as_tensor([0, 2], num_threads=1)
         assert torch.equal(out, torch.from_numpy(frames[[0, 2]]))
         pin_mock.assert_not_called()
 
@@ -246,6 +252,7 @@ def test_53064_await_zmq_send_and_cleanup_on_cancelled_dispatch():
         tm.rid_to_state = {"r1": ReqState([], False, asyncio.Event(), Mock(), None)}
         tm.encoder_dispatch_ready = {}
         tm.canary_info_hook = None
+        tm.unsent_to_ranks = None
         tm.cuda_vmm_feature_transport = SimpleNamespace(
             prepare_for_dispatch_async=AsyncMock(return_value=["vmm-item"]),
             cancel_for_dispatch=Mock(),
@@ -354,7 +361,15 @@ def test_51776_mooncake_transfer_drains_on_all_tasks_cancel():
             "get_disagg",
             return_value=SimpleNamespace(encoder_transfer_backend="mooncake"),
         ):
-            send = asyncio.create_task(encoder._send(embedding, data, "session", 1234))
+            send = asyncio.create_task(
+                encoder._send(
+                    embedding,
+                    data,
+                    url="127.0.0.1:12345",
+                    session_id="session",
+                    buffer_address=1234,
+                )
+            )
             try:
                 await asyncio.wait_for(started.wait(), timeout=5)
                 tasks = asyncio.all_tasks() - {asyncio.current_task()}
@@ -522,19 +537,19 @@ def test_52984_media_budget_and_admitted_no_double_charge():
         snap = snapshot_media(png)
         assert budget.remaining == 16
         with decoding_admitted_media(snap.data):
-            img, _ = common.load_image(snap.data, gpu_image_decode=False)
+            img, _ = media_io.load_image(snap.data, gpu_image_decode=False)
             assert img.size == (8, 8)
         assert budget.remaining == 16
 
     # Exceeding budget raises MediaBudgetExceeded (ValueError -> 400).
     with media_budget(len(png) - 1):
         with pytest.raises(MediaBudgetExceeded):
-            common.get_image_bytes(b64)
+            media_io.get_image_bytes(b64)
 
     # MediaThreadPool propagates ContextVar budget across worker threads.
     with media_budget(len(png) + 4) as budget:
         with MediaThreadPool(max_workers=2) as pool:
-            res = pool.submit(common.get_image_bytes, png).result()
+            res = pool.submit(media_io.get_image_bytes, png).result()
             assert res == png
             assert budget.remaining == 4
 
@@ -616,9 +631,9 @@ def test_54011_pop_if_and_nonfatal_drift_replacement(caplog):
 # ---------------------------------------------------------------------------
 def test_53380_prepare_artifact_batch_clones_cpu_split_views():
     processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_feature_transport = "cpu"
-    processor.use_cuda_ipc = False
-    processor._should_defer_gpu_preprocessing = lambda _imgs: False
+    processor._feature_transport = MultimodalFeatureTransport(
+        "cpu", base_gpu_id=0, skip_mm_pool=True
+    )
 
     patch_counts = [4, 8]
     batch = torch.arange(sum(patch_counts) * 2, dtype=torch.float32).view(-1, 2)
@@ -638,6 +653,7 @@ def test_53380_prepare_artifact_batch_clones_cpu_split_views():
             [(1, 1, 4), (1, 2, 4)],
         ),
     )
+    processor._processor = hf_proc
     entries = [
         MediaArtifactInput(
             content_digest=f"sha256:{i:064d}",
@@ -647,9 +663,9 @@ def test_53380_prepare_artifact_batch_clones_cpu_split_views():
         )
         for i in range(2)
     ]
-    with patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=False):
-        artifacts = processor.prepare_artifact_batch(entries, processor=hf_proc)
+    artifacts = processor.prepare_artifact_batch(entries, use_gpu=False)
 
+    assert len(artifacts) == len(patch_counts)
     for art, count in zip(artifacts, patch_counts):
         feat = art.feature
         assert feat.shape[0] == count
@@ -710,7 +726,7 @@ def test_54385_padded_prompt_binds_media_and_env_compat():
 def test_47243_receiver_create_req_handles_none_input_ids():
     receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
     receiver.scheduler = SimpleNamespace(
-        model_config=SimpleNamespace(hf_eos_token_id=set(), vocab_size=32000),
+        model_config=SimpleNamespace(hf_eos_token_id=set(), token_id_vocab_size=32000),
         disaggregation_mode=None,
         metrics_collector=None,
         metrics_reporter=SimpleNamespace(enable_metrics=False),
@@ -805,19 +821,23 @@ def test_51519_abort_in_waiting_requests_order_only():
 def test_51822_gpu_decode_jpeg_forces_rgb_mode():
     from torchvision.io import ImageReadMode, decode_jpeg
 
-    def decode_on_cpu(data, **kwargs):
-        assert kwargs.pop("device") == "cuda"
-        assert kwargs.get("mode") == ImageReadMode.RGB
-        return decode_jpeg(data, **kwargs)
+    def decode_on_cpu(data, *, mode, device):
+        assert device == "cuda"
+        assert mode == "RGB"
+        encoded = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+        return decode_jpeg(encoded, mode=ImageReadMode.RGB)
 
     outputs = []
     for mode in ("L", "RGB"):
         data = _jpeg_bytes(mode=mode)
         with (
-            patch.object(common, "is_jpeg_with_cuda", return_value=True),
-            patch("torchvision.io.decode_jpeg", side_effect=decode_on_cpu),
+            patch.object(media_io, "is_jpeg_with_cuda", return_value=True),
+            patch.dict(
+                sys.modules,
+                {"torchcodec.decoders": SimpleNamespace(decode_jpeg=decode_on_cpu)},
+            ),
         ):
-            actual = common._load_image(data, gpu_image_decode=True)
+            actual = media_io._load_image(data, gpu_image_decode=True)
         assert isinstance(actual, torch.Tensor)
         assert actual.shape == (3, 8, 8)
         outputs.append(actual)

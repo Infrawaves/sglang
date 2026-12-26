@@ -14,9 +14,15 @@ import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager
-from sglang.srt.disaggregation.decode import DecodeTransferQueue
+from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
@@ -24,9 +30,12 @@ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 def _queue():
     q = DecodeTransferQueue.__new__(DecodeTransferQueue)
-    q.queue = []
+    q.queue = decode_queue(ListKind.PD_RECEIVING)
     q.gloo_group = dist.group.WORLD
-    q._deferred_releases = []
+    q.request_retirer = leaving_retirer()
+    q._deferred_releases = IndexedReqList(
+        ListKind.PD_RELEASING, req_of=lambda entry: entry[0].req
+    )
     q._failed_deferred_releases = []
     q.deferred_kv_release_timeout = 30.0
     q.enable_host_receive = False
@@ -43,6 +52,7 @@ def _queue():
     def release(req, metadata_idx):
         # Stand-in for allocator/GPU teardown only. The release decision,
         # collectives and error handling remain production DecodeTransferQueue.
+        q.request_retirer.release(req.req, checkpoint=False)
         q.released.append((req.req.bootstrap_room, metadata_idx))
         req.kv_receiver = None
 
@@ -52,6 +62,7 @@ def _queue():
 
 def _hold(q, room, metadata_idx, *, acked=True):
     mgr = CommonKVManager.__new__(CommonKVManager)
+    mgr.requires_transfer_drain = True
     mgr._deferred_abort_ack_tracker = {}
     mgr._deferred_abort_generation = 0
     generation = mgr.register_deferred_abort_room(room)
@@ -65,17 +76,16 @@ def _hold(q, room, metadata_idx, *, acked=True):
         bootstrap_infos=[{"rank": 0}],
         retry_abort=lambda: None,
     )
-    req = SimpleNamespace(
-        req=SimpleNamespace(
+    req = DecodeRequest(
+        req=FakeReq(
             rid=f"req-{room}",
             bootstrap_room=room,
             kv=SimpleNamespace(req_pool_idx=metadata_idx),
         ),
         kv_receiver=receiver,
         metadata_buffer_index=metadata_idx,
-        hicache_restore_lock=None,
-        hicache_load_consumer_index=-1,
     )
+    move([req], q.queue)
     q._defer_release(req)
     return req, mgr
 
@@ -154,22 +164,25 @@ def _consensus_worker(rank, rendezvous, out):
         q = _queue()
         q.scheduler.enable_decode_hicache = True
         q.metadata_buffers = SimpleNamespace(bootstrap_room=torch.tensor([[108]]))
-        q.queue = [
-            SimpleNamespace(
-                req=SimpleNamespace(
-                    rid="req-108", bootstrap_host="127.0.0.1", bootstrap_room=108
-                ),
-                metadata_buffer_index=0,
-                hicache_restore_status=(
-                    HiCacheRestoreResult.FAILED
-                    if rank == 1
-                    else HiCacheRestoreResult.READY
-                ),
-                kv_receiver=SimpleNamespace(
-                    poll=lambda: KVPoll.Success, require_staging=True
-                ),
-            )
-        ]
+        move(
+            [
+                DecodeRequest(
+                    req=FakeReq(
+                        rid="req-108", bootstrap_host="127.0.0.1", bootstrap_room=108
+                    ),
+                    metadata_buffer_index=0,
+                    hicache_restore_status=(
+                        HiCacheRestoreResult.FAILED
+                        if rank == 1
+                        else HiCacheRestoreResult.READY
+                    ),
+                    kv_receiver=SimpleNamespace(
+                        poll=lambda: KVPoll.Success, require_staging=True
+                    ),
+                )
+            ],
+            q.queue,
+        )
         result["hicache_failure_poll"] = q._poll_with_metadata_gate()
         q.staging_handler = SimpleNamespace(
             is_done=lambda req: True, is_failed=lambda req: False

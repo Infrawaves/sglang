@@ -79,8 +79,8 @@ from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
 )
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.utils import ImageData  # noqa: E402
-from sglang.srt.utils.cuda_vmm_transport_utils import (  # noqa: E402
+from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
+from sglang.srt.multimodal.transport.cuda_vmm import (  # noqa: E402
     CudaVmmFeatureTransport,
 )
 
@@ -754,7 +754,7 @@ def test_video_fallback_sets_defer_cuda_ipc_key_only_for_cuda_ipc():
                     allow_video=True,
                 )
                 with patch(
-                    "sglang.srt.utils.common.load_video", return_value=_StubDecoder()
+                    "sglang.srt.multimodal.processors.kimi_k3.load_video", return_value=_StubDecoder()
                 ):
                     out = await proc.materialize_video_chunks_async(demand, [0])
                 assert (
@@ -789,10 +789,9 @@ def test_k3_video_env_overrides_applied_on_e_and_reflected_in_cfg_hash():
             side_effect=RuntimeError("no audio"),
         ),
         patch(
-            "sglang.srt.disaggregation.encoder.preprocessor.resolve_image_processor_backend",
-            return_value="auto",
+            "sglang.srt.disaggregation.encoder.preprocessor.get_mm",
+            return_value=SimpleNamespace(image_processor_backend="auto"),
         ),
-        patch("sglang.srt.disaggregation.encoder.preprocessor.get_mm"),
         patch("sglang.srt.disaggregation.encoder.preprocessor.get_serving"),
         patch("sglang.srt.disaggregation.encoder.preprocessor.get_model"),
     ):
@@ -1587,7 +1586,7 @@ def test_r03_vmm_cancel_preserves_slices_for_background_rollback():
     )
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.multimodal.modality import Modality
-    from sglang.srt.utils.cuda_vmm_transport_utils import CudaVmmTensorTransportProxy
+    from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmTensorTransportProxy
 
     vmm_proxy = object.__new__(CudaVmmTensorTransportProxy)
     vmm_proxy.ready_byte_offset = 0

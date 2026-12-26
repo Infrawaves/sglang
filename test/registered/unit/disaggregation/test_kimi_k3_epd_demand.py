@@ -90,7 +90,7 @@ from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor  # noqa: E402
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.utils import ImageData  # noqa: E402
+from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 

@@ -7,7 +7,7 @@ use futures::StreamExt;
 use http_body_util::BodyExt;
 use sgl_router::server::app_context::ChatRouting;
 
-fn pd_ctx(prefill: &str, decode: &str, reorg: bool) -> Arc<AppContext> {
+fn pd_specs(prefill: &str, decode: &str) -> Vec<WorkerSpec> {
     let spec = |id: &str, url: &str, mode| WorkerSpec {
         id: WorkerId(id.into()),
         url: url.into(),
@@ -16,10 +16,14 @@ fn pd_ctx(prefill: &str, decode: &str, reorg: bool) -> Arc<AppContext> {
         bootstrap_port: Some(8997),
         ..Default::default()
     };
-    let mut ctx = build_ctx(vec![
+    vec![
         spec("p", prefill, WorkerMode::Prefill),
         spec("d", decode, WorkerMode::Decode),
-    ]);
+    ]
+}
+
+fn pd_ctx(prefill: &str, decode: &str, reorg: bool) -> Arc<AppContext> {
+    let mut ctx = build_ctx(pd_specs(prefill, decode));
     if reorg {
         let mutable = Arc::get_mut(&mut ctx).unwrap();
         mutable.config.model.policy = PolicyKind::PowerOfTwo;
@@ -44,12 +48,12 @@ fn chat(stream: bool) -> Request<Body> {
         .unwrap()
 }
 
-/// A prefill worker that answers `status` once `release` is notified.
-async fn start_prefill(release: Arc<tokio::sync::Notify>, status: StatusCode) -> String {
-    start_prefill_with_body(release, status, json!({})).await
+/// A worker that answers `status` once `release` is notified.
+async fn start_gated(release: Arc<tokio::sync::Notify>, status: StatusCode) -> String {
+    start_gated_with_body(release, status, json!({})).await
 }
 
-async fn start_prefill_with_body(
+async fn start_gated_with_body(
     release: Arc<tokio::sync::Notify>,
     status: StatusCode,
     body: Value,
@@ -101,7 +105,7 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
     let hanging = || MockWorker::start_hanging(Duration::from_secs(10));
     for reorg in [false, true] {
         for stream in [false, true] {
-            // (prefill, decode, client status, router error code, whether prefill is blamed)
+            // (prefill, decode, client status, router error code, prefill blamed, original 5xx)
             // Gateways key on these codes: a prefill 4xx keeps the worker's status
             // and body, any other prefill failure is a 502.
             let cases = [
@@ -111,6 +115,7 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                     StatusCode::BAD_REQUEST,
                     Some("prefill_request_rejected"),
                     true,
+                    None,
                 ),
                 (
                     error(StatusCode::TOO_MANY_REQUESTS).await,
@@ -118,6 +123,7 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                     StatusCode::TOO_MANY_REQUESTS,
                     Some("prefill_request_rejected"),
                     true,
+                    None,
                 ),
                 (
                     error(StatusCode::SERVICE_UNAVAILABLE).await,
@@ -125,6 +131,7 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                     StatusCode::BAD_GATEWAY,
                     Some("prefill_worker_error"),
                     true,
+                    Some("503"),
                 ),
                 (
                     error(StatusCode::INTERNAL_SERVER_ERROR).await,
@@ -132,6 +139,7 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                     StatusCode::BAD_GATEWAY,
                     Some("prefill_worker_error"),
                     true,
+                    Some("500"),
                 ),
                 // Transport failure: the prefill body is cut off.
                 (
@@ -140,6 +148,7 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                     StatusCode::BAD_GATEWAY,
                     Some("upstream_body_incomplete"),
                     true,
+                    None,
                 ),
                 (
                     hanging().await,
@@ -147,9 +156,10 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                     StatusCode::TOO_MANY_REQUESTS,
                     None,
                     false,
+                    None,
                 ),
             ];
-            for (prefill, decode, expected, code, prefill_blamed) in cases {
+            for (prefill, decode, expected, code, prefill_blamed, worker_status) in cases {
                 let ctx = pd_ctx(&prefill.url, &decode.url, reorg);
                 let response = tokio::time::timeout(
                     Duration::from_secs(1),
@@ -171,20 +181,35 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                 }
                 if code == Some("prefill_worker_error") {
                     assert!(upstream_status.is_some());
+                    assert_eq!(
+                        upstream_status.as_ref().map(|h| h.to_str().unwrap()),
+                        worker_status
+                    );
                 }
                 let (blamed, other) = match prefill_blamed {
                     true => ((&prefill.url, "prefill"), (&decode.url, "decode")),
                     false => ((&decode.url, "decode"), (&prefill.url, "prefill")),
                 };
                 assert_eq!(outcomes(&ctx, blamed.0, blamed.1).len(), 1);
-                // A blamed prefill means decode was dispatched and then dropped,
-                // which is counted rather than dropped from the per-worker series.
-                // A blamed decode leaves prefill still running, with nothing to
-                // record yet.
-                let abandoned: &[&str] = if prefill_blamed { &["cancelled"] } else { &[] };
-                assert_eq!(outcomes(&ctx, other.0, other.1), abandoned);
-                let decode_worker = ctx.registry.get(&WorkerId("d".into())).unwrap();
-                assert_eq!(decode_worker.router_inflight_load(), 0);
+                if expected == StatusCode::TOO_MANY_REQUESTS || worker_status == Some("503") {
+                    assert_eq!(outcomes(&ctx, blamed.0, blamed.1), ["backpressure"]);
+                }
+                let workers = ctx.registry.workers_for(&ModelId("tiny".into()));
+                wait_until(|| workers.iter().all(|w| w.router_inflight_load() == 0)).await;
+                if prefill_blamed {
+                    // A blamed prefill means decode was dispatched and then dropped,
+                    // which is counted rather than dropped from the per-worker series.
+                    assert_eq!(outcomes(&ctx, other.0, other.1), ["cancelled"]);
+                } else {
+                    // Decode rejected the request and cancelled prefill; depending on
+                    // scheduling, prefill was either cancelled in-flight or dropped
+                    // before its spawned task started.
+                    let prefill_outcomes = outcomes(&ctx, other.0, other.1);
+                    assert!(
+                        prefill_outcomes.is_empty() || prefill_outcomes == ["cancelled"],
+                        "unexpected prefill outcomes: {prefill_outcomes:?}"
+                    );
+                }
             }
         }
     }
@@ -202,7 +227,7 @@ async fn prefill_failure_aborts_decode_before_its_first_token() {
                 MockWorker::start_hanging(Duration::from_secs(10)).await
             };
             let release = Arc::new(tokio::sync::Notify::new());
-            let prefill_url = start_prefill(release.clone(), StatusCode::BAD_REQUEST).await;
+            let prefill_url = start_gated(release.clone(), StatusCode::BAD_REQUEST).await;
             let ctx = pd_ctx(&prefill_url, &decode.url, reorg);
             let request = tokio::spawn(build_router(ctx.clone()).oneshot(chat(early_headers)));
             wait_until(|| decode.captured.lock().unwrap().last_body.is_some()).await;
@@ -256,7 +281,7 @@ async fn prefill_failure_after_decode_first_token_keeps_the_stream() {
         )
         .await;
         let release = Arc::new(tokio::sync::Notify::new());
-        let prefill_url = start_prefill(release.clone(), StatusCode::INTERNAL_SERVER_ERROR).await;
+        let prefill_url = start_gated(release.clone(), StatusCode::INTERNAL_SERVER_ERROR).await;
         let ctx = pd_ctx(&prefill_url, &decode.url, reorg);
         let response = build_router(ctx.clone()).oneshot(chat(true)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -273,19 +298,83 @@ async fn prefill_failure_after_decode_first_token_keeps_the_stream() {
     }
 }
 
-/// Prefill must finish KV transfer on its own, so decode failing first leaves it running.
+/// A decode server that holds the connection until `release`, then drops it
+/// without sending response headers to trigger a transport failure.
+async fn start_dropping_decode(release: Arc<tokio::sync::Notify>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            release.notified().await;
+            drop(stream);
+        }
+    });
+    url
+}
+
+/// On a non-2xx or transport decode failure, prefill must be aborted so it does
+/// not stay stuck in bootstrap until timeout or hold router load guards.
 #[tokio::test]
-async fn decode_failure_leaves_prefill_running() {
+async fn decode_failure_aborts_prefill() {
+    for reorg in [false, true] {
+        for wait_for_prefill in [false, true] {
+            for status in [
+                Some(StatusCode::BAD_REQUEST),
+                Some(StatusCode::TOO_MANY_REQUESTS),
+                Some(StatusCode::INTERNAL_SERVER_ERROR),
+                None, // transport drop -> 502 Bad Gateway
+            ] {
+                let prefill = MockWorker::start_hanging(Duration::from_secs(10)).await;
+                let release = Arc::new(tokio::sync::Notify::new());
+                let decode_url = match status {
+                    Some(code) => start_gated(release.clone(), code).await,
+                    None => start_dropping_decode(release.clone()).await,
+                };
+                let mut ctx = pd_ctx(&prefill.url, &decode_url, reorg);
+                Arc::get_mut(&mut ctx)
+                    .unwrap()
+                    .config
+                    .proxy
+                    .stream_after_prefill = wait_for_prefill;
+                let request = tokio::spawn(build_router(ctx.clone()).oneshot(chat(false)));
+                wait_until(|| prefill.captured.lock().unwrap().last_body.is_some()).await;
+                release.notify_one();
+                let response = tokio::time::timeout(Duration::from_secs(2), request)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(response.status(), status.unwrap_or(StatusCode::BAD_GATEWAY));
+                let workers = ctx.registry.workers_for(&ModelId("tiny".into()));
+                wait_until(|| {
+                    !prefill.abort_log.lock().unwrap().is_empty()
+                        && workers.iter().all(|w| w.router_inflight_load() == 0)
+                })
+                .await;
+                let sent = parse_body(prefill.captured.lock().unwrap().last_body.as_ref().unwrap());
+                assert_eq!(
+                    prefill.abort_log.lock().unwrap()[0],
+                    json!({"rid": sent["rid"], "abort_all": false})
+                );
+                assert_eq!(outcomes(&ctx, &prefill.url, "prefill"), ["cancelled"]);
+            }
+        }
+    }
+}
+
+/// On a 2xx decode response, prefill stays detached so KV transfer can drain.
+#[tokio::test]
+async fn decode_success_leaves_prefill_running() {
     for reorg in [false, true] {
         let release = Arc::new(tokio::sync::Notify::new());
-        let prefill_url = start_prefill(release.clone(), StatusCode::OK).await;
-        let decode = MockWorker::start_returning_error(StatusCode::BAD_REQUEST, json!({})).await;
+        let prefill_url = start_gated(release.clone(), StatusCode::OK).await;
+        let decode = MockWorker::start(vec![]).await;
         let ctx = pd_ctx(&prefill_url, &decode.url, reorg);
         let response = build_router(ctx.clone())
             .oneshot(chat(false))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::OK);
         let prefill = ctx.registry.get(&WorkerId("p".into())).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(prefill.router_inflight_load(), 1);
@@ -293,6 +382,131 @@ async fn decode_failure_leaves_prefill_running() {
         wait_until(|| prefill.router_inflight_load() == 0).await;
         assert_eq!(outcomes(&ctx, &prefill_url, "prefill"), ["success"]);
     }
+}
+
+/// A decode that answers a streaming request with 200 once `release` is notified,
+/// sending `body` as one chunk per element with a pause between them.
+async fn start_gated_sse(
+    release: Arc<tokio::sync::Notify>,
+    body: &'static [&'static str],
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let release = release.clone();
+            async move {
+                release.notified().await;
+                let chunks = futures::stream::iter(body).then(|chunk| async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok::<_, std::convert::Infallible>(*chunk)
+                });
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(chunks),
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+/// A streaming decode answers its headers before bootstrap, so a 200 stream
+/// that ends on an error event with no token must still abort prefill, while
+/// one that delivers a token leaves prefill to finish the KV transfer.
+#[tokio::test]
+async fn decode_stream_without_a_token_aborts_prefill() {
+    const ERROR: &[&str] =
+        &["data: {\"error\": {\"message\": \"too long\", \"code\": 400}}\n\ndata: [DONE]\n\n"];
+    const SPLIT_ERROR: &[&str] = &[
+        "data: {\"err",
+        "or\": {\"message\": \"too long\", \"code\": 400}}\n\ndata: [DONE]\n\n",
+    ];
+    const TOKEN: &[&str] =
+        &["data: {\"choices\": [{\"delta\": {\"content\": \"hi\"}}]}\n\ndata: [DONE]\n\n"];
+    for (body, aborted) in [(ERROR, true), (SPLIT_ERROR, true), (TOKEN, false)] {
+        let prefill = MockWorker::start_hanging(Duration::from_secs(10)).await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let decode_url = start_gated_sse(release.clone(), body).await;
+        let ctx = pd_ctx(&prefill.url, &decode_url, false);
+        let request = tokio::spawn(build_router(ctx.clone()).oneshot(chat(true)));
+        wait_until(|| prefill.captured.lock().unwrap().last_body.is_some()).await;
+        release.notify_one();
+        let response = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(received, body.concat().as_bytes());
+        let worker = ctx.registry.get(&WorkerId("p".into())).unwrap();
+        if aborted {
+            wait_until(|| {
+                !prefill.abort_log.lock().unwrap().is_empty() && worker.router_inflight_load() == 0
+            })
+            .await;
+            assert_eq!(outcomes(&ctx, &prefill.url, "prefill"), ["cancelled"]);
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(prefill.abort_log.lock().unwrap().is_empty());
+            assert_eq!(worker.router_inflight_load(), 1);
+        }
+    }
+}
+
+/// When the stale-request timeout expires a PD request in flight, prefill is
+/// aborted alongside decode and releases its load guards immediately.
+#[tokio::test]
+async fn pd_expiration_aborts_prefill() {
+    use sgl_router::state::load_monitor::router_inflight_load::{
+        spawn_janitor, RouterInflightLoadRegistry, SystemTimeClock,
+    };
+
+    let prefill = MockWorker::start_hanging(Duration::from_secs(10)).await;
+    let decode = MockWorker::start_hanging(Duration::from_secs(10)).await;
+    let cfg = config();
+    let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
+    let registry = Arc::new(WorkerRegistry::default());
+    for spec in pd_specs(&prefill.url, &decode.url) {
+        let _ = registry.add(spec);
+    }
+    let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
+    let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
+    let router_inflight_load =
+        RouterInflightLoadRegistry::new(Arc::new(SystemTimeClock), Duration::from_millis(100));
+    let _janitor = spawn_janitor(Arc::clone(&router_inflight_load), Duration::from_millis(20));
+    let ctx = Arc::new(AppContext::with_router_inflight_load(
+        cfg,
+        tokenizers,
+        proxy,
+        registry,
+        policies,
+        router_inflight_load,
+    ));
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        build_router(ctx.clone()).oneshot(chat(false)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let workers = ctx.registry.workers_for(&ModelId("tiny".into()));
+    wait_until(|| {
+        !prefill.abort_log.lock().unwrap().is_empty()
+            && !decode.abort_log.lock().unwrap().is_empty()
+            && workers.iter().all(|w| w.router_inflight_load() == 0)
+    })
+    .await;
+    let sent = parse_body(prefill.captured.lock().unwrap().last_body.as_ref().unwrap());
+    assert_eq!(
+        prefill.abort_log.lock().unwrap()[0],
+        json!({"rid": sent["rid"], "abort_all": false})
+    );
+    assert_eq!(outcomes(&ctx, &prefill.url, "prefill"), ["cancelled"]);
 }
 
 /// A decode KV failure can arrive before prefill finishes rejecting a corrupt image.
@@ -306,33 +520,46 @@ async fn late_prefill_bad_request_supersedes_decode_500() {
     for stream in [false, true] {
         let release = Arc::new(tokio::sync::Notify::new());
         let prefill_url =
-            start_prefill_with_body(release.clone(), StatusCode::BAD_REQUEST, rejected.clone())
-                .await;
+            start_gated_with_body(release.clone(), StatusCode::BAD_REQUEST, rejected.clone()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let decode_url = format!("http://{}", listener.local_addr().unwrap());
+        let received = Arc::new(tokio::sync::Notify::new());
+        let signal = received.clone();
         let app = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(move || async move {
-                let mut headers = axum::http::HeaderMap::new();
-                let message = if stream {
-                    headers.insert("x-sgl-decode-failure", "kv-transfer".parse().unwrap());
-                    "Internal Server Error"
-                } else {
-                    "Decode transfer failed for request rank=0"
-                };
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    headers,
-                    axum::Json(json!({"error": {"message": message, "type": "500", "code": 500}})),
-                )
+            axum::routing::post(move || {
+                signal.notify_one();
+                async move {
+                    let mut headers = axum::http::HeaderMap::new();
+                    let message = if stream {
+                        headers.insert("x-sgl-decode-failure", "kv-transfer".parse().unwrap());
+                        "Internal Server Error"
+                    } else {
+                        "Decode transfer failed for request rank=0"
+                    };
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        headers,
+                        axum::Json(
+                            json!({"error": {"message": message, "type": "500", "code": 500}}),
+                        ),
+                    )
+                }
             }),
         );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let ctx = pd_ctx(&prefill_url, &decode_url, false);
         let worker = ctx.registry.get(&WorkerId("d".into())).unwrap();
         let response = tokio::spawn(build_router(ctx.clone()).oneshot(chat(stream)));
-        wait_until(|| worker.router_inflight_load() > 0 || response.is_finished()).await;
+        // The decode handler can finish between polls of the load gauge.
+        tokio::time::timeout(Duration::from_secs(2), received.notified())
+            .await
+            .unwrap();
         wait_until(|| worker.router_inflight_load() == 0).await;
+        assert!(
+            !response.is_finished(),
+            "the router must still be waiting for prefill"
+        );
         release.notify_one();
         let response = response.await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -385,5 +612,98 @@ async fn streaming_pd_prefill_rejection_keeps_its_status() {
             "prefill_request_rejected"
         );
         assert_eq!(outcomes(&ctx, &prefill_url, "prefill"), ["client_error"]);
+    }
+}
+
+/// Force an SSE reply even though the prefill leg requests non-streaming JSON.
+/// A streaming prefill that fails after committing a 200 is still a prefill failure.
+#[tokio::test]
+async fn prefill_sse_error_event_is_a_prefill_failure() {
+    for reorg in [false, true] {
+        let prefill = MockWorker::start_slow_stream(
+            vec!["data: {\"error\": {\"message\": \"boom\"}}\n\n"],
+            Duration::ZERO,
+        )
+        .await;
+        let decode = MockWorker::start_hanging(Duration::from_secs(10)).await;
+        let ctx = pd_ctx(&prefill.url, &decode.url, reorg);
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            build_router(ctx.clone()).oneshot(chat(true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(response.headers()["x-router-error-code"], "prefill_failed");
+        assert_eq!(outcomes(&ctx, &prefill.url, "prefill"), ["error"]);
+    }
+}
+
+/// An SSE error event with a 4xx code is the engine refusing the request, not a prefill fault.
+#[tokio::test]
+async fn prefill_sse_client_error_passes_through() {
+    const EVENT: &str = "data: {\"error\": {\"object\": \"error\", \"message\": \"Invalid grammar\", \"type\": \"BAD_REQUEST\", \"param\": null, \"code\": 400}}\n\n";
+    let error = EVENT.strip_prefix("data: ").unwrap();
+    for reorg in [false, true] {
+        let prefill =
+            MockWorker::start_slow_stream(vec![EVENT, "data: [DONE]\n\n"], Duration::ZERO).await;
+        let decode = MockWorker::start_hanging(Duration::from_secs(10)).await;
+        let ctx = pd_ctx(&prefill.url, &decode.url, reorg);
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            build_router(ctx.clone()).oneshot(chat(true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get("x-router-error-code").is_none());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            serde_json::from_str::<Value>(error).unwrap(),
+        );
+        assert_eq!(outcomes(&ctx, &prefill.url, "prefill"), ["client_error"]);
+    }
+}
+
+/// Internal content needs the first token's logprob from prefill. The decode
+/// request must keep the caller's streaming and logprob options unchanged.
+#[tokio::test]
+async fn internal_content_requests_selected_logprob_only_on_prefill() {
+    for (internal, explicit, prefill_logprobs, prefill_top) in [
+        (true, false, true, None),
+        (true, true, true, Some(json!(5))),
+        (false, false, false, Some(json!(5))),
+    ] {
+        let prefill = MockWorker::start(vec![]).await;
+        let decode = MockWorker::start(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let ctx = pd_ctx(&prefill.url, &decode.url, false);
+        let options = json!({"include_internal_content": internal, "include_usage": true});
+        let body = json!({
+            "model": "tiny", "messages": [{"role": "user", "content": "hi"}],
+            "stream": true, "stream_options": options,
+            "logprobs": explicit, "top_logprobs": 5
+        });
+        let request = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = build_router(ctx).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await.unwrap();
+        let (p, d) = (prefill.captured_json().await, decode.captured_json().await);
+        assert_eq!(p["stream"], false);
+        assert!(p.get("stream_options").is_none());
+        assert_eq!(p["logprobs"], prefill_logprobs);
+        assert_eq!(p.get("top_logprobs"), prefill_top.as_ref());
+        for key in ["stream", "stream_options", "logprobs", "top_logprobs"] {
+            assert_eq!(d[key], body[key], "{key}");
+        }
     }
 }

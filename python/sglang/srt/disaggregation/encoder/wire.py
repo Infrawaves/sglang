@@ -20,7 +20,7 @@ from __future__ import annotations
 import struct
 from typing import Any, Dict, List, Sequence, Tuple
 
-import orjson
+import meteorjson
 
 ENCODE_BIN_CONTENT_TYPE = "application/octet-stream"
 _HEADER_LEN_STRUCT = struct.Struct(">I")
@@ -60,7 +60,7 @@ def pack_encode_bin(
 
     header_copy = dict(header)
     header_copy["items"] = normalized_items
-    header_bytes = orjson.dumps(header_copy)
+    header_bytes = meteorjson.dumps(header_copy)
     if len(header_bytes) > _MAX_HEADER_BYTES:
         raise ValueError(
             f"encode_bin header too large: {len(header_bytes)} > {_MAX_HEADER_BYTES}"
@@ -105,7 +105,7 @@ def unpack_encode_bin(body: bytes) -> Dict[str, Any]:
         )
 
     try:
-        header = orjson.loads(body[_HEADER_LEN_STRUCT.size : header_end])
+        header = meteorjson.loads(body[_HEADER_LEN_STRUCT.size : header_end])
     except Exception as exc:
         raise ValueError(f"invalid encode_bin JSON header: {exc}") from exc
 

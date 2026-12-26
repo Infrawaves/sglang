@@ -10,10 +10,10 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.entrypoints.openai import serving_chat  # noqa: E402
+from sglang.srt.entrypoints.openai import serving_kimi_k3  # noqa: E402
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
-from sglang.srt.utils import request_logger  # noqa: E402
-from sglang.srt.utils.request_logger import RequestLogger  # noqa: E402
+from sglang.srt.observability import request_logger  # noqa: E402
+from sglang.srt.observability.request_logger import RequestLogger  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -86,26 +86,29 @@ class TestRequestLogAbbreviation(CustomTestCase):
 
 
 class TestKimiK3ReasoningEffortWarning(CustomTestCase):
-    def setUp(self):
-        serving_chat._K3_WARNED_REASONING_EFFORTS.clear()
+    def test_supported_tiers_do_not_warn_on_repeated_requests(self):
+        with self.assertNoLogs("sglang", level=logging.WARNING):
+            for tiers, medium in (
+                (serving_kimi_k3._KIMI_K3_LEVEL_BY_TIER, "high"),
+                (serving_kimi_k3._KIMI_K31_LEVEL_BY_TIER, "medium"),
+            ):
+                self.assertEqual(
+                    [
+                        serving_kimi_k3._map_kimi_k3_effort(value, tiers)
+                        for value in ("medium", "medium", "minimal", "medium")
+                    ],
+                    [medium, medium, "low", medium],
+                )
 
-    def test_warns_once_per_value(self):
-        with self.assertLogs(serving_chat.logger, level=logging.DEBUG) as logs:
-            for value in ("medium", "medium", "minimal", "medium"):
-                serving_chat._warn_k3_unsupported_reasoning_effort(value)
-        warnings = [r for r in logs.records if r.levelno == logging.WARNING]
-        self.assertEqual(len(warnings), 2)
-        self.assertIn("'medium'", warnings[0].getMessage())
-        self.assertIn("'minimal'", warnings[1].getMessage())
-
-    def test_distinct_values_are_capped(self):
-        with mock.patch.object(serving_chat, "_K3_WARNED_REASONING_EFFORTS_MAX", 2):
-            with self.assertLogs(serving_chat.logger, level=logging.DEBUG) as logs:
-                for value in ("a", "b", "c", "d"):
-                    serving_chat._warn_k3_unsupported_reasoning_effort(value)
-        warnings = [r for r in logs.records if r.levelno == logging.WARNING]
-        self.assertEqual(len(warnings), 2)
-        self.assertEqual(len(serving_chat._K3_WARNED_REASONING_EFFORTS), 2)
+    def test_distinct_unsupported_values_raise_without_log_spam(self):
+        with self.assertNoLogs("sglang", level=logging.WARNING):
+            for value in ("a", "b", "c", "d"):
+                with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "reasoning_effort"
+                ):
+                    serving_kimi_k3._map_kimi_k3_effort(
+                        value, serving_kimi_k3._KIMI_K31_LEVEL_BY_TIER
+                    )
 
 
 if __name__ == "__main__":

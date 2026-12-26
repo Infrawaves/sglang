@@ -19,16 +19,15 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-
 from sglang.srt.multimodal.demand_preprocess import (
     ImageDemandState,
     ImageDemandStatus,
     needed_image_indices,
 )
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import ImageData
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -501,9 +500,7 @@ def test_process_mm_data_async_offloads_video_sha256_to_io_executor(processor):
                 ),
             ),
         ):
-            await processor.process_mm_data_async(
-                [], [1, _IMAGE_TOKEN_ID, 2], request
-            )
+            await processor.process_mm_data_async([], [1, _IMAGE_TOKEN_ID, 2], request)
         return loop_tid
 
     loop_tid = asyncio.run(run())

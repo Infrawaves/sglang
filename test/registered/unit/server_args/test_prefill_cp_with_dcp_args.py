@@ -2,8 +2,8 @@
 
 Prefill CP with DCP runs one group that is the TP group, the attention-CP group
 and the DCP group at once (tp_size == attn_cp_size == dcp_size). Only
-Kimi-K3.1 implements it, on the flashmla_kv or prims_ts DSA backend, without
-HiCache.
+Kimi-K3.1 implements it, on the flashmla_kv or prims_ts DSA backend.
+HiCache storage must isolate each DCP shard.
 """
 
 from types import SimpleNamespace
@@ -284,7 +284,7 @@ class TestKimiK31PrefillCpWithDcpOverrides(CustomTestCase):
 
 
 class TestHiCacheWithPrefillCpAndDcp(CustomTestCase):
-    """HiCache under DCP is rejected once prefill CP shards tokens too."""
+    """Joint CP and DCP require storage keys that distinguish DCP shards."""
 
     @staticmethod
     def _resolve(**fields):
@@ -294,9 +294,12 @@ class TestHiCacheWithPrefillCpAndDcp(CustomTestCase):
         ):
             resolve_hicache_dcp_compatibility(args)
 
-    def test_prefill_cp_with_dcp_is_rejected(self):
+    def test_prefill_cp_with_dcp_requires_shard_aware_storage(self):
+        for backend in (None, "file", "mooncake"):
+            with self.subTest(backend=backend):
+                self._resolve(hicache_storage_backend=backend)
         with self.assertRaisesRegex(NotImplementedError, "--enable-prefill-cp"):
-            self._resolve()
+            self._resolve(hicache_storage_backend="redis")
 
     def test_dcp_without_prefill_cp_is_admitted(self):
         self._resolve(enable_prefill_cp=False, attn_cp_size=1)
@@ -314,14 +317,13 @@ class TestKdaNodeAggregateWithPrefillCp(CustomTestCase):
             hicache_storage_backend="mooncake",
             hicache_mem_layout="page_first_direct",
             enable_kda_hicache_node_aggregate=True,
+            hicache_storage_backend_extra_config=(
+                '{"master_server_address":"127.0.0.1:50051",'
+                '"local_hostname":"127.0.0.1","standalone_storage":false}'
+            ),
             **fields,
         )
-        with patch(
-            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store."
-            "MooncakeStoreConfig.load",
-            return_value=SimpleNamespace(standalone_storage=False),
-        ):
-            validate_kda_hicache_node_aggregate(args)
+        validate_kda_hicache_node_aggregate(args)
 
     def test_cp_tp_group_sharing_is_admitted(self):
         self._validate()

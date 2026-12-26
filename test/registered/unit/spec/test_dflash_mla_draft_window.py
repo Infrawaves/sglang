@@ -64,13 +64,19 @@ class TestResolveMlaDraftCompactWindow(CustomTestCase):
                     if _compact_changes_nothing(hf_window, window, page_size):
                         self.assertIsNone(
                             resolve_mla_draft_compact_window(
-                                cfg, window_size=window, dcp_size=16
+                                cfg,
+                                window_size=window,
+                                dcp_size=16,
+                                page_size=page_size,
                             )
                         )
                     else:
                         with self.assertRaises(ValueError):
                             resolve_mla_draft_compact_window(
-                                cfg, window_size=window, dcp_size=16
+                                cfg,
+                                window_size=window,
+                                dcp_size=16,
+                                page_size=page_size,
                             )
 
     def test_five_layer_swa_drafter_shape_is_dropped(self):
@@ -110,19 +116,23 @@ class TestResolveMlaDraftCompactWindow(CustomTestCase):
             resolve_mla_draft_compact_window(no_types, window_size=1024, dcp_size=16)
 
     def test_no_window_flag_is_a_no_op(self):
-        cfg = _mla_draft(["full_attention"] * 7)
-        self.assertIsNone(
-            resolve_mla_draft_compact_window(cfg, window_size=None, dcp_size=16)
-        )
+        args = _args("cutedsl_mla", 16, window=None)
+        with patch(
+            f"{HOOK_MODULE}._load_draft_hf_config",
+            side_effect=AssertionError("unexpected load"),
+        ):
+            _resolve_dflash_mla_draft_window(args)
+        self.assertIsNone(resolution_result(args, "speculative_draft_window_size"))
 
 
-def _args(draft_backend: str, dcp_size: int) -> ServerArgs:
+def _args(draft_backend: str, dcp_size: int, window: int | None = 1024) -> ServerArgs:
     return ServerArgs(
         model_path="dummy",
         speculative_algorithm="DFLASH",
         speculative_draft_model_path="draft",
         speculative_num_draft_tokens=8,
-        speculative_draft_window_size=1024,
+        speculative_draft_window_size=window,
+        page_size=64,
         speculative_draft_attention_backend=draft_backend,
         dcp_size=dcp_size,
     )

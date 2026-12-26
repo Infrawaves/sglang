@@ -35,7 +35,10 @@ DYNAMO_REPO = "https://github.com/ai-dynamo/dynamo"
 DYNAMO_COMMIT = "701da25292ecca8f64d770cc0b17d389200019a1"  # tag v1.6.0
 FEATURES = "kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx"
 HERE = Path(__file__).resolve().parent
-PATCHES = sorted((HERE / "dynamo").glob("*.patch"))
+PATCHES = [
+    HERE / "dynamo/0001-preserve-session-affinity-through-chat-processors.patch",
+    HERE / "dynamo/0002-carry-the-agent-context-across-the-chat-processor.patch",
+]
 SGLANG_PATCHER = HERE / "dynamo/dynamo_sglang_k31_patch.py"
 STAGE_HOOK = HERE / "dynamo/register_stage_model_card.py"
 STAGE_HOOK_MARKER = "# K3.1 image: stage the K3.1 model card on first use"
@@ -64,9 +67,13 @@ def installed(name: str):
         return None
 
 
-def main() -> None:
+def recipe_key() -> str:
     inputs = [Path(__file__), *PATCHES, SGLANG_PATCHER, STAGE_HOOK]
-    key = hashlib.sha256(b"".join(p.read_bytes() for p in inputs)).hexdigest()[:16]
+    return hashlib.sha256(b"".join(p.read_bytes() for p in inputs)).hexdigest()
+
+
+def main() -> None:
+    key = recipe_key()
     register = DYNAMO_SGLANG / "register.py"
     if (
         MARKER.exists()
@@ -79,6 +86,7 @@ def main() -> None:
             marker.get("key") == key
             and marker.get("core_sha256") == sha256(CORE)
             and installed("ai-dynamo") == DYNAMO_VERSION
+            and installed("ai-dynamo-runtime") == DYNAMO_VERSION
         ):
             print(
                 f"Dynamo {DYNAMO_VERSION} with the runtime patches and K3.1 edits already installed (key {key})"

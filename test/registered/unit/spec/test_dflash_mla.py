@@ -18,19 +18,22 @@ from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.loader import post_load_weights
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
 from sglang.srt.models.dspark import DSparkDraftModel
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_utils import (
     dflash_draft_cell_size_per_token,
-    is_dflash_mla_draft_config,
+    parse_dflash_draft_config,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.utils import BumpAllocator
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 HIDDEN, HEADS, KV_LORA, NOPE, ROPE, VDIM, THETA, EPS = 16, 2, 8, 8, 8, 6, 1e4, 1e-6
 Q_LORA = 16
@@ -177,13 +180,18 @@ def _serve_block(attn, ctx_hidden, ctx_positions, hidden, positions):
             attn.kv_b_proj, "forward", side_effect=AssertionError("expanded K/V")
         ),
     ):
-        return attn(positions, hidden, batch)
+        allocator = BumpAllocator(buffer_size=2, dtype=torch.float32, device="cpu")
+        return attn(positions, hidden, batch, zero_allocator=allocator)
 
 
 class TestDFlashMLA(CustomTestCase):
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
+        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
+        self.enterContext(
+            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
+        )
         # The CPU RoPE factory serves only DeepSeek YaRN; the tensors stay on CPU.
         publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
 
@@ -194,11 +202,13 @@ class TestDFlashMLA(CustomTestCase):
             {"attention_modes": ["mla"] * 2},
         ):
             config = {"num_hidden_layers": 2, "dflash_config": dflash_config}
-            self.assertTrue(is_dflash_mla_draft_config(config))
-        self.assertFalse(is_dflash_mla_draft_config({"num_hidden_layers": 2}))
+            self.assertTrue(parse_dflash_draft_config(draft_hf_config=config).is_mla)
+        self.assertFalse(
+            parse_dflash_draft_config(draft_hf_config={"num_hidden_layers": 2}).is_mla
+        )
         with self.assertRaisesRegex(ValueError, "mix mla"):
-            is_dflash_mla_draft_config(
-                {
+            parse_dflash_draft_config(
+                draft_hf_config={
                     "num_hidden_layers": 2,
                     "dflash_config": {"attention_modes": ["mla", "gqa"]},
                 }
@@ -225,7 +235,17 @@ class TestDFlashMLA(CustomTestCase):
                 (KV_LORA + ROPE) * 2,
             )
 
-    def test_specforge_checkpoint_loads_and_absorbs(self):
+    def test_every_load_path_absorbs_kv_b_proj(self):
+        """Split and fused checkpoints, and loaders that bypass load_weights,
+        all leave the w_kc / w_vc the absorbed forward reads."""
+
+        def assert_absorbed(attn):
+            w_kc, w_vc = attn.kv_b_proj.weight.view(HEADS, NOPE + VDIM, KV_LORA).split(
+                [NOPE, VDIM], dim=1
+            )
+            torch.testing.assert_close(attn.w_kc, w_kc, rtol=0, atol=0)
+            torch.testing.assert_close(attn.w_vc, w_vc.transpose(1, 2), rtol=0, atol=0)
+
         for q_lora_rank, q_keys in SPECFORGE_KEYS.items():
             with self.subTest(q_lora_rank=q_lora_rank):
                 model = DFlashDraftModel(Qwen3Config(**_export_fields(q_lora_rank)))
@@ -243,15 +263,62 @@ class TestDFlashMLA(CustomTestCase):
                     torch.testing.assert_close(
                         param, checkpoint[f"layers.0.self_attn.{name}"], rtol=0, atol=0
                     )
-                w_kc, w_vc = (
-                    checkpoint["layers.0.self_attn.kv_b_proj.weight"]
-                    .view(HEADS, NOPE + VDIM, KV_LORA)
-                    .split([NOPE, VDIM], dim=1)
-                )
-                torch.testing.assert_close(attn.w_kc, w_kc, rtol=0, atol=0)
-                torch.testing.assert_close(
-                    attn.w_vc, w_vc.transpose(1, 2), rtol=0, atol=0
-                )
+                assert_absorbed(attn)
+
+                fused = {
+                    f"layers.0.self_attn.{name}": torch.randn_like(param)
+                    for name, param in attn.named_parameters()
+                }
+                model.load_weights(fused.items())
+                for name, param in attn.named_parameters():
+                    torch.testing.assert_close(
+                        param, fused[f"layers.0.self_attn.{name}"], rtol=0, atol=0
+                    )
+                assert_absorbed(attn)
+
+                with torch.no_grad():
+                    attn.kv_b_proj.weight.normal_()
+                post_load_weights(model)
+                assert_absorbed(attn)
+
+    def test_sliding_layers_require_a_window_backend(self):
+        config = Qwen3Config(
+            **_export_fields(),
+            layer_types=["sliding_attention"],
+            use_sliding_window=True,
+            sliding_window=4,
+        )
+        resolve = "sglang.srt.speculative.draft_worker_common.resolve_draft_worker_attention_backend"
+        with patch(resolve, return_value="flashinfer"):
+            with self.assertRaisesRegex(ValueError, "require .* triton"):
+                DFlashMLAAttention(config, layer_id=0)
+        for backend in ("triton", "trtllm_mla", "cutedsl_mla"):
+            with self.subTest(backend=backend), patch(resolve, return_value=backend):
+                attn = DFlashMLAAttention(config, layer_id=0)
+                self.assertEqual(attn.attn_mqa.sliding_window_size, 3)
+        # DSPARK's worker runs cutedsl_mla / trtllm_mla drafts on flashinfer.
+        with (
+            patch(
+                resolve,
+                side_effect=lambda algo_label=None: (
+                    "cutedsl_mla" if algo_label == "DFLASH" else "flashinfer"
+                ),
+            ),
+            patch(
+                "sglang.srt.models.dflash.get_spec",
+                return_value=SimpleNamespace(speculative_algorithm="DSPARK"),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "require .* triton"):
+                DFlashMLAAttention(config, layer_id=0)
+        config.is_causal = False
+        with patch(resolve, return_value="cutedsl_mla"):
+            with self.assertRaisesRegex(ValueError, "causally"):
+                DFlashMLAAttention(config, layer_id=0)
+        config.layer_types = ["full_attention"]
+        with patch(resolve, return_value="trtllm_mla"):
+            with self.assertRaisesRegex(ValueError, "causally"):
+                DFlashMLAAttention(config, layer_id=0)
 
     def test_matches_specforge_reference(self):
         """Context-KV materialization and the block forward reproduce SpecForge's
@@ -336,6 +403,35 @@ class TestDFlashMLA(CustomTestCase):
         self.assertIs(got_lens, commit_lens)
         for got, want in zip(rows, expected):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    def test_prefix_valid_write_skips_rows_past_commit_lens(self):
+        """Rows past commit_lens are not written anywhere, slot 0 included,
+        like the MHA pool's prefix-valid write."""
+        # CUDA runs the Triton write kernel, other platforms its naive twin.
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        pool = MLATokenToKVPool(
+            size=15,
+            page_size=1,
+            dtype=torch.bfloat16,
+            kv_lora_rank=KV_LORA,
+            qk_rope_head_dim=ROPE,
+            layer_num=1,
+            device=device,
+            enable_memory_saver=False,
+        )
+        pool.kv_buffer[0].fill_(7)
+        latent = torch.randn(6, 1, KV_LORA, dtype=torch.bfloat16, device=device)
+        rope = torch.randn(6, 1, ROPE, dtype=torch.bfloat16, device=device)
+        pool.set_mla_kv_buffer_prefix_valid(
+            SimpleNamespace(layer_id=0),
+            torch.tensor([[3, 4, 5], [8, 9, 10]], device=device),
+            torch.tensor([2, 1], dtype=torch.int32, device=device),
+            latent,
+            rope,
+        )
+        expected = torch.full_like(pool.kv_buffer[0], 7)
+        expected[[3, 4, 8]] = torch.cat((latent, rope), dim=-1)[[0, 1, 3]]
+        torch.testing.assert_close(pool.kv_buffer[0], expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

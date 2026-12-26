@@ -51,10 +51,10 @@ import aiohttp
 import zmq
 import zmq.asyncio
 from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse
 
 from sglang.srt.disaggregation.encoder.receiver import EncoderBootstrapServer
 from sglang.srt.environ import envs
+from sglang.srt.utils.json_response import ORJSONResponse
 
 logger = logging.getLogger(__name__)
 

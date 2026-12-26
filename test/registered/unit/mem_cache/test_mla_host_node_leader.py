@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache import mla_host_node_leader
+from sglang.srt.mem_cache.device_pool_info import MLABufferInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -34,7 +35,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     alloc_with_host_register,
 )
-from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -82,7 +83,12 @@ class TestIndexerSharingEligibility(CustomTestCase):
             end_layer=2,
         )
         host = SimpleNamespace(
-            page_num=4, page_size=2, layout="page_first", dcp_size=1, dcp_rank=0
+            page_num=4,
+            page_size=2,
+            layout="page_first",
+            dcp_size=1,
+            dcp_rank=0,
+            io_backend="kernel",
         )
         for name in (PoolName.INDEXER, PoolName.DRAFT_INDEXER):
             for follower in (False, True):
@@ -100,6 +106,9 @@ class TestIndexerSharingEligibility(CustomTestCase):
                         ),
                     )
                     with (
+                        mock.patch.object(
+                            assembler, "dsa_shards_index_k", return_value=False
+                        ),
                         mock.patch.object(
                             assembler, "DSAIndexerPoolHost"
                         ) as constructor,
@@ -568,17 +577,23 @@ def _build_test_shared_pool(allocator):
             raise AssertionError("registration preceded shared initialization")
         pin_count += 1
 
-    device_pool = SimpleNamespace(
-        layer_num=1,
-        layer_shard_enabled=False,
-        store_dtype=torch.uint8,
-        kv_lora_rank=1,
-        qk_rope_head_dim=0,
-        size=_SHARED_BYTES - 1,
-        start_layer=0,
-        end_layer=1,
-        device="cpu",
+    follower = torch.distributed.get_rank() != allocator.node_ranks[0]
+    geometry = dict(
+        dtype=torch.uint8, kv_lora_rank=1, qk_rope_head_dim=0, kv_cache_dim=1
     )
+    if follower:
+        info = MLAHostAllocation(**geometry, size_per_token=1)
+    else:
+        buffer = torch.empty((_SHARED_BYTES, 1, 1), dtype=torch.uint8)
+        info = MLABufferInfo(
+            **geometry,
+            buffers=(buffer,),
+            data_ptrs=torch.tensor([buffer.data_ptr()], dtype=torch.uint64),
+            device=buffer.device,
+            layer_indices=(0,),
+            device_layer_num=1,
+            page_size=1,
+        )
     with (
         mock.patch.dict(ALLOC_MEMORY_FUNCS, {"cpu": alloc_with_host_register}),
         mock.patch(
@@ -590,14 +605,16 @@ def _build_test_shared_pool(allocator):
             return_value=1 << 30,
         ),
     ):
-        follower = torch.distributed.get_rank() != allocator.node_ranks[0]
         pool = MLATokenToKVPoolHost(
-            device_pool,
+            info,
             1,
             0,
             1,
             "layer_first",
-            is_dummy=follower,
+            device_capacity_tokens=_SHARED_BYTES - 1,
+            start_layer=0,
+            end_layer=1,
+            target_layer_num=1,
             host_allocator=allocator,
             host_buffer_read_only=follower,
         )
@@ -785,7 +802,9 @@ class TestNodeSharedHostTensorAllocator(CustomTestCase):
                 needle = (
                     "expected"
                     if failure == "size"
-                    else "cannot reopen" if failure == "open" else f"injected {failure}"
+                    else "cannot reopen"
+                    if failure == "open"
+                    else f"injected {failure}"
                 )
                 for _, _, message in results:
                     self.assertIn(needle, message)
@@ -1025,6 +1044,7 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
                     ],
                     expected,
                 )
+                controller.storage_backend = None
                 controller.storage_config = SimpleNamespace(is_storage_writer=rank == 0)
                 controller.draft_node_merge = None
                 controller.storage_backend_type = "mooncake"
@@ -1047,7 +1067,7 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
                 )
                 transfer = PoolTransfer(name=PoolName.INDEXER)
                 hits = controller._page_transfer_kv_batch(
-                    SimpleNamespace(request_id="indexer-read"),
+                    SimpleNamespace(request_id="indexer-read", kv_event_metadata=None),
                     ["a", "b"],
                     torch.arange(4),
                     HiCacheStorageExtraInfo(),
@@ -1124,7 +1144,11 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
                 controller = self._controller(mla_host_read_only=read_only)
                 controller.host_memory_mode = "cache"
                 controller.pp_group = controller.pp_prefetch_command_group = None
-                controller.storage_backend = SimpleNamespace(batch_get_v1=batch_get)
+                controller.storage_backend = SimpleNamespace(
+                    batch_get_v1=batch_get,
+                    consumes_kv_hints=lambda: False,
+                    on_host_pools_registered=lambda: None,
+                )
                 with mock.patch.object(
                     HiCacheController, "attach_storage_backend", base_attach
                 ):
@@ -1177,6 +1201,10 @@ class TestNodeLeaderStoragePolicies(CustomTestCase):
             drain_storage_control_queues_local=lambda: events.append("drain"),
             ongoing_prefetch={},
             ongoing_backup={},
+            _uses_sharded_storage=lambda: False,
+            _backup_requested_tokens={},
+            _heals_storage_swa_gap=False,
+            _storage_prefetch_wait={},
             _storage_prefetch_hit_remaining_by_reqid={},
             prefetch_loaded_tokens_by_reqid={},
             prefetch_loaded_storage_start_by_reqid={},

@@ -70,6 +70,7 @@ def make_store(enabled=True, states=None):
     store.is_mla_backend = True
     store.mla_suffix = ""
     store.should_split_heads = False
+    store.unified_suffixes = None
     store.draft_node_merge = None
     store.kda_node_aggregate = None
     store.mem_pool_host = SimpleNamespace(kv_buffer=object(), page_size=1)

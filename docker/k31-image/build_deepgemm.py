@@ -1,13 +1,7 @@
-"""Build sgl-deep-gemm 0.2.3.post2 with the MegaMoE decode block_m heuristic.
+"""Rebuild the pinned sgl-deep-gemm wheel with its native MegaMoE decode heuristic.
 
-python/pyproject.toml pins sgl-deep-gemm 0.2.3.post2. MegaMoE wide-EP decode wants
-sgl-project/DeepGEMM#130 (block_m 64 for decode-sized loads), which is host-side heuristic code
-compiled into deep_gemm/_C.so, so the PyPI wheel cannot be patched in place. This builds the
-v0.2.3.post2 tag with that one change and replaces the installed wheel. It fails if another
-sgl-deep-gemm version is installed, so a pin bump cannot be silently rebuilt back to 0.2.3.post2.
-
-Idempotent: a marker next to the installed _C.so records this recipe's key and the module's
-sha256, so a rerun is a no-op unless the recipe changed or a reinstall replaced the wheel.
+The host heuristic is compiled into _C.so. Preserve the build receipt so a
+later wheel replacement cannot silently drop it. v0.3.0 includes #130.
 """
 
 import hashlib
@@ -20,11 +14,9 @@ from importlib.metadata import version
 from pathlib import Path
 
 DEEPGEMM_REPO = "https://github.com/sgl-project/DeepGEMM"
-DEEPGEMM_VERSION = "0.2.3.post2"
-DEEPGEMM_COMMIT = "3bd6c364e49d5c34f2f0819b6f632bd6f7a3503a"  # tag v0.2.3.post2
-HERE = Path(__file__).resolve().parent
-PATCH = HERE / "deepgemm-mega-moe-decode-block-m.patch"
-# deep_jit includes elfutils/libdwfl.h, which the nightly image does not ship.
+DEEPGEMM_VERSION = "0.3.0"
+DEEPGEMM_COMMIT = "9e63a8d8dca9e320836a635119a34c232eec3788"
+# deep_jit includes elfutils/libdwfl.h, which the build needs.
 APT_PACKAGES = ["libdw-dev"]
 
 SITE = Path(sysconfig.get_paths()["purelib"])
@@ -35,11 +27,15 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def module() -> Path:
-    found = sorted((SITE / "deep_gemm").glob("_C*.so"))
-    if not found:
-        raise SystemExit("no deep_gemm/_C*.so is installed")
-    return found[0]
+def receipt() -> dict:
+    installed = version("sgl-deep-gemm")
+    if installed != DEEPGEMM_VERSION:
+        raise SystemExit(f"sgl-deep-gemm {installed}, expected {DEEPGEMM_VERSION}")
+    return {
+        "key": sha256(Path(__file__)),
+        "commit": DEEPGEMM_COMMIT,
+        "module_sha256": sha256(SITE / "deep_gemm/_C.so"),
+    }
 
 
 def run(*cmd: str, cwd: Path) -> None:
@@ -48,22 +44,10 @@ def run(*cmd: str, cwd: Path) -> None:
 
 
 def main() -> None:
-    installed = version("sgl-deep-gemm")
-    if installed != DEEPGEMM_VERSION:
-        raise SystemExit(
-            f"sgl-deep-gemm {installed} is installed; the MegaMoE decode patch is for "
-            f"{DEEPGEMM_VERSION}: update DEEPGEMM_VERSION, DEEPGEMM_COMMIT and the patch"
-        )
-    key = hashlib.sha256(Path(__file__).read_bytes() + PATCH.read_bytes()).hexdigest()[
-        :16
-    ]
-    if MARKER.exists():
-        marker = json.loads(MARKER.read_text())
-        if marker.get("key") == key and marker.get("module_sha256") == sha256(module()):
-            print(
-                f"sgl-deep-gemm already built with the MegaMoE decode patch (key {key})"
-            )
-            return
+    expected = receipt()
+    if MARKER.exists() and json.loads(MARKER.read_text()) == expected:
+        print("DeepGEMM already rebuilt from", DEEPGEMM_COMMIT)
+        return
 
     run("apt-get", "update", "-qq", cwd=Path("/"))
     run(
@@ -82,7 +66,13 @@ def main() -> None:
         run("git", "clone", "--quiet", DEEPGEMM_REPO, str(src), cwd=Path(tmp))
         run("git", "checkout", "--quiet", DEEPGEMM_COMMIT, cwd=src)
         run("git", "submodule", "update", "--init", "--recursive", "--quiet", cwd=src)
-        run("git", "apply", str(PATCH), cwd=src)
+        source_version = (src / "sgl_deep_gemm/VERSION").read_text().strip()
+        heuristic = src / "csrc/jit_kernels/heuristics/mega_moe.hpp"
+        if source_version != DEEPGEMM_VERSION or (
+            "int block_m = num_expected_tokens <= 2 ? 16 : 64;"
+            not in heuristic.read_text()
+        ):
+            raise SystemExit("unexpected DeepGEMM version or MegaMoE decode heuristic")
         run("bash", "build_sgl_deep_gemm.sh", cwd=src)
         wheels = sorted((src / "dist").glob("*.whl"))
         if len(wheels) != 1:
@@ -98,14 +88,8 @@ def main() -> None:
             cwd=src,
         )
 
-    MARKER.write_text(
-        json.dumps(
-            {"key": key, "commit": DEEPGEMM_COMMIT, "module_sha256": sha256(module())}
-        )
-    )
-    print(
-        f"installed sgl-deep-gemm {DEEPGEMM_COMMIT[:8]} + MegaMoE decode patch (key {key})"
-    )
+    MARKER.write_text(json.dumps(receipt()))
+    print("installed sgl-deep-gemm", DEEPGEMM_COMMIT)
 
 
 if __name__ == "__main__":

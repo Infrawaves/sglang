@@ -22,7 +22,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.managers.mm_utils import (  # noqa: E402
     MultiModalityDataPaddingPatternMultimodalTokens,
 )
-from sglang.srt.managers.schedule_batch import (  # noqa: E402
+from sglang.srt.managers.req_types import (  # noqa: E402
     Modality,
     MultimodalDataItem,
     MultimodalInputs,
@@ -38,7 +38,7 @@ AUDIO_TOKEN = 163700
 
 
 def _reference_pad(input_ids, mm_inputs):
-    """Previous pad_input_tokens body, verbatim apart from the early return."""
+    """Scalar reference: each span restarts its four identity sentinels."""
     input_ids_tensor = torch.as_tensor(input_ids)
     items_by_modality = defaultdict(list)
     for item in mm_inputs.mm_items:
@@ -52,9 +52,11 @@ def _reference_pad(input_ids, mm_inputs):
         token_id = token_id_map.get(modality)
         if not items or token_id is None:
             continue
-        for i, item in enumerate(items):
-            for offset in items[i].offsets:
-                input_ids_tensor[offset[0] : offset[1] + 1] = item.pad_value
+        for item in items:
+            values = item.pad_values or (item.pad_value,)
+            for start, end in item.offsets:
+                for pos in range(start, min(end + 1, len(input_ids))):
+                    input_ids_tensor[pos] = values[(pos - start) % len(values)]
     return input_ids_tensor.tolist()
 
 

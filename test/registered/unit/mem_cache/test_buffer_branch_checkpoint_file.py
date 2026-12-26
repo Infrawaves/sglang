@@ -165,7 +165,7 @@ class TestBufferBranchCheckpointFile(CustomTestCase):
                 )
                 tree = SimpleNamespace(page_size=512, supports_mamba=lambda: True)
                 with patch(
-                    "sglang.srt.managers.schedule_batch.match_kv_cache",
+                    "sglang.srt.managers.req.match_kv_cache",
                     return_value=SimpleNamespace(
                         mamba_branching_seqlen=None, cache_protected_len=None
                     ),

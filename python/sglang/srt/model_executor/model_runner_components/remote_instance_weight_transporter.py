@@ -69,7 +69,6 @@ class RemoteInstanceWeightTransporter:
     is_draft_worker: bool = False
     endpoints: dict[str, _TransportEndpoint] = field(default_factory=dict)
     fabric_identity: Optional[NvlinkFabricIdentity] = None
-    _nixl_manager: Optional[Any] = None
 
     def __post_init__(self):
         # Capture the shard before the runner's construction scope exits.

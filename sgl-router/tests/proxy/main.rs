@@ -32,6 +32,7 @@ mod prompt_cache_accounting;
 mod radix_tree_routing;
 mod reorg_launch;
 mod rerank_routing;
+mod responses_api;
 mod retry;
 mod roundrobin_input_ids;
 mod sampling_overrides;

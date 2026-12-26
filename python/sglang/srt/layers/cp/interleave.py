@@ -52,7 +52,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_device, get_parallel
-from sglang.srt.utils.common import is_pin_memory_available
+from sglang.srt.utils.device import is_pin_memory_available
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -385,16 +385,14 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         # so the sequence-to-rank-major scatter writes each output row once.
         scatter_index = torch.full((size * stride,), -1, dtype=torch.int64)
         scatter_index[gather_index_cpu] = torch.arange(total_seq_lens)
-        gather_index, local_sequence_rows, prefix_lens_dev, scatter_index = (
-            _packed_h2d(
-                [
-                    gather_index_cpu,
-                    local_rows,
-                    torch.tensor(prefix_lens, dtype=torch.int64),
-                    scatter_index,
-                ],
-                device=device,
-            )
+        gather_index, local_sequence_rows, prefix_lens_dev, scatter_index = _packed_h2d(
+            [
+                gather_index_cpu,
+                local_rows,
+                torch.tensor(prefix_lens, dtype=torch.int64),
+                scatter_index,
+            ],
+            device=device,
         )
         return InterleaveContextParallelMetadata(
             per_rank_actual_token=counts.tolist(),
@@ -623,7 +621,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         layer: Any = None,
         k: Any = None,
         v: Any = None,
-        swa_loc: Optional[Any] = None,
+        window_locs: Optional[Any] = None,
     ) -> Any:
         raise NotImplementedError(
             f"{self.name} strategy does not support dense K/V materialization"
@@ -697,7 +695,10 @@ class DSAInterleaveCPIndexerOverlap:
 
     def _can_overlap(self):
         # Function-local: dsa_backend imports sglang.srt.layers.cp, which imports this.
-        from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
+        from sglang.srt.layers.attention.dsa_backend import (
+            DeepseekSparseAttnBackend,
+            uses_raw_fp8_dsa_kv_layout,
+        )
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.utils import is_cuda
 
@@ -714,9 +715,10 @@ class DSAInterleaveCPIndexerOverlap:
             return False
         if not attention._fuse_rope_for_trtllm_mla(self.forward_batch):
             return True
-        backend = get_attn_backend()
+        backend = get_attn_backend().resolve(self.forward_batch.forward_mode)
         return (
-            uses_raw_fp8_dsa_kv_layout(getattr(backend, "dsa_prefill_impl", None))
+            isinstance(backend, DeepseekSparseAttnBackend)
+            and uses_raw_fp8_dsa_kv_layout(backend.dsa_prefill_impl)
             and not backend.use_mha
         )
 

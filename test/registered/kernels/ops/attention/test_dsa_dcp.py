@@ -30,6 +30,8 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     _scatter_candidates_kernel,
     dcp_all_visible,
     dcp_global_topk,
+    dcp_local_topk,
+    dcp_localize_compact,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.dsa_backend import (
@@ -37,18 +39,17 @@ from sglang.srt.layers.attention.dsa_backend import (
     _flashmla_kv_padded_heads,
 )
 from sglang.srt.layers.dcp import layout as dcp_layout
-from sglang.srt.layers.dcp.layout import get_dcp_lens
+from sglang.srt.layers.dcp.layout import get_dcp_lens, is_mla_dcp_lse_base_on_e
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
-    is_mla_dcp_lse_base_on_e,
-)
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cuda_ci(est_time=190, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+# DG-native eight-token verify runs on SM100. Hopper scores one row at a time.
+register_cuda_ci(est_time=190, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 
 def setUpModule():
@@ -90,6 +91,9 @@ class _IndexerStub:
     """The Indexer state its two index-K writers read."""
 
     _store_index_k_cache = Indexer._store_index_k_cache
+    _write_index_k_cache = Indexer._write_index_k_cache
+    fused_indexer_hadamard = False
+    is_neox_style = False
     _fused_k_prepare_and_store = Indexer._fused_k_prepare_and_store
 
     def __init__(self):
@@ -455,15 +459,27 @@ def _fused_real_table(req_to_token, lens, dcp_size: int) -> torch.Tensor:
 def _merge_all_ranks(dcp_size: int, run_rank):
     """Run every rank twice: the first pass records each rank's candidates,
     the second feeds their concatenation as the all-gather result."""
+
+    def run(rank, gather):
+        group = SimpleNamespace(world_size=dcp_size, all_gather=gather)
+        with get_parallel().override(
+            attn_dcp_rank=rank, dcp_rank=rank, dcp_group=group
+        ):
+            return run_rank(rank)
+
     calls = []
     for rank in range(dcp_size):
         rank_calls = []
 
-        def record(t, rank_calls=rank_calls):
+        def record(t, *, dim):
+            assert dim == 0
             rank_calls.append(t.clone())
-            return t.repeat(dcp_size, *([1] * (t.dim() - 1)))
+            # Empty peer slots avoid duplicate positions during this dry run.
+            gathered = t.new_full((dcp_size, *t.shape), -1)
+            gathered[rank].copy_(t)
+            return gathered.flatten(0, 1)
 
-        run_rank(rank, record)
+        run(rank, record)
         calls.append(rank_calls)
     outs = []
     for rank in range(dcp_size):
@@ -471,7 +487,7 @@ def _merge_all_ranks(dcp_size: int, run_rank):
             torch.cat([calls[r][i] for r in range(dcp_size)])
             for i in range(len(calls[0]))
         )
-        outs.append(run_rank(rank, lambda t, it=it: next(it)))
+        outs.append(run(rank, lambda t, *, dim: next(it)))
     return calls, outs
 
 
@@ -491,6 +507,7 @@ class TestDSADCPTopK(CustomTestCase):
         self.assertTrue(bool((got >= 0).all()) and got.unique().numel() == k, msg)
         if ordered:
             self.assertTrue(bool((slots[:k] >= 0).all()), f"{msg}: -1 before a slot")
+            self.assertTrue(bool((slots[k:] == -1).all()), f"{msg}: invalid padding")
             self.assertTrue(bool((got[1:] > got[:-1]).all()), f"{msg}: not ascending")
         order = torch.sort(-scores, stable=True).indices[:k]  # stable reference
         if strict:
@@ -570,19 +587,11 @@ class TestDSADCPTopK(CustomTestCase):
             plan = plan_topk_v2(lens)
             torch.cuda.synchronize()
 
-            def run_rank(rank, all_gather):
+            def run_rank(rank):
                 logits, local_lens = rank_logits[rank]
-                with get_parallel().override(attn_dcp_rank=rank, dcp_rank=rank):
-                    return dcp_global_topk(
-                        logits.clone(),
-                        local_lens,
-                        lens,
-                        table,
-                        TOPK,
-                        PAGE,
-                        plan,
-                        all_gather=all_gather,
-                    )
+                return dcp_global_topk(
+                    logits.clone(), local_lens, lens, table, TOPK, PAGE, plan
+                )
 
             with envs.SGLANG_ENABLE_DSA_CANONICAL_TOPK.override(ordered):
                 _, outs = _merge_all_ranks(dcp_size, run_rank)
@@ -666,7 +675,11 @@ class TestDSADCPVerifyTopK(TestDSADCPTopK):
             for rank in range(dcp_size):
                 local = get_dcp_lens(glob, dcp_size, rank)
                 logits = _paged_logits(pools[rank], q, weights, local, table)
-                native = _native_verify_logits(pools[rank], q, weights, local, table)
+                native = (
+                    _native_verify_logits(pools[rank], q, weights, local, table)
+                    if get_platform().is_sm100
+                    else None
+                )
                 for r in range(rows):
                     n = int(local[r])
                     cols = torch.arange(n, device="cuda") * dcp_size + rank
@@ -674,28 +687,21 @@ class TestDSADCPVerifyTopK(TestDSADCPTopK):
                         torch.equal(logits[r, :n], ref_logits[r, cols]),
                         f"rank {rank} row {r}: logits differ from DCP1",
                     )
-                    self.assertTrue(
-                        torch.equal(native[r, :n], logits[r, :n]),
-                        f"rank {rank} row {r}: DG-native logits differ from per-row",
-                    )
+                    if native is not None:
+                        self.assertTrue(
+                            torch.equal(native[r, :n], logits[r, :n]),
+                            f"rank {rank} row {r}: DG-native logits differ from per-row",
+                        )
                 rank_logits.append((logits, local))
 
             plan = plan_topk_v2(glob)
             torch.cuda.synchronize()
 
-            def run_rank(rank, all_gather):
+            def run_rank(rank):
                 logits, local = rank_logits[rank]
-                with get_parallel().override(attn_dcp_rank=rank, dcp_rank=rank):
-                    return dcp_global_topk(
-                        logits.clone(),
-                        local,
-                        glob,
-                        table,
-                        TOPK,
-                        PAGE,
-                        plan,
-                        all_gather=all_gather,
-                    )
+                return dcp_global_topk(
+                    logits.clone(), local, glob, table, TOPK, PAGE, plan
+                )
 
             _, outs = _merge_all_ranks(dcp_size, run_rank)
         strict_of = [strict for _, strict in VERIFY]
@@ -712,8 +718,7 @@ class TestDSADCPVerifyTopK(TestDSADCPTopK):
                 )
 
     def _run_verify_all_visible(self, dcp_size: int) -> None:
-        """The indexer's k-only path: rows that see at most TOPK keys get every
-        visible position as a widened slot."""
+        """The union of local slots must cover every visible position on short rows."""
         gen = torch.Generator().manual_seed(200 + dcp_size)
         specs = [s for s, _ in VERIFY if s[1] <= TOPK + NEXT_N - 1]
         lens_list, _, _, r2t, _, inv_slot = self._layouts(specs, dcp_size, gen)
@@ -722,11 +727,30 @@ class TestDSADCPVerifyTopK(TestDSADCPTopK):
         req, glob = req[keep], glob[keep]
         table = _real_table(r2t, dcp_size)[req]
         with published_topology(tp_size=dcp_size, dcp_size=dcp_size):
-            out = dcp_all_visible(glob, table, TOPK, PAGE)
+            all_visible = dcp_all_visible(glob, table, TOPK, PAGE)
+            plan = plan_topk_v2(glob)
+
+            def run_rank(rank):
+                local = get_dcp_lens(glob, dcp_size, rank)
+                logits = torch.zeros((glob.numel(), TOPK), device=glob.device)
+                counts = torch.empty_like(glob)
+                slots = dcp_local_topk(
+                    logits, local, glob, table, TOPK, PAGE, plan, counts
+                )
+                return slots, counts
+
+            _, shards = _merge_all_ranks(dcp_size, run_rank)
+            widened = []
+            for rank, (slots, counts) in enumerate(shards):
+                self.assertTrue(torch.equal(counts, (slots >= 0).sum(-1)))
+                widened.append(torch.where(slots >= 0, slots * dcp_size + rank, -1))
+            out = torch.cat(widened, dim=1)
         for r in range(glob.numel()):
             n = int(glob[r])
             slots = out[r]
             valid = slots[slots >= 0].long()
+            direct = all_visible[r][all_visible[r] >= 0].long()
+            self.assertTrue(torch.equal(valid.sort().values, direct.sort().values))
             self.assertEqual(valid.numel(), n, f"row {r}")
             got = inv_slot[valid].sort().values
             self.assertTrue(
@@ -752,6 +776,7 @@ class TestDSADCPVerifyTopK(TestDSADCPTopK):
         dcp_size, rank, bs = 8, 3, 5
         backend = SimpleNamespace(
             speculative_num_draft_tokens=NEXT_N,
+            dsa_shards_index_k=True,
             attn_dcp_size=dcp_size,
             attn_dcp_rank=rank,
         )
@@ -762,7 +787,12 @@ class TestDSADCPVerifyTopK(TestDSADCPTopK):
         lens = DeepseekSparseAttnBackend._build_paged_mqa_schedule_2d_ctx_lens(
             backend, ForwardMode.TARGET_VERIFY, None, glob, bs
         )
-        self.assertEqual(tuple(lens.shape), (bs, NEXT_N))
+        native = (
+            get_platform().is_sm100 and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
+        )
+        self.assertEqual(
+            tuple(lens.shape), (bs, NEXT_N) if native else (bs * NEXT_N, 1)
+        )
         self.assertTrue(
             torch.equal(lens.view(-1), get_dcp_lens(glob, dcp_size, rank).int())
         )
@@ -809,8 +839,13 @@ def _row_positions(dcp_size: int, gen: torch.Generator) -> torch.Tensor:
 
 def _attention(backend, pool, q, indices):
     valid = (indices >= 0).sum(-1).to(torch.int32)
+    indices = indices.to(torch.int32)
+    counts = None
+    if backend.attn_dcp_size > 1:
+        indices, counts = dcp_localize_compact(indices)
     metadata = SimpleNamespace(
         dsa_cache_seqlens_int32=valid,
+        dcp_topk_length=counts,
         flashmla_metadata=DeepseekSparseAttnBackend._compute_flashmla_metadata(
             backend, valid, 1
         ),
@@ -823,15 +858,14 @@ def _attention(backend, pool, q, indices):
         sm_scale=SM_SCALE,
         layer=SimpleNamespace(tp_q_head_num=HEADS, head_dim=DIM),
         metadata=metadata,
-        page_table_1=indices.to(torch.int32),
+        page_table_1=indices,
+        forward_batch=SimpleNamespace(forward_mode=ForwardMode.DECODE),
         dcp_partial=backend.attn_dcp_size > 1,
     )
 
 
 class _BackendStub(SimpleNamespace):
-    _dcp_flashmla_sched_meta = staticmethod(
-        DeepseekSparseAttnBackend._dcp_flashmla_sched_meta
-    )
+    _dcp_flashmla_sched_meta = DeepseekSparseAttnBackend._dcp_flashmla_sched_meta
     _call_get_mla_metadata = DeepseekSparseAttnBackend._call_get_mla_metadata
     _call_flash_mla_with_kvcache = (
         DeepseekSparseAttnBackend._call_flash_mla_with_kvcache
@@ -906,7 +940,9 @@ class TestDSADCPAttention(CustomTestCase):
         lses = torch.stack(lses).float()
 
         # FlashMLA's LSE is natural-log; the K3.1 DSA merge must treat it so
-        with published_topology(tp_size=dcp_size, dcp_size=dcp_size):
+        with published_topology(
+            tp_size=dcp_size, dcp_size=dcp_size, dsa_decode_backend="flashmla_kv"
+        ):
             self.assertEqual(is_mla_dcp_lse_base_on_e("dsa"), dcp_size > 1)
         ctx = CPTritonContext()
         parts = [

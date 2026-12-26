@@ -1,4 +1,4 @@
-import orjson
+import meteorjson
 
 # sgl-model-gateway forwards at most 2 KB of an upstream error body; keep the
 # encoded message well under that so the client still gets valid JSON.
@@ -26,9 +26,9 @@ def validation_error_message(raw_errors) -> str:
             depth_by_text.setdefault(text, len(loc))
     parts = sorted(depth_by_text, key=depth_by_text.get, reverse=True)
     message = "; ".join(parts) or "Invalid request"
-    if len(orjson.dumps(message)) > _MAX_VALIDATION_MESSAGE_BYTES:
+    if len(meteorjson.dumps(message)) > _MAX_VALIDATION_MESSAGE_BYTES:
         message = message[:_MAX_VALIDATION_MESSAGE_BYTES]
-        while len(orjson.dumps(message + "…")) > _MAX_VALIDATION_MESSAGE_BYTES:
+        while len(meteorjson.dumps(message + "…")) > _MAX_VALIDATION_MESSAGE_BYTES:
             message = message[: len(message) * 9 // 10]
         message += "…"
     return message

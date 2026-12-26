@@ -8,8 +8,13 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
+
+UNIFIED_KEY_SCHEME_STORAGE_BACKENDS = ("file", "mooncake")
+# buffer_only staging size when the GPU shares memory with the host.
+_SHARED_MEMORY_STAGING_GB = 4
 
 
 def handle_hicache(server_args: Any):
@@ -20,19 +25,19 @@ def handle_hicache(server_args: Any):
     2) Storage <-> layout compatibility (may rewrite layout).
     """
     cfg = resolving_view(server_args)
+    from sglang.srt.mem_cache.unified_cache.linker_config import (
+        UnifiedCacheLinkerConfig,
+        parse_linker_load_options,
+    )
+
     config = cfg.unified_cache_external_linker_config
-    if config is not None and not isinstance(config, dict):
-        raise ValueError(
-            "--unified-cache-external-linker-config must be a JSON object."
-        )
+    _, _, _, backend_config = parse_linker_load_options(config)
     if cfg.unified_cache_external_linker_backend == "dynamic" and (
         cfg.enable_unified_cache_external_linker or config is not None
     ):
-        from sglang.srt.mem_cache.unified_cache.linker_config import (
-            UnifiedCacheLinkerConfig,
+        UnifiedCacheLinkerConfig.from_dict(
+            backend_config if config is not None else None
         )
-
-        UnifiedCacheLinkerConfig.from_dict(config)
     if cfg.enable_mla_hicache_per_node:
         validate_mla_hicache_per_node(server_args)
     if cfg.hicache_draft_node_merge:
@@ -56,10 +61,21 @@ def handle_hicache(server_args: Any):
         raise ValueError("--enable-linker-mla-dedup requires the Mooncake linker.")
     if cfg.enable_unified_cache_external_linker:
         if cfg.pp_size > 1:
-            raise ValueError(
-                "--enable-unified-cache-external-linker does not support "
-                "pipeline parallelism; use --pp-size 1."
-            )
+            if cfg.disaggregation_mode != "prefill":
+                raise ValueError(
+                    "--enable-unified-cache-external-linker with --pp-size > 1 "
+                    "requires --disaggregation-mode prefill."
+                )
+            if attn_dp_enabled_of(cfg):
+                raise ValueError(
+                    "--enable-unified-cache-external-linker with --pp-size > 1 "
+                    "does not support DP attention."
+                )
+            if cfg.unified_cache_external_linker_backend != "mooncake":
+                raise ValueError(
+                    "--enable-unified-cache-external-linker with --pp-size > 1 "
+                    "requires the Mooncake backend."
+                )
         if cfg.disable_radix_cache or cfg.radix_cache_backend is not None:
             raise ValueError(
                 "--enable-unified-cache-external-linker requires the default "
@@ -75,6 +91,16 @@ def handle_hicache(server_args: Any):
                 "--enable-unified-cache-external-linker does not use "
                 "--hicache-storage-backend."
             )
+        if (
+            config is None
+            and cfg.hicache_storage_backend_extra_config
+            and cfg.unified_cache_external_linker_backend in ("mooncake", "mori")
+        ):
+            raise ValueError(
+                "--hicache-storage-backend-extra-config as the external linker "
+                "config was removed in SGLang 1.0; pass the same options as a "
+                "JSON object to --unified-cache-external-linker-config."
+            )
         return
 
     # Skip all normalization when neither hicache nor decode-offload path is active.
@@ -88,6 +114,23 @@ def handle_hicache(server_args: Any):
     ):
         return
 
+    if (
+        cfg.hicache_storage_backend == "kvcr"
+        and cfg.enable_hierarchical_cache
+        and cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_decode_enable_offload_kvcache
+        and cfg.disaggregation_decode_enable_radix_cache
+    ):
+        # Decode offload builds its own backend next to the tree's, and two
+        # KVCR stores of one rank would bind the same control and NIXL ports.
+        raise ValueError(
+            "The kvcr HiCache storage backend cannot serve both decode KV "
+            "offload and the decode radix cache in one worker; disable "
+            "--disaggregation-decode-enable-offload-kvcache or "
+            "--disaggregation-decode-enable-radix-cache."
+        )
+
+    resolve_hicache_host_memory_mode(server_args)
     validate_hicache_host_memory_mode(server_args)
 
     if cfg.disaggregation_decode_host_receive_threshold < 1:
@@ -147,13 +190,13 @@ def validate_mla_hicache_per_node(server_args: Any):
             HybridCacheController,
         )
         from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-            MooncakeStoreConfig,
+            load_mooncake_store_config,
         )
 
         extra_config = HybridCacheController.parse_storage_backend_extra_config(
             cfg.hicache_storage_backend_extra_config
         )[0]
-        if MooncakeStoreConfig.load(extra_config).standalone_storage:
+        if load_mooncake_store_config(extra_config).standalone_storage:
             raise ValueError(
                 "--enable-mla-hicache-per-node is incompatible with Mooncake "
                 "standalone_storage=True, which requires MooncakeHostTensorAllocator."
@@ -211,8 +254,8 @@ def validate_kda_hicache_node_aggregate(server_args: Any):
         )
     if cfg.pp_size > 1:
         raise ValueError(f"{flag} requires --pp-size 1.")
-    if cfg.enable_dp_attention:
-        raise ValueError(f"{flag} does not support --enable-dp-attention.")
+    if attn_dp_enabled_of(cfg):
+        raise ValueError(f"{flag} does not support DP attention (--attn-dp-size > 1).")
     # CP-TP group sharing (resolved later, in handle_context_parallelism) needs
     # --attn-cp-size == --tp-size; it shards linear-attention heads over TP, so
     # each rank's KDA state matches plain TP. Other CP layouts replicate it.
@@ -232,13 +275,13 @@ def validate_kda_hicache_node_aggregate(server_args: Any):
         HybridCacheController,
     )
     from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-        MooncakeStoreConfig,
+        load_mooncake_store_config,
     )
 
     extra_config = HybridCacheController.parse_storage_backend_extra_config(
         cfg.hicache_storage_backend_extra_config
     )[0]
-    if MooncakeStoreConfig.load(extra_config).standalone_storage:
+    if load_mooncake_store_config(extra_config).standalone_storage:
         raise ValueError(
             f"{flag} is incompatible with Mooncake standalone_storage=True, "
             "which requires MooncakeHostTensorAllocator."
@@ -263,8 +306,7 @@ def validate_hicache_storage_page_size(server_args: Any):
     # STORAGE_BATCH_SIZE pages per L3 batch; a group must not straddle two.
     if 128 % group != 0:
         raise ValueError(
-            "--hicache-storage-page-size / HiCache page must divide 128, "
-            f"got {group}."
+            f"--hicache-storage-page-size / HiCache page must divide 128, got {group}."
         )
     unsupported = {
         "--enable-hierarchical-cache is off": not cfg.enable_hierarchical_cache,
@@ -314,11 +356,15 @@ def handle_hicache_ratio_default(server_args: Any):
     enough to cover the write backlog plus parked prefetches.
 
     A decode server keeps the ratio unset here: kv_cache_builder resolves
-    it against the retraction-backup backend (1.0 for host_pool, else 2.0).
+    it against the retraction-backup backend: a host_pool used only as the
+    retraction backup gets 0.2 (raised, when --hicache-size is unset, to fit
+    one maximum-length request, or two when
+    --disaggregation-decode-host-receive-threshold is below 1); otherwise 2.0.
 
     An explicit --hicache-ratio or --hicache-size is honored as given, so it
     resolves --hicache-host-memory-fraction to None (auto-sizing off).
     """
+    resolve_hicache_host_memory_mode(server_args)
     cfg = resolving_view(server_args)
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
@@ -334,6 +380,54 @@ def handle_hicache_ratio_default(server_args: Any):
         declare_resolution(server_args, "_handle_hicache_ratio_default", **fields)
 
 
+def _gpu_shares_host_memory(server_args: Any) -> bool:
+    cfg = resolving_view(server_args)
+    return cfg.device in (None, "cuda") and get_platform().is_integrated_gpu
+
+
+def resolve_hicache_host_memory_mode(server_args: Any):
+    """Default --hicache-host-memory-mode when the user left it unset.
+
+    On a GPU that shares memory with the host, an L2 host tier is carved from
+    the same memory as the GPU KV pool, so with an L3 backend the host pool
+    should only stage transfers (buffer_only).
+    """
+    cfg = resolving_view(server_args)
+    if cfg.hicache_host_memory_mode is not None:
+        return
+    mode = "cache"
+    fields = {}
+    if cfg.enable_hierarchical_cache and _gpu_shares_host_memory(server_args):
+        if cfg.hicache_storage_backend is None:
+            logger.warning(
+                "HiCache on a GPU that shares memory with the host: the host "
+                "tier competes with the GPU KV pool instead of adding to it. "
+                "Consider --hicache-storage-backend."
+            )
+        elif cfg.disaggregation_mode != "decode" and cfg.dcp_size <= 1:
+            mode = "buffer_only"
+            if cfg.hicache_ratio is None and cfg.hicache_size <= 0:
+                # A ratio of the GPU pool would still carve tens of GB from
+                # the shared memory; a fixed staging buffer is enough.
+                fields["hicache_size"] = _SHARED_MEMORY_STAGING_GB
+            logger.info(
+                "HiCache on a GPU that shares memory with the host: defaulting "
+                "--hicache-host-memory-mode to buffer_only%s; pass "
+                "--hicache-host-memory-mode cache to keep a host tier.",
+                (
+                    f" with a {_SHARED_MEMORY_STAGING_GB} GB staging buffer"
+                    if "hicache_size" in fields
+                    else ""
+                ),
+            )
+    declare_resolution(
+        server_args,
+        "resolve_hicache_host_memory_mode",
+        hicache_host_memory_mode=mode,
+        **fields,
+    )
+
+
 def resolve_hicache_dcp_compatibility(server_args: Any):
 
     cfg = resolving_view(server_args)
@@ -344,22 +438,20 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
     # Only these L3 backends key each DCP shard; the others share one object
     # across the shards of a page.
     if (
-        cfg.enable_prefill_cp
-        and cfg.attn_cp_size > 1
-        and cfg.hicache_storage_backend not in (None, "file", "mooncake")
-    ):
+        (cfg.enable_prefill_cp and cfg.attn_cp_size > 1)
+        or cfg.hicache_host_memory_mode == "buffer_only"
+    ) and cfg.hicache_storage_backend not in (None, "file", "mooncake"):
         raise NotImplementedError(
-            "HiCache with --dcp-size > 1 and --enable-prefill-cp supports only "
-            "the file and mooncake L3 backends, got "
+            "With --dcp-size > 1, --enable-prefill-cp or buffer_only requires "
+            "the file or mooncake L3 backend, got "
             f"{cfg.hicache_storage_backend}."
         )
-    # A DFLASH MLA draft holds this rank's rows; its sidecar host pool
-    # translates with dcp_size like the target's.
-    if cfg.speculative_algorithm not in (None, "DSPARK", "EAGLE3", "DFLASH"):
+    draft_supported = cfg.speculative_algorithm in (None, "DSPARK", "EAGLE3", "DFLASH")
+    if not draft_supported and not _dsa_mtp_packs_into_dcp_host(server_args):
         raise NotImplementedError(
-            "HiCache with --dcp-size > 1 only supports DSPARK, EAGLE3 and "
-            "DFLASH speculative decoding; other speculative algorithms are not "
-            "supported."
+            "HiCache with --dcp-size > 1 only supports DSPARK, EAGLE3 and DFLASH "
+            "speculative decoding, or DSA MTP on ROCm; other draft-model host "
+            "pools have no DCP index translation."
         )
     if cfg.enable_lmcache:
         raise NotImplementedError(
@@ -383,6 +475,24 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
         "the transfer boundary (dcp_size=%d).",
         cfg.dcp_size,
     )
+
+
+def _dsa_mtp_packs_into_dcp_host(server_args: Any) -> bool:
+    """A ROCm DSA MTP draft shards its KV like the DCP target, so it packs into
+    the target's host rows and shares their DCP translation.
+
+    Only an argument-level screen: `_build_hicache_draft_plan` picks packed or
+    sidecar from the draft runners and checks the draft pool's real layout."""
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.configs.model_config import dsa_draft_shards_under_dcp
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    cfg = resolving_view(server_args)
+    algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+    if not algo.is_eagle() or algo.is_eagle3():
+        return False
+    hf_config = model_config_of(server_args).hf_config
+    return dsa_draft_shards_under_dcp(hf_config, cfg.dcp_size)
 
 
 def resolve_hicache_key_scheme(server_args: Any):
@@ -420,10 +530,11 @@ def resolve_hicache_key_scheme(server_args: Any):
             "--hicache-storage-key-scheme unified names L3 objects, so it needs "
             "--hicache-storage-backend."
         )
-    if cfg.hicache_storage_backend != "file":
+    if cfg.hicache_storage_backend not in UNIFIED_KEY_SCHEME_STORAGE_BACKENDS:
         raise NotImplementedError(
-            f"--hicache-storage-key-scheme unified supports only the file "
-            f"backend; got {cfg.hicache_storage_backend!r}."
+            f"--hicache-storage-key-scheme unified supports the "
+            f"{', '.join(UNIFIED_KEY_SCHEME_STORAGE_BACKENDS)} backends; got "
+            f"{cfg.hicache_storage_backend!r}."
         )
     if cfg.speculative_algorithm is not None:
         # Draft layers are appended to the host pool's layer axis but are not
@@ -507,7 +618,7 @@ def resolve_storage_layout_compatibility(server_args: Any):
         # and runtime attachment on the same requested host layout.
         return
     if (
-        cfg.hicache_storage_backend not in ("mooncake", "npu_memcache")
+        cfg.hicache_storage_backend not in ("mooncake", "npu_memcache", "kvcr")
         or cfg.hicache_mem_layout != "layer_first"
     ):
         return
@@ -526,7 +637,7 @@ def resolve_storage_layout_compatibility(server_args: Any):
         hicache_mem_layout=new_layout,
     )
     logger.warning(
-        f"Mooncake/Ascend MemCache storage backend does not support layer_first layout, "
+        f"{cfg.hicache_storage_backend} storage backend does not support layer_first layout, "
         f"switching to {new_layout} layout for {cfg.hicache_io_backend} io backend"
     )
 

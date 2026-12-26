@@ -9,63 +9,54 @@ but also on whether each one failed.
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
+from sglang.srt.disaggregation.common.conn import CommonKVManager  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-def _stage(first_rank: bool, succeeded, failed, prev=None):
-    """A PP stage whose own senders report `succeeded` / `failed` rids."""
-    # The stage's local outcome comes from the source-drain gate, which reports
-    # a concluded transfer as Success / Failed and anything else as in flight.
-    reqs = [SimpleNamespace(rid=rid) for rid in [*succeeded, *failed]]
-    return SimpleNamespace(
-        pp_group=SimpleNamespace(is_first_rank=first_rank),
-        disagg_prefill_transfer_queue=reqs,
-        poll_prefill_transfer_releasable=lambda queue: [
-            KVPoll.Success if req.rid in succeeded else KVPoll.Failed
-            for req in queue
-        ],
-        _pp_recv_pyobj_from_prev_stage=lambda: prev,
+def _consensus(*stage_polls):
+    """PP0 sees an ordered status vector per room, including absent stages."""
+    manager = CommonKVManager.__new__(CommonKVManager)
+    manager.deferred_bootstrap = None
+    manager.request_status = SimpleNamespace(
+        collect=lambda key: [stage.get(key) for stage in stage_polls]
     )
-
-
-def _consensus(stage):
-    return SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(stage)
+    concluded = {}
+    for room in set().union(*stage_polls):
+        poll = manager.check_status_pp_release(room)
+        if poll in (KVPoll.Success, KVPoll.Failed):
+            concluded[room] = poll == KVPoll.Failed
+    return concluded
 
 
 class TestPPPrefillTransferOutcomeConsensus(CustomTestCase):
     def test_first_stage_reports_its_own_outcomes(self):
-        stage = _stage(first_rank=True, succeeded=["a"], failed=["b"])
-        self.assertEqual(_consensus(stage), {"a": False, "b": True})
+        self.assertEqual(
+            _consensus({1: KVPoll.Success, 2: KVPoll.Failed}), {1: False, 2: True}
+        )
 
     def test_failure_on_any_stage_fails_the_transfer_on_every_stage(self):
-        # Stage 0 finished sending before the abort; stage 1 had not.
-        stage1 = _stage(
-            first_rank=False,
-            succeeded=["c"],
-            failed=["r"],
-            prev={"r": False, "c": False},
-        )
-        self.assertEqual(_consensus(stage1), {"r": True, "c": False})
-        # The failure is carried on even where this stage itself succeeded.
-        stage2 = _stage(first_rank=False, succeeded=["r"], failed=[], prev={"r": True})
-        self.assertEqual(_consensus(stage2), {"r": True})
+        for failed_rank in range(3):
+            with self.subTest(failed_rank=failed_rank):
+                stages = [{1: KVPoll.Success, 2: KVPoll.Success} for _ in range(3)]
+                stages[failed_rank][1] = KVPoll.Failed
+                self.assertEqual(_consensus(*stages), {1: True, 2: False})
 
     def test_only_transfers_concluded_on_every_stage_are_released(self):
-        # "a" has not concluded on the previous stages yet.
-        stage = _stage(
-            first_rank=False, succeeded=["a", "b"], failed=[], prev={"b": False}
+        self.assertEqual(
+            _consensus({2: KVPoll.Success}, {1: KVPoll.Success, 2: KVPoll.Success}),
+            {2: False},
         )
-        self.assertEqual(_consensus(stage), {"b": False})
 
     def test_unconcluded_on_this_stage_is_held_back(self):
-        # The previous stages concluded "a", this stage's sender is still transferring.
-        stage = _stage(first_rank=False, succeeded=[], failed=[], prev={"a": True})
-        self.assertEqual(_consensus(stage), {})
+        self.assertEqual(_consensus({1: KVPoll.Failed}, {}), {})
+        self.assertEqual(_consensus({1: KVPoll.Failed}, {1: KVPoll.Transferring}), {})
 
 
 if __name__ == "__main__":

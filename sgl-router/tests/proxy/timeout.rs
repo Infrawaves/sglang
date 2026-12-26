@@ -46,6 +46,7 @@ fn config(_worker_url: &str) -> Config {
             decode_policy: Default::default(),
             dp_aware: false,
             dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
             load_based_metric: Default::default(),
             load_based_token_gate: Default::default(),
             bucket_config: None,

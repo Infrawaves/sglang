@@ -4,6 +4,7 @@ ring mode, the window floor holds, and an extend keeps only the tail a later
 window can read."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -23,26 +24,29 @@ WINDOW_LEFT = 1023
 BLOCK = 8
 
 
-def _ring(dcp, req_pool_rows, device, dcp_rank=0):
+def _ring(dcp, req_to_token_rows, device, dcp_rank=0):
     return DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_rows_per_req(
             window_left=WINDOW_LEFT, block_size=BLOCK, dcp_size=dcp
         ),
         dcp_size=dcp,
-        req_pool_rows=req_pool_rows,
+        req_to_token_rows=req_to_token_rows,
         device=device,
         window_left=WINDOW_LEFT,
         dcp_rank=dcp_rank,
+        pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
     )
 
 
 @pytest.mark.parametrize("dcp", [1, 8])
 def test_window_reads_the_rows_the_ring_writes(dcp):
     device = "cuda"
-    req_pool_rows = 9
-    ring = _ring(dcp, req_pool_rows, device)
+    req_to_token_rows = 9
+    ring = _ring(dcp, req_to_token_rows, device)
     pool_rows = draft_kv_ring_pool_rows(
-        req_pool_rows=req_pool_rows, rows_per_req=ring.rows_per_req, page_size=64
+        req_to_token_rows=req_to_token_rows,
+        rows_per_req=ring.rows_per_req,
+        page_size=64,
     )
     req_pool_indices = torch.tensor([3, 7, 1], dtype=torch.int32, device=device)
     prefix = torch.tensor([5000, 700, 3], dtype=torch.int64, device=device)
@@ -133,10 +137,6 @@ def test_pd_window_rows_pair_prefill_with_each_decode_rank(seq_len):
 def test_decode_floor_reset_and_unsupported_drafts():
     """PD decode resets a slot's floor to its prompt end at preallocation; the
     ring is resolved off for drafts and backends it does not fit."""
-    from unittest import mock
-
-    from sglang.srt.speculative import dflash_utils
-
     ring = _ring(8, 4, "cpu")
     ring.min_pos[2] = 7
     ring.reset_floor(2, 900)
@@ -145,17 +145,15 @@ def test_decode_floor_reset_and_unsupported_drafts():
     def reason(
         mla=True, layers=("sliding_attention",) * 5, backend="trtllm_mla", window=None
     ):
-        with (
-            mock.patch.object(
-                dflash_utils, "is_dflash_mla_draft_config", return_value=mla
-            ),
-            mock.patch.object(
-                dflash_utils, "get_dflash_layer_types", return_value=list(layers)
-            ),
-        ):
-            return draft_kv_ring_unsupported_reason(
-                object(), draft_backend=backend, draft_window_size=window
-            )
+        config = {
+            "dflash_config": {"attention_mode": "mla" if mla else "gqa"},
+            "num_hidden_layers": len(layers),
+            "layer_types": list(layers),
+            "sliding_window": WINDOW_LEFT + 1,
+        }
+        return draft_kv_ring_unsupported_reason(
+            lambda: config, draft_backend=backend, draft_window_size=window
+        )
 
     assert reason() is None
     assert reason(backend="cutedsl_mla") is None

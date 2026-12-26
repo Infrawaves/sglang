@@ -390,6 +390,7 @@ mod tests {
                 total_prefill_busy_us: 0,
                 total_prefill_input_tokens: None,
             }),
+            telemetry: None,
         };
         let table = EngineReportedLoadTable::new();
         let now = Instant::now();

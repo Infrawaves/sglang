@@ -1,9 +1,10 @@
 """CPU handoff and retraction contracts for page-layout DCP MLA KV."""
 
 import concurrent.futures
-from collections import defaultdict
 import threading
 import unittest
+from array import array
+from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -15,22 +16,27 @@ from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import (
-    KVArgsRegisterInfo,
     MooncakeKVManager,
     MooncakeKVSender,
+)
+from sglang.srt.disaggregation.mooncake.peer_info import (
+    KVArgsRegisterInfo,
     TransferInfo,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -48,6 +54,13 @@ def _pool(rows: int = 64) -> MLATokenToKVPool:
 
 
 class TestDcpPageHandoffCpu(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(
+            dp_size=1, enable_unified_memory=False
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
     def _allocate_page_retraction(self, pool):
         """Allocate the global page map before P writes the local rows."""
         allocator = PagedTokenToKVPoolAllocator(
@@ -79,16 +92,16 @@ class TestDcpPageHandoffCpu(CustomTestCase):
         req = Req(
             rid="page-retraction",
             origin_input_text="",
-            origin_input_ids=list(range(19)),
+            origin_input_ids=array("q", range(19)),
             sampling_params=SamplingParams(),
         )
         req.output_ids.append(5)
         req_to_token = ReqToTokenPool(
-            size=3, max_context_len=24, device="cpu", enable_memory_saver=False
+            size=3, row_width=24, device="cpu", enable_memory_saver=False
         )
         self.assertIsNotNone(req_to_token.alloc([req]))
         req_to_token.write((req.kv.req_pool_idx, slice(0, 19)), source_slots)
-        req.kv.kv_committed_len = req.kv.kv_allocated_len = 19
+        req.kv.set_row_len(19)
         # A disabled cache: the registry's replacement for ChunkCache (#43201).
         tree_cache = UnifiedRadixCache(
             CacheInitParams(
@@ -96,12 +109,10 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 req_to_token_pool=req_to_token,
                 token_to_kv_pool_allocator=allocator,
                 page_size=6,
-                tree_components=(ComponentType.FULL,),
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
             )
         )
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
         return req, tree_cache, source_slots_all
 
     def _send_page_chunks(self, manager, destination, source):
@@ -165,7 +176,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
             blocker = Req(
                 rid="page-retraction-blocker",
                 origin_input_text="",
-                origin_input_ids=list(range(24)),
+                origin_input_ids=array("q", range(24)),
                 sampling_params=SamplingParams(),
             )
             self.assertIsNotNone(req_to_token.alloc([blocker]))
@@ -173,7 +184,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
             self.assertIsNotNone(blocker_slots)
             torch.testing.assert_close(blocker_slots, source_slots_all)
             req_to_token.write((blocker.kv.req_pool_idx, slice(0, 24)), blocker_slots)
-            blocker.kv.kv_committed_len = blocker.kv.kv_allocated_len = 24
+            blocker.kv.set_row_len(24)
             self.assertIsNotNone(req_to_token.alloc([req]))
             new_slots_all = allocator.alloc(24)
             self.assertIsNotNone(new_slots_all)
@@ -189,7 +200,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 ),
             )
             req_to_token.write((req.kv.req_pool_idx, slice(0, 19)), new_slots)
-            req.kv.kv_committed_len = req.kv.kv_allocated_len = 19
+            req.kv.set_row_len(19)
             for buffer in pool.kv_buffer:
                 buffer.zero_()
             req.load_kv_cache(req_to_token, allocator)
@@ -226,7 +237,13 @@ class TestDcpPageHandoffCpu(CustomTestCase):
         manager.enable_custom_mem_pool = False
         manager.max_transfer_batch_indices = 0
         manager.enable_deferred_decode_kv_release = False
-        manager._transfer_data = CopyTransport(source, destination)
+        attach_mooncake_transport(
+            manager,
+            engine_writes(CopyTransport(source, destination)),
+            kv=manager.kv_args.kv_data_ptrs,
+            peer_kv=[destination[1].ctypes.data, destination[0].ctypes.data],
+            sessions=("page-session",),
+        )
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.pp_size = 1
@@ -267,7 +284,8 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 manager.is_hybrid_mla_backend = False
                 manager.pp_size = 1
                 manager.pp_rank = 0
-                manager.attn_tp_size = 1
+                manager.attn_tp_size = manager.state_tp_size = 1
+                manager.exchange_aux_item_lens = False
                 manager.attn_tp_rank = 0
                 manager.attn_cp_size = 1
                 manager.attn_cp_rank = 0
@@ -277,6 +295,9 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 manager._deferred_ack_poisoned_rooms = set()
                 manager._staging_outstanding = defaultdict(int)
                 manager.state_layout_rejections = {}
+                manager.state_strides_validated = set()
+                manager.failed_session_probes = {}
+                manager.session_failures = defaultdict(int)
                 manager.is_dummy_cp_rank = False
                 manager.request_status = {room: KVPoll.WaitingForInput}
                 manager.failed_sessions = set()
@@ -289,6 +310,9 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                     page_size=2,
                     num_draft_entries=0,
                     kv_item_lens=[source[0].nbytes * 2],
+                    main_kv_page_row=False,
+                    dsa_index_k_replicated_on_decode=False,
+                    state_sub_pools=[None],
                     kv_data_ptrs=[source.ctypes.data],
                     kv_layer_ids=[0],
                     state_types=[StateType.MAMBA],
@@ -302,10 +326,10 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                     aux_item_lens=[aux_source[0].nbytes],
                 )
                 manager._dcp_pack_buffers = []
+                manager._dcp_pack_max_tokens = None
                 manager._send_multipart_locked = MagicMock()
                 manager.decode_kv_args_table = {
                     "session": KVArgsRegisterInfo(
-                        room="None",
                         endpoint="127.0.0.1",
                         dst_port=9999,
                         mooncake_session_id="session",
@@ -344,9 +368,19 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                         )
                     }
                 }
-                manager._transfer_data = CopyTransport(
+                copy_transport = CopyTransport(
                     [source, mamba_source, aux_source],
                     [destination, mamba_destination, aux_destination],
+                )
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(copy_transport),
+                    kv=manager.kv_args.kv_data_ptrs,
+                    aux=manager.kv_args.aux_data_ptrs,
+                    state=manager.kv_args.state_data_ptrs,
+                    peer_kv=[destination.ctypes.data],
+                    peer_aux=[aux_destination.ctypes.data],
+                    peer_state=[[mamba_destination.ctypes.data]],
                 )
                 chunk = TransferKVChunk(
                     room=room,
@@ -367,8 +401,8 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 self.assertTrue(manager._transfer_lifetime.try_acquire(room))
                 chunk.lease_held = True
                 queue = MagicMock()
-                queue.get.side_effect = [chunk, SystemExit]
-                with self.assertRaises(SystemExit):
+                queue.get.side_effect = [chunk, None]
+                with envs.SGLANG_MOONCAKE_SEND_AUX_TCP.override(False):
                     manager.transfer_worker(queue, executor=None)
 
                 expected = np.full_like(destination, 0xEE)
@@ -381,9 +415,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                     expected = np.full_like(dst, 0xEE)
                     expected[1] = src[0]
                     np.testing.assert_array_equal(dst, expected)
-                self.assertEqual(
-                    manager._transfer_data.bytes_sent, len(source_rows) * 2 + 16
-                )
+                self.assertEqual(copy_transport.bytes_sent, len(source_rows) * 2 + 16)
                 self.assertEqual(manager.request_status[room], KVPoll.Success)
                 manager._send_multipart_locked.assert_called_once()
                 self.assertEqual(

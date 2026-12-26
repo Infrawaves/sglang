@@ -13,10 +13,11 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, Union
 
 import jinja2
+import meteorjson
+import msgspec
 import openai.types.responses as openai_responses_types
-import orjson
 from fastapi import HTTPException, Request
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,
@@ -46,7 +47,7 @@ from openai.types.responses.response_reasoning_summary_part_done_event import (
     Part as ResponseReasoningSummaryDonePart,
 )
 from openai_harmony import Message as OpenAIMessage
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from sglang.srt.entrypoints.context import (
     ConversationContext,
@@ -80,7 +81,11 @@ from sglang.srt.entrypoints.openai.protocol import (
     ResponsesRequest,
     ResponsesResponse,
     ResponseTool,
+    ResponseToolSearchCall,
+    ResponseToolSearchCallEvent,
     Tool,
+    ToolChoice,
+    ToolChoiceFuncName,
     UsageInfo,
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
@@ -96,23 +101,30 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     namespace_function_names,
     namespace_functions,
     response_tool_name,
+    tool_search_output_tools,
 )
 from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
 )
-from sglang.srt.entrypoints.openai.serving_base import warn_if_slow_preprocessing
+from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
+from sglang.srt.entrypoints.openai.serving_base import (
+    request_chat_template_error,
+    warn_if_slow_preprocessing,
+)
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    _InlineThinkSplitter,
     _log_walle_rejection,
+    _prompt_opens_inline_reasoning,
     _walle_http_errors,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
 from sglang.srt.entrypoints.validation_errors import validation_error_message
-from sglang.srt.function_call.core_types import ToolCallItem
+from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimi_k3_tool_schema import (
@@ -134,12 +146,21 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.parser.template_manager import TemplateManager
 
 logger = logging.getLogger(__name__)
+
+
+class _ResponsesStreamingResponse(StreamingResponse):
+    # In-process Responses callers iterate SSE events directly. HTTP callers
+    # need the first engine event's usage headers and disconnect callback.
+    def __aiter__(self):
+        return self.body_iterator.__aiter__()
 
 
 class _MediaInputValidationError(ValueError):
@@ -152,6 +173,127 @@ class _ToolSchemaValidationError(ValueError):
 
 class _InputValidationError(ValueError):
     pass
+
+
+class _ReplayedCallError(ValueError):
+    pass
+
+
+class _StoredCall(msgspec.Struct, frozen=True, kw_only=True):
+    """What a stored call to a namespace member was made against."""
+
+    name: str
+    """The name the model called the member by."""
+    member: tuple[str, str]
+    """Its namespace and the name the request gave it there."""
+    definition: Function
+
+
+TOOL_SEARCH = "tool_search"
+TOOL_SEARCH_ITEMS = ("tool_search_call", "tool_search_output")
+APPLY_PATCH = "apply_patch"
+NAMESPACE_MEMBERS_ERROR = (
+    "namespace tools must list function tools, each with a type and a name"
+)
+
+
+def _complete_function_arguments(raw: Any) -> bool:
+    """Whether ``function_call`` arguments are usable as a call: absent or blank
+    (a call without arguments), a dict, or a string holding a JSON object."""
+    if raw is None or isinstance(raw, dict):
+        return True
+    if not isinstance(raw, str):
+        return False
+    if not raw.strip():
+        return True
+    try:
+        return isinstance(meteorjson.loads(raw), dict)
+    except meteorjson.JSONDecodeError:
+        return False
+
+
+def _invalid_function_call_arguments(items: Any) -> Optional[str]:
+    """Reject caller-supplied ``function_call`` arguments that are not a JSON
+    object, instead of rendering them as ``{}`` later. The server marks the calls
+    it emits with such arguments ``incomplete`` (or ``in_progress`` for a harmony
+    call cut off mid-stream), so string arguments on those stay lenient."""
+    if isinstance(items, str):
+        return None
+    for index, item in enumerate(items):
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            continue
+        raw = item.get("arguments")
+        if isinstance(raw, str) and item.get("status") in (
+            "incomplete",
+            "in_progress",
+        ):
+            continue
+        if _complete_function_arguments(raw):
+            continue
+        return (
+            f"input[{index}] (call_id={item.get('call_id')!r}): function_call "
+            "arguments must be a valid JSON object"
+        )
+    return None
+
+
+def _json_identity(value: Any) -> Any:
+    """`value` so that equality is recipe's for tool definitions: `true` is not
+    `1` and `1` is not `1.0`, while key order and the sign of a zero do not count."""
+    if isinstance(value, BaseModel):
+        value = value.model_dump()
+    if isinstance(value, dict):
+        return {key: _json_identity(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_identity(item) for item in value]
+    return type(value), value
+
+
+def _holds_function_tools(members: Any) -> bool:
+    return isinstance(members, list) and all(
+        isinstance(member, dict)
+        and member.get("type") == "function"
+        and isinstance(member.get("name"), str)
+        for member in members
+    )
+
+
+def _rendered_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    """`tool` as the served encoding can render it: a custom tool other than
+    apply_patch, which it renders itself, as the single-string function shim."""
+    if tool["type"] != "custom" or tool["name"] == APPLY_PATCH:
+        return tool
+    shim = {
+        "type": "function",
+        "name": tool["name"],
+        "description": custom_tool_description(
+            tool.get("description"), tool.get("format")
+        ),
+        "parameters": custom_tool_parameters(),
+        "strict": tool.get("strict"),
+        "defer_loading": tool.get("defer_loading"),
+    }
+    return {k: v for k, v in shim.items() if v is not None}
+
+
+def _tool_search_call(
+    item_id: str, call_id: str, arguments: str
+) -> ResponseToolSearchCall:
+    """A search call reports object arguments; one whose arguments are not a JSON
+    object is incomplete."""
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        parsed = None
+    complete = isinstance(parsed, dict)
+    return ResponseToolSearchCall(
+        id=item_id,
+        call_id=call_id,
+        arguments=parsed if complete else {},
+        status="completed" if complete else "incomplete",
+    )
 
 
 def _build_output_text_logprobs(meta_info: dict) -> list[Logprob]:
@@ -203,6 +345,18 @@ def _should_emit_normal_text_as_message(
 
 
 _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotation)
+_TOOL_OUTPUT_MEDIA_PART_TYPES = (
+    "input_image",
+    "image_url",
+    "video_url",
+    "audio_url",
+    "input_audio",
+)
+
+_TOOL_ADAPTERS = {
+    "beam": BeamToolAdapter,
+    "minicpm5_moe": MiniCPMToolAdapter,
+}
 
 
 class OpenAIServingResponses(OpenAIServingChat):
@@ -237,9 +391,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_server.has_tool("python") if tool_server else False
         )
         self.tool_server = tool_server
-        # Beam renders namespaced and built-in tools as flat function tools.
-        self._translates_tools = (
-            self.tokenizer_manager.model_config.hf_config.model_type == "beam"
+        self._tool_adapter_cls = _TOOL_ADAPTERS.get(
+            self.tokenizer_manager.model_config.hf_config.model_type
         )
         # Get from model config
         self.use_harmony = (
@@ -260,11 +413,14 @@ class OpenAIServingResponses(OpenAIServingChat):
         # with TTL/expiration to prevent memory leaks
         self.response_store: dict[str, ResponsesResponse] = {}
         self.response_store_lock = asyncio.Lock()
+        self._active_stream_owners: dict[str, object] = {}
 
         # Message storage for conversation continuity
         # Note: In production, this should use a proper storage backend (Redis, database)
         # with TTL/expiration to prevent memory leaks
         self.msg_store: dict[str, Union[list[dict], list[OpenAIMessage]]] = {}
+        # The namespace member calls in each stored history, by call id.
+        self.call_store: dict[str, dict[str, _StoredCall]] = {}
 
         self.background_tasks: dict[str, asyncio.Task] = {}
         self.enable_response_store = get_serving().enable_response_store
@@ -354,11 +510,39 @@ class OpenAIServingResponses(OpenAIServingChat):
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
+        if template_error is not None:
+            return self.create_error_response(
+                template_error, param="chat_template_kwargs"
+            )
+        if not self.enable_response_store and request.previous_response_id is not None:
+            return self._response_store_disabled_error("previous_response_id")
+
+        # Handle the previous response ID
+        prev_response_id = request.previous_response_id
+        if prev_response_id is not None:
+            if not prev_response_id.startswith("resp_"):
+                return self._make_invalid_id_error(prev_response_id)
+            async with self.response_store_lock:
+                prev_response = self.response_store.get(prev_response_id)
+            if prev_response is None:
+                return self._make_not_found_error(prev_response_id)
+        else:
+            prev_response = None
+
+        arguments_error = _invalid_function_call_arguments(request.input)
+        if arguments_error is not None:
+            return self.create_error_response(arguments_error, param="input")
+
         tool_adapter = None
-        if self._translates_tools:
+        if self._tool_adapter_cls is not None:
             try:
-                request, tool_adapter = BeamToolAdapter.from_request(
-                    request, tool_call_parser=self.tool_call_parser
+                request, tool_adapter = self._tool_adapter_cls.from_request(
+                    request,
+                    tool_call_parser=self.tool_call_parser,
+                    input_items=self._response_input_history(request),
                 )
             except ResponseToolChoiceError as exc:
                 return self.create_error_response(str(exc), param="tool_choice")
@@ -369,8 +553,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "Shell tools are not supported by this model", param="tools"
             )
 
-        if not self.enable_response_store and request.previous_response_id is not None:
-            return self._response_store_disabled_error("previous_response_id")
         if not self.enable_response_store and request.background:
             return self._response_store_disabled_error("background")
         if request.background and not request.store:
@@ -385,9 +567,21 @@ class OpenAIServingResponses(OpenAIServingChat):
         # FIXME: If the engine is dead, raise an error
         # This is required for the streaming case
 
+        # Such a request's callable tools are known once its history renders,
+        # so `_make_request` checks its tool_choice instead.
+        native = self._renders_natively(request)
+        if native:
+            tools_error = self._native_tools_error(request)
+            if tools_error is not None:
+                return self.create_error_response(tools_error, param="tools")
+
         # ``tool_choice="required"`` needs a tool the parser can actually force.
-        if request.tool_choice == "required" and not any(
-            tool.type in ("function", "custom") for tool in (request.tools or [])
+        if (
+            not native
+            and request.tool_choice == "required"
+            and not any(
+                tool.type in ("function", "custom") for tool in (request.tools or [])
+            )
         ):
             return self.create_error_response(
                 'tool_choice="required" requires at least one tool with '
@@ -411,9 +605,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                         f"allowed_tools references undeclared function {tool['name']!r}.",
                         param="tool_choice",
                     )
-        elif isinstance(tool_choice, dict) and not any(
-            tool.type in ("function", "custom") and tool.name == tool_choice["name"]
-            for tool in request.tools or []
+        elif (
+            not native
+            and isinstance(tool_choice, dict)
+            and not any(
+                tool.type in ("function", "custom") and tool.name == tool_choice["name"]
+                for tool in request.tools or []
+            )
         ):
             return self.create_error_response(
                 f"Tool {tool_choice['name']!r} is not declared in tools",
@@ -463,18 +661,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 param="tools",
             )
 
-        # Handle the previous response ID
-        prev_response_id = request.previous_response_id
-        if prev_response_id is not None:
-            if not prev_response_id.startswith("resp_"):
-                return self._make_invalid_id_error(prev_response_id)
-            async with self.response_store_lock:
-                prev_response = self.response_store.get(prev_response_id)
-            if prev_response is None:
-                return self._make_not_found_error(prev_response_id)
-        else:
-            prev_response = None
-
         try:
             model_name = request.model
             tokenizer = self.tokenizer_manager.tokenizer
@@ -522,6 +708,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                 err_type="InternalServerError",
                 status_code=500,
             )
+        except _ReplayedCallError as e:
+            return self.create_error_response(str(e), param="input")
+        except ResponseToolChoiceError as e:
+            return self.create_error_response(str(e), param="tool_choice")
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
             logger.exception("Error in preprocessing prompt inputs")
             cause = (
@@ -673,6 +863,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             sampling_params,
                             processed_messages.reasoning_end_token_ids,
                         )
+                    self._set_answer_frame_off(sampling_params)
                     # _process_messages set skip_special_tokens on a chat_request
                     # we then discard, so re-apply it to the engine sampling dict.
                     if processed_messages is not None and (
@@ -803,11 +994,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Store the input messages
             persist = self.enable_response_store and bool(request.store)
             if persist:
-                self.msg_store[request.request_id] = (
-                    messages[2:]
-                    if self.use_harmony
-                    else self._response_input_history(request)
-                )
+                if self.use_harmony:
+                    self.msg_store[request.request_id] = messages[2:]
+                else:
+                    async with self.response_store_lock:
+                        if not self._is_response_id_active(request.request_id):
+                            self._store_history(request, [])
 
             if request.background and not request.stream and persist:
                 created_time = int(time.time())
@@ -915,7 +1107,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 headers = {"Cache-Control": "no-cache", "Connection": "keep-alive"}
                 headers.update(engine_usage_headers)
                 try:
-                    return StreamingResponse(
+                    return _ResponsesStreamingResponse(
                         close_stream(),
                         media_type="text/event-stream",
                         headers=headers,
@@ -963,16 +1155,35 @@ class OpenAIServingResponses(OpenAIServingChat):
         tool_adapter=None,
         raw_request: Optional[Request] = None,
     ):
-        messages = self._construct_input_messages(
-            request, prev_response, tool_adapter=tool_adapter
+        native = self._renders_natively(request)
+        messages = (
+            []
+            if native
+            else self._construct_input_messages(
+                request, prev_response, tool_adapter=tool_adapter
+            )
         )
 
+        chat_template_kwargs = request.chat_template_kwargs
+        if self.uses_qwen4_thinking_kwargs and request._enable_thinking_from_effort:
+            # Let Chat resolve the toggle from the original thinking inputs.
+            chat_template_kwargs = dict(chat_template_kwargs or {})
+            chat_template_kwargs.pop("enable_thinking", None)
         # Tools declared by additional_tools items stay in their own messages.
         chat_tools = self._response_tools_to_chat_tools(request, request.tools)
         tool_choice = request.effective_tool_choice()
         is_allowed_tools = (
             isinstance(tool_choice, dict) and tool_choice["type"] == "allowed_tools"
         )
+        if chat_tools or is_allowed_tools:
+            chat_choice = self._chat_tool_choice(tool_choice)
+        elif self.chat_encoding_spec == "kimi_k3":
+            # An explicit "none" adds a control message even without tools.
+            chat_choice = (
+                tool_choice if "tool_choice" in request.model_fields_set else None
+            )
+        else:
+            chat_choice = "none"
         try:
             chat_request = ChatCompletionRequest(
                 model=request.model,
@@ -980,15 +1191,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 messages=messages,
                 stream=request.stream,
                 tools=chat_tools or None,
-                # Preserve an omitted choice: an explicit "none" adds a K3 control
-                # message even without tools, changing the prompt and cache keys.
-                tool_choice=(
-                    self._chat_tool_choice(tool_choice)
-                    if chat_tools
-                    or is_allowed_tools
-                    or "tool_choice" in request.model_fields_set
-                    else None
-                ),
+                tool_choice=chat_choice,
                 parallel_tool_calls=(
                     request.parallel_tool_calls
                     if request.parallel_tool_calls is not None
@@ -996,19 +1199,34 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 stop=request.stop,
                 reasoning_effort=(
-                    request.reasoning.effort if request.reasoning else None
+                    request.reasoning.effort
+                    if request.reasoning
+                    and (
+                        not self.uses_qwen4_thinking_kwargs
+                        or "effort" in request.reasoning.model_fields_set
+                    )
+                    else None
                 ),
-                chat_template_kwargs=request.chat_template_kwargs,
+                chat_template_kwargs=chat_template_kwargs,
                 schema_validation_level=request.schema_validation_level,
             )
         except ValidationError as e:
             # The broad handler would log a traceback and echo the whole input.
             raise _InputValidationError(validation_error_message(e.errors())) from None
         chat_request._template_tools = self._response_tools_to_template_tools(request)
+        self._prepare_reasoning_effort(chat_request)
+        if fn := getattr(self._encoding_adapter, "joined_assistant_indices", None):
+            chat_request._joined_assistant_indices = fn(messages)
+        if native:
+            self._prepare_native_responses_prompt(request, chat_request)
 
         media_error = self._validate_media_content(chat_request)
         if media_error:
             raise _MediaInputValidationError(media_error)
+        if (ea := self._encoding_adapter) is not None:
+            if err := ea.validate_request(chat_request):
+                raise _MediaInputValidationError(err)
+
         text_format = request.text.format if request.text is not None else None
         try:
             schema_error = await self._resolve_kimi_k3_tool_schemas(
@@ -1062,6 +1280,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 ),
             )
+        elif self._template_states_response_format:
+            chat_request.response_format = request.chat_response_format()
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
         processed_messages = await self._run_process_messages(
@@ -1078,6 +1298,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if chat_request.chat_template_kwargs is not None
             else None
         )
+        if self.uses_qwen4_thinking_kwargs:
+            request._enable_thinking_from_effort = False
+            request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]
@@ -1100,6 +1323,24 @@ class OpenAIServingResponses(OpenAIServingChat):
                 output_constrained=output_constrained,
             )
             if offloaded is not None:
+                # The process returns prompt IDs and template kwargs, but the
+                # Qwen4 parser also needs the prompt's final channel state.
+                if (
+                    self.uses_qwen4_thinking_kwargs
+                    and chat_request._inline_reasoning_open is None
+                ):
+                    start_tok, end_tok = self._inline_think_tokens()
+                    chat_request._inline_reasoning_open = (
+                        _prompt_opens_inline_reasoning(
+                            self.tokenizer_manager.tokenizer,
+                            offloaded.prompt_ids,
+                            start_tok,
+                            end_tok,
+                            offloaded.prompt
+                            if isinstance(offloaded.prompt, str)
+                            else "",
+                        )
+                    )
                 return offloaded
 
         def process_timed():
@@ -1241,24 +1482,30 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if request.is_include_output_logprobs() and isinstance(meta_info, dict)
                 else None
             )
-            output = self._make_response_output_items(
-                request,
-                self._settle_response_template_stop(
-                    final_res["text"],
-                    (
-                        meta_info.get("finish_reason")
-                        if isinstance(meta_info, dict)
-                        else None
-                    ),
+            try:
+                output = self._make_response_output_items(
                     request,
-                    final_res["text"],
-                ),
-                tokenizer,
-                output_logprobs=output_logprobs,
-                require_reasoning=require_reasoning,
-                output_ids=final_res.get("output_ids"),
-                finish_reason=meta_info.get("finish_reason") if meta_info else None,
-            )
+                    self._settle_response_template_stop(
+                        final_res["text"],
+                        (
+                            meta_info.get("finish_reason")
+                            if isinstance(meta_info, dict)
+                            else None
+                        ),
+                        request,
+                        final_res["text"],
+                    ),
+                    tokenizer,
+                    output_logprobs=output_logprobs,
+                    require_reasoning=require_reasoning,
+                    output_ids=final_res.get("output_ids"),
+                    finish_reason=meta_info.get("finish_reason") if meta_info else None,
+                )
+            except ToolCallParseError as e:
+                logger.warning("Request %s: %s", request.request_id, e)
+                return self.create_error_response(
+                    str(e), err_type=e.error_type, status_code=500
+                )
 
             if meta_info is not None:
                 num_prompt_tokens = meta_info.get("prompt_tokens", 0)
@@ -1331,12 +1578,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             else context.messages[2:]
                         )
                     else:
-                        self.msg_store[response.id] = self._response_input_history(
-                            request
-                        ) + [
-                            item.model_dump(exclude_none=True)
-                            for item in response.output
-                        ]
+                        self._store_history(request, response.output)
 
         return response
 
@@ -1461,10 +1703,16 @@ class OpenAIServingResponses(OpenAIServingChat):
         custom_names: set[str],
         tool_names: dict[str, dict[str, str]],
         call_id: str,
-    ) -> Union[ResponseFunctionToolCall, ResponseCustomToolCall]:
+        *,
+        client_tool_search: bool = False,
+    ) -> Union[
+        ResponseFunctionToolCall, ResponseCustomToolCall, ResponseToolSearchCall
+    ]:
         """A call against a ``custom`` tool reports its freeform payload rather
         than the JSON arguments of the shim function tool. A call against a
         namespace member reports ``namespace`` and the bare function ``name``."""
+        if client_tool_search and name == TOOL_SEARCH:
+            return _tool_search_call(f"tsc_{random_uuid()[:8]}", call_id, arguments)
         if name in custom_names:
             return ResponseCustomToolCall(
                 type="custom_tool_call",
@@ -1559,7 +1807,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         encoding_output = self._encoding_output()
         if encoding_output is not None:
             required_json = self._uses_required_tool_json(request, chat_tools)
-            reasoning_content, content, calls = encoding_output.parse_responses_output(
+            parse_args = dict(
                 request=request,
                 require_reasoning=require_reasoning,
                 output_ids=output_ids or [],
@@ -1570,6 +1818,23 @@ class OpenAIServingResponses(OpenAIServingChat):
                     and not required_json
                 ),
             )
+            seg_fn = getattr(encoding_output, "parse_responses_segments", None)
+            if not required_json and seg_fn is not None:
+                items = []
+                for kind, val, seg_lp in seg_fn(
+                    **parse_args, output_logprobs=output_logprobs
+                ):
+                    if kind == "tool_call":
+                        for it in items:
+                            if isinstance(it, ResponseOutputMessage):
+                                it.phase = "commentary"
+                    r = val if kind == "reasoning" else None
+                    c = val if kind == "content" else None
+                    cs = [val] if kind == "tool_call" else []
+                    items.extend(self._output_items(request, r, c, cs, set(), seg_lp))
+                return items
+            out_fn = encoding_output.parse_responses_output
+            reasoning_content, content, calls = out_fn(**parse_args)
             if required_json and content:
                 content, calls = self._parse_required_tool_json(content)
             incomplete_calls = set()
@@ -1581,6 +1846,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     final_output,
                     chat_tools,
                     require_reasoning=require_reasoning,
+                    finish_reason=finish_reason,
                 )
             )
         return self._output_items(
@@ -1600,10 +1866,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools: list[Tool],
         *,
         require_reasoning: bool,
+        finish_reason: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int], bool]:
         """Parse text and track truncated tool calls and JSON answers."""
         tool_parsing = self._tool_parsing_active(request, chat_tools)
         incomplete_json = False
+        inline_reasoning_prefix = ""
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
                 model_type=self.reasoning_parser,
@@ -1623,6 +1891,19 @@ class OpenAIServingResponses(OpenAIServingChat):
         else:
             reasoning_content = None
             content = final_output
+            if (
+                content
+                and tool_parsing
+                and self.tool_call_parser
+                and request._inline_reasoning_open
+            ):
+                head, sep, tail = content.partition(self._inline_think_tokens()[1])
+                if sep:
+                    inline_reasoning_prefix = head + sep
+                    content = tail
+                else:
+                    inline_reasoning_prefix = content
+                    content = ""
 
         tool_choice = request.effective_tool_choice()
         # A named function or custom tool is required; an allowlist is not.
@@ -1652,8 +1933,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                     content, calls = parser.parse_non_stream(
                         content, preserve_incomplete=True
                     )
+                    parser.raise_for_unparsed_call(finish_reason)
                     incomplete_calls = _incomplete_tool_call_indices(parser)
                     parsed_via_native = bool(calls)
+                except ToolCallParseError:
+                    raise
                 except Exception as e:
                     logger.error("Tool call parsing error: %s", e)
 
@@ -1665,6 +1949,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not detector_owns_format
         ):
             content, calls = self._parse_required_tool_json(content)
+        if inline_reasoning_prefix:
+            content = inline_reasoning_prefix + (content or "")
         return reasoning_content, content, calls, incomplete_calls, incomplete_json
 
     def _output_items(
@@ -1706,7 +1992,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 type="message",
             )
             output_items.append(message)
-        custom_names = custom_tool_names(self._response_tools(request))
+        custom_names = self._custom_tool_names(request)
         tool_names = request._tool_state.names
         if self.tool_call_parser == "muse":
             tool_names = {
@@ -1716,15 +2002,22 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ).items()
             }
         call_id = self._response_call_ids(request, custom_names)
+        client_tool_search = self._client_tool_search(request)
         for call in calls:
             item = self._make_tool_call_item(
-                call.name, call.parameters, custom_names, tool_names, call_id(call)
+                call.name,
+                call.parameters,
+                custom_names,
+                tool_names,
+                call_id(call),
+                client_tool_search=client_tool_search,
             )
-            if (
-                isinstance(item, ResponseFunctionToolCall)
-                and call.tool_index in incomplete_calls
+            if isinstance(item, ResponseFunctionToolCall) and (
+                call.tool_index in incomplete_calls
+                or not _complete_function_arguments(item.arguments)
             ):
                 item.status = "incomplete"
+            self._record_called_name(request, item.call_id, call.name)
             output_items.append(item)
         return output_items
 
@@ -1732,7 +2025,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _parse_required_tool_json(content: str) -> tuple[str, list[ToolCallItem]]:
         calls = []
         try:
-            tool_call_data = orjson.loads(content)
+            tool_call_data = meteorjson.loads(content)
             if isinstance(tool_call_data, dict):
                 tool_call_data = [tool_call_data]
             if isinstance(tool_call_data, list):
@@ -1766,6 +2059,11 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         for msg in context.messages[num_init_messages:]:
             output_items.extend(parse_output_message(msg))
+        for item in output_items:
+            if isinstance(
+                item, ResponseFunctionToolCall
+            ) and not _complete_function_arguments(item.arguments):
+                item.status = "incomplete"
         # Handle the generation stopped in the middle (if any).
         last_items = parse_remaining_state(context.parser)
         if last_items:
@@ -1775,6 +2073,10 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _tool_call_parsing_enabled(
         self, request: ResponsesRequest, chat_tools: list[Tool]
     ) -> bool:
+        if request._tool_state.chat_tools is not None:
+            # The model may call a tool it cannot call now, under `none` or before
+            # the tool loads; parsing drops the call, where skipping it leaks markup.
+            return bool(self.tool_call_parser)
         return bool(
             chat_tools and self.tool_call_parser and request.tool_choice != "none"
         )
@@ -1790,20 +2092,6 @@ class OpenAIServingResponses(OpenAIServingChat):
     @staticmethod
     def _tool_parser_owns_format(parser: FunctionCallParser) -> bool:
         return parser.owns_tool_format()
-
-    @staticmethod
-    def _drain_json_array(
-        parser: JsonArrayParser, delta: str, tools: list[Tool]
-    ) -> tuple[str, list[ToolCallItem]]:
-        # Each call emits one name or one argument diff, so a chunk that holds
-        # a whole call needs more calls; the stream may end with no more chunks.
-        result = parser.parse_streaming_increment(delta, tools)
-        normal_text, calls = result.normal_text or "", list(result.calls)
-        while result.calls:
-            result = parser.parse_streaming_increment("", tools)
-            normal_text += result.normal_text or ""
-            calls.extend(result.calls)
-        return normal_text, calls
 
     def _uses_required_tool_json(
         self, request: ResponsesRequest, chat_tools: list[Tool]
@@ -1846,11 +2134,311 @@ class OpenAIServingResponses(OpenAIServingChat):
             }
         return {"type": "function", "function": {"name": tool_choice["name"]}}
 
+    def _renders_natively(self, request: ResponsesRequest) -> bool:
+        """Whether the served encoding renders the request in its own wire form,
+        which tool search, namespace tools and deferred tools take."""
+        return self.native_tool_loading and (
+            any(
+                tool.type in (TOOL_SEARCH, "namespace")
+                or (tool.type in ("function", "custom") and tool.defer_loading)
+                for tool in request.tools
+            )
+            or any(
+                isinstance(item, dict) and item.get("type") in TOOL_SEARCH_ITEMS
+                for item in self._history_items(request)
+            )
+        )
+
+    def _history_items(self, request: ResponsesRequest) -> list:
+        """The input history, before `previous_response_id` is known to exist."""
+        stored = self.msg_store.get(request.previous_response_id) or []
+        return list(stored) + (request.input if isinstance(request.input, list) else [])
+
+    def _native_tools_error(self, request: ResponsesRequest) -> Optional[str]:
+        # A name keeps the kind it first has, which its calls are reported as.
+        kinds = {
+            tool.name: tool.type
+            for tool in request.tools
+            if tool.type in ("function", "custom")
+        }
+        deferred: dict[str, ResponseTool] = {}
+        for tool in request.tools:
+            if tool.type in ("custom", "namespace") and not tool.name:
+                return f"{tool.type} tools must have a name"
+            if (
+                tool.type in ("function", "custom")
+                and tool.defer_loading
+                and _json_identity(deferred.setdefault(tool.name, tool))
+                != _json_identity(tool)
+            ):
+                return (
+                    f"tools defers {tool.name!r} more than once, with different "
+                    "definitions"
+                )
+            if (
+                tool.type == TOOL_SEARCH
+                and tool.model_extra.get("execution") != "client"
+            ):
+                return (
+                    'tool_search requires execution "client": this server runs no '
+                    "searches"
+                )
+            if tool.type == "namespace" and not _holds_function_tools(tool.tools):
+                return NAMESPACE_MEMBERS_ERROR
+        for item in self._history_items(request):
+            if not isinstance(item, dict) or item.get("type") != "tool_search_output":
+                continue
+            try:
+                tools = tool_search_output_tools(item)
+            except ValueError as exc:
+                return str(exc)
+            for tool in tools:
+                if tool["type"] == "namespace":
+                    if not _holds_function_tools(tool.get("tools")):
+                        return NAMESPACE_MEMBERS_ERROR
+                    continue
+                # The served encoding renders no other custom tool.
+                if tool["type"] == "custom" and tool["name"] != APPLY_PATCH:
+                    return (
+                        f"tool_search_output can load only the {APPLY_PATCH!r} "
+                        "custom tool"
+                    )
+                kind = kinds.setdefault(tool["name"], tool["type"])
+                if kind != tool["type"]:
+                    return (
+                        f"tool_search_output returns {tool['name']!r} as a "
+                        f"{tool['type']} tool, but it is a {kind} tool"
+                    )
+        return None
+
+    def _prepare_native_responses_prompt(
+        self, request: ResponsesRequest, chat_request: ChatCompletionRequest
+    ) -> None:
+        """Render the request's own wire form into `chat_request`, whose tools and
+        choice become the ones the history has loaded."""
+        choice = request.effective_tool_choice()
+        history = self._response_input_history(request)
+        stored = len(self.msg_store.get(request.previous_response_id) or [])
+        calls = self.call_store.get(request.previous_response_id) or {}
+        items, history_indices = [], []
+        for index, item in enumerate(history):
+            item = self._native_input_item(item)
+            if item is not None:
+                items.append(item)
+                history_indices.append(index)
+        body = {
+            "input": items,
+            "tools": [
+                _rendered_tool(tool.model_dump(exclude_unset=True))
+                for tool in request.tools
+            ],
+        }
+        if request.instructions:
+            body["instructions"] = request.instructions
+        if choice == "none":
+            body["tool_choice"] = "none"
+        resolved_prefix = sum(index < stored for index in history_indices)
+        prompt = self.prepare_native_prompt(
+            chat_request,
+            protocol="responses",
+            body=body,
+            resolved_input_prefix=resolved_prefix,
+        )
+        canonical = list(history)
+        for input_index, tools in prompt.resolved_search_results.items():
+            index = history_indices[input_index]
+            item = dict(canonical[index])
+            item["tools"] = tools
+            canonical[index] = item
+        request._continued = canonical, calls
+        replay_error = self._stored_calls_error(calls, prompt)
+        if replay_error is not None:
+            raise _ReplayedCallError(replay_error)
+        tools = prompt.tools
+        request._tool_state = msgspec.structs.replace(
+            request._tool_state,
+            chat_tools=tools,
+            names={
+                call_name: {"namespace": namespace, "name": name}
+                for call_name, (namespace, name) in prompt.namespace_names.items()
+            },
+            discovered_custom_names=frozenset(
+                tool["name"]
+                for item in body["input"]
+                if isinstance(item, dict) and item.get("type") == "tool_search_output"
+                for tool in item["tools"]
+                if tool["type"] == "custom"
+            ),
+        )
+        if isinstance(choice, dict):
+            name = self._native_chosen_name(
+                request, choice=choice, namespace_names=prompt.namespace_names
+            )
+            chat_request.tool_choice = ToolChoice(
+                function=ToolChoiceFuncName(name=name)
+            )
+        elif choice == "required" and not tools:
+            raise ResponseToolChoiceError(
+                'tool_choice="required" needs a tool the model can call'
+            )
+        else:
+            chat_request.tool_choice = choice if tools else "none"
+
+    def _native_chosen_name(
+        self,
+        request: ResponsesRequest,
+        *,
+        choice: dict[str, Any],
+        namespace_names: dict[str, tuple[str, str]],
+    ) -> str:
+        tools = request._tool_state.chat_tools
+        name = choice["name"]
+        if "namespace" in choice:
+            # Recipe registers each distinct definition once, in conversion order, and
+            # an exact relist reuses it, so this forces the last registered one.
+            member = (choice["namespace"], name)
+            name = next(
+                (
+                    tool.function.name
+                    for tool in reversed(tools)
+                    if namespace_names.get(tool.function.name) == member
+                ),
+                None,
+            )
+        if not any(tool.function.name == name for tool in tools):
+            raise ResponseToolChoiceError(
+                f"Tool {choice['name']!r} is not declared in tools without "
+                "defer_loading or loaded by a tool_search_output"
+            )
+        kind = "custom" if name in self._custom_tool_names(request) else "function"
+        if choice["type"] != kind:
+            raise ResponseToolChoiceError(
+                f"tool_choice names {choice['name']!r} as a {choice['type']} tool, "
+                f"but it is a {kind} tool"
+            )
+        return name
+
+    @classmethod
+    def _native_input_item(cls, item: Any) -> Any:
+        if isinstance(item, BaseModel):
+            item = item.model_dump(exclude_none=True)
+        if isinstance(item, dict) and item.get("type") == "reasoning":
+            # recipe reads only `content`; keep the text SGLang replays from a
+            # summary or a store=false client's state.
+            message = cls._normalize_response_message_for_chat(item)
+            if message is None:
+                return None
+            return {
+                "type": "reasoning",
+                "content": [
+                    {"type": "reasoning_text", "text": message["reasoning_content"]}
+                ],
+            }
+        return item
+
+    @staticmethod
+    def _record_called_name(request: ResponsesRequest, call_id: str, name: str) -> None:
+        """Keep the name the model called a namespace member by: the item reports
+        its namespace and own name, which several call names can share."""
+        if request._tool_state.chat_tools is not None and (
+            name in request._tool_state.names
+        ):
+            request._called_tool_names[call_id] = name
+
+    @staticmethod
+    def _stored_calls_error(
+        calls: dict[str, _StoredCall], prompt: NativePrompt
+    ) -> Optional[str]:
+        """Why a stored namespace member call no longer stands for what the model
+        called: recipe names a member's definitions in conversion order, so other
+        tools can move a name. A call the client sends back carries no such record
+        and binds by its name alone."""
+        definitions = {tool.function.name: tool.function for tool in prompt.tools}
+        offered = set(prompt.namespace_names.values())
+        for call in calls.values():
+            member = prompt.namespace_names.get(call.name)
+            if member is None:
+                # The member is gone like any tool a continuation stops offering.
+                if call.member not in offered:
+                    continue
+                problem = "no longer load under that name"
+            elif member != call.member:
+                problem = f"give to {'.'.join(member)}"
+            elif _json_identity(
+                definitions.get(call.name, call.definition)
+            ) != _json_identity(call.definition):
+                problem = "give a different definition"
+            else:
+                continue
+            return (
+                f"The stored response called {'.'.join(call.member)} as "
+                f"{call.name!r}, which this request's tools and search results "
+                f"{problem}; declare the tools the call was made with"
+            )
+        return None
+
+    def _store_history(self, request: ResponsesRequest, output: list) -> None:
+        """Store what a continuation of the response replays: the history and
+        stored calls the request continued, as it first read them, and `output`.
+        A response it continued while that one ran adds nothing on completing, and
+        an earlier response of the same id leaves nothing behind."""
+        if request._continued is None:
+            request._continued = (
+                self._response_input_history(request),
+                self.call_store.get(request.previous_response_id) or {},
+            )
+        history, calls = request._continued
+        calls = dict(calls)
+        definitions = {
+            tool.function.name: tool.function
+            for tool in request._tool_state.chat_tools or []
+        }
+        for call_id, name in request._called_tool_names.items():
+            member = request._tool_state.names[name]
+            calls[call_id] = _StoredCall(
+                name=name,
+                member=(member["namespace"], member["name"]),
+                definition=definitions[name],
+            )
+        self.msg_store[request.request_id] = history + self._replayed_output_items(
+            request, output
+        )
+        self.call_store[request.request_id] = calls
+
+    @staticmethod
+    def _replayed_output_items(request: ResponsesRequest, output: list) -> list[dict]:
+        """`output` as the history a later request replays: a namespace member's
+        call under the name the model called it by."""
+        items = []
+        for item in output:
+            item = item.model_dump(exclude_none=True)
+            called_name = request._called_tool_names.get(item.get("call_id"))
+            if called_name is not None:
+                item = {**item, "name": called_name}
+                del item["namespace"]
+            items.append(item)
+        return items
+
+    def _custom_tool_names(self, request: ResponsesRequest) -> set[str]:
+        tools = self._response_tools(request)
+        if request._tool_state.chat_tools is not None:
+            # A deferred declaration counts once a search result has loaded it.
+            tools = [tool for tool in tools if not tool.defer_loading]
+        return custom_tool_names(tools) | request._tool_state.discovered_custom_names
+
+    @staticmethod
+    def _client_tool_search(request: ResponsesRequest) -> bool:
+        return request._tool_state.chat_tools is not None and any(
+            tool.type == TOOL_SEARCH for tool in request.tools
+        )
+
     def _response_tools_to_chat_tools(
         self,
         request: ResponsesRequest,
         tools: Optional[list[ResponseTool]] = None,
     ) -> list[Tool]:
+        if request._tool_state.chat_tools is not None:
+            return list(request._tool_state.chat_tools)
         # ``function`` and ``custom`` tools flow to chat; built-ins go through
         # harmony. A custom tool is shimmed into a single-string function tool.
         if tools is None:
@@ -1992,13 +2580,46 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         return content_part
 
-    @staticmethod
-    def _flatten_tool_output(output: Any) -> str:
+    @classmethod
+    def _tool_output_for_chat(cls, output: Any, *, keep_media: bool = True) -> Any:
         """``output`` may be a string or an array of content parts (OpenAI allows
-        both); the chat tool message needs a string."""
-        if isinstance(output, list):
-            return "".join(p.get("text", "") for p in output if isinstance(p, dict))
-        return output
+        both). Text-only arrays flatten to a string; arrays with images keep
+        their parts so the chat template renders the images. Without
+        ``keep_media`` (a text-only model, where media validation would reject
+        the images) every array flattens to its text."""
+        if not isinstance(output, list):
+            return output
+        parts = [p for p in output if isinstance(p, dict)]
+        if not keep_media or not any(
+            p.get("type") in ("input_image", "image_url") for p in parts
+        ):
+            return "".join(p.get("text", "") for p in parts)
+        # Other parts keep only their text, as in the string path above, so
+        # parts chat validation rejects (input_file, untyped, refusal) drop out.
+        # NOTE: adjacent text parts merge with "" like the string path; chat
+        # templates join separate text parts with " " or render each one apart.
+        chat_parts = []
+        skipped_image = False
+        for part in parts:
+            part_type = part.get("type")
+            if part_type == "input_image" and not part.get("image_url"):
+                skipped_image = True  # A file_id-only image has no URL to load.
+            elif part_type in _TOOL_OUTPUT_MEDIA_PART_TYPES:
+                chat_parts.append(cls._normalize_response_content_part_for_chat(part))
+            elif "text" in part:
+                if chat_parts and chat_parts[-1]["type"] == "text":
+                    text = chat_parts[-1]["text"] + part["text"]
+                    chat_parts[-1] = {"type": "text", "text": text}
+                else:
+                    chat_parts.append({"type": "text", "text": part["text"]})
+        if skipped_image and not any(
+            p["type"] != "text" or p["text"] for p in chat_parts
+        ):
+            raise _MediaInputValidationError(
+                "function_call_output has no usable content: its image has no "
+                "image_url, and file_id images are not supported."
+            )
+        return chat_parts
 
     @staticmethod
     def _chat_tool_call_message(message: dict, name: Any, arguments: str) -> dict:
@@ -2030,6 +2651,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         *,
         tool_call_parser: Optional[str] = None,
         label_developer_instructions: bool = True,
+        keep_media: bool = True,
     ) -> Any:
         """Convert one Responses-API input item to a chat-completions message."""
         if hasattr(message, "model_dump"):
@@ -2054,18 +2676,18 @@ class OpenAIServingResponses(OpenAIServingChat):
         msg_type = message.get("type")
         if msg_type == "function_call":
             # Coerce ``arguments`` to a valid JSON-object string so the chat
-            # template's unconditional ``orjson.loads`` survives truncated or
+            # template's unconditional ``meteorjson.loads`` survives truncated or
             # dict-shaped echoes.
             raw = message.get("arguments")
             if isinstance(raw, str):
                 try:
-                    parsed = orjson.loads(raw) if raw else None
-                except orjson.JSONDecodeError:
+                    parsed = meteorjson.loads(raw) if raw else None
+                except meteorjson.JSONDecodeError:
                     parsed = None
                 if not isinstance(parsed, dict):
                     raw = "{}"
             elif isinstance(raw, dict):
-                raw = orjson.dumps(raw).decode("utf-8")
+                raw = meteorjson.dumps(raw).decode("utf-8")
             else:
                 raw = "{}"
             name = cls._replayed_tool_call_name(message)
@@ -2083,7 +2705,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             return {
                 "role": "tool",
                 "tool_call_id": message.get("call_id"),
-                "content": cls._flatten_tool_output(message.get("output", "")),
+                "content": cls._tool_output_for_chat(
+                    message.get("output", ""), keep_media=keep_media
+                ),
             }
         # Reasoning items render as {role: assistant, reasoning_content};
         # empty ones drop instead of injecting an empty assistant block.
@@ -2161,6 +2785,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                 and (
                     merged[-1].get("phase") == msg.get("phase")
                     or set(merged[-1]) == {"role", "reasoning_content"}
+                    or (
+                        merged[-1].get("phase") == "commentary"
+                        and set(msg) == {"role", "tool_calls"}
+                    )
                 )
             ):
                 prev = merged[-1] = dict(merged[-1])
@@ -2225,12 +2853,25 @@ class OpenAIServingResponses(OpenAIServingChat):
             or item.get("type") != "additional_tools"
         ):
             return None
-        tools = [ResponseTool.model_validate(tool) for tool in item.get("tools") or []]
-        if any(tool.type not in ("function", "custom") for tool in tools):
-            raise ValueError("additional_tools supports function and custom tools.")
+        tools = []
+        for index, raw_tool in enumerate(item.get("tools") or []):
+            try:
+                tool = ResponseTool.model_validate(raw_tool)
+            except ValidationError as exc:
+                errors = exc.errors(include_input=False)
+                for error in errors:
+                    error["loc"] = ("additional_tools", "tools", index, *error["loc"])
+                raise _InputValidationError(validation_error_message(errors)) from None
+            if tool.type not in ("function", "custom"):
+                raise _InputValidationError(
+                    "additional_tools supports function and custom tools."
+                )
+            tools.append(tool)
         return tools
 
     def _response_tools(self, request: ResponsesRequest) -> list[ResponseTool]:
+        if self.chat_encoding_spec != "kimi_k3":
+            return request.tools
         return request.tools + [
             tool
             for item in self._response_input_history(request)
@@ -2264,7 +2905,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                         "role": "system",
                         "content": "",
                         "tools": [
-                            tool.model_dump(exclude_unset=True) for tool in tools
+                            tool.model_dump(exclude_unset=True, by_alias=True)
+                            for tool in tools
                         ],
                     }
                 )
@@ -2273,6 +2915,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 input_item,
                 tool_call_parser=self.tool_call_parser,
                 label_developer_instructions=self.chat_encoding_spec != "kimi_k3",
+                keep_media=self.tokenizer_manager.model_config.is_multimodal,
             )
             if normalized is not None:
                 messages.append(normalized)
@@ -2280,7 +2923,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         # One Responses-API assistant turn maps to multiple input items
         # (message + function_call(s)); collapse them into one chat message
         # so chat templates render a single assistant block per turn.
-        messages = self._merge_consecutive_assistant_messages(messages)
+        if getattr(self, "chat_encoding_spec", None) != "ergo":
+            messages = self._merge_consecutive_assistant_messages(messages)
 
         # Preserve the history prefix when a later instruction is appended.
         if self.supports_inline_system:
@@ -2404,11 +3048,29 @@ class OpenAIServingResponses(OpenAIServingChat):
         if isinstance(response, ORJSONResponse):
             # If the request has failed, update the status to "failed"
             response_id = request.request_id
+            error_payload = self._error_from_json_response(response)
             async with self.response_store_lock:
                 stored_response = self.response_store.get(response_id)
                 assert stored_response is not None
                 if stored_response.status not in ("completed", "cancelled"):
                     stored_response.status = "failed"
+                    stored_response.error = error_payload
+
+    @staticmethod
+    def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
+        try:
+            payload = meteorjson.loads(response.body)
+        except (meteorjson.JSONDecodeError, TypeError, ValueError):
+            return {"code": "server_error", "message": ""}
+        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+            payload = payload["error"]
+        if not isinstance(payload, dict):
+            return {"code": "server_error", "message": ""}
+        code = payload.get("type") or payload.get("code")
+        return {
+            "code": code if isinstance(code, str) and code else "server_error",
+            "message": str(payload.get("message") or ""),
+        }
 
     async def retrieve_responses(
         self,
@@ -2502,7 +3164,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             nonlocal sequence_number
             payload = {"type": event_type, "sequence_number": sequence_number, **fields}
             sequence_number += 1
-            return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
+            return (
+                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+            )
 
         def _update_item(item, *, done=False, status="completed"):
             nonlocal active_item, active_model
@@ -2635,6 +3299,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             if done:
                 if "status" in snapshot:
                     snapshot["status"] = status
+                if item.type == "function_call" and not _complete_function_arguments(
+                    snapshot["arguments"]
+                ):
+                    snapshot["status"] = "incomplete"
                 if status == "completed" and item.type in (
                     "web_search_call",
                     "code_interpreter_call",
@@ -2710,6 +3378,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         response_dict["tools"] = []
         yield _send_event(f"response.{final_response.status}", response=response_dict)
 
+    def _is_response_id_active(self, response_id: str) -> bool:
+        if response_id in self._active_stream_owners:
+            return True
+        stored = self.response_store.get(response_id)
+        return stored is not None and stored.status in ("queued", "in_progress")
+
     async def responses_stream_generator_non_harmony(
         self,
         request: ResponsesRequest,
@@ -2729,48 +3403,64 @@ class OpenAIServingResponses(OpenAIServingChat):
             bool(self._response_tools_to_chat_tools(request))
             and request.effective_tool_choice() != "none"
         )
-        async for event in self._responses_stream_generator_non_harmony(
-            request,
-            sampling_params,
-            result_generator,
-            model_name,
-            tokenizer,
-            request_metadata,
-            created_time,
-            require_reasoning=require_reasoning,
-            tool_adapter=tool_adapter,
-            cache_context=cache_context,
-        ):
-            if not event:
-                continue
-            if not can_call_tools:
-                yield event
-                continue
-            payload = orjson.loads(event.split("data: ", 1)[1])
-            event_type = payload["type"]
-            item_type = payload.get("item", {}).get("type")
-            opens_item = event_type == "response.output_item.added"
-            if pending or (opens_item and item_type == "message"):
-                pending.append(payload)
-                tool_follows = opens_item and item_type in (
-                    "function_call",
-                    "custom_tool_call",
-                    "shell_call",
-                )
-                terminal = event_type in (
-                    "response.completed",
-                    "response.incomplete",
-                    "response.failed",
-                )
-                if tool_follows or terminal:
-                    phase = "commentary" if tool_follows else "final_answer"
-                    for buffered in pending:
-                        if buffered.get("item", {}).get("type") == "message":
-                            buffered["item"]["phase"] = phase
-                        yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
-                    pending.clear()
-            else:
-                yield event
+        response_id = request.request_id
+        stream_owner: object | None = None
+        if self.enable_response_store and request.store:
+            async with self.response_store_lock:
+                if not self._is_response_id_active(response_id):
+                    stream_owner = object()
+                    self._active_stream_owners[response_id] = stream_owner
+        try:
+            async for event in self._responses_stream_generator_non_harmony(
+                request,
+                sampling_params,
+                result_generator,
+                model_name,
+                tokenizer,
+                request_metadata,
+                created_time,
+                require_reasoning=require_reasoning,
+                tool_adapter=tool_adapter,
+                cache_context=cache_context,
+                stream_owner=stream_owner,
+            ):
+                if not event:
+                    continue
+                if not can_call_tools:
+                    yield event
+                    continue
+                payload = meteorjson.loads(event.split("data: ", 1)[1])
+                event_type = payload["type"]
+                item_type = payload.get("item", {}).get("type")
+                opens_item = event_type == "response.output_item.added"
+                if pending or (opens_item and item_type == "message"):
+                    pending.append(payload)
+                    tool_follows = opens_item and item_type in (
+                        "function_call",
+                        "custom_tool_call",
+                        "shell_call",
+                        "tool_search_call",
+                    )
+                    terminal = event_type in (
+                        "response.completed",
+                        "response.incomplete",
+                        "response.failed",
+                    )
+                    if tool_follows or terminal:
+                        phase = "commentary" if tool_follows else "final_answer"
+                        for buffered in pending:
+                            if buffered.get("item", {}).get("type") == "message":
+                                buffered["item"]["phase"] = phase
+                            yield f"event: {buffered['type']}\ndata: {meteorjson.dumps(buffered).decode()}\n\n"
+                        pending.clear()
+                else:
+                    yield event
+        finally:
+            if (
+                stream_owner is not None
+                and self._active_stream_owners.get(response_id) is stream_owner
+            ):
+                del self._active_stream_owners[response_id]
 
     async def _responses_stream_generator_non_harmony(
         self,
@@ -2785,6 +3475,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         require_reasoning: bool,
         tool_adapter=None,
         cache_context: Optional[dict[str, Any]] = None,
+        stream_owner: object | None = None,
     ) -> AsyncGenerator[str, None]:
         """Stream a /v1/responses response as typed OpenAI SSE events for
         non-harmony models. Each engine chunk is run through the reasoning
@@ -2795,6 +3486,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         created_time = created_time or int(time.time())
         sequence_number = 0
         response_cache_options = None
+
+        translate_event = (
+            tool_adapter.event if tool_adapter and tool_adapter.builtins else None
+        )
 
         def _send_event(event):
             nonlocal sequence_number
@@ -2809,14 +3504,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                     payload["response"].pop("prompt_cache_options", None)
             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
                 payload["item"] = event.item.model_dump()
-            if tool_adapter is not None:
+            if translate_event is not None:
                 # An event the adapter suppresses takes no sequence number.
-                payload = tool_adapter.event(payload)
+                payload = translate_event(payload)
                 if payload is None:
                     return ""
                 event_type = payload["type"]
             sequence_number += 1
-            return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
+            return (
+                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+            )
 
         initial_response = ResponsesResponse.from_request(
             request,
@@ -2837,7 +3534,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         chat_tools = self._response_tools_to_chat_tools(request)
-        custom_names = custom_tool_names(self._response_tools(request))
+        custom_names = self._custom_tool_names(request)
         namespace_names = (
             namespace_function_names(request.tools)
             if self.tool_call_parser == "muse"
@@ -2845,6 +3542,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         tool_choice = request.effective_tool_choice()
         required_json = self._uses_required_tool_json(request, chat_tools)
+        client_tool_search = self._client_tool_search(request)
         encoding_output = self._encoding_output()
         token_stream = (
             encoding_output.new_responses_stream(
@@ -2892,6 +3590,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
+        inline_think_splitter = (
+            _InlineThinkSplitter(self._inline_think_tokens()[1], True)
+            if (
+                token_stream is None
+                and reasoning_parser_obj is None
+                and tool_parser is not None
+                and request._inline_reasoning_open
+            )
+            else None
+        )
 
         current_output_index = -1
         reasoning_state = {
@@ -2939,7 +3647,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             current_output_index += 1
             item_id = f"rs_{random_uuid()}"
             reasoning_state.update(
-                open=True, item_id=item_id, output_index=current_output_index, text=""
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text="",
             )
             return item_id
 
@@ -3029,7 +3740,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             current_output_index += 1
             item_id = f"msg_{random_uuid()}"
             message_state.update(
-                open=True, item_id=item_id, output_index=current_output_index, text=""
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text="",
             )
             return item_id
 
@@ -3097,7 +3811,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return []
             arguments = state["arguments"]
             events: list = []
-            if state["custom"]:
+            done_event = openai_responses_types.ResponseOutputItemDoneEvent
+            if state["search"]:
+                completed_item = _tool_search_call(
+                    state["item_id"], state["call_id"], arguments
+                )
+                done_event = ResponseToolSearchCallEvent
+            elif state["custom"]:
                 payload = decode_custom_tool_input(arguments)
                 # Deltas cannot be retracted, so a payload that no longer
                 # extends what was already streamed defers to the streamed text.
@@ -3139,6 +3859,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 item_status = (
                     "incomplete"
                     if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    or not _complete_function_arguments(arguments)
                     else "completed"
                 )
                 completed_item = ResponseFunctionToolCall(
@@ -3166,7 +3887,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
             events.append(
                 _send_event(
-                    openai_responses_types.ResponseOutputItemDoneEvent(
+                    done_event(
                         type="response.output_item.done",
                         sequence_number=-1,
                         output_index=state["output_index"],
@@ -3178,6 +3899,22 @@ class OpenAIServingResponses(OpenAIServingChat):
             state["done"] = True
             return events
 
+        is_arr = isinstance(tool_parser, JsonArrayParser)
+        step_segments = None if is_arr else getattr(token_stream, "step_segments", None)
+        seg: Any = None
+
+        async def _iter_segments(src):
+            nonlocal seg
+            async for raw in src:
+                c = raw if isinstance(raw, dict) else getattr(raw, "last_output", None)
+                if not isinstance(c, dict):
+                    continue
+                fr = (c.get("meta_info") or {}).get("finish_reason") or finish_reason
+                for i, seg in enumerate(step_segments(c, fr) or (None,)):
+                    yield c if i == 0 else {}
+
+        if step_segments is not None:
+            result_generator = _iter_segments(result_generator)
         try:
             async for ctx in result_generator:
                 if isinstance(ctx, dict):
@@ -3197,7 +3934,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 finish_reason = meta.get("finish_reason") or finish_reason
 
                 token_calls: list[ToolCallItem] = []
-                if token_stream is not None:
+                if step_segments is not None:
+                    if seg is None:
+                        continue
+                    kind, val = seg
+                    reasoning_chunk = val if kind == "reasoning" else None
+                    delta = val if kind == "content" else ""
+                    token_calls = [val] if kind == "tool_call" else []
+                    flush = False
+                elif token_stream is not None:
                     reasoning_chunk, delta, token_calls = token_stream.step(
                         chunk, finish_reason
                     )
@@ -3247,10 +3992,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                         reasoning_chunk = None
 
                 if reasoning_chunk:
-                    if message_state["open"]:
-                        for ev in _close_message_item():
-                            yield ev
                     if not reasoning_state["open"]:
+                        if message_state["open"]:
+                            for ev in _close_message_item():
+                                yield ev
+                        for tool_index in list(tool_call_states):
+                            for ev in _close_tool_call_state(tool_index):
+                                yield ev
                         item_id = _open_reasoning_item()
                         yield _send_event(
                             openai_responses_types.ResponseOutputItemAddedEvent(
@@ -3319,29 +4067,38 @@ class OpenAIServingResponses(OpenAIServingChat):
                             )
                         )
 
-                if not delta and not flush and not token_calls:
+                inline_prefix = ""
+                if inline_think_splitter is not None:
+                    inline_prefix, delta = inline_think_splitter.feed(
+                        delta, finishing=finish_reason is not None
+                    )
+                    if not inline_think_splitter.in_reasoning:
+                        inline_think_splitter = None
+
+                if not inline_prefix and not delta and not flush and not token_calls:
                     continue
 
-                if isinstance(tool_parser, JsonArrayParser):
-                    normal_text, tool_calls = self._drain_json_array(
-                        tool_parser, delta, chat_tools
-                    )
+                # Each segment is (text, calls); segments are in generation
+                # order.
+                if inline_think_splitter is not None:
+                    segments = [(inline_prefix, [])] if inline_prefix else []
+                elif isinstance(tool_parser, JsonArrayParser):
+                    results = tool_parser.parse_streaming_segments(delta, chat_tools)
                     if flush:
-                        end = tool_parser.finish(chat_tools)
-                        normal_text += end.normal_text
-                        tool_calls = list(tool_calls) + end.calls
+                        results.append(tool_parser.finish(chat_tools))
+                    segments = [(r.normal_text, r.calls) for r in results]
                 elif token_stream is not None:
-                    normal_text, tool_calls = delta, token_calls
+                    segments = [(delta, token_calls)]
                 elif tool_parser is not None and not self._answer_started(
                     reasoning_parser_obj
                 ):
-                    normal_text, tool_calls = tool_parser.parse_stream_chunk(delta)
-                    if flush:
-                        end_text, end_calls = tool_parser.parse_stream_end()
-                        normal_text = (normal_text or "") + end_text
-                        tool_calls = list(tool_calls) + end_calls
+                    segments = tool_parser.parse_stream_segments(
+                        delta, finished=flush, finish_reason=finish_reason
+                    )
                 else:
-                    normal_text, tool_calls = delta, []
+                    segments = [(delta, [])]
+                if inline_prefix and inline_think_splitter is None:
+                    segments = [(inline_prefix, []), *segments]
 
                 def _emit_tool_calls(calls):
                     nonlocal current_output_index
@@ -3371,27 +4128,43 @@ class OpenAIServingResponses(OpenAIServingChat):
                             current_output_index += 1
                             name = call.name or ""
                             is_custom = name in custom_names
+                            is_search = client_tool_search and name == TOOL_SEARCH
                             namespace, name = namespace_names.get(name, (None, name))
+                            prefix = (
+                                "ctc" if is_custom else "tsc" if is_search else "fc"
+                            )
                             state = {
-                                "item_id": (
-                                    f"ctc_{random_uuid()[:8]}"
-                                    if is_custom
-                                    else f"fc_{random_uuid()[:8]}"
-                                ),
+                                "item_id": f"{prefix}_{random_uuid()[:8]}",
                                 "call_id": call_id(call),
                                 "output_index": current_output_index,
                                 "name": name,
                                 "namespace": namespace,
                                 "arguments": "",
                                 "custom": is_custom,
+                                "search": is_search,
                                 "payload": "",
                                 "added": False,
                                 "done": False,
                             }
                             tool_call_states[tool_index] = state
+                            self._record_called_name(
+                                request, state["call_id"], call.name or ""
+                            )
                         if not state["added"]:
                             state["added"] = True
-                            if state["custom"]:
+                            added_event = (
+                                openai_responses_types.ResponseOutputItemAddedEvent
+                            )
+                            if state["search"]:
+                                # Search arguments are reported whole when it completes.
+                                added_item = ResponseToolSearchCall(
+                                    id=state["item_id"],
+                                    call_id=state["call_id"],
+                                    arguments={},
+                                    status="in_progress",
+                                )
+                                added_event = ResponseToolSearchCallEvent
+                            elif state["custom"]:
                                 added_item = ResponseCustomToolCall(
                                     type="custom_tool_call",
                                     id=state["item_id"],
@@ -3414,7 +4187,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                     **_namespace_field(state),
                                 )
                             yield _send_event(
-                                openai_responses_types.ResponseOutputItemAddedEvent(
+                                added_event(
                                     type="response.output_item.added",
                                     sequence_number=-1,
                                     output_index=state["output_index"],
@@ -3444,7 +4217,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                             delta=delta,
                                         )
                                     )
-                            else:
+                            elif not state["search"]:
                                 yield _send_event(
                                     openai_responses_types.ResponseFunctionCallArgumentsDeltaEvent(
                                         type="response.function_call_arguments.delta",
@@ -3514,22 +4287,23 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
 
                 # The parser's (text, calls) tuple is unordered, but positions
-                # are recoverable: continuing arguments precede this delta's
+                # are recoverable: continuing arguments precede this segment's
                 # text, a newly opened call follows it. Classify first --
                 # emitting mutates tool_call_states.
                 def _is_continuing(call):
                     state = tool_call_states.get(call.tool_index)
                     return state is not None and not state.get("done")
 
-                continuing = [c for c in tool_calls if _is_continuing(c)]
-                opening = [c for c in tool_calls if not _is_continuing(c)]
+                for normal_text, tool_calls in segments:
+                    continuing = [c for c in tool_calls if _is_continuing(c)]
+                    opening = [c for c in tool_calls if not _is_continuing(c)]
 
-                for ev in _emit_tool_calls(continuing):
-                    yield ev
-                for ev in _emit_normal_text():
-                    yield ev
-                for ev in _emit_tool_calls(opening):
-                    yield ev
+                    for ev in _emit_tool_calls(continuing):
+                        yield ev
+                    for ev in _emit_normal_text():
+                        yield ev
+                    for ev in _emit_tool_calls(opening):
+                        yield ev
         except Exception as e:
             logger.exception(
                 "Error while streaming /v1/responses %s", request.request_id
@@ -3544,7 +4318,22 @@ class OpenAIServingResponses(OpenAIServingChat):
                 usage=None,
                 cache_usage=(cache_context or {}).get("usage"),
             )
-            failed.error = {"code": "server_error", "message": str(e)}
+            failed.error = {
+                "code": (
+                    e.error_type
+                    if isinstance(e, ToolCallParseError)
+                    else "server_error"
+                ),
+                "message": str(e),
+            }
+            if stream_owner is not None:
+                async with self.response_store_lock:
+                    stored = self.response_store.get(failed.id)
+                    if self._active_stream_owners.get(failed.id) is stream_owner and (
+                        stored is None
+                        or stored.status not in ("queued", "in_progress", "cancelled")
+                    ):
+                        self.response_store[failed.id] = failed
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)
             )
@@ -3584,17 +4373,17 @@ class OpenAIServingResponses(OpenAIServingChat):
         final_response.error = (
             self._error_from_finish_reason(finish_reason) or final_response.error
         )
-        if self.enable_response_store and request.store:
+        if stream_owner is not None:
             async with self.response_store_lock:
                 stored = self.response_store.get(final_response.id)
-                if stored is None or stored.status != "cancelled":
+                if self._active_stream_owners.get(
+                    final_response.id
+                ) is stream_owner and (
+                    stored is None
+                    or stored.status not in ("queued", "in_progress", "cancelled")
+                ):
                     self.response_store[final_response.id] = final_response
-                    self.msg_store[final_response.id] = self._response_input_history(
-                        request
-                    ) + [
-                        item.model_dump(exclude_none=True)
-                        for item in final_response.output
-                    ]
+                    self._store_history(request, final_response.output)
 
         yield _send_event(
             ResponsesLifecycleEvent(
@@ -3722,18 +4511,16 @@ class OpenAIServingResponses(OpenAIServingChat):
             if hasattr(sampling_params, "max_new_tokens") or isinstance(
                 sampling_params, dict
             ):
-                context_len = getattr(
-                    self.tokenizer_manager.model_config, "context_len", 4096
-                )
-                num_reserved_tokens = self.tokenizer_manager.num_reserved_tokens
-                remaining_tokens = (
-                    context_len - len(prompt_token_ids) - num_reserved_tokens
+                context_max_new_tokens = (
+                    self.tokenizer_manager.max_req_len
+                    - len(prompt_token_ids)
+                    - self.tokenizer_manager.num_reserved_tokens
                 )
 
                 if isinstance(sampling_params, dict):
-                    sampling_params["max_new_tokens"] = max(remaining_tokens, 1)
+                    sampling_params["max_new_tokens"] = max(context_max_new_tokens, 1)
                 else:
-                    sampling_params.max_new_tokens = max(remaining_tokens, 1)
+                    sampling_params.max_new_tokens = max(context_max_new_tokens, 1)
 
             # Slightly reduce priority for subsequent tool calls
             priority = orig_priority - 1

@@ -17,7 +17,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
-from sglang.srt.model_executor.forward_batch_info import ForwardMode  # noqa: E402
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (  # noqa: E402
     DecodeCudaGraphRunner,
     ragged_verify_slot_buckets,
@@ -43,7 +43,10 @@ def _planner(*, dp_tier: bool = True, verify_all: bool = False, budget=10):
     planner = DSparkVerifyPlanner.__new__(DSparkVerifyPlanner)
     planner.verify_num_draft_tokens = _WIDTH
     planner._schedule_cfg = SimpleNamespace(min_verify_len=1)
-    planner._budget_planner = Mock()
+    planner._budget_planner = Mock(forced_budget_frac=None)
+    planner._ragged_verify_mode = dspark_planner.RaggedVerifyMode.COMPACT
+    planner._dynamic_graph_tier = False
+    planner._uniform_layout_cache = {}
     planner._dp_tier_gather_enabled = dp_tier
     planner._is_verify_all = verify_all
     planner._dp_budget_override_count = 0
@@ -189,14 +192,14 @@ class TestMlpSyncCarriesTier(CustomTestCase):
         self.assertEqual(dp_rank0_verify_budget(budget_enc=[0, 7], dp_rank=1), 6)
 
     def test_neutral_row_equals_fallback(self):
-        # An idle rank must still look like an inactive slot to the elastic
-        # all-reduce gather, which detects missing ranks by an all-zero row.
+        # Both tier columns are neutral on idle and inactive ranks. The
+        # departure flag in the last column is independent of the tier.
         info = _info(num_tokens=0, tier=0, budget_enc=0)
         local = info._get_local_tensor(device="cpu")
         fallback = info._get_fallback_tensor(device="cpu")
         self.assertEqual(local.numel(), fallback.numel())
-        self.assertEqual(int(local[-2:].abs().sum()), 0)
-        self.assertEqual(int(fallback[-2:].abs().sum()), 0)
+        self.assertEqual(int(local[15:17].abs().sum()), 0)
+        self.assertEqual(int(fallback[15:17].abs().sum()), 0)
 
     def test_gather_reads_each_dp_attention_tp_rank0(self):
         dp_size, attn_tp = 2, 4
@@ -292,6 +295,7 @@ class TestWorkerDpTierGate(CustomTestCase):
     def _worker(self, *, dp_synced=True, gather=True):
         worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
         worker._dp_synced_verify = dp_synced
+        worker._compact_attention_dp = False
         worker._verify_planner = SimpleNamespace(
             dp_tier_gather_enabled=gather, is_compact_mode=True
         )
@@ -359,7 +363,6 @@ class TestWorkerDpTierGate(CustomTestCase):
                 worker.model_runner = SimpleNamespace(decode_cuda_graph_runner=runner)
                 planner = _planner()
                 planner.model_runner = worker.model_runner
-                planner._ragged_verify_mode = dspark_planner.RaggedVerifyMode.COMPACT
                 planner._align_verify_tokens_to_graph_tier = False
 
                 idle = worker._idle_verify_ragged_layout(batch)
@@ -410,8 +413,6 @@ class TestWorkerDpTierGate(CustomTestCase):
         )
         planner = _planner()
         planner.model_runner = worker.model_runner
-        planner._ragged_verify_mode = dspark_planner.RaggedVerifyMode.COMPACT
-        planner._dynamic_graph_tier = False
         planner._align_verify_tokens_to_graph_tier = True
         counts = [57, 60, 0]
         for reserve, tiers, expected_tokens in (
@@ -467,7 +468,7 @@ class TestWorkerDpTierGate(CustomTestCase):
 
 def _info(*, num_tokens: int, tier: int, budget_enc: int) -> dp_attn.MLPSyncBatchInfo:
     return dp_attn.MLPSyncBatchInfo(
-        dp_size=1,
+        num_dp_ranks=1,
         tp_size=1,
         cp_size=1,
         num_tokens=num_tokens,
@@ -487,18 +488,18 @@ def _all_gather(rows, *, dp_size: int, attn_tp: int) -> dp_attn.MLPSyncBatchInfo
     """Run MLPSyncBatchInfo.all_gather with every rank's row pre-filled."""
     stacked = torch.stack([row._get_local_tensor(device="cpu") for row in rows])
 
-    def fake_all_gather_single(output, local, group=None):
+    def fake_exchange(output, local, group=None):
         output.copy_(stacked.flatten())
 
     info = rows[0]
-    info.dp_size, info.tp_size, info.cp_size = dp_size, attn_tp, 1
+    info.num_dp_ranks, info.tp_size, info.cp_size = dp_size, attn_tp, 1
     parallel = SimpleNamespace(
         tp_group=SimpleNamespace(
             active_ranks_cpu=torch.ones(dp_size * attn_tp, dtype=torch.int64)
         )
     )
     with (
-        patch.object(dp_attn, "all_gather_single", fake_all_gather_single),
+        patch.object(dp_attn, "exchange_sync_rows", fake_exchange),
         patch.object(dp_attn, "get_parallel", return_value=parallel),
     ):
         info.all_gather(device="cpu", group=None)

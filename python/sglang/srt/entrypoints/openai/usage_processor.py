@@ -152,7 +152,7 @@ class UsageProcessor:
             completion_tokens_details=(
                 CompletionTokensDetails(reasoning_tokens=reasoning_tokens)
                 if reasoning_tokens
-                else None
+                else CompletionTokensDetails()
             ),
             cache_usage=cache_usage,
         )

@@ -1,7 +1,6 @@
 """CPU contracts for the DCP page-layout MLA integration seams."""
 
 import itertools
-import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -10,12 +9,13 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.kernels.ops.attention import set_mla_kv_concat_q as fused_module
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import cutedsl_mla_backend as cute_module
 from sglang.srt.layers.attention import cutedsl_mla_splitkv as splitkv_module
 from sglang.srt.layers.attention import trtllm_mla_backend as trt_module
 from sglang.srt.layers.attention.cutedsl_mla_backend import CuteDslMLABackend
 from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -39,14 +39,17 @@ def _fake_flashinfer_mla_decode(decode):
     return modules
 
 
+def _pool_with_key(key):
+    view = SimpleNamespace(key=lambda: key)
+    return SimpleNamespace(layer_router=SimpleNamespace(read=lambda _layer: view))
+
+
 class TestDcpPageMlaWriterContracts(CustomTestCase):
     def test_fused_fp8_wrapper_passes_page_or_token_layout_to_kernel(self):
         backend = object.__new__(TRTLLMMLABackend)
         backend.page_size = 64
-        backend.kv_index_translator = SimpleNamespace(is_translating=False)
-        backend.token_to_kv_pool = SimpleNamespace(
-            get_key_buffer=lambda _layer: torch.zeros((4, 1, 576))
-        )
+        backend.runner_ids = SimpleNamespace(is_translating=False)
+        backend.token_to_kv_pool = _pool_with_key(torch.zeros((4, 1, 576)))
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=1, v_head_dim=512, head_dim=576
         )
@@ -105,7 +108,11 @@ class TestDcpPageMlaWriterContracts(CustomTestCase):
             patch.object(fused_module, "set_mla_kv_concat_q_fp8_module", module_cache),
             patch.object(fused_module, "load_jit") as load,
             patch.object(fused_module, "is_arch_support_pdl", return_value=False),
-            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch.object(
+                fused_module,
+                "current_arch",
+                return_value=SimpleNamespace(is_sm_at_least=lambda major: 9 >= major),
+            ),
         ):
             for count, (world_size, page_size) in enumerate(
                 ((1, 0), (2, 0), (3, 64), (8, 64), (3, 3)), start=1
@@ -169,12 +176,14 @@ class TestDcpPageMlaWriterContracts(CustomTestCase):
             token_to_kv_pool=SimpleNamespace(),
             device="cpu",
             max_running_requests=4,
+            sliding_window_size=None,
             is_draft_worker=False,
         )
         with (
             patch.object(
                 trt_module.FlashInferMLAAttnBackend, "__init__", return_value=None
             ),
+            patch.object(trt_module, "_jit_fixup_module"),
             patch.object(
                 trt_module, "global_cute_dsl_workspace_buffer", torch.empty(0)
             ),
@@ -193,6 +202,7 @@ class TestDcpPageMlaWriterContracts(CustomTestCase):
             for layout, page_size in (("token", 0), ("page", 64)):
                 backend = object.__new__(TRTLLMMLABackend)
                 backend.device = "cpu"
+                backend.runner_ids = SimpleNamespace(is_translating=False)
                 with (
                     self.subTest(layout=layout),
                     get_context().override_server_args(
@@ -225,12 +235,13 @@ class TestDcpPageMetadataContracts(CustomTestCase):
         """Page-table creation consumes global lengths, not pre-sharded lengths."""
         backend = object.__new__(TRTLLMMLABackend)
         backend.page_size = 2
-        backend.max_context_len = 16
+        backend.max_kv_len = 16
         backend.num_draft_tokens = 2
         backend._kv_shard_pool = None
         backend._fill_dcp_block_kv_indices = MagicMock()
-        backend.kv_index_translator = SimpleNamespace(
-            is_translating=True, fill_read_table=MagicMock(), copy_page_table=MagicMock()
+        backend.runner_ids = SimpleNamespace(
+            is_translating=True,
+            copy_page_table=MagicMock(),
         )
         cases = (
             ("page", True, ForwardMode.DECODE, [0, 2, 3], [1, 4, 9]),
@@ -251,6 +262,7 @@ class TestDcpPageMetadataContracts(CustomTestCase):
                 extend_seq_lens=torch.tensor([1, 3, 2]),
                 extend_seq_lens_cpu=[1, 3, 2],
                 iteration_ids=None,
+                ragged_verify_layout=None,
             )
             with (
                 self.subTest(layout=layout, enabled=enabled, mode=mode),
@@ -340,7 +352,7 @@ class TestDcpPageMetadataContracts(CustomTestCase):
     def test_graph_metadata_refreshes_local_lengths_for_dynamic_batch(self):
         backend = object.__new__(TRTLLMMLABackend)
         backend.page_size = 2
-        backend.max_context_len = 16
+        backend.max_kv_len = 16
         backend._fill_dcp_block_kv_indices = MagicMock()
         backend.decode_cuda_graph_kv_indices = torch.full(
             (3, backend._calc_padded_blocks(16)), -1, dtype=torch.int32
@@ -363,16 +375,16 @@ class TestDcpPageMetadataContracts(CustomTestCase):
                     get_parallel().override(dcp_rank=1),
                 ):
                     lengths = torch.tensor(seq_lens)
-                    if batch_size not in backend.decode_cuda_graph_metadata:
+                    key = (batch_size, ForwardMode.DECODE)
+                    if key not in backend.decode_cuda_graph_metadata:
                         backend._init_cuda_graph_metadata(
-                            batch_size, batch_size, ForwardMode.DECODE, lengths, "cpu"
+                            batch_size, ForwardMode.DECODE, "cpu"
                         )
-                    metadata = backend.decode_cuda_graph_metadata[batch_size]
+                    metadata = backend.decode_cuda_graph_metadata[key]
                     block_storage = metadata.block_kv_indices.data_ptr()
                     lens_storage = metadata.seq_lens_k.data_ptr()
                     global_lens_storage = metadata.global_seq_lens_k.data_ptr()
                     backend._apply_cuda_graph_metadata(
-                        plan=None,
                         bs=batch_size,
                         req_pool_indices=torch.arange(batch_size),
                         seq_lens=lengths,
@@ -449,7 +461,7 @@ class TestCuteDslDcpWrapperContracts(CustomTestCase):
             device="cpu",
         )
         with (
-            patch.dict(os.environ, {"SGLANG_CUTEDSL_MLA_NUM_KV_SPLITS": "8"}),
+            envs.SGLANG_CUTEDSL_MLA_NUM_KV_SPLITS.override(8),
             patch.object(TRTLLMMLABackend, "__init__", fake_base_init),
             patch.object(
                 splitkv_module,
@@ -484,7 +496,7 @@ class TestCuteDslDcpWrapperContracts(CustomTestCase):
             device="cpu",
         )
         with (
-            patch.dict(os.environ, {"SGLANG_CUTEDSL_MLA_NUM_KV_SPLITS": "4"}),
+            envs.SGLANG_CUTEDSL_MLA_NUM_KV_SPLITS.override(4),
             patch.object(TRTLLMMLABackend, "__init__", fake_base_init),
             patch.object(
                 splitkv_module,
@@ -560,9 +572,7 @@ class TestCuteDslDcpWrapperContracts(CustomTestCase):
             req_to_token_pool=SimpleNamespace(size=4), device="cpu"
         )
         with (
-            patch.dict(
-                os.environ, {"SGLANG_CUTEDSL_MLA_NUM_KV_SPLITS": str(num_splits)}
-            ),
+            envs.SGLANG_CUTEDSL_MLA_NUM_KV_SPLITS.override(num_splits),
             patch.dict(sys.modules, _fake_flashinfer_mla_decode(decode)),
             patch.object(TRTLLMMLABackend, "__init__", fake_base_init),
             patch.object(
@@ -656,8 +666,8 @@ class TestCuteDslDcpWrapperContracts(CustomTestCase):
             global_seq_lens_k=None,
             max_seq_len_k=3,
         )
-        backend.token_to_kv_pool = SimpleNamespace(
-            get_key_buffer=lambda _layer_id: torch.zeros((4, 576), dtype=torch.bfloat16)
+        backend.token_to_kv_pool = _pool_with_key(
+            torch.zeros((4, 576), dtype=torch.bfloat16)
         )
         backend.kv_lora_rank = 512
         layer = SimpleNamespace(

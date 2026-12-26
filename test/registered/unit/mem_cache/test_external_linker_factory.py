@@ -53,6 +53,11 @@ class ExternalLinker(UnifiedCacheLinker):
     finish_layer_wise_loading = offload = noop
     num_completed_offloads = pop_completed_offload = reset = close = noop
 
+class AsyncPrefetchLinker(ExternalLinker):
+    load_mode = "prefetch"
+    prefetch_async_lookup = True
+
+
 class AbstractLinker(UnifiedCacheLinker):
     pass
 
@@ -71,6 +76,12 @@ def _create_startup_linker(*args, **kwargs):
 
 class TestExternalLinkerConfig(unittest.TestCase):
     def test_cli_json_and_programmatic_config(self):
+        config = {
+            **_CONFIG,
+            "load_mode": "prefetch",
+            "prefetch_policy": "wait_complete",
+            "prefetch_async_lookup": True,
+        }
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
         parsed = parser.parse_args(
@@ -81,16 +92,16 @@ class TestExternalLinkerConfig(unittest.TestCase):
                 "--unified-cache-external-linker-backend",
                 "dynamic",
                 "--unified-cache-external-linker-config",
-                json.dumps(_CONFIG),
+                json.dumps(config),
             ]
         )
-        self.assertEqual(parsed.unified_cache_external_linker_config, _CONFIG)
+        self.assertEqual(parsed.unified_cache_external_linker_config, config)
         self.assertEqual(parsed.unified_cache_external_linker_backend, "dynamic")
         args = ServerArgs(
             model_path="dummy",
             enable_unified_cache_external_linker=True,
             unified_cache_external_linker_backend="dynamic",
-            unified_cache_external_linker_config=_CONFIG,
+            unified_cache_external_linker_config=config,
         )
         # Validation must not import the plugin in the frontend.
         with patch(
@@ -181,6 +192,14 @@ class TestExternalLinkerConfig(unittest.TestCase):
                         unified_cache_external_linker_config=config,
                     )
                 )
+        for key in ("load_mode", "prefetch_policy", "prefetch_async_lookup"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                handle_hicache(
+                    ServerArgs(
+                        model_path="dummy",
+                        unified_cache_external_linker_config={key: "invalid"},
+                    )
+                )
 
     def test_conflicting_server_args(self):
         for overrides in (
@@ -190,7 +209,6 @@ class TestExternalLinkerConfig(unittest.TestCase):
             {"disable_radix_cache": True},
             {"radix_cache_backend": "custom"},
             {"pp_size": 2},
-            {"pp_size": 4},
         ):
             fields = dict(
                 model_path="dummy",
@@ -225,17 +243,43 @@ class TestExternalLinkerFactory(unittest.TestCase):
             )
 
     def test_passes_forward_stream_to_plugin(self):
+        """Legacy layer-wise plugins remain usable without a prefetch override."""
         stream = object()
-        self.assertIs(self._create(forward_stream=stream).forward_stream, stream)
+        linker = self._create(forward_stream=stream)
+        self.assertIs(linker.forward_stream, stream)
+        self.assertEqual(linker.load_mode, "layer_wise")
+        self.assertIsNone(linker.prefetch([]))
 
     def test_loads_unregistered_module_and_copies_extra_config(self):
-        linker = self._create()
+        linker = self._create(
+            load_mode="prefetch",
+            prefetch_policy="wait_complete",
+            prefetch_async_lookup=True,
+        )
+        self.assertEqual(linker.load_mode, "prefetch")
+        self.assertEqual(linker.prefetch_policy, "wait_complete")
+        self.assertTrue(linker.prefetch_async_lookup)
         self.assertEqual(linker.args[:3], ("args", "params", {"full"}))
         self.assertEqual(linker.args[3], _CONFIG["linker_extra_config"])
         linker.args[3]["nested"]["directory"] = "changed"
         self.assertEqual(
             _CONFIG["linker_extra_config"]["nested"]["directory"], "/tmp/kv"
         )
+
+    def test_omitted_load_options_preserve_linker_defaults(self):
+        """When load_mode / prefetch_async_lookup are omitted from config JSON,
+        factory construction must preserve the linker subclass's own defaults."""
+        linker = self._create(linker="AsyncPrefetchLinker")
+        self.assertEqual(linker.load_mode, "prefetch")
+        self.assertTrue(linker.prefetch_async_lookup)
+
+        overridden = self._create(
+            linker="AsyncPrefetchLinker",
+            load_mode="layer_wise",
+            prefetch_async_lookup=False,
+        )
+        self.assertEqual(overridden.load_mode, "layer_wise")
+        self.assertFalse(overridden.prefetch_async_lookup)
 
     def test_invalid_class(self):
         for name in ("Missing", "not_a_class", "AbstractLinker"):
@@ -348,7 +392,6 @@ class TestBuiltinLinkerConfig(unittest.TestCase):
             token_to_kv_pool_allocator=Mock(),
             page_size=1,
         )
-        legacy = {"master_server_address": "legacy:50051"}
         for backend, module_path in (
             ("mooncake", "mooncake_store.mooncake_direct_linker"),
             ("mori", "umbp.umbp_direct_linker"),
@@ -356,13 +399,20 @@ class TestBuiltinLinkerConfig(unittest.TestCase):
             module = importlib.import_module(
                 f"sglang.srt.mem_cache.storage.{module_path}"
             )
-            for config in (None, {}, {"master_server_address": "selected:50051"}):
+            for config in (
+                None,
+                {},
+                {
+                    "master_server_address": "selected:50051",
+                    "load_mode": "prefetch" if backend == "mooncake" else "layer_wise",
+                    "prefetch_policy": "wait_complete",
+                },
+            ):
                 with (
                     self.subTest(backend=backend, config=config),
                     get_context().override_server_args(
                         unified_cache_external_linker_backend=backend,
                         unified_cache_external_linker_config=config,
-                        hicache_storage_backend_extra_config=json.dumps(legacy),
                     ),
                     patch.object(
                         module, "resolve_hybrid_device_pool_group", return_value=group
@@ -380,7 +430,9 @@ class TestBuiltinLinkerConfig(unittest.TestCase):
                 ):
                     _create_startup_linker("args", params, components={"full"})
                 passed = storage_config.call_args.kwargs["extra_config"]
-                expected = legacy if config is None else config
+                expected = config or {}
+                self.assertNotIn("load_mode", passed)
+                self.assertNotIn("prefetch_policy", passed)
                 self.assertEqual(
                     passed.get("master_server_address"),
                     expected.get("master_server_address"),
@@ -388,8 +440,21 @@ class TestBuiltinLinkerConfig(unittest.TestCase):
                 if backend == "mori":
                     self.assertIs(passed["ssd_enabled"], False)
                     self.assertNotIn("ssd_enabled", expected)
-                if config == {}:
+                if not config:
                     self.assertNotIn("master_server_address", passed)
+
+    def test_unsupported_prefetch_fails_before_storage_initialization(self):
+        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
+            UMBPDirectLinker,
+        )
+
+        with self.assertRaisesRegex(ValueError, "does not implement prefetch"):
+            UMBPDirectLinker(
+                Mock(),
+                Mock(),
+                components={"full"},
+                extra_config={"load_mode": "prefetch"},
+            )
 
 
 if __name__ == "__main__":

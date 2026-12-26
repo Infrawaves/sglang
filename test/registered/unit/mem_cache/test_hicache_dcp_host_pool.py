@@ -22,17 +22,22 @@ from sglang.srt.managers.cache_controller import (
     HiCacheController,
     check_dcp_l3_extra_pool,
 )
+from sglang.srt.mem_cache.device_pool_info import (
+    IndexKeyBufferInfo,
+    IndexKeyLayout,
+)
 from sglang.srt.mem_cache.hicache_storage import PoolName, l3_page_span
 from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLAView
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 DCP_SIZE = 8
 PHYSICAL_PAGE = 64
@@ -54,6 +59,8 @@ def _fake_mla_device_pool(
     )
 
 
+# Keep CPU pool accounting deterministic regardless of free host RAM.
+@host_memory_budget_scope(1 << 30)
 def _make_host_pool(
     dcp_rank: int,
     device_size: int = 1024,
@@ -166,6 +173,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                     ):
                         controller = HiCacheController.__new__(HiCacheController)
                         controller.mem_pool_device = view_type.__new__(view_type)
+                        controller.mem_pool_device.dtype = torch.float16
                         controller.mem_pool_host = SimpleNamespace(
                             layout="page_first", storage_format_tag=None
                         )
@@ -211,18 +219,20 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                             )
 
     @staticmethod
-    def _attach_storage(pool, mode="cache"):
+    def _attach_storage(pool, mode="cache", backend="file"):
         cc = HiCacheController.__new__(HiCacheController)
         cc.mem_pool_host = cc.storage_host_pool = pool
         cc.page_size = pool.logical_page_size
         cc.enable_storage = False
         cc.host_memory_mode = mode
+        cc.host_write_staged_tokens_fn = None
         cc.storage_stop_event = threading.Event()
         cc._stop_storage_threads = mock.Mock()
         cc._start_storage_threads = mock.Mock()
         cc._create_sync_groups = mock.Mock(return_value=[])
         cc._generate_storage_config = mock.Mock()
         with (
+            mock.patch("sglang.srt.managers.cache_controller.ensure_native_hash"),
             mock.patch(
                 "sglang.srt.managers.cache_controller.get_memory",
                 return_value=SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
@@ -235,9 +245,10 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                 "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend"
             ),
         ):
-            cc.attach_storage_backend("file")
+            cc.attach_storage_backend(backend)
         return cc
 
+    @host_memory_budget_scope(1 << 30)
     def test_unified_mla_dcp_keeps_native_l3_host_layout(self):
         """Plain unified MLA must retain DCP-aware host IO for File and Mooncake."""
         from sglang.srt.mem_cache.hicache_storage import PoolName
@@ -305,15 +316,21 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                                 cc.page_size = allocator.page_size
                                 cc.enable_storage = False
                                 cc.host_memory_mode = "cache"
+                                cc.mla_host_read_only = False
                                 cc.pp_group = cc.pp_prefetch_command_group = None
                                 cc.storage_stop_event = threading.Event()
                                 cc._stop_storage_threads = mock.Mock()
                                 cc._start_storage_threads = mock.Mock()
                                 cc._create_sync_groups = mock.Mock(return_value=[])
                                 cc._generate_storage_config = mock.Mock()
-                                with mock.patch(
-                                    "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend"
-                                ) as factory:
+                                with (
+                                    mock.patch(
+                                        "sglang.srt.managers.cache_controller.ensure_native_hash"
+                                    ),
+                                    mock.patch(
+                                        "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend"
+                                    ) as factory,
+                                ):
                                     cc.attach_storage_backend(
                                         backend, host_pools=entries
                                     )
@@ -368,6 +385,19 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                     )
                 )
 
+    def test_runtime_attach_dcp_buffer_only_requires_materialized_mla(self):
+        for dcp_size in (2, 8):
+            for backend in ("file", "mooncake"):
+                with self.subTest(dcp_size=dcp_size, backend=backend):
+                    pool = _make_host_pool(0, dcp_size=dcp_size)
+                    cc = self._attach_storage(pool, mode="buffer_only", backend=backend)
+                    self.assertTrue(cc.enable_storage)
+                    pool.destroy()
+                    with self.assertRaisesRegex(
+                        NotImplementedError, "materialized MLA"
+                    ):
+                        self._attach_storage(pool, mode="buffer_only", backend=backend)
+
     def test_buffer_only_prefetch_gate_counts_logical_usage(self):
         """Under DCP the buffer-mode load gate must compare logical usage with a
         logical limit; mixing physical rows makes it fire at the first page."""
@@ -375,7 +405,6 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
             with self.subTest(dcp_size=dcp_size):
                 pool = _make_host_pool(0, dcp_size=dcp_size)
                 cc = self._attach_storage(pool, mode="buffer_only")
-                cc.host_write_staged_tokens_fn = None
                 page = pool.logical_page_size
                 limit_pages = -(-cc.prefetch_capacity_limit // page)
                 held = pool.alloc((limit_pages - 1) * page)
@@ -435,7 +464,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                 cache,
                 swa_component=None,
                 write_backlog_cap=2 * logical_size,
-                max_context_len=max_context_len,
+                context_length=max_context_len,
             )
         self.assertEqual(
             pipeline.anchor_lock_cap_tokens,
@@ -468,14 +497,22 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
         )
         pipeline = BufferModePipeline.__new__(BufferModePipeline)
         pipeline._swa_component = None
-        pipeline._auxiliary_swa_component = None
+        pipeline._further_window_components = ()
         pipeline._cache = SimpleNamespace(
             cache_controller=SimpleNamespace(mem_pool_host=group)
         )
 
         # Fits within logical_size - 10% logical margin, exceeds physical size.
-        fits = [PoolTransfer(name=PoolName.DRAFT, keys=[f"k{i}" for i in range(usable_pages)])]
-        too_big = [PoolTransfer(name=PoolName.DRAFT, keys=[f"k{i}" for i in range(usable_pages + 1)])]
+        fits = [
+            PoolTransfer(
+                name=PoolName.DRAFT, keys=[f"k{i}" for i in range(usable_pages)]
+            )
+        ]
+        too_big = [
+            PoolTransfer(
+                name=PoolName.DRAFT, keys=[f"k{i}" for i in range(usable_pages + 1)]
+            )
+        ]
         self.assertGreater(usable_pages * page, aux_pool.size)
         self.assertFalse(pipeline._backup_oversize(0, fits))
         self.assertTrue(pipeline._backup_oversize(0, too_big))
@@ -487,7 +524,13 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
         self.assertTrue(pipeline._aux_budget_blocked(0, fits))
         self.assertFalse(
             pipeline._aux_budget_blocked(
-                0, [PoolTransfer(name=PoolName.DRAFT, keys=[f"k{i}" for i in range(usable_pages - 1)])]
+                0,
+                [
+                    PoolTransfer(
+                        name=PoolName.DRAFT,
+                        keys=[f"k{i}" for i in range(usable_pages - 1)],
+                    )
+                ],
             )
         )
 
@@ -516,7 +559,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
         self.assertEqual(pool.kv_buffer.shape[1], pool.size)
         # allocator surface is logical
         self.assertEqual(pool.free_slots.numel(), pool.logical_size)
-        self.assertEqual(pool.mem_state.numel(), pool.logical_size)
+        self.assertEqual(pool.slot_used.numel(), pool.logical_size)
 
     def test_alloc_is_widened_page_granular(self):
         pool = _make_host_pool(dcp_rank=0)
@@ -525,6 +568,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
         with self.assertRaises(AssertionError):
             pool.alloc(PHYSICAL_PAGE)  # not a multiple of the widened page
 
+    @host_memory_budget_scope(1 << 30)
     def test_non_dcp_pool_unchanged(self):
         device_pool = _fake_mla_device_pool()
         pool = MLATokenToKVPoolHost(
@@ -665,16 +709,23 @@ class TestDcpStoragePages(CustomTestCase):
             pool.get_page_buffer_meta(torch.arange(128))
 
 
-def _make_indexer_host(anchor: MLATokenToKVPoolHost, stride: int = 6):
+def _make_indexer_host(
+    anchor: MLATokenToKVPoolHost, stride: int = 6, *, replicated: bool = False
+):
     """CPU DSAIndexerPoolHost carrying only the storage-page state (the real
-    constructor needs a CUDA DSA device pool)."""
+    constructor needs a CUDA DSA device pool).
+
+    A replicated index-K mirrors every rank's slots, so it has no DCP
+    translation of its own and spends ``dcp_size`` of its pages per L3 key.
+    """
     pool = DSAIndexerPoolHost.__new__(DSAIndexerPoolHost)
     pool.page_size = anchor.page_size
-    pool.dcp_size = anchor.dcp_size
-    pool.dcp_rank = anchor.dcp_rank
+    pool.dcp_size = 1 if replicated else anchor.dcp_size
+    pool.dcp_rank = 0 if replicated else anchor.dcp_rank
+    pool.storage_pages_per_key = anchor.dcp_size if replicated else 1
     pool.layout = anchor.layout
-    pool.size = anchor.size
-    pool.page_num = anchor.page_num
+    pool.size = anchor.logical_size if replicated else anchor.size
+    pool.page_num = anchor.page_num * pool.storage_pages_per_key
     pool.layer_num = 2
     pool.indexer_dtype = torch.uint8
     pool.indexer_page_stride_size = stride
@@ -722,6 +773,45 @@ class TestDcpIndexerStoragePages(CustomTestCase):
                         int(self._page(source, 3).count_nonzero()),
                     )
 
+    def test_replicated_index_k_stores_every_rank_page_per_key(self):
+        """A replicated mirror holds all dcp_size pages of a widened page, so
+        one key must carry all of them, contiguously and in rank order."""
+        for dcp in (1, 2, 8):
+            for layout in ("layer_first", "page_first", "page_first_direct"):
+                with self.subTest(dcp=dcp, layout=layout):
+                    anchor = _make_host_pool(1, dcp_size=dcp, layout=layout)
+                    source = _make_indexer_host(anchor, replicated=True)
+                    target = _make_indexer_host(anchor, replicated=True)
+                    target.index_k_with_scale_buffer.zero_()
+                    span = l3_page_span(source)
+                    self.assertEqual(span, anchor.logical_page_size)
+                    covered = [3 * dcp + i for i in range(dcp)]
+                    payload = source.get_data_page(3 * span)
+                    self.assertEqual(
+                        payload.numel(),
+                        dcp * source.layer_num * source.indexer_page_stride_size,
+                    )
+                    target.set_from_flat_data_page(5 * span, payload)
+                    for i, page in enumerate(covered):
+                        torch.testing.assert_close(
+                            self._page(target, 5 * dcp + i), self._page(source, page)
+                        )
+                    self.assertEqual(
+                        int(target.index_k_with_scale_buffer.count_nonzero()),
+                        sum(
+                            int(self._page(source, p).count_nonzero()) for p in covered
+                        ),
+                    )
+
+    def test_replicated_index_k_rejects_unaligned_and_out_of_range(self):
+        anchor = _make_host_pool(1, dcp_size=2, layout="page_first")
+        pool = _make_indexer_host(anchor, replicated=True)
+        for index in (-128, 1, 64):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                pool.get_data_page(index)
+        with self.assertRaises(IndexError):
+            pool.get_data_page(anchor.logical_size)
+
     def test_zero_copy_uses_physical_pages(self):
         anchor = _make_host_pool(1, dcp_size=2, layout="page_first")
         pool = _make_indexer_host(anchor)
@@ -732,6 +822,17 @@ class TestDcpIndexerStoragePages(CustomTestCase):
             [pool.index_k_with_scale_buffer[p].data_ptr() for p in (3, 0)],
         )
         self.assertEqual(sizes, [2 * 6] * 2)
+
+    def test_zero_copy_spans_every_rank_page_when_replicated(self):
+        anchor = _make_host_pool(1, dcp_size=2, layout="page_first")
+        pool = _make_indexer_host(anchor, replicated=True)
+        indices = torch.cat([torch.arange(p * 128, (p + 1) * 128) for p in (3, 0)])
+        pointers, sizes = pool.get_page_buffer_meta(indices)
+        self.assertEqual(
+            pointers,
+            [pool.index_k_with_scale_buffer[p].data_ptr() for p in (6, 0)],
+        )
+        self.assertEqual(sizes, [2 * 2 * 6] * 2)
 
     def test_invalid_logical_starts_are_rejected(self):
         anchor = _make_host_pool(1, dcp_size=2, layout="page_first")
@@ -771,8 +872,16 @@ class TestDcpL3PoolCheck(CustomTestCase):
         dummy_draft = _make_host_pool(1, dcp_size=2, layout="page_first")
         dummy_draft.kv_buffer = None
         replicated_draft = _make_host_pool(0, dcp_size=1, layout="page_first")
+        narrow = _make_indexer_host(anchor, replicated=True)
+        narrow.storage_pages_per_key = 1
         for label, name, pool, shards in (
-            ("replicated index-K", PoolName.INDEXER, indexer, False),
+            (
+                "sharded mirror with a replicated index-K",
+                PoolName.INDEXER,
+                indexer,
+                False,
+            ),
+            ("replicated mirror that is not widened", PoolName.INDEXER, narrow, False),
             ("indexer size", PoolName.INDEXER, resized, True),
             ("draft indexer", PoolName.DRAFT_INDEXER, indexer, True),
             ("dummy draft", PoolName.DRAFT, dummy_draft, True),
@@ -785,8 +894,9 @@ class TestDcpL3PoolCheck(CustomTestCase):
 
 
 class TestLayerShardedHostTransfers(CustomTestCase):
-    def test_layer_sharded_ascend_reports_unsupported_backend(self):
-        """Unsupported Ascend backup must report the backend, not a buffer error."""
+    @host_memory_budget_scope(1 << 30)
+    def test_layer_sharded_ascend_reports_unsupported_layout(self):
+        """Ascend accepts split KV only. Reject layer_first before indexing buffers."""
         pool = _fake_mla_device_pool(size=128)
         pool.layer_shard_enabled = True
         pool.layer_shard_size = 2
@@ -818,12 +928,13 @@ class TestLayerShardedHostTransfers(CustomTestCase):
         indices = torch.arange(PHYSICAL_PAGE)
         with self.assertRaisesRegex(
             ValueError,
-            "Layer-sharded HiCache backup does not support IO backend: kernel_ascend",
+            "Unsupported layout: layer_first",
         ):
             host.backup_from_device_all_layer(
                 pool, indices, indices, io_backend="kernel_ascend"
             )
 
+    @host_memory_budget_scope(1 << 30)
     def test_owned_device_layers_keep_their_original_positions(self):
         # Rank 1 owns device layers 2/3, which occupy host layers 0/1.
         pool = _fake_mla_device_pool(size=128)
@@ -891,6 +1002,94 @@ class TestLayerShardedHostTransfers(CustomTestCase):
                 buffer[destination], torch.full((64, 1, 12), value, dtype=torch.float16)
             )
             self.assertEqual(torch.count_nonzero(buffer[64:]).item(), 0)
+
+
+def _fake_widened_index_pool(size: int = 1024, layer_num: int = 2) -> SimpleNamespace:
+    """A DSA device pool whose index-K spans every widened DCP slot."""
+    row_bytes = 128 + 128 // 128 * 4
+    pages = (size * DCP_SIZE + PHYSICAL_PAGE) // PHYSICAL_PAGE
+    return SimpleNamespace(
+        index_k_with_scale_buffer=[
+            torch.zeros(pages, PHYSICAL_PAGE * row_bytes, dtype=torch.uint8)
+            for _ in range(layer_num)
+        ],
+        index_page_size=PHYSICAL_PAGE,
+        page_size=PHYSICAL_PAGE,
+        index_head_dim=128,
+        quant_block_size=128,
+        skip_topk_layers=[False] * layer_num,
+        store_dtype=torch.float16,
+        layer_num=layer_num,
+        start_layer=0,
+        end_layer=layer_num - 1,
+        device="cpu",
+        layer_shard_enabled=False,
+    )
+
+
+class TestDsaIndexerHostUnderDcp(CustomTestCase):
+    @host_memory_budget_scope(1 << 30)
+    def _make(self, packed_drafts=()):
+        anchor = _make_host_pool(dcp_rank=5)
+        self.addCleanup(anchor.destroy)
+        device_pool = _fake_widened_index_pool()
+        # Packed draft layers follow the target layers in both the buffer list
+        # and the device layer ids, which is how the host pool tells them apart.
+        buffers = list(device_pool.index_k_with_scale_buffer)
+        layer_mapping = {layer: layer for layer in range(device_pool.layer_num)}
+        for draft in packed_drafts:
+            for buffer in draft.index_k_with_scale_buffer:
+                layer_mapping[len(buffers)] = len(buffers)
+                buffers.append(buffer)
+        host = DSAIndexerPoolHost(
+            IndexKeyBufferInfo(
+                page_size=PHYSICAL_PAGE,
+                compress_ratio=1,
+                key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
+                buffers=tuple(buffers),
+            ),
+            layer_mapping=layer_mapping,
+            target_device_layer_num=device_pool.layer_num,
+            # The host mirror spans every rank's slots, so it pages the widened
+            # transfer indices untranslated. This is what the assembler passes.
+            num_host_pages=anchor.page_num * anchor.dcp_size,
+            transfer_page_size=anchor.page_size,
+            storage_pages_per_key=anchor.dcp_size,
+            layout=anchor.layout,
+            buffer_device=device_pool.device,
+            dtype=device_pool.store_dtype,
+            pin_memory=False,
+        )
+        self.addCleanup(host.destroy)
+        return anchor, device_pool, host
+
+    def test_backup_pages_widened_indices_untranslated(self):
+        anchor, device_pool, host = self._make()
+        start = anchor.logical_size - WIDENED_PAGE
+        slots = torch.arange(start, anchor.logical_size)
+        with mock.patch(
+            "sglang.srt.mem_cache.pool_host.dsa.transfer_kv_all_layer_mla",
+            create=True,
+        ) as kernel:
+            host.backup_from_device_all_layer(
+                device_pool, slots, slots.clone(), "kernel"
+            )
+        pages = torch.arange(
+            start // PHYSICAL_PAGE, anchor.logical_size // PHYSICAL_PAGE
+        )
+        torch.testing.assert_close(kernel.call_args.kwargs["src_indices"], pages)
+        torch.testing.assert_close(kernel.call_args.kwargs["dst_indices"], pages)
+        self.assertLess(int(pages.max()), host.indexer_page_num)
+
+    def test_one_l3_key_covers_the_whole_widened_page(self):
+        """The mirror is not row-sharded, so a widened page sits here as
+        dcp_size consecutive pages and an L3 key has to carry all of them."""
+        anchor, _, host = self._make()
+        self.assertEqual(l3_page_span(host), anchor.logical_page_size)
+        self.assertEqual(
+            host.get_data_page(WIDENED_PAGE).numel(),
+            host.get_dummy_flat_data_page().numel(),
+        )
 
 
 if __name__ == "__main__":

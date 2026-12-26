@@ -38,15 +38,21 @@ const SSE_PARTS: [&str; 4] = [
 const SSE_WITHOUT_USAGE: [&str; 2] = [SSE_PARTS[0], SSE_PARTS[3]];
 // Prompt-side usage a worker sends as headers (SGLANG_USAGE_HEADER_PREFIX),
 // and its internal theoretical 2-hour cache result.
-const USAGE_HEADERS: [&str; 3] = [
+const USAGE_HEADERS: [&str; 4] = [
     "X-Msh-Usage-Prompt-Tokens",
     "X-Msh-Usage-Cached-Tokens",
     "X-Sgl-Cache-Gt",
+    "X-Sgl-Cached-Tokens",
 ];
-const DECODE_USAGE: [&str; 3] = ["1000", "200", "v=1;st=ok;p=1000;h=768;c=0;h1=768;m5=512"];
-const PREFILL_USAGE: [&str; 3] = ["9999", "8888", "v=1;st=ok;p=9999;h=0;c=0;h1=0;m5=0"];
+const DECODE_USAGE: [&str; 4] = [
+    "1000",
+    "200",
+    "v=1;st=ok;p=1000;h=768;c=0;h1=768;m5=512",
+    "184",
+];
+const PREFILL_USAGE: [&str; 4] = ["9999", "8888", "v=1;st=ok;p=9999;h=0;c=0;h1=0;m5=0", "7777"];
 
-fn response_headers(writes: [&str; 2], usage: [&str; 3], mixed_case: bool) -> HeaderMap {
+fn response_headers(writes: [&str; 2], usage: [&str; 4], mixed_case: bool) -> HeaderMap {
     let names = if mixed_case {
         [
             "Msh-Usage-Cache-Write-Tokens-5m",
@@ -129,6 +135,8 @@ fn context(
         "tests/fixtures/tiny_tokenizer.json",
         "--worker-urls",
         "http://placeholder:0",
+        "--chat-routing",
+        "legacy",
         "--policy",
         "round_robin",
     ])
@@ -268,6 +276,7 @@ async fn send(ctx: Arc<AppContext>, body: &Value, writes: [&str; 2]) -> bytes::B
         (USAGE_HEADERS[0], DECODE_USAGE[0]),
         (USAGE_HEADERS[1], DECODE_USAGE[1]),
         (USAGE_HEADERS[2], DECODE_USAGE[2]),
+        (USAGE_HEADERS[3], DECODE_USAGE[3]),
     ] {
         assert_eq!(
             response.headers().get(name).and_then(|v| v.to_str().ok()),
@@ -304,7 +313,10 @@ fn captured(worker: &MockWorker, original: &Value, forward_ids: bool) -> Value {
         forwarded.get("prompt_cache_options"),
         original.get("prompt_cache_options"),
     );
-    assert_eq!(forwarded.get("cache_user_id"), original.get("cache_user_id"));
+    assert_eq!(
+        forwarded.get("cache_user_id"),
+        original.get("cache_user_id")
+    );
     assert_eq!(forwarded["messages"], original["messages"]);
     if forward_ids {
         assert!(!forwarded["input_ids"].as_array().unwrap().is_empty());
@@ -402,8 +414,17 @@ async fn pd_preserves_options_and_returns_only_decode_json_or_stream_usage() {
                     } else {
                         assert_eq!(response.as_ref(), expected.to_string().as_bytes());
                     }
-                    let p = captured(&prefill, &body, forward_ids);
                     let d = captured(&decode, &body, forward_ids);
+                    // Decode can respond before the detached prefill has received this request.
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while prefill.captured_json().await["bootstrap_room"] != d["bootstrap_room"]
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("prefill did not receive the current bootstrap room");
+                    let p = captured(&prefill, &body, forward_ids);
                     assert_eq!(p["stream"], false);
                     assert!(p.get("stream_options").is_none());
                     assert_eq!(d["stream"], streaming);
@@ -433,8 +454,7 @@ async fn write_headers_survive_without_stream_usage_and_ignore_prefill_headers()
     for writes in [["0", "0"], ["700", "0"], ["0", "700"]] {
         for streaming in [false, true] {
             let mut expected = response_body();
-            let total_write =
-                writes[0].parse::<u64>().unwrap() + writes[1].parse::<u64>().unwrap();
+            let total_write = writes[0].parse::<u64>().unwrap() + writes[1].parse::<u64>().unwrap();
             expected["usage"]["prompt_tokens_details"]["cache_write_tokens"] = json!(total_write);
             let worker = if streaming {
                 MockWorker::start_with_response_headers(

@@ -790,3 +790,7 @@ def test_gemm_fusion_turns_the_attention_residual_carry_on():
             envs.SGLANG_K3_SP_GEMM_FUSION.override(gemm_fusion),
         ):
             assert k3_sp_collective.attn_res_enabled() is (attn_res or gemm_fusion)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

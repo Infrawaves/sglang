@@ -413,7 +413,12 @@ class KimiK3Detector(BaseFormatDetector):
             if not self._in_call:
                 name = attrs.get("tool", "")
                 if not name:
-                    break
+                    # Skip the whole call, as the non-streaming decoder does.
+                    end = remaining.find(call_close, header.end())
+                    if end < 0:
+                        break
+                    self._tool_pos += end + len(call_close)
+                    continue
                 self.current_tool_id += 1
                 self.prev_tool_call_arr.append({"name": name})
                 self.streamed_args_for_tool.append("")

@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -14,6 +14,10 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.io_struct import (  # noqa: E402
+    ReleaseMemoryOccupationReqInput,
+    ReleaseMemoryOccupationReqOutput,
+)
 from sglang.srt.managers.scheduler_components.request_receiver import (  # noqa: E402
     SchedulerRequestReceiver,
 )
@@ -48,22 +52,18 @@ def _fake_group() -> SimpleNamespace:
 def _make_receiver() -> SchedulerRequestReceiver:
     return SchedulerRequestReceiver(
         recv_from_tokenizer=None,
-        recv_from_rpc=None,
         recv_skipper=None,
         input_blocker=None,
         mm_receiver=None,
-        server_args=SimpleNamespace(
-            enable_dp_attention_local_control_broadcast=False,
-        ),
+        request_retirer=None,
         model_config=SimpleNamespace(is_multimodal=False),
         max_recv_per_poll=-1,
-        stream_output=lambda *args, **kwargs: None,
         get_last_batch=lambda: None,
         rust_server_mode=False,
     )
 
 
-class TestRequestReceiverBroadcast(unittest.TestCase):
+class TestRequestReceiverBroadcast(CustomTestCase):
     def test_local_control_skips_full_tp_broadcast_for_decode_dp(self):
         # Decode uses pure DP attention (attn_tp=attn_cp=1). The DP controller
         # sends control requests to every local leader, so no per-tick Gloo
@@ -86,6 +86,7 @@ class TestRequestReceiverBroadcast(unittest.TestCase):
                 "get_parallel",
                 return_value=parallel,
             ),
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver."
                 "attn_cp_tp_broadcast_pyobj",
@@ -121,10 +122,11 @@ class TestRequestReceiverBroadcast(unittest.TestCase):
                 "get_parallel",
                 return_value=parallel,
             ),
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_exec",
+                "sglang.srt.runtime_context.get_exec",
                 return_value=SimpleNamespace(
-                    moe=SimpleNamespace(is_ep_scale_joiner=False)
+                    moe=SimpleNamespace(is_ep_offset_joiner=False)
                 ),
             ),
             patch(
@@ -149,7 +151,7 @@ class TestRequestReceiverBroadcast(unittest.TestCase):
         )
 
 
-class TestPPCPRankOffsets(unittest.TestCase):
+class TestPPCPRankOffsets(CustomTestCase):
     def test_request_receiver_uses_cp_size_for_pp_recv_rank(self):
         enter_scope(self, _published_topology())
         enter_scope(self, get_parallel().override(world_group=_fake_group()))
@@ -238,6 +240,8 @@ class TestDSparkPPOutput(CustomTestCase):
             scheduler,
             SimpleNamespace(
                 next_token_ids=tokens,
+                pp_failed_load_rids=(),
+                routed_experts_output=None,
                 next_draft_input=make_next_draft_input(
                     bonus_tokens=tokens, new_seq_lens=batch.seq_lens
                 ),
@@ -258,6 +262,42 @@ class TestDSparkPPOutput(CustomTestCase):
         torch.testing.assert_close(batch.spec_info.new_seq_lens, batch.seq_lens)
         torch.testing.assert_close(payloads[0].bonus_tokens, tokens)
         self.assertEqual(payloads[0].hidden_states.numel(), 0)
+
+
+class TestReleaseVerdictRing(CustomTestCase):
+    REQUEST = ReleaseMemoryOccupationReqInput()
+    RELEASED = ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+    REFUSED = ReleaseMemoryOccupationReqOutput(success=False, message="busy")
+
+    def _stage(self, *, is_first_rank, is_last_rank=False, from_prev_stage=None):
+        return SimpleNamespace(
+            pp_group=SimpleNamespace(
+                is_first_rank=is_first_rank, is_last_rank=is_last_rank
+            ),
+            _pp_reqs_awaiting_verdict=(),
+            _pp_verdict_send_work=[],
+            _pp_commit_comm_work=Mock(),
+            _pp_send_pyobj_to_next_stage=Mock(return_value=["send"]),
+            _pp_recv_pyobj_from_prev_stage=Mock(return_value=from_prev_stage),
+            send_control_output=Mock(),
+        )
+
+    def test_a_busy_first_stage_answers_without_waiting_for_later_stages(self):
+        """Later stages need the first stage's next iterations to reach the request."""
+        stage = self._stage(is_first_rank=True)
+
+        SchedulerPPMixin._pp_pass_verdict(stage, self.REFUSED, self.REQUEST)
+
+        stage.send_control_output.assert_called_once_with(self.REFUSED, self.REQUEST)
+        self.assertEqual(stage._pp_reqs_awaiting_verdict, ())
+
+    def test_a_later_stage_passes_on_an_earlier_refusal(self):
+        stage = self._stage(is_first_rank=False, from_prev_stage=[True, self.REFUSED])
+
+        SchedulerPPMixin._pp_pass_verdict(stage, self.RELEASED, self.REQUEST)
+
+        (sent,), _ = stage._pp_send_pyobj_to_next_stage.call_args
+        self.assertEqual(sent, [True, self.REFUSED])
 
 
 if __name__ == "__main__":

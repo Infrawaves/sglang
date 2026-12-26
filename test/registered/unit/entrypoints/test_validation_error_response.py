@@ -12,14 +12,17 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from sglang.srt.entrypoints import http_server
+from sglang.srt.entrypoints.openai.chat_encoding_adapters import OPENAI_CHAT_WIRE
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -31,6 +34,7 @@ MARKER = "QQQQQQQQQQQQQQQQ"
 def _handle(path, errors):
     scope = {
         "type": "http",
+        "app": http_server.app,
         "method": "POST",
         "path": path,
         "root_path": "",
@@ -46,6 +50,19 @@ def _handle(path, errors):
 
 
 class TestValidationErrorResponse(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, get_context().override_server_args())
+        enter_scope(
+            self,
+            patch.object(
+                http_server.app.state,
+                "openai_serving_chat",
+                SimpleNamespace(chat_wire=OPENAI_CHAT_WIRE),
+                create=True,
+            ),
+        )
+
     def test_chat_completions_names_bad_field_without_echoing_request(self):
         body = {
             "model": "m",
@@ -73,11 +90,6 @@ class TestValidationErrorResponse(CustomTestCase):
     def test_chat_completions_nameless_tool_call_message(self):
         """A nameless tool call in the history names the exact field, with no
         Pydantic prefix and no failed user-message Union branch."""
-        # The handler reads the chat serving's encoding; no server is launched.
-        http_server.app.state.openai_serving_chat = SimpleNamespace(
-            chat_encoding_spec=None
-        )
-        self.addCleanup(delattr, http_server.app.state, "openai_serving_chat")
         for label, function in {
             "missing": {"arguments": "{}"},
             "blank": {"name": "   ", "arguments": "{}"},

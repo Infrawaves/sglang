@@ -1,11 +1,10 @@
-"""Unit tests for the spec_utils grammar bitmask traversals (tree and chain).
+"""Unit tests for the verify grammar bitmask traversals (tree and chain).
 
 xgrammar 0.2.0 tightened its FFI binding and rejects 0-d tensors where Python
 ints are expected, so every token and row index handed to the grammar must be an int.
 """
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import torch
@@ -16,12 +15,8 @@ from sglang.srt.constrained.xgrammar_backend import (
     MAX_ROLLBACK_TOKENS,
     XGrammarGrammar,
 )
-from sglang.srt.speculative.spec_utils import (
-    GrammarChain,
-    generate_chain_token_bitmask,
-    generate_token_bitmask,
-    traverse_tree,
-)
+from sglang.srt.sampling.grammar_mask import build_verify_grammar_mask, traverse_tree
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -54,11 +49,11 @@ class TestTraverseTreePassesIntsToGrammar(CustomTestCase):
 
     def _run_chain(self, verify_ids_2d, grammar):
         """The chain path DFLASH/DSPARK feed, on a single-request batch."""
-        verify_ids_cpu = GrammarChain.from_device(verify_ids_2d).resolve()
-        generate_chain_token_bitmask(
-            reqs=[SimpleNamespace(grammar=grammar)],
-            verify_ids_cpu=verify_ids_cpu,
+        return build_verify_grammar_mask(
+            grammars=[grammar],
+            tree=HostVerifyTree.from_block(verify_ids_2d),
             vocab_size=128,
+            device="cpu",
         )
 
     def test_branching_tree_passes_ints(self):
@@ -115,14 +110,37 @@ class TestTraverseTreePassesIntsToGrammar(CustomTestCase):
         self.assertEqual(accept_calls, [5])
         self.assertEqual(fill_calls, [0, 1])
 
+    def test_chain_prunes_matcher_reject_and_restores_prefix(self):
+        # The mask admits token 31, but the matcher rejects it. Verify must
+        # clear that sign bit and roll back only the earlier valid draft.
+        bitmask = torch.full((4, 4), -1, dtype=torch.int32)
+        grammar, _, fill_calls = self._record_grammar(bitmask)
+        path = [100]
+
+        def accept(token):
+            if token == 31:
+                raise ValueError("matcher rejected draft")
+            path.append(token)
+
+        def rollback(count):
+            del path[-count:]
+
+        grammar.accept_token.side_effect = accept
+        grammar.rollback.side_effect = rollback
+        mask = self._run_chain(torch.tensor([[100, 7, 31, 9]]), grammar)
+        self.assertEqual(mask.vocab_mask[1, 0].item(), 0x7FFFFFFF)
+        self.assertEqual(fill_calls, [0, 1])
+        self.assertEqual(path, [100])
+
     def test_linear_chain_stops_at_id_past_vocab(self):
         # A vocab that fills whole mask words leaves no word for id == vocab_size,
         # so the id check must stop the chain before the parent row is read.
         bitmask = torch.full((4, 1), -1, dtype=torch.int32)
         grammar, accept_calls, fill_calls = self._record_grammar(bitmask)
-        generate_chain_token_bitmask(
-            reqs=[SimpleNamespace(grammar=grammar)],
-            verify_ids_cpu=torch.tensor([[100, 5, 32, 9]]),
+        build_verify_grammar_mask(
+            grammars=[grammar],
+            tree=HostVerifyTree.from_block(torch.tensor([[100, 5, 32, 9]])),
+            device="cpu",
             vocab_size=32,
         )
 
@@ -176,9 +194,9 @@ class TestChainBitmaskMatchesTraverseTree(CustomTestCase):
             (self._reasoner([_X]), [_X, _X, _THINK_END, _A, _B, _C]),
             (None, [_X, _X, _X, _X, _X, _X]),
         ]
-        reqs = [SimpleNamespace(grammar=grammar) for grammar, _ in rows]
+        grammars = [grammar for grammar, _ in rows]
         verify_ids = torch.tensor([ids for _, ids in rows], dtype=torch.int64)
-        return reqs, verify_ids
+        return grammars, verify_ids
 
     def _state(self, grammar):
         if grammar is None:
@@ -203,21 +221,25 @@ class TestChainBitmaskMatchesTraverseTree(CustomTestCase):
         return state
 
     def test_chain_matches_degenerate_tree(self):
-        tree_reqs, verify_ids = self._batch()
-        chain_reqs, _ = self._batch()
+        tree_grammars, verify_ids = self._batch()
+        chain_grammars, _ = self._batch()
         bs = verify_ids.shape[0]
         next_token = torch.full((bs, _CHAIN_LEN), -1, dtype=torch.int64)
         next_token[:, :-1] = torch.arange(1, _CHAIN_LEN, dtype=torch.int64)
         next_sibling = torch.full((bs, _CHAIN_LEN), -1, dtype=torch.int64)
 
-        tree_mask, _ = generate_token_bitmask(
-            tree_reqs, next_token, next_sibling, verify_ids, _VOCAB_SIZE
-        )
-        chain_mask, _ = generate_chain_token_bitmask(
-            reqs=chain_reqs,
-            verify_ids_cpu=GrammarChain.from_device(verify_ids).resolve(),
+        tree_mask = build_verify_grammar_mask(
+            grammars=tree_grammars,
+            tree=HostVerifyTree.from_host(next_token, next_sibling, verify_ids),
             vocab_size=_VOCAB_SIZE,
-        )
+            device="cpu",
+        ).vocab_mask
+        chain_mask = build_verify_grammar_mask(
+            grammars=chain_grammars,
+            tree=HostVerifyTree.from_block(verify_ids),
+            vocab_size=_VOCAB_SIZE,
+            device="cpu",
+        ).vocab_mask
 
         self.assertTrue(torch.equal(chain_mask, tree_mask))
         filled = (chain_mask != -1).any(dim=1).view(bs, _CHAIN_LEN)
@@ -227,10 +249,8 @@ class TestChainBitmaskMatchesTraverseTree(CustomTestCase):
         self.assertEqual(
             filled_positions, [[0, 1, 2], [0, 1, 2], [0, 1], [2, 3, 4, 5], []]
         )
-        for tree_req, chain_req in zip(tree_reqs, chain_reqs):
-            self.assertEqual(
-                self._state(chain_req.grammar), self._state(tree_req.grammar)
-            )
+        for tree_grammar, chain_grammar in zip(tree_grammars, chain_grammars):
+            self.assertEqual(self._state(chain_grammar), self._state(tree_grammar))
 
 
 if __name__ == "__main__":

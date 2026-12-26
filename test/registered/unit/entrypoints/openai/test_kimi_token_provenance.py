@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +12,7 @@ from sglang.srt.entrypoints.openai.kimi_token_provenance import (
 from sglang.srt.function_call.kimik3_format import RESPONSE_OPEN, THINK_CLOSE
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 def ledger(pieces):
@@ -143,3 +144,31 @@ def test_event_values_keep_each_coalesced_sub_event_offset():
         place_event_values([a], [[0, 2]], 0)
     with pytest.raises(ValueError):
         place_event_values([a, b], [[0, 1]], 0)
+
+
+def test_confirmed_think_close_owns_its_position_and_late_score():
+    pieces = [b"why", THINK_CLOSE.encode(), RESPONSE_OPEN.encode(), b"ok"]
+    source = KimiTokenProvenance(
+        SimpleNamespace(
+            tokenizer=SimpleNamespace(decode_single_token_bytes=pieces.__getitem__)
+        ),
+        with_positions=True,
+        pending_prefix=[8, 9],
+    )
+    source.append([0, 1, 2, 3])
+    assert source.take_think_close() is None
+    assert source.take("why", text=True, reasoning=True)[0]["token_positions"] == [
+        -2,
+        -1,
+        0,
+    ]
+    source.add_entries([(1, (-0.5, 1, None))])
+    assert source.take_think_close() == [
+        {"token_ids": [1], "token_positions": [1], "logprobs": [-0.5]}
+    ]
+    assert source.take_think_close() is None
+    assert source.take("ok", text=True)[0]["token_positions"] == [3]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

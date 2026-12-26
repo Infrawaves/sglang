@@ -11,7 +11,7 @@ from sglang.srt.layers.attention.cutedsl_mla_backend import CuteDslMLABackend
 from sglang.srt.layers.attention.trtllm_mla_backend import DEFAULT_WORKSPACE_SIZE_MB
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -36,7 +36,7 @@ class TestCuteDslDcpLayoutParity(CustomTestCase):
         backend._decode_with_splits = decode_with_splits
         backend.page_size = self.PAGE_SIZE
         backend.dcp_kv_layout = layout
-        backend.max_context_len = self.MAX_LEN
+        backend.max_kv_len = self.MAX_LEN
         backend.num_draft_tokens = 0
         backend.data_type = backend.q_data_type = torch.bfloat16
         backend.kv_lora_rank = 512
@@ -47,9 +47,7 @@ class TestCuteDslDcpLayoutParity(CustomTestCase):
         backend.req_to_token = req_to_token
         backend.workspace_buffer = workspace
         backend.q_indptr_decode = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
-        backend.kv_index_translator = SimpleNamespace(
-            is_translating=False, full_v2p_table=None
-        )
+        backend.runner_ids = SimpleNamespace(is_translating=False, full_v2p_table=None)
         backend.decode_cuda_graph_metadata = {}
         backend.decode_cuda_graph_kv_indices = torch.full(
             (1, backend._calc_padded_blocks(self.MAX_LEN)),
@@ -57,9 +55,7 @@ class TestCuteDslDcpLayoutParity(CustomTestCase):
             dtype=torch.int32,
             device="cuda",
         )
-        backend._init_cuda_graph_metadata(
-            1, 1, ForwardMode.DECODE, seq_lens, torch.device("cuda")
-        )
+        backend._init_cuda_graph_metadata(1, ForwardMode.DECODE, seq_lens.device)
         return backend
 
     def _reference(self, query, kv):
@@ -117,7 +113,7 @@ class TestCuteDslDcpLayoutParity(CustomTestCase):
             for rank in range(self.DCP_SIZE):
                 with (
                     self.subTest(layout=layout, rank=rank),
-                    get_parallel().override(dcp_rank=rank),
+                    get_parallel().override(dcp_rank=rank, attn_dcp_rank=rank),
                 ):
                     positions = [
                         p
@@ -166,7 +162,6 @@ class TestCuteDslDcpLayoutParity(CustomTestCase):
                             buffer[row_for_position[length - 1]].zero_()
                         # Non-translating pool: the KV loc plan is not read.
                         backend._apply_cuda_graph_metadata(
-                            plan=None,
                             bs=1,
                             req_pool_indices=req_indices,
                             seq_lens=seq_lens,

@@ -12,6 +12,8 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling import conditional_token_ban
 from sglang.srt.sampling.conditional_token_ban import (
@@ -23,11 +25,13 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import (
     MAX_CONDITIONAL_TOKEN_BAN_PREVS,
     REQUEST_CONDITIONAL_TOKEN_BAN_KEY,
-    TOP_K_ALL,
     clear_request_conditional_token_ban,
     get_request_conditional_token_ban,
     set_request_conditional_token_ban,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB = 16
@@ -50,6 +54,9 @@ def _req(rule=RULE, output_ids=()):
     return SimpleNamespace(
         sampling_params=SimpleNamespace(custom_params=custom_params),
         output_ids=list(output_ids),
+        grammar=None,
+        custom_logit_processor=None,
+        return_sampling_mask=False,
     )
 
 
@@ -62,23 +69,20 @@ def _masked(logits):
     return sorted(map(tuple, torch.isinf(logits).nonzero().tolist()))
 
 
-def _info(batch_size, **overrides):
-    defaults = dict(
-        temperatures=torch.ones(batch_size, 1),
-        top_ps=torch.ones(batch_size),
-        top_ks=torch.full((batch_size,), TOP_K_ALL, dtype=torch.int32),
-        min_ps=torch.zeros(batch_size),
-        is_all_greedy=False,
-        is_any_greedy=False,
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
-        need_min_p_sampling=False,
-        vocab_size=VOCAB,
-        device=DEVICE,
-        penalizer_orchestrator=MagicMock(is_required=False),
+def _launch(info, reqs, algorithm=None):
+    greedy = SamplingBatchInfo.greedy(len(reqs), vocab_size=VOCAB, device=DEVICE)
+    rows = SamplingRows(
+        **{name: getattr(greedy, name) for name in SamplingRows._fields}
     )
-    defaults.update(overrides)
-    return SamplingBatchInfo(**defaults)
+    module = "sglang.srt.sampling.sampling_batch_info"
+    with (
+        patch(f"{module}.get_exec") as get_exec,
+        patch(f"{module}.get_spec") as get_spec,
+        envs.SGLANG_SANITIZE_NAN_LOGITS.override(False),
+    ):
+        get_exec.return_value.features.enable_custom_logit_processor = False
+        get_spec.return_value.speculative_algorithm = algorithm
+        info.set_launch_state(reqs, rows, num_prefill_rows=0)
 
 
 class TestRequestTransport(CustomTestCase):
@@ -346,31 +350,69 @@ class TestLastInputTokenIds(CustomTestCase):
 
 class TestSamplingBatchInfo(CustomTestCase):
     def test_filter_and_merge_carry_the_ban(self):
-        before = _ban(_req(), _req(rule=None), _req())
-        info = _info(3, conditional_token_ban=before)
-        info.filter_batch([0, 1], torch.tensor([0, 1]))
+        reqs = [_req(), _req(rule=None), _req()]
+        info = SamplingBatchInfo(vocab_size=VOCAB, device=DEVICE)
+        _launch(info, reqs)
+        before = info.copy_for_forward()
+        _launch(info, reqs[:2])
         self.assertEqual(info.conditional_token_ban.rules, (PARSED, None))
-        self.assertEqual(len(before), 3)  # the source is untouched
+        self.assertTrue(info.facts.edits_logits)
 
-        other = _info(2)  # a batch without rules
-        info.merge_batch(other)
-        self.assertEqual(len(info), 4)
+        combined = reqs[:2] + [_req(rule=None), _req(rule=None)]
+        _launch(info, combined)
         merged = info.conditional_token_ban
         self.assertEqual(merged.rules, (PARSED, None, None, None))
         self.assertEqual(
             merged.prev_ids.tolist(),
             [_prevs(OPEN, CLOSE), _prevs(), _prevs(), _prevs()],
         )
-
-        info.filter_batch([2, 3], torch.tensor([2, 3]))
+        _launch(info, combined[2:])
         self.assertIsNone(info.conditional_token_ban)
+        self.assertFalse(info.facts.edits_logits)
+        self.assertEqual(before.conditional_token_ban.rules, (PARSED, None, PARSED))
 
     def test_batches_without_rules_stay_without(self):
-        info = _info(2)
-        info.merge_batch(_info(1))
-        self.assertIsNone(info.conditional_token_ban)
-        info.filter_batch([0], torch.tensor([0]))
-        self.assertIsNone(info.conditional_token_ban)
+        info = SamplingBatchInfo(vocab_size=VOCAB, device=DEVICE)
+        reqs = [_req(rule=None) for _ in range(3)]
+        for batch in (reqs[:2], reqs, reqs[:1]):
+            _launch(info, batch)
+            self.assertIsNone(info.conditional_token_ban)
+            self.assertFalse(info.facts.edits_logits)
+
+    def test_decode_and_verify_follow_launch_order(self):
+        info = SamplingBatchInfo(vocab_size=VOCAB, device=DEVICE)
+        reqs = [_req(), _req(rule=None)]
+        _launch(info, reqs)
+        batch = SimpleNamespace(
+            sampling_info=info,
+            forward_mode=ForwardMode.DECODE,
+            # MLP sync pads input_ids but trims logits and batch_size back.
+            input_ids=torch.tensor([OPEN, OPEN, 0, 0]),
+            batch_size=2,
+            positions=torch.tensor([1, 1]),
+            return_logprob=False,
+            top_logprobs_nums=None,
+            token_ids_logprobs=None,
+        )
+
+        def greedy(output, *_):
+            return output.next_token_logits.argmax(dim=-1)
+
+        pipeline = SamplingPipeline(sampler=greedy, watermark=None)
+        logits = torch.zeros(2, VOCAB)
+        logits[:, THINK], logits[:, RESPONSE] = 10, 5
+        output = LogitsProcessorOutput(next_token_logits=logits)
+        tokens = pipeline.sample(output, batch, observer=None, graph_token_ids=None)
+        self.assertEqual(tokens.tolist(), [RESPONSE, THINK])
+
+        # Same batch size, different request order: no stale row may be reused.
+        _launch(info, reqs[::-1], algorithm="DFLASH")
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        rows = VerifyRows.block(torch.tensor([[OPEN, CLOSE], [WORD, CLOSE]]))
+        verify = pipeline.bind_verify(batch, rows)
+        output = LogitsProcessorOutput(next_token_logits=torch.zeros(4, VOCAB))
+        logits, _ = verify.adjust(output, host_tree=None, barrier=None)
+        self.assertEqual(_masked(logits), [(3, THINK)])
 
     def test_only_plain_and_dflash_sampling_take_the_ban(self):
         from sglang.srt.sampling import sampling_batch_info

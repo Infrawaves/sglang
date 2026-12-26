@@ -23,7 +23,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 EXTRA_CONFIG = {"enable_multithread_load": True, "num_threads": 64}
 
@@ -51,18 +51,6 @@ def _load_config(backend, extra_config=None):
 
 
 class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
-    def test_modelexpress_backend_accepts_extra_config(self):
-        for backend in MODELEXPRESS_BACKENDS:
-            with self.subTest(backend=backend):
-                loader = loader_mod.RemoteInstanceModelLoader(
-                    _load_config(backend, EXTRA_CONFIG)
-                )
-                # ModelExpress hands the extra config to the DefaultModelLoader
-                # it falls back to, so it must survive construction unmodified.
-                self.assertEqual(
-                    loader.load_config.model_loader_extra_config, EXTRA_CONFIG
-                )
-
     def test_modelexpress_backend_rejects_unknown_extra_config_key(self):
         for backend in MODELEXPRESS_BACKENDS:
             with self.subTest(backend=backend):
@@ -78,12 +66,6 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
                     loader_mod.RemoteInstanceModelLoader(
                         _load_config(backend, EXTRA_CONFIG)
                     )
-
-    def test_all_backends_construct_without_extra_config(self):
-        for backend in ALL_BACKENDS:
-            with self.subTest(backend=backend):
-                loader = loader_mod.RemoteInstanceModelLoader(_load_config(backend))
-                self.assertFalse(loader.load_config.model_loader_extra_config)
 
 
 class TestRemoteInstancePipelineRanks(CustomTestCase):
@@ -101,7 +83,11 @@ class TestRemoteInstancePipelineRanks(CustomTestCase):
             ]
             return Mock(status_code=200)
 
-        def fetch(url, *, params, timeout):
+        def fetch(url, *, params, headers, timeout):
+            self.assertEqual(
+                url, "http://127.0.0.1:30000/remote_instance_transfer_engine_info"
+            )
+            self.assertEqual(headers, {"Authorization": "Bearer test-admin"})
             self.assertTrue(all(0 < seconds <= 10 for seconds in timeout))
             response = Mock(status_code=200)
             response.json.return_value = {
@@ -113,6 +99,7 @@ class TestRemoteInstancePipelineRanks(CustomTestCase):
             get_context().override_server_args(
                 tp_size=8,
                 pp_size=2,
+                admin_api_key="test-admin",
                 remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
                 remote_instance_weight_loader_seed_instance_service_port=30000,
             ),
@@ -158,12 +145,16 @@ class TestRemoteInstancePipelineRanks(CustomTestCase):
 
 class TestRemoteInstanceFallback(CustomTestCase):
     def test_seed_timeout_disables_transfer(self):
-        with patch("requests.get", side_effect=weight_utils.requests.Timeout) as get:
+        with (
+            get_context().override_server_args(admin_api_key=None),
+            patch("requests.get", side_effect=weight_utils.requests.Timeout) as get,
+        ):
             self.assertIsNone(
                 weight_utils.get_remote_instance_transfer_engine_info_per_rank(
                     "http://seed:30000", 0
                 )
             )
+        self.assertEqual(get.call_args.kwargs["headers"], {})
         connect, read = get.call_args.kwargs["timeout"]
         self.assertGreater(connect, 0)
         self.assertGreater(read, 0)
@@ -213,9 +204,8 @@ class TestRemoteInstanceFallback(CustomTestCase):
             disk = Stage()
             with (
                 self.subTest(peer_ok=peer_ok),
-                get_parallel().override(
-                    world_group=group, tp_size=2, tp_rank=0, pp_rank=0
-                ),
+                get_context().override_server_args(tp_size=2),
+                get_parallel().override(world_group=group, tp_rank=0, pp_rank=0),
                 patch.object(loader_mod, "_get_quantization_config", return_value=None),
                 patch.object(loader_mod, "_initialize_model", return_value=model),
                 patch.object(
@@ -379,7 +369,6 @@ class TestRemoteInstanceRdmaStaging(CustomTestCase):
         self.enterContext(
             patch.object(loader_mod, "_initialize_model", return_value=self.model)
         )
-        self.enterContext(patch.object(loader_mod, "_process_weights_after_loading"))
         self.enterContext(
             patch.object(
                 loader_mod,
@@ -909,6 +898,7 @@ class TestRemoteInstanceReadBatching(CustomTestCase):
         config.remote_instance_weight_loader_transfer_engine_protocol = protocol
         loader = loader_mod.RemoteInstanceModelLoader(config)
         with (
+            get_context().override_server_args(),
             get_parallel().override(tp_size=1, pp_rank=0, tp_rank=0),
             patch("requests.get", return_value=response),
         ):

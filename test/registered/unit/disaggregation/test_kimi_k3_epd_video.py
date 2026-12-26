@@ -14,7 +14,6 @@ import pickle
 import shutil
 import subprocess
 import tempfile
-import weakref
 from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -50,8 +49,6 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     ImagesReadyReq,
     MaterializeImagesReq,
 )
-from sglang.srt.managers.req_types import MultimodalInputs  # noqa: E402
-from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ReqState,
     TokenizerManager,
@@ -72,7 +69,7 @@ from sglang.srt.multimodal.processors.kimi_k3 import (  # noqa: E402
 )
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.utils import ImageData  # noqa: E402
+from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -844,7 +841,7 @@ def _make_exotic_videos() -> dict[str, bytes]:
 
 
 def _cpu_fake_gpu_preprocess_k3_visual_items(
-    visual_items, resize_configs, _scale, _bias, patch_size, _bg_cfg
+    visual_items, resize_configs, preprocess_frames, patch_size
 ):
     from sglang.srt.multimodal.processors.kimi_k25 import _grid_thw_from_resize_config
 
@@ -867,7 +864,7 @@ def _run_full_mm_data_async(proc, image_data, prompt, req_obj):
     else:
         with (
             patch(
-                "sglang.srt.multimodal.processors.kimi_k3.torch.cuda.is_available",
+                "sglang.srt.multimodal.processors.kimi_k3.is_cuda",
                 return_value=True,
             ),
             patch(
@@ -888,7 +885,7 @@ def _assert_video_role_parity(
     modalities: list[str] | None = None,
 ):
     """Assert 100% bit-identical planning/identity across EPD P, non-EPD P, PD D, and E."""
-    from sglang.srt.utils.common import load_video
+    from sglang.srt.multimodal.media_io import load_video
 
     image_data = list(image_data or [])
     if modalities is None:

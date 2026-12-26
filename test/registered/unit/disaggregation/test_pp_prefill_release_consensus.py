@@ -1,161 +1,560 @@
-"""PP release consensus must include source drain, not only terminal polls."""
+"""PP prefill stages must release each transfer in the same iteration and the same way.
 
+Each PP stage sends the KV of its own layers, so its sender can conclude a
+transfer at a different time, or with a different result, than the other
+stages. PP0 decides from every stage's status in PPConsensusStore and forwards
+the decision; every stage applies it instead of its own local poll.
+"""
+
+import threading
+import time
 import unittest
+from collections import deque
+from functools import partial
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sglang.srt.disaggregation import prefill as prefill_mod
-from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.managers.scheduler_components.request_list import (
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.srt.disaggregation import prefill as prefill_module  # noqa: E402
+from sglang.srt.disaggregation import utils  # noqa: E402
+from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
+from sglang.srt.disaggregation.common.conn import (  # noqa: E402
+    CommonKVManager,
+    _pp_held_key,
+)
+from sglang.srt.disaggregation.common.transfer_lifetime import (  # noqa: E402
+    TransferLifetimeTracker,
+)
+from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.disaggregation.pp_consensus_store import (  # noqa: E402
+    PPConsensusStore,
+)
+from sglang.srt.disaggregation.prefill import (  # noqa: E402
+    SchedulerDisaggregationPrefillMixin,
+)
+from sglang.srt.disaggregation.utils import (  # noqa: E402
+    ABORT_REASON_DECODE,
+    ABORT_REASON_REQUEST,
+    ReqToMetadataIdxAllocator,
+    TransferBackend,
+    poll_and_all_reduce_transfer_release,
+)
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow  # noqa: E402
+from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     IndexedReqList,
     ListKind,
+    move,
 )
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import FakeReq
-from sglang.test.test_utils import CustomTestCase
+from sglang.srt.runtime_context import get_parallel  # noqa: E402
+from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.scheduler_test_utils import (  # noqa: E402
+    FakeReq,
+    leaving_retirer,
+)
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+
+
+class _PPGroup:
+    """In-process stand-in for the PP CPU group shared by both stages."""
+
+    def __init__(self):
+        self._broadcast = None
+        self._inflight = deque()
+        self.sends = 0
+
+    def broadcast_object(self, obj, src=0):
+        if obj is not None:
+            self._broadcast = obj
+        return self._broadcast
+
+    def send_object(self, obj, dst, async_send=False, tag=0):
+        self.sends += 1
+        self._inflight.append(obj)
+        return []
+
+    def recv_object(self, src, tag=0):
+        return self._inflight.popleft()
 
 
 class _Sender:
-    def __init__(self, poll, *, pending=False):
-        self.status = poll
-        self.lifetime = TransferLifetimeTracker()
-        self.lifetime.open(1)
-        if pending:
-            self.lifetime.try_acquire(1)
-        self.abort_calls = 0
-        self.abort_error = None
+    """Reads the stage's real store the way CommonKVSender does."""
+
+    def __init__(self, kv_mgr, room):
+        self.kv_mgr = kv_mgr
+        self.bootstrap_room = room
+        self.local_polls = 0
 
     def poll(self):
-        return self.status
+        self.local_polls += 1
+        return self.kv_mgr.request_status[self.bootstrap_room]
+
+    def poll_pp_release(self):
+        return CommonKVManager.check_status_pp_release(self.kv_mgr, self.bootstrap_room)
+
+    def failed_by_requested_abort(self):
+        return CommonKVManager._failed_by_requested_abort_pp(
+            self.kv_mgr, self.bootstrap_room
+        )
+
+    def clear(self):
+        pass
+
+    def failure_exception(self):
+        raise RuntimeError(self.kv_mgr.failure_records.get(self.bootstrap_room))
+
+    def get_transfer_metric(self):
+        return None
+
+
+class _LeasedSender(_Sender):
+    def __init__(self, manager, room):
+        super().__init__(manager, room)
+        self.lifetime = TransferLifetimeTracker()
+        self.lifetime.open(room)
+        self.abort_error = None
 
     def abort(self):
-        self.abort_calls += 1
         if self.abort_error:
             raise self.abort_error
-        self.lifetime.close(1)
-        self.status = KVPoll.Failed
+        self.lifetime.close(self.bootstrap_room)
 
     def is_source_release_safe(self):
-        return self.lifetime.is_drained(1)
+        return self.lifetime.is_drained(self.bootstrap_room)
 
 
-def _req(rid, sender, *, gpu_pending=False):
-    return FakeReq(
-        rid=rid,
-        disagg_kv_sender=sender,
-        finished_reason=None,
-        to_finish=None,
-        gpu_pending=gpu_pending,
-    )
+class _Stage(SchedulerDisaggregationPrefillMixin):
+    """One prefill PP stage running the real transfer-queue release path."""
 
-
-class _Scheduler(SchedulerPPMixin, SchedulerDisaggregationPrefillMixin):
-    def __init__(self, reqs, *, first=True):
+    def __init__(self, pp_rank, pp_group):
+        self.pp_rank = pp_rank
+        self.store = PPConsensusStore(2, pp_rank, pp_group)
+        self.kv_mgr = SimpleNamespace(
+            request_status=self.store,
+            failure_records={},
+            failure_lock=threading.Lock(),
+            _status_lock=threading.Lock(),
+            deferred_bootstrap=None,
+        )
+        self.kv_mgr._room_awaits_release = partial(
+            CommonKVManager._room_awaits_release, self.kv_mgr
+        )
+        self.pp_group = SimpleNamespace(
+            recv_object=pp_group.recv_object, send_object=pp_group.send_object
+        )
+        self.pp_transfer_poll_send_window = PPSyncSendWindow(rounds=1)
+        self.attn_cp_cpu_group = self.attn_tp_cpu_group = None
+        self.disaggregation_mode = DisaggregationMode.PREFILL
+        self.transfer_backend = TransferBackend.MOONCAKE
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
-        self.disagg_prefill_transfer_queue.join(reqs)
-        self.pp_group = SimpleNamespace(is_first_rank=first)
-        self.attn_tp_cpu_group = object()
-        self.attn_cp_cpu_group = object()
-        self._pp_recv_pyobj_from_prev_stage = Mock(return_value={})
+        self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(4)
+        self.request_retirer = leaving_retirer()
+        self.metrics_reporter = SimpleNamespace(enable_metrics=True)
+        self.metrics_collector = Mock()
+        self.scheduler_stage_metrics = None
+        self.streamed = []
+        self.output_streamer = SimpleNamespace(
+            stream_output=lambda reqs, *args: self.streamed.extend(
+                (req.rid, req.finished_reason) for req in reqs
+            )
+        )
+        self._release_mm_inputs = lambda req: None
 
-    def has_pending_prefill_result(self, req):
-        return req.gpu_pending
+    def release(self):
+        # Both stages share one process; scope the parallel place per stage.
+        with get_parallel().override(pp_rank=self.pp_rank, pp_size=2, tp_rank=0):
+            return self.process_disagg_prefill_transfer_queue()
+
+    def transfer(self, rid, room, status=KVPoll.Transferring):
+        self.store[room] = status
+        req = FakeReq(
+            rid=rid,
+            bootstrap_room=room,
+            bootstrap_host=prefill_module.FAKE_BOOTSTRAP_HOST,
+            metadata_buffer_index=self.req_to_metadata_buffer_idx_allocator.alloc(),
+            pending_bootstrap=False,
+            inflight_steps=0,
+            to_finish=None,
+            finished_reason=None,
+            return_logprob=False,
+            return_routed_experts=False,
+            disagg_kv_sender=_Sender(self.kv_mgr, room),
+            time_stats=SimpleNamespace(
+                set_prefill_kv_transfer_finish_time=lambda: None,
+                set_completion_time=lambda: None,
+                trace_ctx=SimpleNamespace(abort=lambda **kw: None),
+            ),
+        )
+        req.finish_outside_step = lambda reason: setattr(req, "finished_reason", reason)
+        move([req], self.disagg_prefill_transfer_queue)
+        return req
+
+    def fail(self, room, reason):
+        """Fail a room the way a backend does: record the reason, then mark Failed."""
+        CommonKVManager.record_failure(self.kv_mgr, room, reason)
+        self.store[room] = KVPoll.Failed
+
+
+def _classify(req, message, status_code=None):
+    # A real transfer error carries a 500; a requested abort carries none.
+    req.finished_reason = (
+        "error" if status_code == HTTPStatus.INTERNAL_SERVER_ERROR else "abort"
+    )
 
 
 class TestPPPrefillReleaseConsensus(CustomTestCase):
     def setUp(self):
-        super().setUp()
-        # The production status/source gating runs unchanged; only distributed
-        # communication is local so this regression test needs no processes.
-        self.poll_patch = patch.object(
-            prefill_mod,
-            "poll_and_all_reduce_attn_cp_tp_group",
-            side_effect=lambda senders, *_: [sender.poll() for sender in senders],
-        )
-        self.poll_mock = self.poll_patch.start()
-        self.addCleanup(self.poll_patch.stop)
-        self.reduce_patch = patch.object(prefill_mod.dist, "all_reduce")
-        self.reduce_mock = self.reduce_patch.start()
-        self.addCleanup(self.reduce_patch.stop)
+        self._patches = [
+            patch.object(utils, "_all_reduce_polls", lambda polls, group: polls),
+            patch.object(prefill_module, "prepare_abort", _classify),
+        ]
+        for p in self._patches:
+            p.start()
+        self.pp_group = _PPGroup()
+        self.pp0 = _Stage(0, self.pp_group)
+        self.pp1 = _Stage(1, self.pp_group)
+
+    def tearDown(self):
+        self.pp1.store.close()
+        self.pp0.store.close()
+        for p in self._patches:
+            p.stop()
+
+    def _replicated(self, key, expected):
+        deadline = time.monotonic() + 2
+        while self.pp0.store.collect(key) != expected:
+            self.assertLess(time.monotonic(), deadline, f"{key} not replicated")
+            time.sleep(0.01)
+
+    def _iterate(self):
+        """One scheduler iteration: PP0 decides and forwards, PP1 applies."""
+        return self.pp0.release(), self.pp1.release()
+
+    def _both(self, rid, room):
+        return self.pp0.transfer(rid, room), self.pp1.transfer(rid, room)
+
+    def _leased_pair(self, room=1):
+        reqs = self._both("leased", room)
+        for stage, req in zip((self.pp0, self.pp1), reqs):
+            req.disagg_kv_sender = _LeasedSender(stage.kv_mgr, room)
+            stage.store[room] = KVPoll.Success
+        self._replicated(room, [KVPoll.Success] * 2)
+        return reqs
+
+    def _finish_vote(self, reqs, *, failed):
+        # The last stage's vote first has to replicate; PP0 must not block on it.
+        self._replicated("source-drained:1:1", [1, 1])
+        self.assertEqual(self._iterate(), ([reqs[0]], [reqs[1]]))
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(len(stage.streamed), 1)
+            self.assertEqual(stage.streamed[0][1] == "error", failed)
+            self.assertEqual(
+                stage.req_to_metadata_buffer_idx_allocator.available_size(), 4
+            )
+            self.assertNotIn("source-drained:1:1", stage.store)
 
     def test_no_stage_publishes_release_until_blocked_source_drains(self):
-        first_sender = _Sender(KVPoll.Failed, pending=True)
-        last_sender = _Sender(KVPoll.Failed)
-        first = _Scheduler([_req("request-a", first_sender)])
-        last = _Scheduler([_req("request-a", last_sender)], first=False)
-
-        initial_ids = first._pp_pd_get_prefill_transferred_ids()
-        last._pp_recv_pyobj_from_prev_stage.return_value = initial_ids
-        self.assertEqual(initial_ids, {})
-        self.assertEqual(last._pp_pd_get_prefill_transferred_ids(), {})
-        self.assertTrue(first_sender.lifetime.is_closed(1))
-        self.assertEqual(len(first.disagg_prefill_transfer_queue), 1)
-        self.assertEqual(len(last.disagg_prefill_transfer_queue), 1)
-
-        first_sender.lifetime.release(1)
-        drained_ids = first._pp_pd_get_prefill_transferred_ids()
-        last._pp_recv_pyobj_from_prev_stage.return_value = drained_ids
-        self.assertEqual(drained_ids, {"request-a": True})
-        self.assertEqual(
-            last._pp_pd_get_prefill_transferred_ids(), {"request-a": True}
-        )
+        reqs = self._leased_pair()
+        self.pp0.fail(1, "transfer error")
+        lifetime = reqs[0].disagg_kv_sender.lifetime
+        self.assertTrue(lifetime.try_acquire(1))
+        self.assertEqual(self._iterate(), ([], []))
+        self.assertTrue(lifetime.is_closed(1))
+        self._replicated("source-drained:1:1", [None, 1])
+        self.assertEqual(self._iterate(), ([], []))
+        lifetime.release(1)
+        self.assertEqual(self._iterate(), ([], []))
+        self._finish_vote(reqs, failed=True)
 
     def test_later_stage_with_pending_write_rejects_upstream_release_id(self):
-        sender = _Sender(KVPoll.Failed, pending=True)
-        stage = _Scheduler([_req("request-a", sender)], first=False)
-        stage._pp_recv_pyobj_from_prev_stage.return_value = {"request-a": False}
-        self.assertEqual(stage._pp_pd_get_prefill_transferred_ids(), {})
-        sender.lifetime.release(1)
-        # This stage failed, so the merged outcome is failed.
-        self.assertEqual(
-            stage._pp_pd_get_prefill_transferred_ids(), {"request-a": True}
-        )
+        reqs = self._leased_pair()
+        self.pp1.fail(1, "transfer error")
+        self._replicated(1, [KVPoll.Success, KVPoll.Failed])
+        lifetime = reqs[1].disagg_kv_sender.lifetime
+        self.assertTrue(lifetime.try_acquire(1))
+        self.assertEqual(self._iterate(), ([], []))
+        self.assertEqual(self._iterate(), ([], []))
+        lifetime.release(1)
+        self.assertEqual(self._iterate(), ([], []))
+        self._finish_vote(reqs, failed=True)
 
     def test_tp_peer_failure_closes_local_producer_before_drain_vote(self):
-        sender = _Sender(KVPoll.Transferring, pending=True)
-        stage = _Scheduler([_req("request-a", sender)])
-        self.poll_mock.side_effect = lambda *_: [KVPoll.Failed]
-        self.assertEqual(stage._pp_pd_get_prefill_transferred_ids(), {})
-        self.assertEqual(sender.abort_calls, 1)
-        self.assertTrue(sender.lifetime.is_closed(1))
-        self.assertFalse(sender.lifetime.try_acquire(1))
-        sender.lifetime.release(1)
-        self.assertEqual(
-            stage._pp_pd_get_prefill_transferred_ids(), {"request-a": True}
-        )
+        reqs = self._leased_pair()
+        lifetime = reqs[0].disagg_kv_sender.lifetime
+        self.assertTrue(lifetime.try_acquire(1))
+        with patch.object(
+            utils, "all_reduce_attn_tp_cp", side_effect=[[KVPoll.Failed], [0]]
+        ):
+            self.assertEqual(self._iterate(), ([], []))
+        self.assertTrue(lifetime.is_closed(1))
+        self.assertFalse(lifetime.try_acquire(1))
+        lifetime.release(1)
+        self.assertEqual(self._iterate(), ([], []))
+        self._finish_vote(reqs, failed=True)
 
     def test_pending_gpu_result_is_not_published_even_after_transport_drains(self):
-        req = _req("request-a", _Sender(KVPoll.Success), gpu_pending=True)
-        stage = _Scheduler([req])
-        self.assertEqual(stage._pp_pd_get_prefill_transferred_ids(), {})
-        req.gpu_pending = False
-        self.assertEqual(
-            stage._pp_pd_get_prefill_transferred_ids(), {"request-a": False}
-        )
+        reqs = self._leased_pair()
+        reqs[1].inflight_steps = 1
+        self.assertEqual(self._iterate(), ([], []))
+        self.assertEqual(self._iterate(), ([], []))
+        reqs[1].inflight_steps = 0
+        self.assertEqual(self._iterate(), ([], []))
+        self._finish_vote(reqs, failed=False)
 
     def test_failed_local_cancel_cannot_publish_optimistic_drained_state(self):
-        sender = _Sender(KVPoll.Failed)
+        reqs = self._leased_pair()
+        self.pp0.fail(1, "transfer error")
+        sender = reqs[1].disagg_kv_sender
         sender.abort_error = RuntimeError("cancel failed")
-        stage = _Scheduler([_req("request-a", sender)])
-        with self.assertLogs(prefill_mod.logger, level="ERROR"):
-            self.assertEqual(stage._pp_pd_get_prefill_transferred_ids(), {})
+        with self.assertLogs(prefill_module.logger, level="ERROR"):
+            self.assertEqual(self._iterate(), ([], []))
+            self.assertEqual(self._iterate(), ([], []))
         sender.abort_error = None
-        self.assertEqual(
-            stage._pp_pd_get_prefill_transferred_ids(), {"request-a": True}
-        )
+        self.assertEqual(self._iterate(), ([], []))
+        self._finish_vote(reqs, failed=True)
 
     def test_empty_stage_receives_pp_message_without_tp_cp_collectives(self):
-        stage = _Scheduler([], first=False)
-        stage._pp_recv_pyobj_from_prev_stage.return_value = {"request-a": False}
-        self.assertEqual(stage._pp_pd_get_prefill_transferred_ids(), {})
-        stage._pp_recv_pyobj_from_prev_stage.assert_called_once_with()
-        self.poll_mock.assert_not_called()
-        self.reduce_mock.assert_not_called()
+        # U keeps queues aligned. A stage with no new polls still receives the
+        # pending vote decision, without doing PP0's TP/CP collectives itself.
+        reqs = self._leased_pair()
+        self.assertEqual(self._iterate(), ([], []))
+        self._replicated("source-drained:1:1", [1, 1])
+        self.assertEqual(self.pp0.release(), [reqs[0]])
+        with patch.object(utils, "_all_reduce_polls", side_effect=AssertionError):
+            self.assertEqual(self.pp1.release(), [reqs[1]])
+        self.assertFalse(self.pp_group._inflight)
+
+    def test_release_waits_for_every_stage_then_frees_together(self):
+        self._both("x", 8)
+        self.pp0.store[8] = KVPoll.Success
+        self._replicated(8, [KVPoll.Success, KVPoll.Transferring])
+
+        # PP1's transfer is still running: neither stage releases.
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(len(stage.disagg_prefill_transfer_queue), 1)
+            self.assertEqual(stage.streamed, [])
+
+        self.pp1.store[8] = KVPoll.Success
+        self._replicated(8, [KVPoll.Success, KVPoll.Success])
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(list(stage.disagg_prefill_transfer_queue), [])
+            self.assertEqual([rid for rid, _ in stage.streamed], ["x"])
+            self.assertEqual(
+                stage.req_to_metadata_buffer_idx_allocator.available_size(), 4
+            )
+
+    def test_late_local_conclusion_waits_for_pp0(self):
+        _, req1 = self._both("x", 10)
+        self._replicated(10, [KVPoll.Transferring] * 2)
+
+        self.pp0.release()
+        # PP1 concludes locally after PP0 already decided "not yet".
+        self.pp1.store[10] = KVPoll.Success
+        self.pp1.release()
+
+        self.assertEqual(list(self.pp1.disagg_prefill_transfer_queue), [req1])
+        self.assertEqual(self.pp1.streamed, [])
+        # The local poll that fires conclusion side effects only runs on release.
+        self.assertEqual(req1.disagg_kv_sender.local_polls, 0)
+
+        self.pp0.store[10] = KVPoll.Success
+        self._replicated(10, [KVPoll.Success] * 2)
+        self._iterate()
+        self.assertEqual(self.pp1.streamed, [("x", req1.finished_reason)])
+        self.assertEqual(req1.disagg_kv_sender.local_polls, 1)
+
+    def test_failure_on_one_stage_carries_its_classification_everywhere(self):
+        """A stage that succeeded locally must not report a 500 for a request
+        another stage saw aborted; it concludes with the agreed classification."""
+        for room, reason, expected in (
+            (20, ABORT_REASON_DECODE, "abort"),
+            (21, ABORT_REASON_REQUEST, "abort"),
+            (22, "Failed to send kv chunk", "error"),
+        ):
+            with self.subTest(reason=reason):
+                self.pp0.streamed.clear()
+                self.pp1.streamed.clear()
+                self._both("x", room)
+                self.pp0.store[room] = KVPoll.Success
+                self.pp1.fail(room, reason)
+                self._replicated(room, [KVPoll.Success, KVPoll.Failed])
+
+                self._iterate()
+
+                # PP0 succeeded locally and holds no reason, yet concludes
+                # the request the way PP1 saw it.
+                self.assertEqual(self.pp0.streamed, [("x", expected)])
+                self.assertEqual(self.pp1.streamed, [("x", expected)])
+                self.assertEqual(list(self.pp0.disagg_prefill_transfer_queue), [])
+                self.assertEqual(list(self.pp1.disagg_prefill_transfer_queue), [])
+
+    def test_real_error_on_any_stage_outranks_an_abort_on_another(self):
+        """One stage's transfer error must not be hidden by an abort on another."""
+        self._both("x", 13)
+        self.pp0.fail(13, ABORT_REASON_REQUEST)
+        self.pp1.fail(13, "Failed to send kv chunk")
+        self._replicated(13, [KVPoll.Failed, KVPoll.Failed])
+
+        self._iterate()
+
+        self.assertEqual(self.pp0.streamed, [("x", "error")])
+        self.assertEqual(self.pp1.streamed, [("x", "error")])
+        self.pp0.metrics_collector.increment_transfer_failed_reqs.assert_called_once()
+
+    def test_requested_abort_is_not_counted_as_transfer_failure(self):
+        """A requested abort must not inflate the transfer-failure metric."""
+        self._both("x", 14)
+        self.pp0.store[14] = KVPoll.Success
+        self.pp1.fail(14, ABORT_REASON_DECODE)
+        self._replicated(14, [KVPoll.Success, KVPoll.Failed])
+
+        self._iterate()
+
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(stage.streamed, [("x", "abort")])
+            stage.metrics_collector.increment_transfer_failed_reqs.assert_not_called()
+
+    def test_failure_waits_for_every_stage_to_conclude(self):
+        # One stage failed the room while the other stage's transfer worker
+        # still sends from (and into) its pages: no stage may free the KV yet.
+        for room, failed, sending in (
+            (30, self.pp0, self.pp1),
+            (31, self.pp1, self.pp0),
+        ):
+            with self.subTest(failed_stage=failed.pp_rank):
+                self.pp0.streamed.clear()
+                self.pp1.streamed.clear()
+                self._both("x", room)
+                failed.fail(room, ABORT_REASON_REQUEST)
+                expected = [KVPoll.Transferring] * 2
+                expected[failed.pp_rank] = KVPoll.Failed
+                self._replicated(room, expected)
+
+                self._iterate()
+                for stage in (self.pp0, self.pp1):
+                    self.assertEqual(len(stage.disagg_prefill_transfer_queue), 1)
+                    self.assertEqual(stage.streamed, [])
+
+                # The sending stage concludes: both stages release together.
+                sending.store[room] = KVPoll.Success
+                expected[sending.pp_rank] = KVPoll.Success
+                self._replicated(room, expected)
+                self._iterate()
+                for stage in (self.pp0, self.pp1):
+                    self.assertEqual(list(stage.disagg_prefill_transfer_queue), [])
+                    self.assertEqual(stage.streamed, [("x", "abort")])
+
+    @staticmethod
+    def _count_staging(mgr):
+        """Give a stage's manager the real staging counts and their PP sync."""
+        mgr.defer_decode_allocation = False
+        mgr._staging_outstanding = {}
+        mgr._staging_lock = threading.Lock()
+        for name in (
+            "staging_holds_success",
+            "_add_staging_outstanding",
+            "_pop_staging_outstanding",
+            "_sync_staging_held",
+        ):
+            setattr(mgr, name, partial(getattr(CommonKVManager, name), mgr))
+
+    def test_success_waits_for_staging_chunks_on_every_stage(self):
+        # A stage holds Success while its staging chunks are outstanding; PP0
+        # must see PP1's hold through the store.
+        for stage in (self.pp0, self.pp1):
+            self._count_staging(stage.kv_mgr)
+        self._both("x", 40)
+        self.pp1.kv_mgr._add_staging_outstanding(40, 1)
+        self.pp0.store[40] = KVPoll.Success
+        self.pp1.store[40] = KVPoll.Success
+        self._replicated(40, [KVPoll.Success, KVPoll.Success])
+
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(len(stage.disagg_prefill_transfer_queue), 1)
+
+        self.pp1.kv_mgr._add_staging_outstanding(40, -1)
+        self._replicated(_pp_held_key(40), [None, 0])
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(list(stage.disagg_prefill_transfer_queue), [])
+            self.assertEqual([rid for rid, _ in stage.streamed], ["x"])
+
+    def test_every_staging_count_change_syncs_the_held_flag(self):
+        mgr = self.pp1.kv_mgr
+        self._count_staging(mgr)
+        self.pp1.store[41] = KVPoll.Transferring
+        for release in (
+            lambda: mgr._add_staging_outstanding(41, -1),
+            lambda: mgr._pop_staging_outstanding(41),
+        ):
+            mgr._add_staging_outstanding(41, 1)
+            self.assertEqual(self.pp1.store[_pp_held_key(41)], 1)
+            release()
+            self.assertEqual(self.pp1.store[_pp_held_key(41)], 0)
+        # A guarded decrement of a room that is no longer counted leaves it
+        # uncounted, instead of recording -1.
+        mgr._pop_staging_outstanding(41)
+        self.assertEqual(mgr._add_staging_outstanding(41, -1, if_counted=True), 0)
+        self.assertNotIn(41, mgr._staging_outstanding)
+
+
+class _LocalSender:
+    def __init__(self, poll, abort=False):
+        self._poll = poll
+        self._abort = abort
+
+    def poll(self):
+        return self._poll
+
+    def failed_by_requested_abort(self):
+        return self._abort
+
+
+class TestTransferReleaseClassification(CustomTestCase):
+    def test_requested_aborts_without_pp(self):
+        senders = [
+            _LocalSender(KVPoll.Success),
+            _LocalSender(KVPoll.Transferring),
+            _LocalSender(KVPoll.Failed, abort=True),
+            _LocalSender(KVPoll.Failed, abort=False),
+        ]
+        with patch.object(utils, "_all_reduce_polls", lambda polls, group: polls):
+            polls, requested_aborts = poll_and_all_reduce_transfer_release(
+                senders, None, None
+            )
+        self.assertEqual(
+            polls,
+            [KVPoll.Success, KVPoll.Transferring, KVPoll.Failed, KVPoll.Failed],
+        )
+        self.assertEqual(requested_aborts, {2})
+
+    def test_tp_peer_error_outranks_local_abort(self):
+        """A TP peer's transfer error must win over this rank's own abort."""
+        with patch.object(utils, "_all_reduce_polls", lambda f, group: [0] * len(f)):
+            _, requested_aborts = poll_and_all_reduce_transfer_release(
+                [_LocalSender(KVPoll.Failed, abort=True)], None, None
+            )
+        self.assertEqual(requested_aborts, frozenset())
+
+    def test_no_failure_reduces_only_the_polls(self):
+        """A step without a failed transfer must cost exactly main's two poll
+        reductions; the abort reduction only runs once a failure is agreed."""
+        reduce = Mock(side_effect=lambda polls, group: polls)
+        with patch.object(utils, "_all_reduce_polls", reduce):
+            _, requested_aborts = poll_and_all_reduce_transfer_release(
+                [_LocalSender(KVPoll.Success), _LocalSender(KVPoll.Transferring)],
+                None,
+                None,
+            )
+        self.assertEqual(requested_aborts, frozenset())
+        self.assertEqual(reduce.call_count, 2)
 
 
 if __name__ == "__main__":

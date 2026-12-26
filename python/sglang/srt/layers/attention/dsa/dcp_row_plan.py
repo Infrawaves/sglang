@@ -17,7 +17,7 @@ import torch
 
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils.common import async_h2d
+from sglang.srt.utils.device import async_h2d
 
 
 class DcpRowPlan(msgspec.Struct, frozen=True):

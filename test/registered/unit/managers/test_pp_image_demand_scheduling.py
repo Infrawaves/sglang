@@ -77,6 +77,7 @@ from sglang.srt.managers.scheduler_components.output_sender import (  # noqa: E4
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     IndexedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.mem_cache.base_prefix_cache import (  # noqa: E402
@@ -84,11 +85,13 @@ from sglang.srt.mem_cache.base_prefix_cache import (  # noqa: E402
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey  # noqa: E402
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX  # noqa: E402
 from sglang.srt.multimodal.demand_preprocess import ImageDemandStatus  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.runtime_context import get_disagg  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.session.session_controller import Session, SessionController  # noqa: E402
 
@@ -165,6 +168,11 @@ class _StageReq:
         self.full_untruncated_fill_ids = array("q", self.origin_input_ids)
         self.extra_key = None
         self.cache_salt = None
+        self._user_cache_salt = None
+        self.media_prefix_identity = EMPTY_MEDIA_PREFIX
+        self.owner_list = None
+        self.disagg_kv_sender = Mock()
+        self.pending_bootstrap = False
         self.to_finish = None
         self.finished_reason = None
         self.kv = SimpleNamespace(holds_kv=False)
@@ -218,11 +226,11 @@ def _make_stage_scheduler(
     sched = object.__new__(Scheduler)
     sched._image_demand_reqs = weakref.WeakValueDictionary()
     sched._pp_images_ready_relay = {}
-    sched.disaggregation_mode = DisaggregationMode.PREFILL
+    sched.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
     sched.waiting_queue = IndexedReqList(ListKind.WAITING)
     sched.disagg_prefill_bootstrap_queue = SimpleNamespace(queue=[])
     sched.beam_coordinator = SimpleNamespace(retire_group=Mock())
-    sched.queue_aborted_prefill_transfer = Mock()
+    sched.queue_aborted_prefill_transfer = Mock(wraps=sched.queue_aborted_prefill_transfer)
     sched.pp_group = SimpleNamespace(
         is_first_rank=(pp_rank == 0),
         is_last_rank=(pp_rank == pp_size - 1),
@@ -243,7 +251,7 @@ def _make_stage_scheduler(
     sched.tree_cache = SimpleNamespace(
         get_prefetch_prefix_hint=lambda handle: storage_hint,
         peek_prefix_len=Mock(return_value=peek_prefix),
-        swa_reprefill_tail_tokens=lambda req: 0,
+        window_reprefill_tail_tokens=lambda req: 0,
         is_eagle=False,
     )
     return sched
@@ -501,7 +509,7 @@ def test_pp2_failure_paths_retire_both_stages_identically(failure_kind: str):
     reqs = [_StageReq(f"rid-fail-{failure_kind}", spans) for _ in range(2)]
     for sched, req in zip(stages, reqs):
         sched._register_image_demand(req, ticket=5)
-        sched.waiting_queue.join([req])
+        move([req], sched.waiting_queue)
         with _stage_topology(0 if sched is stages[0] else 1, 2):
             assert req.mm_demand.blocks(0)
             failures = []
@@ -541,7 +549,10 @@ def test_pp2_failure_paths_retire_both_stages_identically(failure_kind: str):
         assert req.mm_demand.status == [ImageDemandStatus.FAILED, ImageDemandStatus.FAILED]
         assert req.mm_demand.status_code == expected_status_code
         assert expected_substr in req.mm_demand.error_msg
-        with _stage_topology(r, 2):
+        with (
+            _stage_topology(r, 2),
+            get_disagg().override(disaggregation_mode="prefill"),
+        ):
             assert req.mm_demand.blocks(0)
             failures = []
             sched._await_demand_images(req, failures)
@@ -549,6 +560,8 @@ def test_pp2_failure_paths_retire_both_stages_identically(failure_kind: str):
             sched._abort_demand_image_failures(failures)
         sched.queue_aborted_prefill_transfer.assert_called_once_with(req)
         assert len(sched.waiting_queue) == 0
+        assert list(sched.disagg_prefill_transfer_queue) == [req]
+        assert req.finished_reason.status_code == expected_status_code
 
 
 # ---------------------------------------------------------------------------
@@ -655,7 +668,7 @@ def test_pp_session_image_append_preserves_text_prefix_hit(materialized):
     caches = [RadixCache.create_simulated() for _ in sessions]
     for session, cache in zip(sessions, caches):
         text = session.create_req(tokenized_turn("text", [1] * 16), None, 128)
-        text.request_finish(FINISH_LENGTH(0))
+        text.finish_outside_step(FINISH_LENGTH(0))
         session.finish_req(text)
         cache.insert(
             InsertParams(key=RadixKey(text.origin_input_ids, cache_salt=text.cache_salt))
@@ -681,11 +694,18 @@ def test_pp_session_image_append_preserves_text_prefix_hit(materialized):
     ):
         for rank, (session, stage) in enumerate(zip(sessions, stages)):
             local = session.create_req(wire, None, 128)
+            assert local.to_finish is None
             inputs = wire.mm_inputs
             if isinstance(inputs, MultimodalProcessorOutput):
                 inputs = MultimodalInputs.from_processor_output(inputs)
-            inputs = SessionController.with_session_mm_offsets(wire, local, inputs)
+            prefix_len = len(local.origin_input_ids) - len(wire.input_ids)
+            expected_offsets = SessionController.with_session_mm_offsets(
+                wire, local, inputs
+            ).mm_items[0].offsets
+            inputs = SessionController.copy_mm_inputs_for_session(inputs)
             assert stage._try_apply_padded_mm_input_ids(wire, local, inputs)
+            SessionController.adjust_mm_offsets(prefix_len, inputs, local.origin_input_ids)
+            assert inputs.mm_items[0].offsets == expected_offsets == [(16, 23)]
             local.extend_image_inputs(inputs)
             local_requests.append(local)
             if rank == 0:
@@ -852,6 +872,9 @@ def test_pp_relay_works_when_called_from_event_loop_pp_disagg_prefill_order():
     s0.session_controller = SimpleNamespace(maybe_reap=Mock())
     s0.flush_wrapper = SimpleNamespace(check_pending=Mock())
     s0.external_corpus_manager = None
+    s0.enable_unified_cache_external_linker = False
+    s0.kv_release_gate = None
+    s0.checkpoint_manager = SimpleNamespace(check_pending=Mock())
     s0._request_dispatcher = lambda req: s0.handle_images_ready(req)
     with (
         _stage_topology(0, 2),

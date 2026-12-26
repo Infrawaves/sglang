@@ -18,6 +18,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLADecodeMetadata,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
@@ -254,6 +255,7 @@ class MockModelRunner:
             (),
             {
                 "size": max_bs,
+                "row_width": max_ctx,
                 "req_to_token": req_to_token,
             },
         )
@@ -270,6 +272,17 @@ class MockModelRunner:
             enable_memory_saver=False,
         )
         self.hisparse_coordinator = None
+        self.model = torch.nn.Module()
+        self.max_running_requests = max_bs
+        self.is_draft_worker = False
+        self.sliding_window_size = None
+        self.runner_ids = RunnerIds(
+            req_to_token=req_to_token,
+            token_to_kv_pool_allocator=None,
+            token_to_kv_pool=self.token_to_kv_pool,
+            page_size=self.page_size,
+            device=self.device,
+        )
 
 
 def compare_outputs(trtllm_out, reference_out, tolerance=1e-2):
@@ -440,6 +453,7 @@ class TestTRTLLMMLA(CustomTestCase):
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens.cpu(),
         )
+        model_runner.runner_ids.bind_own_plan(fb)
         # Publish backend for RadixAttention dispatch.
         set_forward_context(ForwardContext(attn_backend=backend))
 
@@ -1039,6 +1053,7 @@ class TestTRTLLMMLA(CustomTestCase):
             spec_info=None,
         )
         backend.init_forward_metadata_out_graph(capture_fb, in_capture=True)
+        backend.init_forward_metadata_in_graph(capture_fb)
 
         # Verify capture metadata
         key = (batch_size, ForwardMode.DECODE)
@@ -1064,10 +1079,12 @@ class TestTRTLLMMLA(CustomTestCase):
             spec_info=None,
         )
         backend.init_forward_metadata_out_graph(replay_fb)
+        backend.init_forward_metadata_in_graph(replay_fb)
 
         # Verify replay updated the metadata
         replay_metadata = backend.forward_decode_metadata
         self.assertIsNotNone(replay_metadata)
+        torch.testing.assert_close(replay_metadata.seq_lens_k, new_seq_lens.int())
 
     def test_metadata_consistency_across_calls(self):
         """Test metadata consistency across multiple forward calls."""
@@ -1172,6 +1189,7 @@ class TestTRTLLMMLA(CustomTestCase):
                         attn_attend_prefix_cache=False,
                         mha_return_lse=False,
                     )
+                    model_runner.runner_ids.bind_own_plan(fb)
                     # Publish backend for RadixAttention dispatch.
                     set_forward_context(ForwardContext(attn_backend=backend))
 
@@ -1266,7 +1284,7 @@ class TestTRTLLMMLA(CustomTestCase):
         """Test TRTLLM MLA Triton kernels: pad_draft_extend_query_kernel and unpad_draft_extend_output_kernel."""
 
         # Import the kernels
-        from sglang.srt.layers.attention.trtllm_mla_backend import (
+        from sglang.kernels.ops.attention.pad import (
             pad_draft_extend_query_kernel,
             unpad_draft_extend_output_kernel,
         )

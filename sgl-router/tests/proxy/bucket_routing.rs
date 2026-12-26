@@ -68,6 +68,7 @@ fn build_app_context(
             decode_policy: Default::default(),
             dp_aware: false,
             dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
             load_based_metric: Default::default(),
             load_based_token_gate: Default::default(),
             bucket_config: Some(bucket_config),
@@ -263,6 +264,7 @@ fn set_native_load_with_waiting(
                 total_prefill_busy_us: 1,
                 total_prefill_input_tokens: None,
             }),
+            telemetry: None,
         },
         Instant::now(),
     );

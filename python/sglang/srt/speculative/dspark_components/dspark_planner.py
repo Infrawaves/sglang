@@ -11,7 +11,11 @@ from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
     compute_sort_survival,
 )
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.dp_attention import (
+    get_dp_tp_group,
+    is_dp_attention_enabled,
+    require_mlp_tp_gather,
+)
 from sglang.srt.managers.overlap_utils import (
     CONFIDENCE_RELAY_RING_LAG,
     FutureMap,
@@ -21,7 +25,6 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.dflash_utils import apply_dflash_verify_logits_adjustments
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsAdditiveCostTable,
     SpsCostTable,
@@ -41,7 +44,6 @@ from sglang.srt.speculative.ragged_verify import (
     round_up_grid,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
-from sglang.srt.utils.common import require_mlp_tp_gather
 from sglang.srt.utils.invariants import (
     Bucket,
     Invariant,
@@ -86,6 +88,7 @@ class DSparkVerifyPlanner:
         tp_rank: int,
         verify_num_draft_tokens: int,
         tp_sync: SpecTpSync,
+        online_confidence: bool = False,
     ) -> None:
         self.draft_model = draft_model
         self.gamma = gamma
@@ -98,6 +101,7 @@ class DSparkVerifyPlanner:
         )
 
         self._confidence_head = getattr(self.draft_model, "confidence_head", None)
+        self._online_confidence = online_confidence
 
         sts_path = get_spec().speculative_dspark_confidence_sts_path
         if sts_path and self._confidence_head is not None:
@@ -133,7 +137,8 @@ class DSparkVerifyPlanner:
             if tp_rank == 0:
                 logger.warning(
                     "DSpark STS calibration path given but no confidence head present "
-                    "(static mode / head-less checkpoint); ignoring %s.",
+                    "(static mode, or the online acceptance estimator, which "
+                    "calibrates itself); ignoring %s.",
                     sts_path,
                 )
 
@@ -142,19 +147,15 @@ class DSparkVerifyPlanner:
         self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None
         self._dynamic_graph_tier = False
         self._dp_tier_gather_enabled = False
-        self._budget_tp_group = None
         self._is_verify_all = True
         self._uniform_layout_cache: dict = {}
         if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
-            if self._confidence_head is None:
+            if not self.carries_confidence:
                 raise ValueError(
                     f"DSpark ragged-verify mode {self._ragged_verify_mode.value!r} "
-                    f"schedules per-request verify lengths from the draft confidence "
-                    f"head, but this DSpark draft checkpoint has no confidence head -- "
-                    f"the checkpoint is wrong/incomplete (it ships no "
-                    f"enable_confidence_head + trained confidence_head weights). Use a "
-                    f"draft checkpoint that includes the confidence head, or run "
-                    f"SGLANG_RAGGED_VERIFY_MODE=static."
+                    f"schedules per-request verify lengths from draft confidences, but "
+                    f"the draft has neither a confidence head nor the online "
+                    f"acceptance estimator. Run SGLANG_RAGGED_VERIFY_MODE=static."
                 )
             sps_table = build_sps_cost_table(
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
@@ -164,9 +165,9 @@ class DSparkVerifyPlanner:
                 and is_uninitialized_sps_table(sps_table)
             )
             relay_lag_steps = (
-                0
-                if get_schedule().disable_overlap_schedule
-                else CONFIDENCE_RELAY_RING_LAG
+                CONFIDENCE_RELAY_RING_LAG
+                if get_schedule().launches_before_result
+                else 0
             )
             self._budget_planner = HostConfidenceBudgetPlanner(
                 sps_table=sps_table,
@@ -186,25 +187,10 @@ class DSparkVerifyPlanner:
                 and is_dp_attention_enabled()
                 and get_parallel().attn_cp_size == 1
                 and require_mlp_tp_gather()
-                and not get_schedule().disable_overlap_schedule
+                and get_schedule().launches_before_result
                 and get_parallel().pp_size == 1
                 and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
             )
-            if (
-                self.is_compact_mode
-                and not self._is_verify_all
-                and not self._dp_tier_gather_enabled
-            ):
-                # Match the group that participates in DSPARK_PLAN. The optional
-                # host budget decides whether that collective is reached at all.
-                parallel = get_parallel()
-                group = (
-                    parallel.attn_tp_group
-                    if is_dp_attention_enabled()
-                    else parallel.tp_group
-                )
-                if group.world_size > 1:
-                    self._budget_tp_group = group
             self._dp_budget_override_count = 0
             if tp_rank == 0:
                 sps_table_source = (
@@ -236,7 +222,7 @@ class DSparkVerifyPlanner:
 
     @property
     def carries_confidence(self) -> bool:
-        return self._confidence_head is not None
+        return self._confidence_head is not None or self._online_confidence
 
     @property
     def schedules_verify_budget(self) -> bool:
@@ -252,7 +238,13 @@ class DSparkVerifyPlanner:
 
     @property
     def is_verify_all(self) -> bool:
-        return self._is_verify_all
+        # A pinned budget (the SPS profiler's --fracs cells) is scheduled even
+        # without a cost table; the scheduler refuses to pin one under an
+        # SGLANG_SIMULATE_ACC_LEN that can run past the trimmed lengths.
+        return self._is_verify_all and (
+            self._budget_planner is None
+            or self._budget_planner.forced_budget_frac is None
+        )
 
     @property
     def mode_value(self) -> str:
@@ -320,6 +312,13 @@ class DSparkVerifyPlanner:
         self, batch: ScheduleBatch, future_map: FutureMap
     ) -> None:
         draft_input = batch.spec_info
+        if not self.plans_verify_budget(num_reqs=batch.batch_size()):
+            self._budget_planner.note_non_decode_step()
+            draft_input.verify_token_budget = None
+            batch.spec_verify_tier_num_tokens = (
+                batch.batch_size() * self.verify_num_draft_tokens
+            )
+            return
         resolved = future_map.resolve_confidence_cpu(batch)
         draft_input.verify_token_budget = self._budget_from_resolved(
             resolved=resolved, req_pool_indices_cpu=batch.req_pool_indices_cpu
@@ -330,7 +329,7 @@ class DSparkVerifyPlanner:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             min_verify_len=self._schedule_cfg.min_verify_len,
         )
-        if self._is_verify_all and batch.spec_verify_tier_num_tokens >= 0:
+        if self.is_verify_all and batch.spec_verify_tier_num_tokens >= 0:
             # Verify-all serves the uniform layout whatever the budget says, so
             # report the uniform tier (keeps idle DP ranks on the same shape).
             batch.spec_verify_tier_num_tokens = (
@@ -345,6 +344,9 @@ class DSparkVerifyPlanner:
         budget_enc = batch.global_spec_verify_token_budget_enc
         tier_num_tokens = batch.global_spec_verify_tier_num_tokens
         if budget_enc is None or tier_num_tokens is None:
+            batch.spec_info.verify_token_budget = None
+            batch.spec_verify_tier_num_tokens = -1
+            self._budget_planner.note_non_decode_step()
             return
         dp_rank = get_parallel().attn_dp_rank if len(budget_enc) > 1 else 0
         rank0_budget = dp_rank0_verify_budget(budget_enc=budget_enc, dp_rank=dp_rank)
@@ -369,6 +371,51 @@ class DSparkVerifyPlanner:
     def note_non_decode_step(self) -> None:
         if self._budget_planner is not None:
             self._budget_planner.note_non_decode_step()
+
+    def plans_verify_budget(self, *, num_reqs: int) -> bool:
+        """Whether a verify budget can shrink a decode step of ``num_reqs``
+        requests. It cannot when even the shortest plan replays the compact
+        graph of the full block, as for a single request: the step then
+        verifies every draft and prices no budget."""
+        if (
+            self._ragged_verify_mode is not RaggedVerifyMode.COMPACT
+            or not self._dynamic_graph_tier
+        ):
+            return True
+        full_tier = self._compact_graph_tier(num_reqs * self.verify_num_draft_tokens)
+        floor_tier = self._compact_graph_tier(
+            num_reqs * max(self._schedule_cfg.min_verify_len, 1)
+        )
+        return full_tier is None or floor_tier != full_tier
+
+    def _plan_verifies_every_draft(
+        self, *, num_reqs: int, budget: Optional[int]
+    ) -> bool:
+        """Whether the plan of ``budget`` replays the compact graph of the full
+        block. Trimming it would only turn verified drafts into padding rows of
+        the same graph, so the step verifies every draft."""
+        if budget is None:
+            return True
+        if not self._dynamic_graph_tier:
+            return False
+        full_tier = self._compact_graph_tier(num_reqs * self.verify_num_draft_tokens)
+        tier_num_tokens = local_verify_tier_num_tokens(
+            bs=num_reqs,
+            verify_token_budget=budget,
+            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            min_verify_len=self._schedule_cfg.min_verify_len,
+        )
+        return full_tier is not None and (
+            self._compact_graph_tier(tier_num_tokens) == full_tier
+        )
+
+    def _compact_graph_tier(self, num_tokens: int) -> Optional[int]:
+        """The captured compact verify graph that holds ``num_tokens`` tokens,
+        or None without one."""
+        capture_num_tokens = ragged_capture_num_tokens(model_runner=self.model_runner)
+        if capture_num_tokens is None or num_tokens > capture_num_tokens[-1]:
+            return None
+        return round_up_grid(num_tokens, capture_num_tokens)
 
     def set_forced_budget_frac(self, frac) -> None:
         if self._budget_planner is not None:
@@ -408,8 +455,11 @@ class DSparkVerifyPlanner:
         the draft input by prepare_verify_budget; otherwise compute it now."""
         if not self.schedules_verify_budget or confidence is None:
             return None
-        if not get_schedule().disable_overlap_schedule:
+        if get_schedule().launches_before_result:
             return draft_input.verify_token_budget
+        if not self.plans_verify_budget(num_reqs=int(req_pool_indices.shape[0])):
+            draft_input.verify_token_budget = None
+            return None
 
         draft_input.verify_token_budget = self.compute_budget_sync(
             confidence=confidence,
@@ -434,7 +484,17 @@ class DSparkVerifyPlanner:
         resolved: Optional[ResolvedConfidence],
         req_pool_indices_cpu: torch.Tensor,
     ) -> Optional[int]:
-        group = self._budget_tp_group
+        # The host budget decides whether DSPARK_PLAN runs at all. Agree
+        # within that TP group only when the MLP sync does not carry it.
+        group = None
+        if (
+            self.is_compact_mode
+            and not self._dp_tier_gather_enabled
+            and not self.is_verify_all
+        ):
+            tp_group = get_dp_tp_group()
+            if tp_group.world_size > 1:
+                group = tp_group
         if group is not None and group.rank_in_group != 0:
             return group.broadcast_object(None)
         budget = None
@@ -467,11 +527,21 @@ class DSparkVerifyPlanner:
     ) -> Optional[RaggedVerifyLayout]:
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None
-        if self._is_verify_all and self._ragged_verify_mode is RaggedVerifyMode.COMPACT:
+        num_reqs = int(req_pool_indices.shape[0])
+        if self._ragged_verify_mode is RaggedVerifyMode.COMPACT and (
+            self.is_verify_all
+            or (
+                dp_tier_num_tokens is None
+                and self._plan_verifies_every_draft(
+                    num_reqs=num_reqs if global_num_reqs is None else global_num_reqs,
+                    budget=budget,
+                )
+            )
+        ):
             # Verify-all: the uniform layout (or None, past the captured grid)
             # is constant per (bs, tier); serve it from cache instead of paying
             # the per-step schedule and its host<->device round-trips.
-            key = (int(req_pool_indices.shape[0]), global_num_reqs)
+            key = (num_reqs, global_num_reqs)
             if key not in self._uniform_layout_cache:
                 self._uniform_layout_cache[key] = uniform_ragged_layout(
                     bs=key[0],
@@ -482,7 +552,7 @@ class DSparkVerifyPlanner:
                     tier_num_reqs=global_num_reqs,
                 )
             return self._uniform_layout_cache[key]
-        bs = int(req_pool_indices.shape[0])
+        bs = num_reqs
         # Resolve the graph tier before the schedule: every rank agrees on it
         # (gathered tier, dp-global request count), so a batch past the captured
         # grid is rejected on all ranks before any per-rank schedule work.
@@ -959,21 +1029,6 @@ def alloc_verify_window(
         verify_cache_loc=verify_cache_loc,
         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
         iteration_ids=plan,
-    )
-
-
-def apply_logits_adjustments_strided(
-    *,
-    next_token_logits: torch.Tensor,
-    sampling_info,
-    verify_num_draft_tokens: int,
-) -> None:
-    if sampling_info is None:
-        return
-    apply_dflash_verify_logits_adjustments(
-        next_token_logits=next_token_logits,
-        sampling_info=sampling_info,
-        draft_token_num=verify_num_draft_tokens,
     )
 
 

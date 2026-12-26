@@ -7,7 +7,6 @@ GPU tensor operations remain in :mod:`server.MMEncoder`.
 """
 
 import asyncio
-import concurrent.futures
 import functools
 import logging
 from dataclasses import dataclass
@@ -31,6 +30,13 @@ from sglang.srt.multimodal.media_budget import (
     decoding_admitted_media,
     media_budget,
 )
+from sglang.srt.multimodal.media_errors import media_load_error
+from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
+    load_audio,
+    load_image,
+    load_video,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import (
     _glm_effective_presize_budget,
@@ -53,13 +59,6 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import (
-    CLIENT_MEDIA_EXCEPTIONS,
-    load_audio,
-    load_image,
-    load_video,
-)
-from sglang.srt.utils.hf_transformers import resolve_image_processor_backend
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +76,9 @@ def _convert(data):
         return data
     elif isinstance(data, np.ndarray):
         return torch.tensor(data)
-    elif isinstance(data, list) and isinstance(data[0], np.ndarray):
+    elif isinstance(data, list) and data and isinstance(data[0], np.ndarray):
         return torch.tensor(np.array(data))
-    elif isinstance(data, list) and isinstance(data[0], (int, float)):
+    elif isinstance(data, list) and data and isinstance(data[0], (int, float)):
         return torch.tensor(data)
     else:
         return data
@@ -146,8 +145,7 @@ class EncoderPreprocessor:
 
         use_image_processor_gpu = envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
         self.use_image_processor_gpu = (
-            use_image_processor_gpu
-            and resolve_image_processor_backend(get_mm()) != "pil"
+            use_image_processor_gpu and get_mm().image_processor_backend != "pil"
         )
         video_gpu_env = envs.SGLANG_ENCODER_VIDEO_DECODE_USE_GPU
         self.use_video_decode_gpu = (
@@ -194,7 +192,7 @@ class EncoderPreprocessor:
     def _load_mm_processor(self, server_args: ServerArgs):
         from transformers import AutoImageProcessor, AutoVideoProcessor
 
-        image_processor_backend = resolve_image_processor_backend(get_mm())
+        image_processor_backend = get_mm().image_processor_backend
         image_processor_kwargs = (
             {}
             if image_processor_backend == "auto"
@@ -343,7 +341,6 @@ class EncoderPreprocessor:
         self,
         data,
         modality: Modality,
-        frame_count_limit=None,
         discard_alpha_channel=None,
     ):
         from sglang.srt.disaggregation.encoder.server import BadRequestError, MMError
@@ -390,7 +387,13 @@ class EncoderPreprocessor:
                     else False
                 )
                 with decoding_admitted_media(admitted_data):
-                    img, _ = load_image(data, gpu_image_decode)
+                    img, _ = load_image(
+                        data,
+                        gpu_image_decode,
+                        apply_exif_orientation=(
+                            self.encoder_media_processor_config.apply_exif_orientation
+                        ),
+                    )
                 if (
                     discard_alpha_channel
                     and not isinstance(img, torch.Tensor)
@@ -431,21 +434,12 @@ class EncoderPreprocessor:
         except MMError:
             raise
         except CLIENT_MEDIA_EXCEPTIONS as e:
-            # Not ValueError: the DP envelope classifies by `.code`, which only
-            # MMError carries.
-            label = (
-                f"<bytes len={len(data)}>"
-                if isinstance(data, (bytes, bytearray))
-                else data
-            )
-            raise BadRequestError(f"Error while loading data {label}: {e}") from e
+            error, cause = media_load_error(BadRequestError, modality, data, e)
         except Exception as e:
-            label = (
-                f"<bytes len={len(data)}>"
-                if isinstance(data, (bytes, bytearray))
-                else data
-            )
-            raise RuntimeError(f"Error while loading data {label}: {e}")
+            error, cause = media_load_error(RuntimeError, modality, data, e)
+        else:
+            return None
+        raise error from cause
 
     def _submit_data_loading_tasks(self, items, modalities):
         futures = []
@@ -632,9 +626,8 @@ class EncoderPreprocessor:
         )
         async_futures = [asyncio.wrap_future(f) for f in futures]
         video_items = await asyncio.gather(*async_futures)
-
-        video_processor_kwargs = {}
         try:
+            video_processor_kwargs = {}
             if "qwen" in self.model_type:
                 video_processed = [
                     await preprocess_video(
@@ -651,7 +644,9 @@ class EncoderPreprocessor:
             if "glm" in self.model_type:
                 budget_kwargs = glm_budget_kwargs(
                     self.video_processor,
-                    user_max_image_tokens=glm_max_image_tokens_from_configs(video_configs),
+                    user_max_image_tokens=glm_max_image_tokens_from_configs(
+                        video_configs
+                    ),
                     count=len(video_items),
                     split=True,
                 )
@@ -694,12 +689,13 @@ class EncoderPreprocessor:
                         and sampled is not None
                         and len(sampled) >= max(32, tp_size * 2)
                     ):
-                        return await self._dp_sharded_decode_single_video(
+                        result = await self._dp_sharded_decode_single_video(
                             video_items[0],
                             video_configs[0],
                             video_processor_kwargs=video_processor_kwargs,
                             precomputed_indices=sampled,
                         )
+                        return result
 
                     processed = await asyncio.gather(
                         *[
@@ -723,7 +719,6 @@ class EncoderPreprocessor:
                 f"Video processing is not supported for {self.model_type} model."
             )
         finally:
-            # Upstream #51125: always close video decoders on every exit path.
             self._close_video_decoders(video_items)
 
     async def _flatten_and_load_audios(self, mm_items):
@@ -1072,6 +1067,12 @@ class EncoderPreprocessor:
         self, grid: Union[torch.Tensor, List[int]], modality: Modality
     ) -> int:
         """Compatibility helper for callers that still provide patch grids."""
+        if (
+            self.model_type in ("inkling2", "inkling2_loop")
+            and modality == Modality.IMAGE
+        ):
+            # One Inkling2 image token per 40-pixel cell of the (1, rows, cols) grid.
+            return int(grid[0] * grid[1] * grid[2])
         if self.model_type == "muse_spark":
             # Muse's hook returns output grids, after spatial/temporal merging.
             return (

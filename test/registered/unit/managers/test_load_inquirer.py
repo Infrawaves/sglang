@@ -1,14 +1,17 @@
 import unittest
+from array import array
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.schedule_policy import (
-    CacheAwarePolicy,
-    SchedulePolicy,
+from sglang.srt.managers.io_struct import (
+    AbortReq,
+    BatchTokenizedGenerateReqInput,
+    TokenizedGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.scheduler_components.load_inquirer import (
     SchedulerLoadInquirer,
 )
@@ -16,34 +19,24 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
+)
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.observability.metrics_collector import SchedulerStats
+from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-
-
-class TestSchedulePolicyWaitingQueueMatching(CustomTestCase):
-    def make_policy(self, policy, supports_fast_match_prefix):
-        schedule_policy = object.__new__(SchedulePolicy)
-        schedule_policy.policy = policy
-        schedule_policy.tree_cache = SimpleNamespace(
-            supports_fast_match_prefix=lambda: supports_fast_match_prefix
-        )
-        return schedule_policy
-
-    def test_lpm_queue_limit_respects_fast_matching_capability(self):
-        policy = self.make_policy(CacheAwarePolicy.LPM, False)
-        self.assertTrue(policy.waiting_queue_prefix_matched([None] * 128))
-        self.assertFalse(policy.waiting_queue_prefix_matched([None] * 129))
-
-        policy.tree_cache = SimpleNamespace(supports_fast_match_prefix=lambda: True)
-        self.assertTrue(policy.waiting_queue_prefix_matched([None] * 129))
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestSchedulerLoadInquirer(CustomTestCase):
+    def setUp(self):
+        enter_scope(self, published_topology())
+
     def make_inquirer(
         self,
         waiting_queue_prefix_matched=True,
@@ -55,12 +48,15 @@ class TestSchedulerLoadInquirer(CustomTestCase):
             num_matched_prefix_tokens=20,
             cache_request_handle=CacheRequestHandle("waiting", 0),
         )
-        chunked_req = SimpleNamespace(seqlen=50, prefix_len=10)
+        chunked_req = SimpleNamespace(
+            seqlen=50, prefix_len=10, kv=SimpleNamespace(kv_allocated_len=10)
+        )
+        enter_scope(
+            self, get_disagg().override(disaggregation_mode=disaggregation_mode.value)
+        )
         return SchedulerLoadInquirer(
-            disaggregation_mode=disaggregation_mode,
-            server_args=None,
             max_total_num_tokens=1000,
-            max_running_requests=10,
+            get_max_running_requests=lambda: 10,
             pool_stats_observer=None,
             tp_worker=None,
             token_to_kv_pool_allocator=None,
@@ -76,10 +72,28 @@ class TestSchedulerLoadInquirer(CustomTestCase):
             get_spec_total_num_accept_tokens=None,
             get_spec_total_num_forward_ct=None,
             get_total_prefill_uncached_tokens=None,
+            get_total_prefill_input_tokens=lambda: 0,
             get_total_prefill_busy_us=None,
             get_decode_moment_totals=None,
             get_waiting_storage_span=Mock(return_value=storage_span),
         )
+
+    def test_lpm_queue_limit_respects_fast_matching_capability(self):
+        from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+
+        tree = SimpleNamespace(disable=False, supports_fast_match_prefix=lambda: False)
+        planner = SchedulePlanner(
+            policy="lpm",
+            tree_cache=tree,
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            bounded_lpm_enabled=False,
+        )
+        self.assertTrue(planner.waiting_queue_prefix_matched([None] * 128))
+        self.assertFalse(planner.waiting_queue_prefix_matched([None] * 129))
+        tree.supports_fast_match_prefix = lambda: True
+        self.assertTrue(planner.waiting_queue_prefix_matched([None] * 129))
 
     def test_waiting_tokens_are_estimated_when_prefix_matching_is_skipped(self):
         inquirer = self.make_inquirer(waiting_queue_prefix_matched=False)
@@ -115,16 +129,9 @@ class TestSchedulerLoadInquirer(CustomTestCase):
                     CacheRequestHandle("waiting", 0)
                 )
 
-    def test_decode_loads_count_prealloc_requests_waiting_for_input(self):
-        """A preallocated request whose input has arrived is ready, with its tokens."""
-        ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
-        prealloc = decode_queue(
-            ListKind.PD_PREALLOC,
-            [
-                DecodeRequest(req=ready, kv_receiver=None, waiting_for_input=True),
-                DecodeRequest(req=pending, kv_receiver=None),
-            ],
-        )
+    def get_full_loads(self, prealloc=(), host_pool_blocked=False, **overrides):
+        """A decode inquirer's whole snapshot, with ``prealloc`` queued."""
+        prealloc = decode_queue(ListKind.PD_PREALLOC, list(prealloc))
         inquirer = replace(
             self.make_inquirer(disaggregation_mode=DisaggregationMode.DECODE),
             pool_stats_observer=SimpleNamespace(
@@ -135,7 +142,11 @@ class TestSchedulerLoadInquirer(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             get_running_batch=lambda: SimpleNamespace(reqs=[]),
             get_stats=SchedulerStats,
-            get_disagg_decode_prealloc_queue=lambda: SimpleNamespace(queue=prealloc),
+            get_disagg_decode_prealloc_queue=lambda: SimpleNamespace(
+                queue=prealloc,
+                host_pool_blocked=host_pool_blocked,
+                transfer_queue=SimpleNamespace(num_host_staged_landed=2),
+            ),
             get_request_lists=lambda: {
                 ListKind.WAITING: [],
                 ListKind.PD_PREALLOC: prealloc,
@@ -145,19 +156,75 @@ class TestSchedulerLoadInquirer(CustomTestCase):
             get_total_prefill_uncached_tokens=lambda: 0,
             get_total_prefill_busy_us=lambda: 0,
             get_decode_moment_totals=lambda: (0,),
+            **overrides,
         )
-        module = "sglang.srt.managers.scheduler_components.load_inquirer"
-        with (
-            patch(
-                f"{module}.get_lora", return_value=SimpleNamespace(enable_lora=False)
-            ),
-            patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
-        ):
-            loads = inquirer.get_loads()
+        return inquirer.get_loads()
 
+    def decode_loads(self, host_pool_blocked=False, input_arrived=True):
+        ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
+        return self.get_full_loads(
+            prealloc=[
+                DecodeRequest(
+                    req=ready, kv_receiver=None, waiting_for_input=input_arrived
+                ),
+                DecodeRequest(req=pending, kv_receiver=None),
+            ],
+            host_pool_blocked=host_pool_blocked,
+        )
+
+    def test_decode_loads_count_prealloc_requests_waiting_for_input(self):
+        """A preallocated request whose input has arrived is ready, with its tokens."""
+        loads = self.decode_loads()
         self.assertEqual(loads.disaggregation.decode_prealloc_queue_reqs, 2)
         self.assertEqual(loads.queues.prealloc_ready, 1)
         self.assertEqual(loads.num_prealloc_ready_tokens, 30)
+        self.assertEqual(loads.disaggregation.decode_host_pool_blocked, 0)
+        self.assertEqual(loads.disaggregation.decode_host_staged_landed_reqs, 2)
+
+    def test_decode_loads_report_a_full_host_pool_holding_a_ready_request(self):
+        loads = self.decode_loads(host_pool_blocked=True)
+        self.assertEqual(loads.disaggregation.decode_host_pool_blocked, 1)
+
+    def get_loads_with_used_tokens(self, inquirer, num_used_tokens):
+        inquirer = replace(
+            inquirer,
+            pool_stats_observer=SimpleNamespace(
+                get_pool_stats=lambda: SimpleNamespace(
+                    get_kv_token_stats=lambda: (num_used_tokens, 0.0)
+                )
+            ),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            get_running_batch=lambda: SimpleNamespace(reqs=[]),
+            get_stats=SchedulerStats,
+            get_request_lists=lambda: {},
+            get_total_prefill_uncached_tokens=lambda: 0,
+            get_total_prefill_busy_us=lambda: 0,
+            get_decode_moment_totals=lambda: (0,),
+        )
+        return inquirer.get_loads()
+
+    def test_total_tokens_count_the_rest_of_a_chunked_prefill(self):
+        """The unprefilled part of the chunked request counts toward the DP load."""
+        loads = self.get_loads_with_used_tokens(self.make_inquirer(), 200)
+
+        # 200 KV tokens in use + 100 waiting + (50 - 10) still to prefill.
+        self.assertEqual(loads.num_total_tokens, 340)
+        self.assertEqual(loads.num_active_tokens, 340)
+
+    def test_total_tokens_count_a_just_run_chunk_once(self):
+        """A chunk already allocated in the KV pool is not counted again as unprefilled,
+        though prefix_len only reaches it on the next scheduling pass."""
+        chunked_req = SimpleNamespace(
+            seqlen=16384, prefix_len=0, kv=SimpleNamespace(kv_allocated_len=4096)
+        )
+        inquirer = replace(
+            self.make_inquirer(),
+            get_waiting_queue=lambda: [],
+            get_chunked_req=lambda: chunked_req,
+        )
+        loads = self.get_loads_with_used_tokens(inquirer, 4096)
+
+        self.assertEqual(loads.num_total_tokens, 16384)
 
     def test_storage_exclusion_requires_per_request_matching(self):
         for prefix_matched, expected in ((True, 60), (False, 65)):
@@ -181,42 +248,102 @@ class TestSchedulerLoadInquirer(CustomTestCase):
                 self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 0)
                 inquirer.get_waiting_storage_span.assert_not_called()
 
-    def test_storage_exclusion_preserves_the_historical_hit_rate_estimate(self):
-        for span in (None, (20, 50), (20, 80), (80, 100), (0, 120)):
-            with self.subTest(span=span):
-                inquirer = self.make_inquirer(
-                    waiting_queue_prefix_matched=False,
-                    storage_span=span,
-                )
-                self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 65)
-                inquirer.get_waiting_storage_span.assert_not_called()
-
-    def test_historical_estimate_already_includes_storage_hits(self):
-        requests = [
-            SimpleNamespace(seqlen=100, cache_request_handle=CacheRequestHandle(rid, 0))
-            for rid in ("storage_hit", "cold")
+    def test_pd_prefill_bootstrap_queue_uncached_token_estimation(self):
+        matched_handle = CacheRequestHandle("boot_matched", 0)
+        storage_handle = CacheRequestHandle("boot_storage", 0)
+        unmatched_handle = CacheRequestHandle("boot_unmatched", 0)
+        bootstrap_reqs = [
+            # Prefetch matched prefix tokens directly.
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=150,
+                storage_prefetch_last_match_len=None,
+                cache_request_handle=matched_handle,
+            ),
+            # Prefetch confirmed a storage span without L1 match.
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=0,
+                storage_prefetch_last_match_len=None,
+                cache_request_handle=storage_handle,
+            ),
+            # No storage/linker prefetch: falls back to recent cache miss rate (0.25).
+            SimpleNamespace(
+                seqlen=200,
+                num_matched_prefix_tokens=0,
+                storage_prefetch_last_match_len=None,
+                cache_request_handle=unmatched_handle,
+            ),
         ]
-        get_storage_span = Mock(
-            side_effect=lambda handle: (0, 80) if handle.rid == "storage_hit" else None
-        )
+        spans = {storage_handle: (0, 120)}
         inquirer = replace(
-            self.make_inquirer(waiting_queue_prefix_matched=False),
-            get_waiting_queue=lambda: requests,
+            self.make_inquirer(
+                waiting_queue_prefix_matched=True,
+                disaggregation_mode=DisaggregationMode.PREFILL,
+            ),
+            get_waiting_queue=lambda: [],
             get_chunked_req=lambda: None,
-            get_recent_cache_hit_rate=lambda: 0.4,
-            get_waiting_storage_span=get_storage_span,
+            get_request_lists=lambda: {ListKind.PD_BOOTSTRAP: bootstrap_reqs},
+            get_waiting_storage_span=lambda handle: spans.get(handle),
         )
+        # (200 - 150) + (200 - 120) + int(200 * 0.25) = 50 + 80 + 50 = 180.
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 180)
 
-        # One 80-token storage hit and one cold prompt need 20 + 100 tokens.
-        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 120)
-        get_storage_span.assert_not_called()
+    def test_loads_report_the_requests_taken_in_from_the_frontend(self):
+        """The snapshot carries the generation requests, and their input tokens
+        (or embedding rows), that a TokenizerManager counts as sent to this
+        rank: behind the DP controller, the ones naming a rank; batches by
+        request; never control messages. A snapshot without a receiver
+        reports none. It also carries the windowed hit rate the frontend
+        scales those tokens by, unrounded, apart from the per-report one."""
 
-    def test_storage_exclusion_without_a_provider_keeps_the_original_estimate(self):
-        inquirer = replace(
-            self.make_inquirer(),
-            get_waiting_storage_span=None,
+        def generation(num_tokens, routed_dp_rank=None, embeds=False):
+            return TokenizedGenerateReqInput(
+                rid=f"r{num_tokens}",
+                input_text="",
+                input_ids=None if embeds else array("q", range(num_tokens)),
+                input_embeds=[[0.5]] * num_tokens if embeds else None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(max_new_tokens=1),
+                return_logprob=False,
+                logprob_start_len=-1,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+                routed_dp_rank=routed_dp_rank,
+            )
+
+        recv_reqs = [
+            generation(3),
+            generation(5, routed_dp_rank=1),
+            BatchTokenizedGenerateReqInput(
+                batch=[generation(7, routed_dp_rank=1), generation(11)]
+            ),
+            generation(13, routed_dp_rank=1, embeds=True),
+            AbortReq(rid="r3"),
+        ]
+        for num_dp_ranks, expected in [(2, (3, 25)), (1, (5, 39))]:
+            receiver = SimpleNamespace(received=IntakeCounter())
+            with get_parallel().override(num_dp_ranks=num_dp_ranks):
+                SchedulerRequestReceiver._count_received(receiver, recv_reqs)
+            loads = self.get_full_loads(get_received=lambda: receiver.received)
+            self.assertEqual(
+                (loads.total_received_reqs, loads.total_received_tokens),
+                expected,
+                f"num_dp_ranks={num_dp_ranks}",
+            )
+            self.assertEqual(
+                (loads.num_unreceived_reqs, loads.num_unreceived_uncached_tokens),
+                (0, 0),
+            )
+        loads = self.get_full_loads(get_recent_cache_hit_rate=lambda: 0.123456)
+        self.assertEqual(
+            (loads.total_received_reqs, loads.total_received_tokens), (0, 0)
         )
-        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 120)
+        self.assertEqual(
+            (loads.cache_hit_rate, loads.recent_cache_hit_rate), (0.0, 0.123456)
+        )
 
     def test_scheduler_wires_storage_provider(self):
         from sglang.srt.managers.scheduler import Scheduler
@@ -224,34 +351,64 @@ class TestSchedulerLoadInquirer(CustomTestCase):
         req = self.make_inquirer().get_waiting_queue()[0]
         get_storage_span = Mock(return_value=(20, 80))
         scheduler = SimpleNamespace(
-            disaggregation_mode=DisaggregationMode.PREFILL,
-            server_args=None,
             max_total_num_tokens=1000,
             kv_shard_widening=1,
-            max_running_requests=10,
+            get_max_running_requests=lambda: 10,
             pool_stats_observer=None,
             tp_worker=None,
             token_to_kv_pool_allocator=None,
             spec_algorithm=None,
-            tree_cache=SimpleNamespace(waiting_storage_span=get_storage_span),
-            policy=SimpleNamespace(waiting_queue_prefix_matched=lambda queue: True),
+            tree_cache=SimpleNamespace(
+                waiting_storage_span=get_storage_span,
+                get_pending_storage_hit_end=lambda handle: 96,
+            ),
+            schedule_planner=SimpleNamespace(
+                waiting_queue_prefix_matched=lambda queue: True
+            ),
             metrics_reporter=SimpleNamespace(recent_cache_hit_rate=0.75),
             waiting_queue=[req],
             chunked_req=None,
-            request_lists=None,
+            request_lists=lambda: {},
+            iter_round_robin_requests=lambda: (),
         )
-
         Scheduler.init_load_inquirer(scheduler)
-
         inquirer = scheduler.load_inquirer
-        self.assertIs(inquirer.get_waiting_storage_span, get_storage_span)
         self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 20)
         get_storage_span.assert_called_once_with(req.cache_request_handle)
 
+        get_storage_span.return_value = None
+        req.seqlen = 128
+        req.num_matched_prefix_tokens = 64
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 32)
+
+    def test_suspended_prefill_counts_only_unallocated_tokens_once(self):
+        base = self.make_inquirer()
+        current = base.get_chunked_req()
+        suspended = SimpleNamespace(seqlen=128, kv=SimpleNamespace(kv_allocated_len=96))
+        inquirer = replace(
+            base,
+            get_round_robin_requests=lambda: (current, suspended),
+            get_total_prefill_input_tokens=lambda: 5000,
+        )
+        loads = self.get_loads_with_used_tokens(inquirer, 200)
+        self.assertEqual(loads.num_waiting_reqs, 2)
+        self.assertEqual(loads.num_waiting_uncached_tokens, 80 + 40 + 32)
+        self.assertEqual(loads.num_total_tokens, 200 + 100 + 40 + 32)
+        self.assertEqual(loads.total_prefill_input_tokens, 5000)
+
+    @staticmethod
+    def bootstrap_req(length, match):
+        return SimpleNamespace(
+            seqlen=length,
+            num_matched_prefix_tokens=0,
+            storage_prefetch_last_match_len=match,
+            cache_request_handle=CacheRequestHandle(str(length), 0),
+        )
+
     def test_prefill_bootstrap_queue_tokens_use_enqueue_time_match(self):
         bootstrapping = [
-            SimpleNamespace(seqlen=200, storage_prefetch_last_match_len=150),
-            SimpleNamespace(seqlen=40, storage_prefetch_last_match_len=None),
+            self.bootstrap_req(200, 150),
+            self.bootstrap_req(40, None),
         ]
         inquirer = replace(
             self.make_inquirer(disaggregation_mode=DisaggregationMode.PREFILL),
@@ -261,13 +418,14 @@ class TestSchedulerLoadInquirer(CustomTestCase):
         # 120 as above, plus (200 - 150) + 40: bootstrap uses the enqueue-time
         # match, falls back to full length without one, and ignores the
         # (0.75) recent hit rate.
-        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 210)
+        with get_memory().override(hicache_storage_backend="file"):
+            self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 210)
 
     def test_queried_l3_hit_extends_the_cached_prefix_without_double_counting(self):
         base = self.make_inquirer(disaggregation_mode=DisaggregationMode.PREFILL)
         waiting_req = base.get_waiting_queue()[0]
-        overtaken = SimpleNamespace(seqlen=200, storage_prefetch_last_match_len=150)
-        cold = SimpleNamespace(seqlen=40, storage_prefetch_last_match_len=None)
+        overtaken = self.bootstrap_req(200, 150)
+        cold = self.bootstrap_req(40, None)
         storage_hit_ends = {id(waiting_req): 90, id(overtaken): 120, id(cold): 32}
         inquirer = replace(
             base,
@@ -297,6 +455,9 @@ class TestSchedulerLoadInquirer(CustomTestCase):
 
 
 class TestContextLengthLoad(CustomTestCase):
+    def setUp(self):
+        enter_scope(self, published_topology())
+
     def make_inquirer(
         self,
         *,
@@ -309,21 +470,15 @@ class TestContextLengthLoad(CustomTestCase):
         mode=DisaggregationMode.DECODE,
         method="context_bucket",
     ):
-        stats = SimpleNamespace(
-            kv_transfer_speed_gb_s=0.0,
-            kv_transfer_latency_ms=0.0,
-            num_grammar_queue_reqs=0,
-            num_paused_reqs=0,
-            num_retracted_reqs=0,
-            gen_throughput=0.0,
-            cache_hit_rate=0.0,
-            utilization=0.0,
+        enter_scope(self, get_disagg().override(disaggregation_mode=mode.value))
+        enter_scope(self, get_parallel().override(load_balance_method=method))
+        prealloc = decode_queue(
+            ListKind.PD_PREALLOC,
+            [DecodeRequest(req=req, kv_receiver=None) for req in prealloc],
         )
         return SchedulerLoadInquirer(
-            disaggregation_mode=mode,
-            server_args=SimpleNamespace(load_balance_method=method),
             max_total_num_tokens=1_000_000,
-            max_running_requests=128,
+            get_max_running_requests=lambda: 128,
             pool_stats_observer=SimpleNamespace(
                 get_pool_stats=lambda: SimpleNamespace(
                     get_kv_token_stats=lambda: (100, 0.001)
@@ -336,45 +491,36 @@ class TestContextLengthLoad(CustomTestCase):
             get_waiting_queue=lambda: waiting,
             waiting_queue_prefix_matched=lambda: False,
             get_recent_cache_hit_rate=lambda: 0.0,
-            get_stats=lambda: stats,
+            get_stats=SchedulerStats,
             get_chunked_req=lambda: None,
-            get_disagg_prefill_bootstrap_queue=lambda: SimpleNamespace(queue=bootstrap),
-            get_disagg_prefill_inflight_queue=lambda: [],
+            get_request_lists=lambda: {
+                ListKind.PD_BOOTSTRAP: bootstrap,
+                ListKind.PD_ROOM_WAITERS: [],
+                ListKind.PD_SENDING: [],
+                ListKind.PD_PREALLOC: prealloc,
+                ListKind.PD_RECEIVING: transfer,
+                ListKind.PD_RETRACTED: retracted,
+            },
             get_disagg_decode_prealloc_queue=lambda: SimpleNamespace(
                 queue=prealloc,
-                retracted_queue=retracted,
+                host_pool_blocked=False,
+                transfer_queue=SimpleNamespace(num_host_staged_landed=0),
             ),
-            get_disagg_decode_transfer_queue=lambda: SimpleNamespace(queue=transfer),
             get_spec_total_num_accept_tokens=lambda: 0,
             get_spec_total_num_forward_ct=lambda: 0,
             get_total_prefill_uncached_tokens=lambda: 0,
             get_total_prefill_busy_us=lambda: 0,
+            get_total_prefill_input_tokens=lambda: 0,
             get_decode_moment_totals=lambda: [0] * 6,
         )
 
     @staticmethod
     def req(length):
-        return SimpleNamespace(
+        return FakeReq(
             seqlen=length,
-            waiting_for_input=False,
+            num_matched_prefix_tokens=0,
             storage_prefetch_last_match_len=None,
         )
-
-    def get_loads(self, inquirer):
-        with (
-            patch(
-                "sglang.srt.managers.scheduler_components.load_inquirer.get_lora",
-                return_value=SimpleNamespace(enable_lora=False),
-            ),
-            patch(
-                "sglang.srt.managers.scheduler_components.load_inquirer.get_parallel",
-                return_value=SimpleNamespace(
-                    load_balance_method=inquirer.server_args.load_balance_method,
-                    dp_rank=0,
-                ),
-            ),
-        ):
-            return inquirer.get_loads()
 
     def test_decode_counts_each_lifecycle_queue_once(self):
         lengths = [8192, 8193, 16385, 32769, 65537]
@@ -382,7 +528,7 @@ class TestContextLengthLoad(CustomTestCase):
         inquirer = self.make_inquirer(
             **{queue: [self.req(length)] for queue, length in zip(queues, lengths)}
         )
-        load = self.get_loads(inquirer)
+        load = inquirer.get_loads()
         self.assertEqual(load.context_length_histogram, [1, 1, 1, 1, 1, 0, 0, 0, 0])
         self.assertEqual(load.num_context_tokens, sum(lengths))
         self.assertEqual(sum(load.context_length_histogram), len(queues))
@@ -401,15 +547,15 @@ class TestContextLengthLoad(CustomTestCase):
 
         req = GrowingRequest()
         inquirer = self.make_inquirer(running=[req])
-        load = self.get_loads(inquirer)
+        load = inquirer.get_loads()
         self.assertEqual(load.context_length_histogram[:2], [1, 0])
         req.output_ids = [1]
-        load = self.get_loads(inquirer)
+        load = inquirer.get_loads()
         self.assertEqual(load.context_length_histogram[:2], [0, 1])
         self.assertEqual(load.num_context_tokens, 8193)
 
     def test_empty_context_bucket_load_is_available(self):
-        load = self.get_loads(self.make_inquirer())
+        load = self.make_inquirer().get_loads()
         self.assertEqual(load.context_length_histogram, [0] * 9)
         self.assertEqual(load.num_context_tokens, 0)
 
@@ -421,23 +567,21 @@ class TestContextLengthLoad(CustomTestCase):
 
         for method in ("round_robin", "total_requests", "total_tokens"):
             with self.subTest(method=method):
-                load = self.get_loads(
-                    self.make_inquirer(running=[UnreadableRequest()], method=method)
-                )
+                load = self.make_inquirer(
+                    running=[UnreadableRequest()], method=method
+                ).get_loads()
                 self.assertIsNone(load.context_length_histogram)
                 self.assertEqual(load.num_context_tokens, 0)
 
     def test_prefill_bootstrap_and_null_waiting_are_included(self):
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.NULL):
             with self.subTest(mode=mode):
-                load = self.get_loads(
-                    self.make_inquirer(
-                        running=[self.req(100)],
-                        waiting=[self.req(200)],
-                        bootstrap=[self.req(300)],
-                        mode=mode,
-                    )
-                )
+                load = self.make_inquirer(
+                    running=[self.req(100)],
+                    waiting=[self.req(200)],
+                    bootstrap=[self.req(300)],
+                    mode=mode,
+                ).get_loads()
                 expected = 3 if mode == DisaggregationMode.PREFILL else 2
                 self.assertEqual(load.context_length_histogram, [expected] + [0] * 8)
                 self.assertEqual(load.num_context_tokens, 600 if expected == 3 else 300)

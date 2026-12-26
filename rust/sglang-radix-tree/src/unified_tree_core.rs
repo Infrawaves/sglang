@@ -2,13 +2,15 @@
 #![allow(unused_variables)]
 
 pub use crate::cache_action::{BackupKV, CacheAction, CacheActions};
-use crate::cache_action::{FreeDeviceKV, FreeDeviceKVFullOnly, UpdatePendingBackupOnNodeSplit};
+use crate::cache_action::{
+    DeviceFree, DeviceFrees, FreeDeviceKV, FreeDeviceKVFullOnly, UpdatePendingBackupOnNodeSplit,
+};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use tch::{Device, Kind, Tensor};
+use tch::{Kind, Tensor};
 
 use crate::components::{
     self, ComponentSet, FullComponent, MambaComponent, SwaComponent, TreeComponent,
@@ -19,14 +21,15 @@ use crate::components::{
 use crate::node::Node;
 use crate::node::NodeArena;
 use crate::node::NodeSet;
-use crate::node::{ChildKeyType, HashDigest, KeyNamespace, KeyNamespaceRef};
+use crate::node::{ChildKeyType, HashDigest, KeyNamespace, KeyNamespaceRef, KeyQuery};
 use crate::node::{
     NUM_VALUE_SLOTS, NodeAccessError, NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx,
 };
-use crate::unified_lru_list::UnifiedLRUList;
+use crate::unified_lru_list::CostPriority;
 use crate::unified_lru_list::{
     EvictionStrategy, PriorityKey, TlruFloatConfig, get_eviction_strategy,
 };
+use crate::unified_lru_list::{JointLRU, UnifiedLRUList};
 
 // A 42-bit mask keeps digest multiplication by 1_000_003 within i64.
 const COEXIST_RECLAIM_DIGEST_MULTIPLIER: i64 = 1_000_003;
@@ -167,20 +170,20 @@ pub struct MatchResult {
 
 /// Params for a prefix match; the key is borrowed from the caller.
 pub struct MatchPrefixParams<'k, K: ChildKeyType> {
-    /// The query key (already page-typed; bigram conversion happens at the boundary).
-    pub key: &'k K,
+    /// the read-only query, either a stored key or a view of raw inputs
+    pub key: &'k dyn KeyQuery<K>,
     /// Namespace of the query; picks the matching subtree root.
     pub namespace: KeyNamespaceRef<'k>,
 }
 
 pub(crate) type MatchValidator<'a, K> = Box<dyn FnMut(&UnifiedTreeCore<K>, NodeIdx_) -> bool + 'a>;
 
-/// Params for an insert; the key is borrowed from the caller.
+/// Params for an insert; the borrowed query is snapshotted before the walk suspends.
 pub struct InsertParams<'k, K: ChildKeyType> {
     /// Logical-page owner rotation; None keeps unsharded insert behavior.
     pub rotation_base: Option<i64>,
-    /// The insert key (already page-typed; bigram conversion happens at the boundary).
-    pub key: &'k K,
+    /// a stored key or a raw-token view, materialized only for the owned walk
+    pub key: &'k dyn KeyQuery<K>,
     /// Namespace of the insert; picks the matching subtree root.
     pub namespace: KeyNamespaceRef<'k>,
     /// Request session attributed to newly stored blocks. This is event metadata only;
@@ -211,6 +214,17 @@ pub struct InsertParams<'k, K: ChildKeyType> {
     pub track_adopted_ranges: bool,
 }
 
+/// component data needed after the insert key has moved into its leaf
+pub struct InsertCommitParams<'a> {
+    /// page-aligned atom count, retained after a cold commit moves the key
+    pub aligned_key_len: usize,
+    pub swa_evicted_seqlen: usize,
+    pub swa_branching_seqlen: Option<usize>,
+    pub mamba_value: Option<&'a Tensor>,
+    pub mamba_host_value: Option<&'a Tensor>,
+    pub allow_missing_mamba: bool,
+}
+
 /// Result of an insert.
 #[derive(Default)]
 pub struct InsertResult {
@@ -231,7 +245,7 @@ pub struct InsertResult {
     pub swa_branch_inserted: bool,
     /// The deepest host-backed node an insert_host attached or matched.
     pub inserted_host_node: Option<NodeId>,
-    /// Whether write-through rejected a host suffix below an unbacked parent.
+    /// Whether a conflicting rotation or an unbacked parent rejected host pages.
     pub host_insert_dropped: bool,
     /// Incoming ranges retained by each component, in key-relative atom offsets.
     pub adopted_ranges: Option<HashMap<ComponentType, Vec<(usize, usize)>>>,
@@ -293,7 +307,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     pub(crate) node_id: NodeIdx_,
     pub(crate) overlap_node_id: Option<NodeIdx_>,
     pub(crate) overlap_prefix_len: usize,
-    /// The full page-aligned insert key; `total_prefix_length` is the walk cursor.
+    /// the full page-aligned insert key; a cold commit moves it into the leaf
     key: K,
     aligned_key_len: usize,
     pub(crate) value: Tensor,
@@ -315,6 +329,8 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     result: Option<InsertResult>,
     /// Emitted actions awaiting the next barrier flush (or the final step).
     pub(crate) pending_actions: CacheActions,
+    /// The node the walk's last queued backup ended on; later chains stop there.
+    backup_chain_tail: Option<NodeId>,
 }
 
 /// A new walk or the result of an empty or declined insert.
@@ -393,33 +409,15 @@ impl PoolHitPolicy {
     }
 }
 
-/// Well-known pool names used as PoolTransfer identifiers.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+/// Pool names used as PoolTransfer identifiers. The tree core reads only the
+/// named variants; any other python PoolName passes through as `Other`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum PoolName {
     #[default]
     Kv,
     Mamba,
     Swa,
-    AuxiliarySwa,
-    Indexer,
-    DeepseekV4C4,
-    DeepseekV4C4Indexer,
-    DeepseekV4C4IndexerScale,
-    DeepseekV4C128,
-    DeepseekV4C1,
-    DeepseekV4C1Indexer,
-    DeepseekV4C1IndexerScale,
-    DeepseekV4C2,
-    DeepseekV4C2Indexer,
-    DeepseekV4C2IndexerScale,
-    DeepseekV4C4Rope,
-    DeepseekV4C128Rope,
-    DeepseekV4C4State,
-    DeepseekV4C4IndexerState,
-    DeepseekV4C128State,
-    Draft,
-    DraftIndexer,
-    DraftSwa,
+    Other(Box<str>),
 }
 
 /// Result of a HiCache pool transfer.
@@ -456,6 +454,7 @@ pub struct BufferBackupSnapshot {
     pub parent_is_root: bool,
     pub parent_last_hash: Option<String>,
     pub token_ids: Vec<i64>,
+    pub media_boundaries: Vec<(usize, [u8; 32])>,
     pub extra_key: Option<String>,
     pub cache_salt: Option<String>,
     pub is_bigram: bool,
@@ -528,6 +527,20 @@ pub struct ComponentState {
     pub(crate) evict_device_pending_num_tokens: usize,
     /// Token budget for the current eviction walk.
     pub(crate) evict_device_request_cnt: usize,
+    /// The walk evicts this component alone from device leaves, never collapsing
+    /// a leaf with its Full value (a joint walk's SWA side).
+    pub(crate) evict_device_strip_only: bool,
+}
+
+/// (access tick, component index, rank, node); a min-heap pops the oldest first,
+/// and the rank breaks ties within a component.
+pub(crate) type JointEvictionEntry = (i64, usize, usize, NodeIdx_);
+
+/// One joint eviction walk over eligible Full leaves and SWA entries.
+pub(crate) struct JointEvictionWalk {
+    heap: BinaryHeap<Reverse<JointEvictionEntry>>,
+    /// A selected Full leaf's parent, re-admitted once it becomes a leaf.
+    last_full_parent: Option<NodeIdx_>,
 }
 
 /// Tree-construction parameters: the tree-consumed slice of the cache's init params.
@@ -540,6 +553,8 @@ pub struct CacheInitParams {
     pub tlru_tail_budget: usize,
     /// Original arithmetic for floating-point T-LRU parameters, when configured.
     pub tlru_float_config: Option<TlruFloatConfig>,
+    /// state_cost prefill cost coefficients (d, e); set selects state_cost for Mamba states.
+    pub state_cost: Option<(f64, f64)>,
     /// Atoms per radix page; children are keyed by their key's first page.
     pub page_size: usize,
     /// Whether the cache runs the write-back (vs write-through) policy.
@@ -548,8 +563,8 @@ pub struct CacheInitParams {
     pub enable_hicache: bool,
     /// Hit count at which a node earns a host write-through backup.
     pub write_through_threshold: i64,
-    /// Device the KV indices live on.
-    pub device: Device,
+    /// Empty int64 index tensor supplied on the cache's device.
+    pub empty_device_indices: Tensor,
     /// SWA sliding window size in tokens; None when SWA is disabled.
     pub swa_sliding_window_size: Option<usize>,
     /// Whether SWA lives in a per-request ring rather than cached paged slots.
@@ -567,6 +582,9 @@ pub struct CacheInitParams {
     /// Host-only mamba checkpoints never occupy a GPU slot. A host value then
     /// still counts as a device-prefix match so Full KV indices stay reachable.
     pub mamba_host_only_checkpoint: bool,
+    /// Keep SWA access ticks for joint Full/SWA eviction: the joint_lru policy on a
+    /// Full/SWA tree over the unified memory pool's two-ended allocator.
+    pub joint_lru: bool,
 }
 
 impl Default for CacheInitParams {
@@ -576,11 +594,12 @@ impl Default for CacheInitParams {
             slru_protected_threshold: 2,
             tlru_tail_budget: 0,
             tlru_float_config: None,
+            state_cost: None,
             page_size: 1,
             is_write_back: false,
             enable_hicache: false,
             write_through_threshold: 256,
-            device: Device::Cpu,
+            empty_device_indices: Tensor::empty([0], (Kind::Int64, tch::Device::Cpu)),
             swa_sliding_window_size: None,
             swa_req_ring: false,
             has_swa_host_pool: false,
@@ -589,6 +608,7 @@ impl Default for CacheInitParams {
             mamba_cache_chunk_size: None,
             mamba_max_states_per_path: None,
             mamba_host_only_checkpoint: false,
+            joint_lru: false,
         }
     }
 }
@@ -599,7 +619,7 @@ impl Default for CacheInitParams {
 #[derive(Default, Debug)]
 pub struct EvictionStepResult {
     pub tracker: HashMap<ComponentType, usize>,
-    pub device_frees: HashMap<ComponentType, Vec<Tensor>>,
+    pub device_frees: DeviceFrees,
     pub host_frees: HashMap<ComponentType, Vec<Tensor>>,
     pub cache_actions: CacheActions,
     pub backup_kv: Option<BackupKV>,
@@ -641,6 +661,12 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) lru_lists: [UnifiedLRUList; NUM_VALUE_SLOTS],
     /// Device-eviction candidates; the lowest priority is popped first.
     pub(crate) full_evict_device_heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>,
+    /// Kept across one Full device-eviction walk: no priority changes mid-walk.
+    pub(crate) full_evict_host_heap: Option<BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>>,
+    /// Mamba states of the running state_cost walk; the lowest priority is popped first.
+    pub(crate) mamba_cost_heap: BinaryHeap<Reverse<(CostPriority, NodeIdx_)>>,
+    /// The state_cost watermark: the highest priority evicted so far.
+    pub(crate) mamba_cost_watermark: f64,
     /// Eviction-priority strategy; lower priority evicts first.
     pub(crate) eviction_strategy: Box<dyn EvictionStrategy<K> + Send>,
     /// Keep path depths and branch high-water marks only for T-LRU.
@@ -670,15 +696,21 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) namespaced_event_hashes: HashMap<NodeId, Vec<HashDigest>>,
     /// Hit count at which a node earns a host write-through backup.
     pub(crate) write_through_threshold: i64,
+    /// The per-path Mamba cap also counts host copies and frees the host
+    /// copies of the states it caps (decided at HiCache init).
+    pub(crate) mamba_path_cap_counts_host: bool,
 
     /// Per-component monotonic sources for lock-segment UUIDs.
     pub(crate) component_uuid_counters: [i64; NUM_COMPONENT_TYPES],
-    /// Device the KV indices live on.
-    pub(crate) device: Device,
     /// Shared empty device-index tensor (an empty match's indices).
     pub(crate) empty_device_indices: Tensor,
     /// The single in-flight resumable insert, if suspended at a barrier.
     ongoing_insert_walk_state: Option<InsertWalkState<K>>,
+    /// Device SWA access ticks, kept only under the joint_lru policy on the unified
+    /// memory pool's two-ended allocator (`CacheInitParams::joint_lru`).
+    pub(crate) joint_lru: Option<JointLRU>,
+    /// The running joint eviction walk, if any.
+    pub(crate) joint_walk: Option<JointEvictionWalk>,
 }
 
 impl<K: ChildKeyType> UnifiedTreeCore<K> {
@@ -862,6 +894,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         state.evict_device_cursor = None;
         state.evict_device_pending_node = None;
         state.evict_device_pending_num_tokens = 0;
+        state.evict_device_strip_only = false;
     }
 
     /// Finish the component's device-eviction bookkeeping; panics if no walk
@@ -876,6 +909,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         state.evict_device_cursor = None;
         state.evict_device_pending_node = None;
         state.evict_device_pending_num_tokens = 0;
+        state.evict_device_strip_only = false;
     }
 
     /// Add newly evictable device tokens to the component's evictable size.
@@ -950,12 +984,24 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let eviction_policy = params.eviction_policy.to_lowercase();
         if !matches!(
             eviction_policy.as_str(),
-            "lru" | "lfu" | "fifo" | "mru" | "filo" | "priority" | "slru" | "tlru"
+            "lru"
+                | "lfu"
+                | "fifo"
+                | "mru"
+                | "filo"
+                | "priority"
+                | "slru"
+                | "tlru"
+                | "joint_lru"
+                | "state_cost"
         ) {
             return Err(format!(
                 "Unknown eviction policy: {eviction_policy}. Supported policies: \
-                 'lru', 'lfu', 'fifo', 'mru', 'filo', 'priority', 'slru', 'tlru'."
+                 'lru', 'lfu', 'fifo', 'mru', 'filo', 'priority', 'slru', 'tlru', 'joint_lru', 'state_cost'."
             ));
+        }
+        if eviction_policy == "state_cost" && params.state_cost.is_none() {
+            return Err("eviction policy 'state_cost' requires state_cost".to_owned());
         }
         Ok(())
     }
@@ -1017,6 +1063,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             // Disabled components keep harmless empty lists, like component_states.
             lru_lists: Self::new_lru_lists(),
             full_evict_device_heap: BinaryHeap::new(),
+            full_evict_host_heap: None,
+            mamba_cost_heap: BinaryHeap::new(),
+            mamba_cost_watermark: 0.0,
             eviction_strategy: get_eviction_strategy(
                 &params.eviction_policy,
                 params.slru_protected_threshold,
@@ -1036,10 +1085,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             kv_event_queue: Vec::new(),
             namespaced_event_hashes: HashMap::new(),
             write_through_threshold: params.write_through_threshold,
+            mamba_path_cap_counts_host: false,
             component_uuid_counters: COMPONENT_UUID_INITIAL_VALUES,
-            device: params.device,
-            empty_device_indices: Tensor::empty([0], (Kind::Int64, params.device)),
+            empty_device_indices: params.empty_device_indices,
             ongoing_insert_walk_state: None,
+            joint_lru: params.joint_lru.then(JointLRU::default),
+            joint_walk: None,
         };
         for component in components {
             tree_core.register_component_(component);
@@ -1051,6 +1102,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// match result.
     pub fn reset(&mut self) {
         self.arena.reset();
+        if let Some(joint_lru) = &mut self.joint_lru {
+            *joint_lru = JointLRU::default();
+        }
         self.component_states = Default::default();
         self.evictable_device_leaves = NodeSet::new();
         self.evictable_host_leaves = NodeSet::new();
@@ -1060,8 +1114,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.tracked_unbacked_tokens = None;
         self.lru_lists = Self::new_lru_lists();
         self.full_evict_device_heap.clear();
+        self.full_evict_host_heap = None;
+        self.mamba_cost_heap.clear();
+        self.mamba_cost_watermark = 0.0;
         self.namespaced_event_hashes.clear();
         self.ongoing_insert_walk_state = None;
+        // Like the component walks above, a suspended joint walk ends here.
+        self.joint_walk = None;
     }
 
     /// Create a keyed, parented node not yet in its parent's child map;
@@ -1075,13 +1134,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         creation_counter: Option<i64>,
         extra_key: Option<&str>,
     ) -> NodeIdx_ {
+        let parent = self.arena.node(parent_id);
+        let namespace = if parent.is_root() {
+            KeyNamespace::new(extra_key, None)
+        } else {
+            parent.namespace.clone()
+        };
         self.new_node_in_namespace_(
             key,
             parent_id,
             priority,
             hit_count,
             creation_counter,
-            KeyNamespaceRef::new(extra_key, /* cache_salt = */ None),
+            namespace.as_ref(),
         )
     }
 
@@ -1095,11 +1160,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         namespace: KeyNamespaceRef<'_>,
     ) -> NodeIdx_ {
         let new_node_id = self.arena.alloc_detached(priority);
-        // Root children adopt the op namespace; deeper nodes inherit the parent's.
-        let ns = if self.arena.node(parent_id).is_root() {
+        // New nodes retain the inserter's metadata; existing nodes keep theirs.
+        let parent = self.arena.node(parent_id);
+        let ns = if parent.is_root() {
             namespace.to_owned()
         } else {
-            self.arena.node(parent_id).namespace.clone()
+            parent
+                .namespace
+                .with_request_cache_salt(namespace.request_cache_salt())
         };
         let new_node = self.arena.node_mut(new_node_id);
         new_node.key = key;
@@ -1242,7 +1310,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeId,
         component_type: ComponentType,
         params: &DecLockRefParams,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Result<(), NodeAccessError> {
@@ -1270,7 +1338,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeId,
         params: &DecLockRefParams,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Result<(), NodeAccessError> {
@@ -1364,7 +1432,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Match a key; returns the device prefix length + boundary NodeIds.
     pub fn match_prefix(&mut self, params: &MatchPrefixParams<'_, K>) -> MatchResult {
-        if params.key.atom_len() < self.page_size {
+        if params.key.query_len() < self.page_size {
             return self.empty_match_result();
         }
         let (mut validators, mut device_validators) = self.create_match_validators_();
@@ -1378,8 +1446,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         validators: &mut [MatchValidator<'_, K>],
         device_validators: &mut [MatchValidator<'_, K>],
     ) -> MatchResult {
-        // Bigram view conversion happens at the boundary; the key arrives typed.
-        let aligned_key_len = params.key.atom_len() / self.page_size * self.page_size;
+        let aligned_key_len = params.key.query_len() / self.page_size * self.page_size;
         if aligned_key_len == 0 {
             return self.empty_match_result();
         }
@@ -1421,10 +1488,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// the deepest node; they differ when the key ends inside that node.
     pub fn match_full_device_prefix(
         &self,
-        key: &K,
+        key: &dyn KeyQuery<K>,
         namespace: KeyNamespaceRef<'_>,
     ) -> (usize, NodeId, usize) {
-        let aligned_key_len = key.atom_len() / self.page_size * self.page_size;
+        let aligned_key_len = key.query_len() / self.page_size * self.page_size;
         let mut node_id = self.arena.root();
         let mut offset = 0;
         let mut pinned_len = 0;
@@ -1432,7 +1499,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
                 namespace,
-                key.page_at(offset, self.page_size),
+                key.query_page(offset, self.page_size).as_ref(),
             ) else {
                 break;
             };
@@ -1440,7 +1507,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if !child.has_device_value(FULL) {
                 break;
             }
-            let prefix_len = key.match_len(offset, &child.key, self.page_size);
+            let prefix_len = key.common_prefix_len(offset, &child.key, self.page_size);
             if prefix_len == 0 {
                 break;
             }
@@ -1459,8 +1526,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// No split, LRU refresh or access-tick update. A partial match into a node
     /// counts only when FULL is the sole component; with auxiliary components
     /// the split point would carry no state, so it is not a match boundary.
-    pub fn peek_prefix_len(&self, key: &K, namespace: KeyNamespaceRef<'_>) -> usize {
-        let aligned_key_len = key.atom_len() / self.page_size * self.page_size;
+    pub fn peek_prefix_len(&self, key: &dyn KeyQuery<K>, namespace: KeyNamespaceRef<'_>) -> usize {
+        let aligned_key_len = key.query_len() / self.page_size * self.page_size;
         let mut validators: Vec<_> = self
             .components
             .iter()
@@ -1474,7 +1541,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
                 namespace,
-                key.page_at(offset, self.page_size),
+                key.query_page(offset, self.page_size).as_ref(),
             ) else {
                 break;
             };
@@ -1482,7 +1549,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if child.evicted() && !child.backuped() {
                 break;
             }
-            let prefix_len = key.match_len(offset, &child.key, self.page_size);
+            let prefix_len = key.common_prefix_len(offset, &child.key, self.page_size);
             // Every validator observes every node (stateful validators need the full walk).
             let matched = validators
                 .iter_mut()
@@ -1536,7 +1603,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         root_id: NodeIdx_,
         namespace: KeyNamespaceRef<'_>,
-        key: &K,
+        key: &dyn KeyQuery<K>,
         aligned_key_len: usize,
         validators: &mut [MatchValidator<'_, K>],
         device_validators: &mut [MatchValidator<'_, K>],
@@ -1602,7 +1669,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
                 namespace,
-                key.page_at(offset, self.page_size),
+                key.query_page(offset, self.page_size).as_ref(),
             ) else {
                 break;
             };
@@ -1611,7 +1678,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if child.evicted() && !child.backuped() {
                 break;
             }
-            let prefix_len = key.match_len(offset, &child.key, self.page_size);
+            let prefix_len = key.common_prefix_len(offset, &child.key, self.page_size);
             full_kv_hit_length += prefix_len;
             if prefix_len < child.key.atom_len() {
                 let (split_node_id, split_action) = self.split_node_(child_id, prefix_len);
@@ -1952,8 +2019,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         params: &InsertParams<'_, K>,
     ) -> InsertWalkStart<K> {
-        // Bigram view conversion happens at the boundary; the key arrives typed.
-        let aligned_key_len = params.key.atom_len() / self.page_size * self.page_size;
+        let aligned_key_len = params.key.query_len() / self.page_size * self.page_size;
         if aligned_key_len == 0 {
             // An empty insert still touches the root.
             let root_id = self.arena.root();
@@ -1999,7 +2065,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             node_id: root_id,
             overlap_node_id: None,
             overlap_prefix_len: 0,
-            key: K::from(params.key.as_ref()[..aligned_key_len].to_vec()),
+            key: params.key.owned_prefix(aligned_key_len),
             aligned_key_len,
             value: params.value.narrow(0, 0, aligned_key_len as i64),
             namespace: params.namespace.to_owned(),
@@ -2022,6 +2088,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 ..InsertResult::default()
             }),
             pending_actions: Vec::new(),
+            backup_chain_tail: None,
         })
     }
 
@@ -2040,14 +2107,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
                 params.namespace,
-                params.key.page_at(matched, self.page_size),
+                &params.key.query_page(matched, self.page_size),
             ) else {
                 break;
             };
             let child = self.arena.node(child_id);
             let prefix_len = params
                 .key
-                .match_len(matched, &child.key, self.page_size)
+                .common_prefix_len(matched, &child.key, self.page_size)
                 .min(aligned_key_len - matched);
             node_id = child_id;
             matched += prefix_len;
@@ -2146,11 +2213,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             return;
         };
         let mut node_id = child_id;
+        // Under joint_lru an access to only the prefix keeps the suffix's recency.
+        let suffix_tick = self
+            .joint_lru
+            .is_some()
+            .then(|| self.arena.node(node_id).last_access_counter);
         self.touch_node_(node_id);
         let node = self.arena.node(node_id);
         let prefix_len = state.key.match_len(cursor, &node.key, self.page_size);
         if prefix_len < node.key.atom_len() {
             let (split_node_id, action) = self.split_node_(node_id, prefix_len);
+            if let Some(tick) = suffix_tick {
+                self.arena.node_mut(node_id).last_access_counter = tick;
+            }
             node_id = split_node_id;
             if let Some(action) = action {
                 state.pending_actions.push(Box::new(action));
@@ -2279,15 +2354,25 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                         dup_start as i64,
                         swa_already_freed as i64,
                     )],
+                    tree_owned: false,
                 }));
             }
             if swa_already_freed < dup_len {
+                let start = dup_start + swa_already_freed;
+                // The duplicates are the request's own pages, allocated under
+                // the insert's rotation base.
+                let rotation_phase = state
+                    .rotation_base
+                    .map(|base| base + ((cursor + start) / self.page_size) as i64);
                 state.pending_actions.push(Box::new(FreeDeviceKV {
-                    indices: vec![value_slice.narrow(
-                        0,
-                        (dup_start + swa_already_freed) as i64,
-                        (dup_len - swa_already_freed) as i64,
-                    )],
+                    indices: vec![DeviceFree {
+                        value: value_slice.narrow(
+                            0,
+                            start as i64,
+                            (dup_len - swa_already_freed) as i64,
+                        ),
+                        rotation_phase,
+                    }],
                 }));
             }
         }
@@ -2305,8 +2390,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         // Nodes this request already inserted were counted back then.
         let node_end = state.total_prefix_length + prefix_len;
         if node_end > state.inserted_len && self.inc_hit_count_and_check_(node_id) {
-            let backup = self
-                .build_backup_kv_action_(self.arena.node(node_id), /* write_back = */ false);
+            let backup = self.insert_backup_action_(state, node_id);
             state.pending_actions.push(Box::new(backup));
         }
         state.node_id = node_id;
@@ -2330,7 +2414,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     state.total_prefix_length,
                     state.aligned_key_len,
                 );
-            // The walk's only owned key: the unmatched suffix backing the new leaf.
+            // a cold leaf takes the walk's key; partial hits still copy their suffix
+            let leaf_key = if state.total_prefix_length == 0 {
+                std::mem::take(&mut state.key)
+            } else {
+                K::from(
+                    state.key.as_ref()[state.total_prefix_length..state.aligned_key_len].to_vec(),
+                )
+            };
             let leaf_value = state.value.narrow(
                 0,
                 state.total_prefix_length as i64,
@@ -2338,9 +2429,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             );
             let new_node_id = self.add_new_node_in_namespace_(
                 state.node_id,
-                K::from(
-                    state.key.as_ref()[state.total_prefix_length..state.aligned_key_len].to_vec(),
-                ),
+                leaf_key,
                 &leaf_value,
                 state.priority,
                 state.namespace.as_ref(),
@@ -2363,21 +2452,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .expect("insert result exists during commit");
         result.prefix_len = state.total_prefix_length;
         result.last_device_node_id = Some(self.arena.node(target_node_id).id);
-        let params = InsertParams {
-            rotation_base: state.rotation_base,
-            key: &state.key,
-            namespace: state.namespace.as_ref(),
-            session_id: state.session_id.as_deref(),
-            value: state.value.shallow_clone(),
-            prev_prefix_len: state.prev_prefix_len,
+        let params = InsertCommitParams {
+            aligned_key_len: state.aligned_key_len,
             swa_evicted_seqlen: state.swa_evicted_seqlen,
             swa_branching_seqlen: state.swa_branching_seqlen,
-            mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
-            mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
+            mamba_value: state.mamba_value.as_ref(),
+            mamba_host_value: state.mamba_host_value.as_ref(),
             allow_missing_mamba: state.allow_missing_mamba,
-            inserted_len: state.inserted_len,
-            priority: state.priority,
-            track_adopted_ranges: state.track_adopted_ranges,
         };
         for i in 0..self.components.len() {
             let component = Arc::clone(&self.components[i]);
@@ -2442,8 +2523,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
 
         if self.should_backup_after_insert_(state, target_node_id) {
-            let backup =
-                self.build_backup_kv_action_(self.arena.node(target_node_id), self.is_write_back);
+            let backup = self.insert_backup_action_(state, target_node_id);
             state.pending_actions.push(Box::new(backup));
         }
     }
@@ -2555,8 +2635,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             EvictLayer::Device,
             /* skip_existing = */ true,
         );
-        let tick = self.arena.get_and_bump_access_counter();
-        self.arena.node_mut(child_id).last_access_counter = tick;
+        // A split moves no data, so an SWA fragment keeps the suffix's access.
+        let swa_fragment =
+            self.joint_lru.is_some() && self.device_lru_list(SWA).in_list(Some(new_node_id));
+        if let Some(joint_lru) = &mut self.joint_lru
+            && swa_fragment
+        {
+            let tick = joint_lru
+                .swa_tick(child_id)
+                .expect("a device SWA entry has an access tick");
+            joint_lru.set_swa_tick(new_node_id, tick);
+        }
+        // Other policies count the suffix as just accessed; under joint_lru it
+        // keeps its Full recency too.
+        if self.joint_lru.is_none() {
+            let tick = self.arena.get_and_bump_access_counter();
+            self.arena.node_mut(child_id).last_access_counter = tick;
+        }
 
         self.update_evictable_leaf_sets_(new_node_id);
         self.update_evictable_leaf_sets_(child_id);
@@ -2599,12 +2694,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         priority: i64,
         extra_key: Option<&str>,
     ) -> NodeIdx_ {
+        let parent = self.arena.node(parent_id);
+        let namespace = if parent.is_root() {
+            KeyNamespace::new(extra_key, None)
+        } else {
+            parent.namespace.clone()
+        };
         self.add_new_node_in_namespace_(
             parent_id,
             key,
             value,
             priority,
-            KeyNamespaceRef::new(extra_key, /* cache_salt = */ None),
+            namespace.as_ref(),
             /* session_id = */ None,
         )
     }
@@ -2683,7 +2784,15 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.evictable_device_leaves.discard(node_id);
         }
         if is_evictable_host_leaf {
-            self.evictable_host_leaves.add(node_id);
+            if !self.evictable_host_leaves.contains(node_id) {
+                self.evictable_host_leaves.add(node_id);
+                if let Some(heap) = self.full_evict_host_heap.as_mut() {
+                    let key = self
+                        .eviction_strategy
+                        .get_priority(self.arena.node(node_id));
+                    heap.push(Reverse((key, node_id)));
+                }
+            }
         } else {
             self.evictable_host_leaves.discard(node_id);
         }
@@ -2915,7 +3024,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         {
             return result;
         }
-        if self.evictable_device_leaves.contains(node_idx)
+        if (self.evictable_device_leaves.contains(node_idx)
+            && !self.component_state(component_type).evict_device_strip_only)
             || (is_state && !node.has_device_value(FULL))
         {
             // Re-select through the ordinary walk if the victim's shape has
@@ -2957,6 +3067,103 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .evict_device_end(self);
     }
 
+    /// Begin a joint Full/SWA eviction walk over one heap of eligible Full leaves
+    /// and SWA entries, ordered by their access ticks.
+    pub fn start_joint_eviction(&mut self) {
+        assert!(
+            self.joint_walk.is_none(),
+            "joint eviction already in progress"
+        );
+        assert!(
+            self.joint_lru.is_some(),
+            "joint eviction needs a joint_lru tree"
+        );
+        // SWA victims evict through the SWA walk without collapsing Full leaves.
+        self.evict_device_start(SWA, usize::MAX);
+        self.component_state_mut(SWA).evict_device_strip_only = true;
+        let mut heap = BinaryHeap::new();
+        for idx in self.evictable_device_leaves.iter() {
+            let rank = self.arena.node(idx).id;
+            heap.push(Reverse(self.joint_eviction_entry_(idx, FULL, rank)));
+        }
+        // Equal SWA ticks (a split's fragments) keep the SWA LRU order.
+        let mut cursor = self.device_lru_list(SWA).get_lru_no_lock(&self.arena);
+        let mut rank = 0;
+        while let Some(idx) = cursor {
+            heap.push(Reverse(self.joint_eviction_entry_(idx, SWA, rank)));
+            rank += 1;
+            cursor = self.device_lru_list(SWA).get_prev_no_lock(idx, &self.arena);
+        }
+        self.joint_walk = Some(JointEvictionWalk {
+            heap,
+            last_full_parent: None,
+        });
+    }
+
+    fn joint_eviction_entry_(
+        &self,
+        idx: NodeIdx_,
+        component_type: ComponentType,
+        rank: usize,
+    ) -> JointEvictionEntry {
+        let tick = if component_type == FULL {
+            self.arena.node(idx).last_access_counter
+        } else {
+            self.joint_lru
+                .as_ref()
+                .expect("joint eviction needs a joint_lru tree")
+                .swa_tick(idx)
+                .expect("a device SWA entry has an access tick")
+        };
+        (tick, component_type.idx(), rank, idx)
+    }
+
+    /// Pop the oldest still-eligible entry. An SWA victim becomes the SWA walk's
+    /// cursor; a Full victim is a device leaf for the caller to evict.
+    pub fn next_joint_eviction_victim(&mut self) -> Option<(ComponentType, NodeId)> {
+        let walk = self
+            .joint_walk
+            .as_mut()
+            .expect("joint eviction not started");
+        if let Some(parent) = walk.last_full_parent.take()
+            && self.evictable_device_leaves.contains(parent)
+        {
+            let rank = self.arena.node(parent).id;
+            let entry = self.joint_eviction_entry_(parent, FULL, rank);
+            self.joint_walk_mut_().heap.push(Reverse(entry));
+        }
+        loop {
+            let Reverse((_, component, _, idx)) = self.joint_walk_mut_().heap.pop()?;
+            if component == FULL.idx() {
+                if self.evictable_device_leaves.contains(idx) {
+                    let node = self.arena.node(idx);
+                    let (parent, node_id) = (node.try_parent(), node.id);
+                    self.joint_walk_mut_().last_full_parent = parent;
+                    return Some((FULL, node_id));
+                }
+            // A cascade or an earlier step may have removed this SWA entry.
+            } else if self.device_lru_list(SWA).in_list(Some(idx))
+                && self.arena.device_lock_ref(idx, SWA) == 0
+            {
+                self.component_state_mut(SWA).evict_device_cursor = Some(idx);
+                return Some((SWA, self.arena.node(idx).id));
+            }
+        }
+    }
+
+    fn joint_walk_mut_(&mut self) -> &mut JointEvictionWalk {
+        self.joint_walk
+            .as_mut()
+            .expect("joint eviction not started")
+    }
+
+    /// End the joint eviction walk and its SWA walk.
+    pub fn end_joint_eviction(&mut self) {
+        assert!(self.joint_walk.is_some(), "joint eviction not started");
+        self.evict_device_end(SWA);
+        self.joint_walk = None;
+    }
+
     /// See `UnifiedTreeCoreInterface.mark_write_back_queued`.
     pub fn mark_write_back_queued(
         &mut self,
@@ -2986,8 +3193,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Evict one device leaf (demote if backuped, delete if write-through);
-    /// for an unbacked write-back node, return the BackupKV for the cache to
-    /// execute and then demote, else None.
+    /// for a write-back node with Full KV or component state missing from
+    /// host, return the BackupKV for the cache to execute and then demote,
+    /// else None.
     pub fn evict_device_leaf(
         &mut self,
         node_id: NodeId,
@@ -3015,7 +3223,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
         assert!(self.tracked_unbacked_tokens.is_none());
         self.tracked_unbacked_tokens = Some(0);
-        if self.arena.node(node_id).backuped() {
+        let backuped = self.arena.node(node_id).backuped();
+        if is_write_back && (!backuped || self.needs_incremental_component_backup_(node_id)) {
+            let backup = self
+                .build_backup_kv_action_(self.arena.node(node_id), /* write_back = */ true);
+            result.unbacked_tokens = self.tracked_unbacked_tokens.take().unwrap();
+            return Ok((Some(backup), result));
+        }
+        if backuped {
             self.demote_(
                 node_id,
                 &mut result.tracker,
@@ -3025,12 +3240,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             );
             result.unbacked_tokens = self.tracked_unbacked_tokens.take().unwrap();
             return Ok((None, result));
-        }
-        if is_write_back {
-            let backup = self
-                .build_backup_kv_action_(self.arena.node(node_id), /* write_back = */ true);
-            result.unbacked_tokens = self.tracked_unbacked_tokens.take().unwrap();
-            return Ok((Some(backup), result));
         }
 
         // Write-through: node has no backup, delete entirely.
@@ -3126,7 +3335,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeIdx_,
         medium: StorageMedium,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3152,7 +3361,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3245,7 +3454,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeIdx_,
         component_type: ComponentType,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3281,7 +3490,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3349,7 +3558,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3404,13 +3613,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeIdx_,
         trigger_component_type: ComponentType,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) {
         let is_leaf = match target {
-            EvictLayer::Device => self.evictable_device_leaves.contains(node_id),
+            EvictLayer::Device => {
+                self.evictable_device_leaves.contains(node_id)
+                    && !self
+                        .component_state(trigger_component_type)
+                        .evict_device_strip_only
+            }
             EvictLayer::Host => self.evictable_host_leaves.contains(node_id),
             EvictLayer::All => panic!("cascade_evict_: EvictLayer::All is not a single layer"),
         };
@@ -3524,6 +3738,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let node_handle = self.arena.node(node_id).id;
         // Arena slots are reused, so discard tracking before freeing the node.
         self.full_coexisting_host_nodes.discard(node_id);
+        if let Some(joint_lru) = &mut self.joint_lru {
+            joint_lru.clear_swa_tick(node_id);
+        }
         self.namespaced_event_hashes
             .remove(&self.arena.node(node_id).id);
         // The arena is the registry: freeing detaches by page key and recycles the slot.
@@ -3540,7 +3757,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeIdx_,
         component_type: ComponentType,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -3577,6 +3794,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if lru.in_list(Some(node_id)) {
                 lru.remove_node(node_id);
             }
+            if component_type == SWA
+                && let Some(joint_lru) = &mut self.joint_lru
+            {
+                joint_lru.clear_swa_tick(node_id);
+            }
         }
         if target.contains(EvictLayer::Host) {
             let lru = self.host_lru_list_mut(component_type);
@@ -3597,7 +3819,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         deleted_node_parent_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -3776,6 +3998,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.write_through_threshold = value;
     }
 
+    /// Make the per-path Mamba cap count and free host copies; decided at HiCache init.
+    pub fn set_mamba_path_cap_counts_host(&mut self, enabled: bool) {
+        self.mamba_path_cap_counts_host = enabled;
+    }
+
     pub fn enable_storage(&self) -> bool {
         self.enable_storage
     }
@@ -3808,6 +4035,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         value: bool,
     ) -> Result<(), TreeCoreRuntimeError> {
+        // Stored marks describe the store being detached, not the next one.
+        if !value {
+            for node_id in self.collect_all_nodes_() {
+                self.arena.node_mut(node_id).external_cache_stored = false;
+            }
+        }
         self.enable_external_cache_linker = value;
         Ok(())
     }
@@ -3837,9 +4070,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     token_ids: tail_token_ids,
                     block_size: tail_block_size,
                     medium: tail_medium,
-                    cache_salt: tail_cache_salt,
+                    namespace: tail_namespace,
+                    has_request_cache_salt: tail_has_request_cache_salt,
                     session_id: tail_session_id,
-                    extra_key: tail_extra_key,
                     ..
                 }),
                 KvCacheEvent::BlockStored {
@@ -3848,15 +4081,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     mut token_ids,
                     block_size,
                     medium,
-                    cache_salt,
+                    namespace,
+                    has_request_cache_salt,
                     session_id,
-                    extra_key,
                 },
             ) if *tail_medium == medium
                 && *tail_block_size == block_size
-                && *tail_cache_salt == cache_salt
+                && *tail_namespace == namespace
+                && *tail_has_request_cache_salt == has_request_cache_salt
+                && (!has_request_cache_salt
+                    || tail_namespace.ptr_eq(&namespace)
+                    || tail_namespace.as_ref().request_cache_salt()
+                        == namespace.as_ref().request_cache_salt())
                 && *tail_session_id == session_id
-                && *tail_extra_key == extra_key
                 && !tail_hashes.is_empty()
                 && parent_block_hash == tail_hashes.last().copied() =>
             {
@@ -3932,19 +4169,32 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if !self.enable_kv_cache_events {
             return;
         }
+        for event in self.store_events_(node_id, medium, session_id) {
+            self.enqueue_kv_event_(event);
+        }
+    }
+
+    /// One parent-linked BlockStored per page of `node_id`; hashes lazily if needed.
+    fn store_events_(
+        &mut self,
+        node_id: NodeIdx_,
+        medium: StorageMedium,
+        session_id: Option<&str>,
+    ) -> Vec<KvCacheEvent<K::Atom>> {
         if self.arena.node(node_id).hash_value.is_none() {
             let hash_values = self.arena.compute_node_hash_values(node_id, self.page_size);
             self.arena.node_mut(node_id).hash_value = Some(hash_values);
         }
-        let cache_salt = self.arena.node(node_id).namespace.cache_salt_arc();
-        let extra_key = self.arena.node(node_id).namespace.extra_key_arc();
+        let namespace = self.arena.node(node_id).namespace.clone();
+        let has_request_cache_salt = self.dynamo_kv_event_format
+            && namespace.as_ref().request_cache_salt() != namespace.cache_salt();
         let session_id: Option<Arc<str>> = session_id.map(Arc::from);
         let namespaced = self.arena.node(node_id).namespace != KeyNamespace::default();
         if namespaced {
             self.ensure_namespaced_event_hashes_(node_id);
         }
         let namespace_seed = self.namespace_seed_(node_id);
-        let events = {
+        {
             let node = self.arena.node(node_id);
             let mut parent_block_hash = node
                 .parent
@@ -3972,9 +4222,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     token_ids: page.to_vec(),
                     block_size: page.len(),
                     medium,
-                    cache_salt: cache_salt.clone(),
+                    namespace: namespace.clone(),
+                    has_request_cache_salt,
                     session_id: session_id.clone(),
-                    extra_key: extra_key.clone(),
                 });
                 parent_block_hash = Some(block_hash);
             };
@@ -4000,9 +4250,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 }
             }
             events
-        };
-        for event in events {
-            self.enqueue_kv_event_(event);
         }
     }
 
@@ -4067,6 +4314,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         std::mem::take(&mut self.kv_event_queue)
     }
 
+    /// The storage keys of `node_id` and the per-page BlockStored each would
+    /// publish as. Never queued: native backend inventory decides residency later.
+    pub fn storage_event_metadata(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<(Vec<String>, Vec<KvCacheEvent<K::Atom>>), NodeAccessError> {
+        let node = self.arena.resolve(node_id)?;
+        let events = self.store_events_(node, StorageMedium::Cpu, None);
+        let keys = self.arena.node(node).hash_value.clone().unwrap_or_default();
+        Ok((keys, events))
+    }
+
     /// Mark the SWA host pool as wired; pools attach after tree construction.
     pub fn set_has_swa_host_pool(&mut self) {
         self.has_swa_host_pool = true;
@@ -4087,6 +4346,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             key,
             host_value,
             hash_value,
+            None,
         )
     }
 
@@ -4097,6 +4357,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         key: K,
         host_value: Tensor,
         hash_value: Vec<String>,
+        rotation_base: Option<i64>,
     ) -> Result<InsertResult, TreeCoreRuntimeError> {
         let total_len = key.atom_len();
         let mut node_id = self.arena.resolve(node_id)?;
@@ -4120,6 +4381,21 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             });
         }
 
+        if let Some(rotation_base) = rotation_base
+            && let Some(child_id) = self.arena.child_on_page_in_namespace(
+                node_id,
+                namespace,
+                key.page_at(0, self.page_size),
+            )
+            && self.arena.node(child_id).rotation_base != Some(rotation_base)
+        {
+            return Ok(InsertResult {
+                total_len,
+                host_insert_dropped: true,
+                ..Default::default()
+            });
+        }
+
         // Walk cursor: atoms of `key` already matched structurally.
         let mut matched_length = 0;
         // For write-through, only a leading already-host-resident prefix is a
@@ -4138,6 +4414,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 break;
             };
             node_id = child_id;
+            // Under joint_lru an access to only the prefix keeps the suffix's recency.
+            let suffix_tick = self
+                .joint_lru
+                .is_some()
+                .then(|| self.arena.node(node_id).last_access_counter);
             self.touch_node_(node_id);
             let matched_start = matched_length;
             let node = self.arena.node(node_id);
@@ -4147,6 +4428,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
             if prefix_len < node_key_len {
                 let (split_node_id, action) = self.split_node_(node_id, prefix_len);
+                if let Some(tick) = suffix_tick {
+                    self.arena.node_mut(node_id).last_access_counter = tick;
+                }
                 node_id = split_node_id;
                 if let Some(action) = action {
                     cache_actions.push(Box::new(action));
@@ -4231,6 +4515,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             namespace,
         );
         self.set_tlru_lens_and_raise_history_(new_node_id, node_id);
+        self.arena.node_mut(new_node_id).rotation_base = rotation_base;
         {
             // The suffix moves into a right-sized list; the matched head drops.
             let mut hash_value = hash_value;
@@ -4530,10 +4815,29 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.arena.node(node_id).hit_count)
     }
 
+    /// Whether an auxiliary component has device data missing from host.
+    pub fn needs_incremental_component_backup(
+        &self,
+        node_id: NodeId,
+    ) -> Result<bool, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        Ok(self.needs_incremental_component_backup_(node_id))
+    }
+
     /// Whether the node is a (default or named) root.
     pub fn is_root(&self, node_id: NodeId) -> Result<bool, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         Ok(self.arena.node(node_id).is_root())
+    }
+
+    /// The parent node's external handle, or None for the root.
+    pub fn parent_node_id(&self, node_id: NodeId) -> Result<Option<NodeId>, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        Ok(self
+            .arena
+            .node(node_id)
+            .try_parent()
+            .map(|parent_id| self.arena.node(parent_id).id))
     }
 
     /// The node's last page hash, or None when it was never hashed.
@@ -4587,6 +4891,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             parent_is_root: parent.is_root(),
             parent_last_hash: parent.get_last_hash_value().map(str::to_string),
             token_ids: K::raw_token_ids(node.key.as_ref()).into_owned(),
+            media_boundaries: K::media_boundaries(node.key.as_ref()),
             extra_key: node.namespace.extra_key().map(str::to_string),
             cache_salt: node.namespace.cache_salt().map(str::to_string),
             is_bigram: K::IS_BIGRAM,
@@ -4638,6 +4943,43 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     pub fn rotation_base_of(&self, node_id: NodeId) -> Result<Option<i64>, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         Ok(self.arena.node(node_id).rotation_base)
+    }
+
+    /// The rotation of the child that the key's first page would extend.
+    pub fn rotation_base_below(
+        &self,
+        node_id: NodeId,
+        namespace: KeyNamespaceRef<'_>,
+        key: &K,
+    ) -> Result<Option<i64>, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        if key.atom_len() == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .arena
+            .child_on_page_in_namespace(node_id, namespace, key.page_at(0, self.page_size))
+            .and_then(|child_id| self.arena.node(child_id).rotation_base))
+    }
+
+    /// The rotation base plus the node's first position-page: the shard owner
+    /// of its first page, which host backups draw their slots from.
+    pub fn rotation_phase_of(&self, node_id: NodeId) -> Result<Option<i64>, NodeAccessError> {
+        Ok(self.rotation_phase_(self.arena.resolve(node_id)?))
+    }
+
+    /// Logical-page KV sharding: the node's rotation base plus its first
+    /// position-page; host backups draw slots of the same owners, and a free
+    /// of its device value types its pages by it.
+    pub(crate) fn rotation_phase_(&self, node_idx: NodeIdx_) -> Option<i64> {
+        let mut node = self.arena.node(node_idx);
+        let rotation_base = node.rotation_base?;
+        let mut prefix_len = 0;
+        while !node.is_root() {
+            node = self.arena.node(node.parent());
+            prefix_len += node.key.atom_len();
+        }
+        Some(rotation_base + (prefix_len / self.page_size) as i64)
     }
 
     /// Return input indices in depth-first, subtree-weight order.
@@ -4699,28 +5041,47 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.build_backup_kv_action_(self.arena.node(node_id), false))
     }
 
+    /// Queued backups already hold the ancestors from the previous walk step.
+    fn insert_backup_action_(&self, state: &mut InsertWalkState<K>, node_id: NodeIdx_) -> BackupKV {
+        let node = self.arena.node(node_id);
+        if self.enable_external_cache_linker {
+            return self.build_backup_kv_action_(node, /* write_back = */ false);
+        }
+        let stop_at = state.backup_chain_tail.replace(node.id);
+        self.build_backup_chain_(node, stop_at)
+    }
+
     /// Build the backup action for a node; write-through also chains its
     /// unbacked ancestors.
     pub fn build_backup_kv_action_(&self, node: &Node<K>, write_back: bool) -> BackupKV {
-        let mut chain = vec![node.id];
-        if !write_back {
-            let mut ancestor = node.try_parent();
-            while let Some(ancestor_idx) = ancestor {
-                let ancestor_node = self.arena.node(ancestor_idx);
-                if ancestor_node.is_root()
-                    || ancestor_node.backuped()
-                    || ancestor_node.external_cache_stored
-                    || (self.enable_external_cache_linker
-                        && ancestor_node.write_through_pending_id.is_some())
-                {
-                    break;
-                }
-                chain.push(ancestor_node.id);
-                ancestor = ancestor_node.try_parent();
-            }
-            // write_through: Ancestors first to preserve backup invariant
-            chain.reverse();
+        if write_back {
+            return BackupKV {
+                node_ids: vec![node.id],
+            };
         }
+        self.build_backup_chain_(node, /* stop_at = */ None)
+    }
+
+    /// The node and its unbacked ancestors below `stop_at`, ancestors first.
+    fn build_backup_chain_(&self, node: &Node<K>, stop_at: Option<NodeId>) -> BackupKV {
+        let mut chain = vec![node.id];
+        let mut ancestor = node.try_parent();
+        while let Some(ancestor_idx) = ancestor {
+            let ancestor_node = self.arena.node(ancestor_idx);
+            if Some(ancestor_node.id) == stop_at
+                || ancestor_node.is_root()
+                || ancestor_node.backuped()
+                || ancestor_node.external_cache_stored
+                || (self.enable_external_cache_linker
+                    && ancestor_node.write_through_pending_id.is_some())
+            {
+                break;
+            }
+            chain.push(ancestor_node.id);
+            ancestor = ancestor_node.try_parent();
+        }
+        // write_through: Ancestors first to preserve backup invariant
+        chain.reverse();
         BackupKV { node_ids: chain }
     }
 
@@ -5164,6 +5525,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Publish loaded SWA slots into an existing tombstoned span.
     /// Validate the entire operation before splitting or publishing any values.
+    /// The caller must supply values on the tree's device; Python bindings check this.
     pub fn attach_swa_window(
         &mut self,
         key: &K,
@@ -5174,11 +5536,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) -> Result<CacheActions, String> {
         self.validate_swa_span_(key, window_start, window_end)?;
         let window = self.family_slot_(Family::Window);
-        if swa_values.kind() != Kind::Int64 || swa_values.device() != self.device {
-            return Err(format!(
-                "attach_swa_window requires int64 values on {:?}",
-                self.device
-            ));
+        if swa_values.kind() != Kind::Int64 {
+            return Err("attach_swa_window requires int64 values".to_owned());
         }
         if swa_values.size() != [((window_end - window_start) as i64)] {
             return Err(format!(
@@ -5284,6 +5643,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             host_lru.remove_node(node_id);
         }
         self.device_lru_list_mut(component_type).insert_mru(node_id);
+        if component_type == SWA
+            && let Some(joint_lru) = &mut self.joint_lru
+        {
+            joint_lru.set_swa_tick(node_id, self.arena.get_and_bump_access_counter());
+        }
         // A value materialized under lock is protected; the last release
         // moves it to evictable.
         if self.arena.device_lock_ref(node_id, component_type) > 0 {
@@ -5842,19 +6206,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Whether the external node handle is currently live.
     pub fn inspect_contains_node(&self, node_id: NodeId) -> bool {
         self.arena.resolve(node_id).is_ok()
-    }
-
-    /// The parent node's external handle, or None for the root.
-    pub fn inspect_get_parent_node_id(
-        &self,
-        node_id: NodeId,
-    ) -> Result<Option<NodeId>, NodeAccessError> {
-        let node_id = self.arena.resolve(node_id)?;
-        Ok(self
-            .arena
-            .node(node_id)
-            .try_parent()
-            .map(|parent_id| self.arena.node(parent_id).id))
     }
 
     /// A materialized snapshot of the node's child handles.
@@ -6418,7 +6769,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let node_slots: Vec<i64> = node
                 .try_device_value(FULL)
                 .map(|value| {
-                    Vec::<i64>::try_from(&value.to(Device::Cpu))
+                    Vec::<i64>::try_from(&value.to(tch::Device::Cpu))
                         .expect("device values are 1-D int64 tensors")
                 })
                 .unwrap_or_default();
@@ -6466,6 +6817,27 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
     }
 
+    /// Device states, locked, host-locked, pending write-through and load-back.
+    pub fn mamba_slot_census(&self) -> (usize, usize, usize, usize, usize) {
+        let Some(state) = self.slot_of_family(Family::State) else {
+            return (0, 0, 0, 0, 0);
+        };
+        let (mut total, mut locked, mut host_locked, mut writing, mut loading) = (0, 0, 0, 0, 0);
+        let mut stack = vec![self.arena.root()];
+        while let Some(id) = stack.pop() {
+            let node = self.arena.node(id);
+            stack.extend(node.children.values().copied());
+            if node.has_device_value(state) {
+                total += 1;
+                locked += usize::from(node.device_lock_ref(state) > 0);
+                host_locked += usize::from(node.host_lock_ref(state) > 0);
+                writing += usize::from(node.write_through_pending_id.is_some());
+                loading += usize::from(node.load_back_pending_id.is_some());
+            }
+        }
+        (total, locked, host_locked, writing, loading)
+    }
+
     /// Every Mamba device value in the tree, concatenated.
     pub fn all_mamba_values_flatten(&self) -> Tensor {
         match self.slot_of_family(Family::State) {
@@ -6495,18 +6867,26 @@ impl StorageMedium {
 }
 
 // The dynamo format publishes namespaced hashes as block hashes. If you change
-// this tag, all of these hashes change. disaggregation/kv_events.py has a Python copy.
+// these tags, all of these hashes change. disaggregation/kv_events.py has Python
+// copies (and node.rs mirrors the bidir escape-prefix constants).
 const KV_EVENT_NAMESPACE_SEED_TAG: &[u8] = b"sglang-kv-event-namespace-v1";
+const BIDIR_KV_EVENT_NAMESPACE_SEED_TAG: &[u8] = b"sglang-kv-event-namespace-bidir-v1";
 
 /// The seed for `namespaced_block_hash`, or None for no namespace.
 pub(crate) fn kv_event_namespace_seed(namespace: &KeyNamespace) -> Option<HashDigest> {
     if *namespace == KeyNamespace::default() {
         return None;
     }
+    let (is_bidir, raw_extra_key) =
+        crate::node::external_extra_key_namespace(namespace.extra_key());
     let mut hasher = Sha256::new();
-    hasher.update(KV_EVENT_NAMESPACE_SEED_TAG);
+    hasher.update(if is_bidir {
+        BIDIR_KV_EVENT_NAMESPACE_SEED_TAG
+    } else {
+        KV_EVENT_NAMESPACE_SEED_TAG
+    });
     // The presence byte and the length prefix make ("a", "bc") and ("ab", "c") differ.
-    for part in [namespace.extra_key(), namespace.cache_salt()] {
+    for part in [raw_extra_key, namespace.cache_salt()] {
         match part {
             None => hasher.update([0u8]),
             Some(part) => {
@@ -6533,7 +6913,7 @@ pub(crate) fn namespaced_block_hash(seed: Option<&HashDigest>, block_hash: i64) 
 }
 
 /// A KV placement event; one stored event may carry multiple same-sized pages.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub enum KvCacheEvent<A> {
     BlockStored {
         block_hashes: Vec<i64>,
@@ -6541,10 +6921,10 @@ pub enum KvCacheEvent<A> {
         token_ids: Vec<A>,
         block_size: usize,
         medium: StorageMedium,
-        cache_salt: Option<Arc<str>>,
+        namespace: KeyNamespace,
+        /// Emit the namespace's request salt, including explicit null.
+        has_request_cache_salt: bool,
         session_id: Option<Arc<str>>,
-        /// Not published; Python maps it to the LoRA name that namespaces the hashes.
-        extra_key: Option<Arc<str>>,
     },
     BlockRemoved {
         block_hashes: Vec<i64>,
@@ -6553,6 +6933,65 @@ pub enum KvCacheEvent<A> {
     },
     AllBlocksCleared,
 }
+
+impl<A: PartialEq> PartialEq for KvCacheEvent<A> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::BlockStored {
+                    block_hashes: left_hashes,
+                    parent_block_hash: left_parent,
+                    token_ids: left_tokens,
+                    block_size: left_size,
+                    medium: left_medium,
+                    namespace: left_namespace,
+                    has_request_cache_salt: left_has_salt,
+                    session_id: left_session,
+                },
+                Self::BlockStored {
+                    block_hashes: right_hashes,
+                    parent_block_hash: right_parent,
+                    token_ids: right_tokens,
+                    block_size: right_size,
+                    medium: right_medium,
+                    namespace: right_namespace,
+                    has_request_cache_salt: right_has_salt,
+                    session_id: right_session,
+                },
+            ) => {
+                left_hashes == right_hashes
+                    && left_parent == right_parent
+                    && left_tokens == right_tokens
+                    && left_size == right_size
+                    && left_medium == right_medium
+                    && left_namespace == right_namespace
+                    && left_has_salt == right_has_salt
+                    && (!left_has_salt
+                        || left_namespace.as_ref().request_cache_salt()
+                            == right_namespace.as_ref().request_cache_salt())
+                    && left_session == right_session
+            }
+            (
+                Self::BlockRemoved {
+                    block_hashes: left_hashes,
+                    medium: left_medium,
+                    extra_key: left_key,
+                },
+                Self::BlockRemoved {
+                    block_hashes: right_hashes,
+                    medium: right_medium,
+                    extra_key: right_key,
+                },
+            ) => {
+                left_hashes == right_hashes && left_medium == right_medium && left_key == right_key
+            }
+            (Self::AllBlocksCleared, Self::AllBlocksCleared) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<A: Eq> Eq for KvCacheEvent<A> {}
 #[cfg(test)]
 #[path = "tests/unified_tree_core.rs"]
 mod tests;

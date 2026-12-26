@@ -1,81 +1,65 @@
-"""Overlay FlashInfer main's Prims-TS sparse MLA onto the image's FlashInfer 0.7.2.
-
-The opt-in `prims_ts` DSA backend needs FlashInfer's `flashinfer/attention/prims_ts/` from main
-26bb6dc9 (flashinfer-ai/flashinfer #7410 and #7984); 0.7.2 ships an older copy that fails at
-startup. This replaces only that directory's Python files (CuTe DSL; no csrc, AOT or jit-cache
-module changes), the same tree as the earlier GB300 runs used. Everything else in
-FlashInfer, including the DynBlock-rebuilt modules, stays 0.7.2.
-
-Idempotent: a marker records the overlaid tree, so a rerun is a no-op unless a reinstall
-replaced the files. Needs network access only when it overlays.
-"""
+"""Check the native FlashInfer Prims-TS tree. Keep the old image entry point."""
 
 import hashlib
-import io
-import json
-import sysconfig
-import tarfile
-import urllib.request
+import inspect
 from importlib.metadata import version
 from pathlib import Path
 
-FLASHINFER_COMMIT = "26bb6dc93831c0192e524357dd25d7092917ae9b"
-FLASHINFER_BASE_VERSION = "0.7.2"
-SUBDIR = "flashinfer/attention/prims_ts"
-
-SITE = Path(sysconfig.get_paths()["purelib"])
-TARGET = SITE / SUBDIR
-MARKER = TARGET / "k31-prims-ts.json"
+# v0.7.7, 7ac8e6a88583dbb9ca027ba25e1787a8305cfd08. Hash each relative
+# POSIX path, NUL and unmodified .py contents in lexicographic path order.
+TREE_SHA256 = "be97b4b936dc6e46130d488c535802ba19f1d2fd8977fbf85cc2f833175b2af5"
 
 
 def tree_sha256(root: Path) -> str:
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*.py")):
-        digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes())
+    for name in sorted(p.relative_to(root).as_posix() for p in root.rglob("*.py")):
+        digest.update(name.encode() + b"\0" + (root / name).read_bytes())
     return digest.hexdigest()
 
 
-def main() -> None:
-    installed = version("flashinfer-python")
-    if installed != FLASHINFER_BASE_VERSION:
-        raise SystemExit(
-            f"flashinfer-python {installed} is installed; the Prims-TS overlay is validated on "
-            f"{FLASHINFER_BASE_VERSION} only"
+def verify() -> None:
+    if version("flashinfer-python") != "0.7.7":
+        raise SystemExit("expected FlashInfer 0.7.7 for native Prims-TS")
+
+    import torch
+    from flashinfer.attention import prims_ts
+
+    root = Path(prims_ts.__file__).resolve().parent
+    if tree_sha256(root) != TREE_SHA256:
+        raise SystemExit(f"unexpected Prims-TS Python sources in {root}")
+    # The workspace helper resolves a real CUDA device even without compilation.
+    # Bind both plan shapes here. SGLang checks device support at server startup.
+    wrapper = prims_ts.BatchSparseMLADecodePagedTSWrapper
+    for packed in (False, True):
+        args = (torch.device("cuda"), 1, 64)
+        kwargs = dict(
+            max_topk=2048,
+            max_q_len=2048 if packed else 1,
+            packed_query=packed,
+            q_dtype=torch.float8_e4m3fn,
+            qk_rope_head_dim=64,
+            kv_cache_format="native",
+            return_lse=True,
         )
-    if MARKER.exists():
-        marker = json.loads(MARKER.read_text())
-        if marker.get("commit") == FLASHINFER_COMMIT and marker.get(
-            "tree_sha256"
-        ) == tree_sha256(TARGET):
-            print(f"Prims-TS already overlaid from flashinfer {FLASHINFER_COMMIT[:8]}")
-            return
-
-    url = f"https://codeload.github.com/flashinfer-ai/flashinfer/tar.gz/{FLASHINFER_COMMIT}"
-    with urllib.request.urlopen(url, timeout=600) as response:
-        archive = tarfile.open(fileobj=io.BytesIO(response.read()), mode="r:gz")
-    prefix = f"flashinfer-{FLASHINFER_COMMIT}/{SUBDIR}/"
-    members = [
-        m
-        for m in archive.getmembers()
-        if m.isfile() and m.name.startswith(prefix) and m.name.endswith(".py")
-    ]
-    if not members:
-        raise SystemExit(f"{SUBDIR} not found in flashinfer {FLASHINFER_COMMIT}")
-
-    for path in TARGET.rglob("*.py"):
-        path.unlink()
-    for member in members:
-        dest = TARGET / member.name[len(prefix) :]
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(archive.extractfile(member).read())
-
-    MARKER.write_text(
-        json.dumps({"commit": FLASHINFER_COMMIT, "tree_sha256": tree_sha256(TARGET)})
+        inspect.signature(wrapper.plan).bind(None, *args, **kwargs)
+        inspect.signature(prims_ts.get_prims_ts_sparse_mla_decode_workspace_size).bind(
+            *args, **kwargs
+        )
+    inspect.signature(wrapper.run).bind(
+        None,
+        None,
+        None,
+        None,
+        None,
+        qo_indptr=None,
+        out=None,
+        lse=None,
+        softmax_scale=1.0,
+        output_scale=1.0,
+        validate=False,
     )
-    print(
-        f"overlaid {len(members)} Prims-TS files from flashinfer {FLASHINFER_COMMIT[:8]}"
-    )
+    print("verified native FlashInfer 0.7.7 Prims-TS", root)
 
 
 if __name__ == "__main__":
-    main()
+    verify()

@@ -82,10 +82,13 @@ class LoadStat(
     num_waiting_reqs, num_tokens, max_total_num_tokens, attn_dp_rank,
     num_waiting_uncached_tokens, num_total_tokens, max_running_requests,
     total_prefill_uncached_tokens, total_prefill_busy_us,
-    total_prefill_input_tokens]``.
+    num_waiting_prefetch_tokens, total_prefetch_tokens, total_prefetch_busy_us,
+    total_prefill_steps, total_decode_steps, total_decode_busy_us,
+    total_prefetch_reqs, total_prefill_input_tokens]``.
 
-    The first six positions are the #34608-compatible prefix. Current routers
-    ignore appended fields, so extending the payload preserves compatibility.
+    The first six positions are the #34608-compatible prefix. Keep upstream
+    telemetry at indices 11..17. Upgrade K31 routers before publishing this
+    layout: old K31 readers take index 11 as cumulative input.
     """
 
     num_running_reqs: int
@@ -100,7 +103,14 @@ class LoadStat(
     max_running_requests: int = 0  # Scheduler running-request limit
     total_prefill_uncached_tokens: int = 0  # Cumulative uncached prefill tokens
     total_prefill_busy_us: int = 0  # Cumulative prefill step time in microseconds
-    total_prefill_input_tokens: int = 0  # Cumulative prefilled prompt tokens, hits included
+    num_waiting_prefetch_tokens: int = 0  # L3 tokens queued/running in prefetch
+    total_prefetch_tokens: int = 0  # Cumulative L3 tokens loaded via prefetch
+    total_prefetch_busy_us: int = 0  # Cumulative L3 prefetch transfer time in us
+    total_prefill_steps: int = 0  # Cumulative prefill forward steps
+    total_decode_steps: int = 0  # Cumulative decode forward steps
+    total_decode_busy_us: int = 0  # Cumulative decode step time in us
+    total_prefetch_reqs: int = 0  # Cumulative L3 prefetch requests completed
+    total_prefill_input_tokens: int = 0  # Cumulative prompt tokens including hits
 
 
 def _open_pub_socket(endpoint: str) -> zmq.Socket:
@@ -232,6 +242,8 @@ class SchedulerLoadPublisher:
         now = time.monotonic()
         try:
             load = snapshot if snapshot is not None else load_provider()
+            decode_steps = int(load.decode_moments[0]) if load.decode_moments else 0
+            decode_busy_us = int(load.decode_moments[2]) if load.decode_moments else 0
             counts = (
                 load.num_running_reqs,
                 load.num_waiting_reqs,
@@ -242,6 +254,13 @@ class SchedulerLoadPublisher:
                 load.max_running_requests,
                 load.total_prefill_uncached_tokens,
                 load.total_prefill_busy_us,
+                load.num_waiting_prefetch_tokens,
+                load.total_prefetch_tokens,
+                load.total_prefetch_busy_us,
+                load.total_prefill_steps,
+                decode_steps,
+                decode_busy_us,
+                load.total_prefetch_reqs,
                 load.total_prefill_input_tokens,
             )
             if (
@@ -249,21 +268,7 @@ class SchedulerLoadPublisher:
                 and now - self._last_publish_ts < LOAD_PUBLISH_HEARTBEAT_S
             ):
                 return
-            payload = _encoder.encode(
-                LoadStat(
-                    num_running_reqs=counts[0],
-                    num_waiting_reqs=counts[1],
-                    num_tokens=counts[2],
-                    max_total_num_tokens=counts[3],
-                    attn_dp_rank=self._rank,
-                    num_waiting_uncached_tokens=counts[4],
-                    num_total_tokens=counts[5],
-                    max_running_requests=counts[6],
-                    total_prefill_uncached_tokens=counts[7],
-                    total_prefill_busy_us=counts[8],
-                    total_prefill_input_tokens=counts[9],
-                )
-            )
+            payload = _encoder.encode(LoadStat(*counts[:4], self._rank, *counts[4:]))
             seq = next(self._seq).to_bytes(8, "big")
             # PUB never blocks — it sheds at HWM. A silently dropped reading is
             # superseded by the next heartbeat.

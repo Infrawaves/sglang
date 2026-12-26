@@ -6,11 +6,15 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.disaggregation.common import staging_handler as staging_mod
+from sglang.srt.disaggregation.common.messages import StagingReq
 from sglang.srt.disaggregation.common.staging_handler import (
     DecodeStagingHandler,
     StagingManagerMixin,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,20 +27,30 @@ class TestStagingLifetime(CustomTestCase):
             prefill_info=SimpleNamespace(attn_tp_size=8),
             chunk_staging_infos=[],
         )
-        req = SimpleNamespace(kv_receiver=receiver, _chunk_events=[])
+        req = SimpleNamespace(
+            kv_receiver=receiver,
+            req=SimpleNamespace(kv=SimpleNamespace(cache_protected_len=0)),
+        )
         mgr = StagingManagerMixin()
         mgr._staging_ctx = SimpleNamespace(
             allocator=object(), room_receivers={7: receiver}, room_bootstrap={7: []}
         )
         mgr.kv_args = object()
         mgr.attn_tp_size = 4
-        handler = DecodeStagingHandler.__new__(DecodeStagingHandler)
-        handler._lifecycle_lock = threading.RLock()
-        handler._room_to_decode_req = {7: req}
-        handler._room_to_receiver = {7: receiver}
-        handler._writer_counts = {}
-        handler.kv_manager = mgr
-        handler.staging_allocator = SimpleNamespace(_scatter_stream=None)
+        with envs.SGLANG_PLB_SCATTER_DEFER.override(False):
+            handler = DecodeStagingHandler(
+                kv_manager=mgr,
+                staging_allocator=SimpleNamespace(_scatter_stream=None),
+                kv_buffer_info={
+                    "k_buffers": [SimpleNamespace(device=torch.device("cpu", 0))],
+                    "page_size": 16,
+                },
+                decode_tp=mgr.attn_tp_size,
+                total_kv_heads=8,
+                tp_rank=0,
+                scheduler=None,
+            )
+        handler.register_decode_req(7, req)
         handler.register_wm_subscriber = Mock()
         handler._free_and_send_watermark = Mock()
         mgr._staging_handler = handler
@@ -63,7 +77,7 @@ class TestStagingLifetime(CustomTestCase):
             ThreadPoolExecutor(max_workers=2) as executor,
         ):
             allocation = executor.submit(
-                mgr._handle_staging_req, [b"STAGING_REQ", b"7", b"0", b"1", b"peer"]
+                mgr._handle_staging_req, StagingReq(7, 0, 1, "peer")
             )
             retirement = None
             try:
@@ -86,7 +100,7 @@ class TestStagingLifetime(CustomTestCase):
         mgr, handler, _req, receiver = self._make_room()
         handler.unregister_decode_req(7)
         with patch.object(staging_mod, "handle_staging_req") as allocate:
-            mgr._handle_staging_req([b"STAGING_REQ", b"7", b"0", b"1", b"peer"])
+            mgr._handle_staging_req(StagingReq(7, 0, 1, "peer"))
         allocate.assert_not_called()
         self.assertEqual(receiver.chunk_staging_infos, [])
         self.assertNotIn(7, mgr._staging_ctx.room_receivers)

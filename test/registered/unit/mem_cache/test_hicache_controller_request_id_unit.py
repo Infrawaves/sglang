@@ -6,6 +6,7 @@ all storage RPCs issued by the hybrid controller carry request/caller metadata
 in ``HiCacheStorageExtraInfo.extra_info``.
 """
 
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock
 
 import sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller as hybrid_cc_module
 from sglang.srt.managers.cache_controller import PrefetchAck
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageExtraInfo,
     PoolName,
@@ -23,6 +25,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -30,11 +33,14 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 def _hybrid_ctrl(page_size=2):
     ctrl = HybridCacheController.__new__(HybridCacheController)
     ctrl.page_size = page_size
+    ctrl.storage_stop_event = threading.Event()
+    ctrl._host_pool_schemas = []
+    ctrl.mem_pool_host = SimpleNamespace(entry_map={PoolName.KV: object()})
     ctrl.storage_backend = MagicMock()
     return ctrl
 
 
-class TestHybridCacheControllerRequestId(unittest.TestCase):
+class TestHybridCacheControllerRequestId(CustomTestCase):
     def test_grouped_read_preserves_plan_and_absolute_start(self):
         ctrl = _hybrid_ctrl()
         ctrl.page_get_func = MagicMock(return_value=3)
@@ -42,7 +48,9 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
         extra = HiCacheStorageExtraInfo(
             prefix_keys=["prefix"], start_page=5, storage_plans=plans
         )
-        op = SimpleNamespace(request_id="grouped", trace_ctx=object())
+        op = SimpleNamespace(
+            kv_event_metadata=None, request_id="grouped", trace_ctx=object()
+        )
         with mock.patch.object(
             hybrid_cc_module, "get_thread_caller_info", return_value=None
         ):
@@ -62,6 +70,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
         ctrl.storage_page_group = 4
         ctrl.page_set_func = MagicMock(return_value=True)
         op = SimpleNamespace(
+            kv_event_metadata=None,
             prefix_keys=["prefix"],
             start_page=3,
             hash_value=[str(i) for i in range(10)],
@@ -87,12 +96,10 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
         ctrl.storage_page_group = 4
         ctrl.enable_diagnostic_metrics = False
         ctrl.prefetch_hits_sync_groups = []
-        op = hybrid_cc_module.PrefetchOperation.__new__(
-            hybrid_cc_module.PrefetchOperation
+        op = hybrid_cc_module.PrefetchOperation(
+            CacheRequestHandle("grouped", 0), list(range(16)), pool_transfers=[]
         )
-        op.token_ids = list(range(16))
-        op.pool_transfers = []
-        op.query_pool_hit_pages = {}
+        op.all_hash_values = [str(i) for i in range(8)]
         op.pool_storage_result = PoolTransferResult(8, {}, [4, 8])
         op.prefetch_kv_page_offset = 0
 
@@ -130,8 +137,10 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
         ctrl.storage_backend.batch_exists.return_value = 2
 
         op = SimpleNamespace(
+            kv_event_metadata=None,
             token_ids=[1, 2, 3],
             last_hash=None,
+            start_page=0,
             prefix_keys=["p0"],
             request_id="r-1",
             pool_transfers=None,
@@ -165,8 +174,10 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
 
         transfers = [PoolTransfer(name=PoolName.SWA, indices_from_pool=None)]
         op = SimpleNamespace(
+            kv_event_metadata=None,
             token_ids=[1, 2, 3],
             last_hash=None,
+            start_page=0,
             prefix_keys=["p0"],
             request_id="r-1",
             pool_transfers=transfers,
@@ -195,8 +206,10 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
         ctrl = _hybrid_ctrl()
         ctrl.storage_backend.batch_exists.return_value = 2
         op = SimpleNamespace(
+            kv_event_metadata=None,
             token_ids=[1, 2],
             last_hash=None,
+            start_page=0,
             prefix_keys=None,
             request_id="r-1",
             pool_transfers=None,
@@ -229,8 +242,10 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
         ctrl = _hybrid_ctrl()
         ctrl.storage_backend.batch_exists.return_value = 2
         op = SimpleNamespace(
+            kv_event_metadata=None,
             token_ids=[1, 2],
             last_hash=None,
+            start_page=0,
             prefix_keys=None,
             request_id="r-1",
             pool_transfers=None,
@@ -271,6 +286,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
 
         transfers = [PoolTransfer(name=PoolName.INDEXER, indices_from_pool=PoolName.KV)]
         op = SimpleNamespace(
+            kv_event_metadata=None,
             request_id="r-1",
             trace_ctx=object(),
         )
@@ -296,6 +312,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
         ctrl.prefetch_sync_queue = MagicMock()
 
         op = SimpleNamespace(
+            kv_event_metadata=None,
             pool_transfers=[PoolTransfer(name=PoolName.SWA, indices_from_pool=None)],
             is_terminated=lambda: False,
             hash_value=["h0", "h1"],
@@ -303,6 +320,9 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             prefix_keys=None,
             sidecar_hash_values=None,
             sidecar_hit_pages=0,
+            skip_reason=None,
+            start_page=0,
+            storage_plans=None,
         )
         with mock.patch.object(
             hybrid_cc_module, "get_thread_caller_info", return_value=None
@@ -329,6 +349,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
 
         ctrl.page_set_func = fake_set
         op = SimpleNamespace(
+            kv_event_metadata=None,
             prefix_keys=None,
             hash_value=["h0", "h1", "h2"],
             host_indices=list(range(6)),
@@ -361,6 +382,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
 
         ctrl.page_set_func = fake_set
         op = SimpleNamespace(
+            kv_event_metadata=None,
             prefix_keys=None,
             hash_value=["h0", "h1", "h2"],
             host_indices=list(range(6)),

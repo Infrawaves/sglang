@@ -14,6 +14,11 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+)
+from sglang.srt.layers.attention.torch_native_backend import TorchNativeAttnBackend
 from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
@@ -28,8 +33,9 @@ from sglang.srt.model_executor.runner_backend import (
 from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 KV_LORA_RANK = 4
 ROPE_DIM = 2
@@ -51,6 +57,7 @@ def _batch(num_tokens, prefix_lens):
         input_ids=torch.zeros(num_tokens, dtype=torch.int64),
         input_embeds=None,
         replace_embeds=None,
+        bidir_blocks=None,
         forward_mode=SimpleNamespace(is_target_verify=lambda: False),
         capture_hidden_mode=CaptureHiddenMode.NULL,
         global_num_tokens_cpu=None,
@@ -88,7 +95,7 @@ def _runner(dcp_active, *, is_full_backend=False, dcp_extend_active=None):
     return runner
 
 
-class TestDcpAdmission(unittest.TestCase):
+class TestDcpAdmission(CustomTestCase):
     def test_prefix_hits_replay_under_dcp(self):
         runner = _runner(dcp_active=True)
         self.assertTrue(runner.can_run_graph(_batch(8, [0])))
@@ -108,7 +115,7 @@ class TestDcpAdmission(unittest.TestCase):
             self.assertFalse(runner.can_run_graph(_batch(8, [4])))
 
 
-class TestDcpExtendActiveResolution(unittest.TestCase):
+class TestDcpExtendActiveResolution(CustomTestCase):
     def _runner_with(self, *, dcp_active, backend, attn_backend, has_dcp_hook=True):
         runner = _runner(dcp_active=dcp_active, dcp_extend_active=False)
         runner.backend = backend
@@ -124,7 +131,7 @@ class TestDcpExtendActiveResolution(unittest.TestCase):
         runner = self._runner_with(
             dcp_active=True,
             backend=BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend),
-            attn_backend=SimpleNamespace(),
+            attn_backend=TorchNativeAttnBackend.__new__(TorchNativeAttnBackend),
         )
         self.assertTrue(runner._resolve_dcp_extend_active())
 
@@ -139,12 +146,13 @@ class TestDcpExtendActiveResolution(unittest.TestCase):
     def test_inactive_for_dsa_and_hybrid_wrapped_dsa(self):
         dsa = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
         bcg = BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
-        for attn_backend in (
-            dsa,
-            SimpleNamespace(full_attn_backend=dsa),
-            SimpleNamespace(prefill_backend=dsa),
-            SimpleNamespace(full_attn_backend=SimpleNamespace(prefill_backend=dsa)),
-        ):
+        split = HybridAttnBackend.__new__(HybridAttnBackend)
+        split.prefill_backend = dsa
+        linear = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+        linear.full_attn_backend = dsa
+        nested = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+        nested.full_attn_backend = split
+        for attn_backend in (dsa, linear, split, nested):
             runner = self._runner_with(
                 dcp_active=True,
                 backend=bcg,

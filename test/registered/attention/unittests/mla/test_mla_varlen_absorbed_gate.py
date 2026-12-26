@@ -7,13 +7,12 @@ forward_extend() reaches it at all.
 """
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups.choices import removed_choice_message
 from sglang.srt.layers.attention.cutedsl_mla_backend import CuteDslMLABackend
-from sglang.srt.layers.attention.tokenspeed_mla_backend import TokenspeedMLABackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
     varlen_absorbed_mla_shape_ok,
@@ -37,24 +36,23 @@ class TestVarlenAbsorbedMLAGate(CustomTestCase):
     # In-tree backends that swap the decode kernel. Pinned so the scan below
     # cannot pass vacuously when an import above is dropped, and so that adding
     # a backend forces a conscious answer on supports_varlen_absorbed_mla.
-    DECODE_KERNEL_OVERRIDERS = (TokenspeedMLABackend, CuteDslMLABackend)
+    DECODE_KERNEL_OVERRIDERS = (CuteDslMLABackend,)
 
     def test_base_backend_supports_varlen(self):
         self.assertTrue(TRTLLMMLABackend.supports_varlen_absorbed_mla)
 
     def test_tokenspeed_opts_out(self):
-        # It inherits backend == "trtllm-gen", so the opt-out must be explicit.
-        self.assertFalse(TokenspeedMLABackend.supports_varlen_absorbed_mla)
-        self.assertTrue(issubclass(TokenspeedMLABackend, TRTLLMMLABackend))
+        # The retired backend cannot silently inherit TRTLLM's ragged path.
+        self.assertIn(
+            "cutedsl_mla", removed_choice_message("attention_backend", "tokenspeed_mla")
+        )
 
     def test_cutedsl_opts_out(self):
         self.assertFalse(CuteDslMLABackend.supports_varlen_absorbed_mla)
         self.assertTrue(issubclass(CuteDslMLABackend, TRTLLMMLABackend))
 
     def test_opted_out_backends_have_no_ragged_kernel(self):
-        # Premise of both opt-outs: neither brings its own ragged path, so the
-        # capability they decline really is unimplemented rather than declared
-        # away. If either grows one, revisit its flag.
+        # Revisit the opt-out if a backend gains its own ragged path.
         for cls in self.DECODE_KERNEL_OVERRIDERS:
             with self.subTest(cls=cls.__name__):
                 self.assertNotIn("_run_varlen_absorbed_kernel", cls.__dict__)
@@ -82,13 +80,8 @@ class TestVarlenAbsorbedMLAGate(CustomTestCase):
 
 
 class TestVarlenAbsorbedCapabilityContract(CustomTestCase):
-    """ServerArgs decides whether the prefill CUDA graph may stay on
-    tc_piecewise for trtllm_mla; forward_extend decides whether the ragged
-    absorbed path actually runs. If those two ever answer differently, the graph
-    is captured and the extend silently falls back to paged MLA -- the exact
-    regression this path removes, with nothing raised to notice it by. They must
-    therefore read one predicate, not two copies of it.
-    """
+    """The resolved KV dtype and every accepted CLI spelling must agree on
+    whether the ragged absorbed path is available."""
 
     _BACKEND = "sglang.srt.layers.attention.trtllm_mla_backend"
 
@@ -108,7 +101,7 @@ class TestVarlenAbsorbedCapabilityContract(CustomTestCase):
         def resolve(name):
             _, dtype = configure_kv_cache_dtype(
                 server_args_kv_cache_dtype=name,
-                model=SimpleNamespace(quant_config=None),
+                quant_config=None,
                 model_dtype=torch.bfloat16,
                 is_draft_worker=False,
                 is_dflash=False,
@@ -124,7 +117,7 @@ class TestVarlenAbsorbedCapabilityContract(CustomTestCase):
                 self.assertIsNot(resolve(name), torch.float4_e2m1fn_x2)
 
     def test_string_and_dtype_forms_agree(self):
-        # ServerArgs passes the CLI string, the backend passes a torch dtype.
+        # Compare CLI spellings with the resolved dtype used at construction.
         _skip_unless_fp4_dtype_available(self)
         with patch(f"{self._BACKEND}.is_sm100_supported", return_value=True):
             self.assertFalse(varlen_absorbed_mla_supported("nvfp4"))

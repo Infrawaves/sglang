@@ -8,25 +8,24 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.mem_cache.mla_host_dedup import (
     MLAHostDedupBroadcaster,
     MLAHostDedupContext,
     maybe_create_mla_host_dedup_context,
 )
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     HostTensorAllocator,
     alloc_with_host_register,
 )
-from sglang.srt.mem_cache.pool_host.dsa import (
-    DSAIndexerPoolHost,
-)
+from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 def _device_pool_stub(*, layer_num: int, **fields) -> SimpleNamespace:
@@ -41,7 +40,7 @@ class _FakeStream:
     pass
 
 
-class TestMLAHostDedupPrimitives(unittest.TestCase):
+class TestMLAHostDedupPrimitives(CustomTestCase):
     def test_zero_row_indexer_skips_only_its_own_broadcast(self):
         broadcaster = MLAHostDedupBroadcaster.__new__(MLAHostDedupBroadcaster)
         broadcaster.device_pool = SimpleNamespace(
@@ -130,28 +129,6 @@ class TestMLAHostDedupPrimitives(unittest.TestCase):
                 mla_device_pool, slots, slots, layer_id=0, io_backend="kernel"
             )
 
-        dsa_device_pool = _device_pool_stub(
-            layer_num=2,
-            store_dtype=torch.float16,
-            size=8,
-            start_layer=0,
-            end_layer=2,
-            index_head_dim=128,
-            quant_block_size=128,
-            page_size=2,
-            index_page_size=2,
-            skip_topk_layers=[False] * 2,
-            index_kpool=1,
-            model_layer_ids=(0, 1),
-            kv_buffer=[object()] * 2,
-            index_key_cache=SimpleNamespace(buffer=[object()] * 2),
-        )
-        dsa_device_pool.get_device_pool_infos = lambda: (
-            DSATokenToKVPool.get_device_pool_infos(dsa_device_pool)
-        )
-        dsa_device_pool._should_allocate_index_layer = lambda layer: (
-            DSATokenToKVPool._should_allocate_index_layer(dsa_device_pool, layer)
-        )
         from sglang.srt.mem_cache.device_pool_info import (
             IndexKeyBufferInfo,
             IndexKeyLayout,
@@ -171,7 +148,7 @@ class TestMLAHostDedupPrimitives(unittest.TestCase):
             transfer_page_size=mla_host.page_size,
             layout=mla_host.layout,
             buffer_device="cpu",
-            dtype=dsa_device_pool.store_dtype,
+            dtype=mla_device_pool.store_dtype,
             pin_memory=False,
             is_dummy=True,
         )
@@ -182,9 +159,10 @@ class TestMLAHostDedupPrimitives(unittest.TestCase):
         self.assertEqual(indexer_host.size, mla_host.size)
         with self.assertRaisesRegex(AssertionError, "load on a dummy"):
             indexer_host.load_to_device_per_layer(
-                dsa_device_pool, slots, slots, layer_id=0, io_backend="kernel"
+                None, slots, slots, layer_id=0, io_backend="kernel"
             )
 
+    @host_memory_budget_scope(1 << 20)
     def test_dummy_and_physical_hosts_share_capacity_geometry(self):
         """Dedup peers must allocate identical IDs despite different host payloads."""
         for dcp_size in (1, 2):
@@ -433,21 +411,30 @@ class _MappingAllocator(HostTensorAllocator):
 
 
 class TestSharedMLAHostInitialization(CustomTestCase):
-    def _device_pool(self):
-        return _device_pool_stub(
-            layer_num=2,
-            store_dtype=torch.float16,
-            kv_lora_rank=4,
-            qk_rope_head_dim=2,
-            size=8,
-            start_layer=0,
-            end_layer=2,
-            device="cpu",
-        )
-
     def test_dummy_initializes_the_same_bytes_without_retaining_or_pinning(self):
         """A broadcast follower must populate its share without becoming a data owner."""
         module = "sglang.srt.mem_cache.pool_host"
+        device_pool = MLATokenToKVPool(
+            size=8,
+            page_size=2,
+            layer_num=2,
+            dtype=torch.float16,
+            kv_lora_rank=4,
+            qk_rope_head_dim=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        info = device_pool.get_device_pool_infos()[0].buffer_info
+        dummy_info = MLAHostAllocation(
+            dtype=torch.float16,
+            kv_lora_rank=4,
+            qk_rope_head_dim=2,
+            kv_cache_dim=6,
+            size_per_token=24,
+        )
+        geometry = dict(
+            device_capacity_tokens=8, start_layer=0, end_layer=2, target_layer_num=2
+        )
         for layout, host_size in (
             ("layer_first", 0),
             ("page_first", 0),
@@ -462,35 +449,28 @@ class TestSharedMLAHostInitialization(CustomTestCase):
                 self.subTest(layout=layout, host_size=host_size),
                 mock.patch.dict(ALLOC_MEMORY_FUNCS, {"cpu": alloc_with_host_register}),
                 mock.patch(f"{module}.common._cuda_host_register") as pin,
-                mock.patch(
-                    f"{module}.base.sync_fixed_hicache_size",
-                    side_effect=lambda size, _: size,
-                ),
-                mock.patch(
-                    f"{module}.mla.sync_fixed_hicache_size",
-                    side_effect=lambda size, _: size,
-                ),
+                host_memory_budget_scope(1 << 20),
             ):
                 real = MLATokenToKVPoolHost(
-                    self._device_pool(),
+                    info,
                     2,
                     host_size,
                     2,
                     layout,
                     host_allocator=real_allocator,
-                    host_buffer_read_only=True,
+                    **geometry,
                 )
                 self.assertEqual(pin.call_count, 1)
                 pin.reset_mock()
                 dummy = MLATokenToKVPoolHost(
-                    self._device_pool(),
+                    dummy_info,
                     2,
                     host_size,
                     2,
                     layout,
-                    is_dummy=True,
                     host_allocator=dummy_allocator,
                     host_buffer_read_only=True,
+                    **geometry,
                 )
                 pin.assert_not_called()
             with self.subTest(layout=layout, host_size=host_size):

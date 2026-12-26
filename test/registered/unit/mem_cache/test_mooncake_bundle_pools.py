@@ -129,6 +129,7 @@ class TestMooncakeBundlePools(CustomTestCase):
         host.page_size = self.PHYS_PAGE
         host.size = self.NUM_PAGES * self.PHYS_PAGE
         host.layer_num = self.LAYERS
+        host.storage_pages_per_key = 1
         host.indexer_page_stride_size = self.INDEX_STRIDE
         host.indexer_dtype = torch.uint8
         host.host_buffer_read_only = False
@@ -630,7 +631,7 @@ class TestMooncakeBundlePools(CustomTestCase):
                 )
                 layout = store.describe_l3_object_layout(
                     sidecar_pool_specs=(),
-                    swa_trailing_pages=None,
+                    window_trailing_pages={},
                     page_size=self.PHYS_PAGE,
                 )
                 self.assertTrue(layout["enabled"], layout)
@@ -659,7 +660,7 @@ class TestMooncakeBundlePools(CustomTestCase):
                 )
                 layout = store.describe_l3_object_layout(
                     sidecar_pool_specs=(),
-                    swa_trailing_pages=None,
+                    window_trailing_pages={},
                     page_size=self.PHYS_PAGE,
                 )
                 self.assertFalse(layout["enabled"])

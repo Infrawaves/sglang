@@ -13,8 +13,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import schedule_batch  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
-    Req,
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
@@ -27,29 +27,9 @@ from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 AUTO_FILL_EXCLUDED_FIELDS = ["reqs"]
-
-
-class TestScheduleBatchCopy(CustomTestCase):
-    def test_the_copy_carries_the_token_allocator(self):
-        """Lazy Mamba tracking releases slots through the result batch's allocator;
-        the copy must retain it along with the request table."""
-        allocator = types.SimpleNamespace(state_slots=types.SimpleNamespace())
-        table = types.SimpleNamespace()
-        batch = ScheduleBatch(
-            reqs=[],
-            req_to_token_pool=table,
-            token_to_kv_pool_allocator=allocator,
-            model_config=types.SimpleNamespace(is_encoder_decoder=False),
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            req_pool_indices=torch.zeros(0, dtype=torch.int64),
-            req_pool_indices_cpu=torch.zeros(0, dtype=torch.int64),
-        )
-        copy = batch.copy()
-        self.assertIs(copy.token_to_kv_pool_allocator, allocator)
-        self.assertIs(copy.req_to_token_pool, table)
 
 
 class TestCachedPrefixTierAttribution(unittest.TestCase):
@@ -346,7 +326,6 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
             sampling_info=MagicMock(),
             return_logprob=False,
             forward_mode=ForwardMode.EXTEND,
-            enable_overlap=False,
             is_prefill_only=True,
             out_cache_loc=torch.arange(6, dtype=torch.int64),
             prefix_lens=[0, 0],
@@ -462,39 +441,47 @@ class TestPrepareEncoderInfoExtendOutOfPlace(unittest.TestCase):
         _assert_snapshot_not_mutated(self, snapshot)
 
 
-def _biased_batch(bias_rows):
-    reqs = [
-        types.SimpleNamespace(
-            rid=str(i),
-            sampling_params=types.SimpleNamespace(
-                logit_bias={"5": -100.0} if i in bias_rows else None
-            ),
-            return_logprob=False,
-            grammar=None,
-            return_hidden_states_mode=CaptureHiddenMode.NULL,
-        )
-        for i in range(3)
-    ]
-    sampling_info = MagicMock(logit_bias=torch.zeros(3, 32))
-    return make_schedule_batch(
-        3,
-        reqs=reqs,
-        model_config=types.SimpleNamespace(is_encoder_decoder=False),
-        sampling_info=sampling_info,
-        device="cpu",
-    )
-
-
 class TestFilterBatchLogitBias(CustomTestCase):
+    def _filter_and_gather(self, keep_indices):
+        from sglang.srt.sampling.logit_bias import LogitBiasEntries, LogitBiasStore
+
+        reqs = [
+            types.SimpleNamespace(
+                rid=str(i),
+                return_logprob=False,
+                grammar=None,
+                return_hidden_states_mode=CaptureHiddenMode.NULL,
+            )
+            for i in range(3)
+        ]
+        batch = make_schedule_batch(
+            3,
+            reqs=reqs,
+            model_config=types.SimpleNamespace(is_encoder_decoder=False),
+            device="cpu",
+        )
+        # The sampling pool gathers at launch from the surviving request slots.
+        store = LogitBiasStore(3, "cpu")
+        store.write([0, 1, 2], [LogitBiasEntries.parse({"5": -100.0}), None, None])
+        batch.filter_batch(keep_indices=keep_indices)
+        slots = batch.req_pool_indices_cpu.numpy()
+        return store.gather(
+            slots,
+            torch.tensor(store.offsets_host[slots], dtype=torch.int32),
+            torch.tensor(store.counts_host[slots], dtype=torch.int32),
+        )
+
     def test_drops_logit_bias_with_the_last_biased_request(self):
-        batch = _biased_batch({0})
-        batch.filter_batch(keep_indices=[1, 2])
-        self.assertIsNone(batch.sampling_info.logit_bias)
+        self.assertIsNone(self._filter_and_gather([1, 2]))
 
     def test_keeps_logit_bias_while_a_biased_request_remains(self):
-        batch = _biased_batch({0})
-        batch.filter_batch(keep_indices=[0, 2])
-        self.assertIsNotNone(batch.sampling_info.logit_bias)
+        bias = self._filter_and_gather([2, 0])
+        self.assertIsNotNone(bias)
+        logits = torch.zeros(2, 32)
+        bias.apply(logits, rows_per_request=1)
+        expected = torch.zeros_like(logits)
+        expected[1, 5] = -100.0
+        torch.testing.assert_close(logits, expected)
 
 
 if __name__ == "__main__":

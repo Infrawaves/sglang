@@ -6,13 +6,14 @@ import torch
 
 from sglang.srt.model_executor import forward_batch_info as fbi
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
-from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.speculative.spec_info import SpecInputType, SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 NUM_TOKENS_PER_REQ = 4
 
@@ -22,6 +23,7 @@ def _sync(
     num_reqs,
     global_num_tokens,
     *,
+    is_cpu=True,
     verify_width=NUM_TOKENS_PER_REQ,
     attn_tp_size=1,
     padding_mode=fbi.DpPaddingMode.MAX_LEN,
@@ -38,6 +40,7 @@ def _sync(
         out_cache_loc=torch.arange(1, num_tokens + 1),
         seq_lens_sum=9 * num_reqs,
         positions=torch.arange(num_tokens),
+        spec_algorithm=SpeculativeAlgorithm.DFLASH,
         spec_info=SimpleNamespace(
             spec_input_type=SpecInputType.DFLASH_VERIFY,
             num_tokens_per_req=verify_width,
@@ -53,6 +56,7 @@ def _sync(
     model_runner.attn_tp_sequence_sharded.return_value = False
     model_runner.attn_backend.late_layer_num_tokens.return_value = None
     model_runner.attn_backend.get_cpu_graph_seq_len_fill_value.return_value = 1
+    model_runner.attn_backend.get_cuda_graph_seq_len_fill_value.return_value = 1
     no_prefill_graph = SimpleNamespace(
         graph=SimpleNamespace(
             cuda_graph_config=SimpleNamespace(prefill=SimpleNamespace(bs=[]))
@@ -67,7 +71,7 @@ def _sync(
             dp_slot_in=lambda per_rank: 0,
             set_dp_buffer_len_from_batch=lambda *args: None,
             set_is_extend_in_batch=lambda *args: None,
-            _is_cpu=True,
+            _is_cpu=is_cpu,
         ),
         patch.object(
             fbi, "mambaish_config", lambda model_config: object(), create=True
@@ -94,6 +98,17 @@ class TestMlpSyncHybridTargetVerify(CustomTestCase):
         self.assertEqual(batch.batch_size, 2)
         self.assertIsNone(batch.extend_seq_lens)
 
+    def test_host_token_counts_are_unpinned_on_accelerator_platform(self):
+        # The runner uses CPU bookkeeping even though the platform isn't CPU.
+        batch = _sync(
+            ForwardMode.TARGET_VERIFY,
+            num_reqs=2,
+            global_num_tokens=[8, 0],
+            is_cpu=False,
+        )
+        self.assertFalse(batch.use_pin_memory)
+        self.assertEqual(batch.global_num_tokens_gpu.tolist(), [8, 8])
+
     def test_idle_rank_joins_as_verify_batch(self):
         """An idle rank in the same verify step runs as a verify batch of the
         padded width, not as a fabricated prefill."""
@@ -119,7 +134,10 @@ class TestMlpSyncHybridTargetVerify(CustomTestCase):
         runner = EagerRunner.__new__(EagerRunner)
         runner.model_runner = MagicMock(device_timer=None)
         runner.model_runner._pp_kwargs.return_value = {}
-        runner.execute(batch)
+        with forward_context(
+            ForwardContext(attn_backend=runner.model_runner.attn_backend)
+        ):
+            runner.execute(batch)
         runner.model_runner.attn_backend.init_forward_metadata.assert_not_called()
         runner.model_runner.model.forward.assert_called_once_with(
             batch.input_ids, batch.positions, batch

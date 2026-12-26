@@ -21,13 +21,12 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.contracts import (
     BatchVariant,
-    CpMoves,
     GatheringReadFusion,
     ProjectionFusion,
     StageKind,
 )
+from sglang.srt.layers.layer_boundary.layout import CpTransportPolicy
 from sglang.srt.layers.layer_boundary.output import UnreducedOutput
-from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD, NormReadout
 from sglang.srt.layers.layer_boundary.residual.stream import (
     DeclaredSum,
@@ -45,7 +44,7 @@ from sglang.test.boundary_fixtures import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestResidualStream(CustomTestCase):
@@ -367,30 +366,6 @@ class TestResidualStream(CustomTestCase):
         torch.testing.assert_close(captured, expected)
         torch.testing.assert_close(shard, torch.full((2, 4), 3.0))
 
-    def test_final_capture_uses_the_norms_residual_result(self):
-        from sglang.srt.layers.layer_boundary.residual.access import final_norm_pair
-
-        outputs = AuxHiddenStateList()
-        updated = torch.full_like(self.partial, 5.0)
-        normalized = torch.full_like(self.partial, 13.0)
-        norm = Mock(return_value=(normalized, updated))
-        result = final_norm_pair(self.partial, self.residual, norm, outputs.capture)
-        self.assertIs(result, normalized)
-        norm.assert_called_once_with(self.partial, self.residual)
-        updated.zero_()
-        torch.testing.assert_close(outputs[0], torch.full((2, 4), 5.0))
-
-    def test_deepstack_adds_once_after_completing_the_sum(self):
-        hidden = residual_batch.add_to_output(
-            self.hidden,
-            SimpleNamespace(residual_stream=self.stream),
-            torch.full((2, 4), 7.0),
-        )
-        self.assertIs(self.stream.pending.value, hidden)
-        self.assertIs(self.stream.residual, self.residual)
-        torch.testing.assert_close(hidden, torch.full((2, 4), 9.0))
-        self.group.all_reduce.assert_called_once()
-
     def test_handles_cannot_cross_microbatches_or_be_reused_after_take(self):
         other = ResidualStream(self.residual.clone())
         other.record(UnreducedOutput(self.partial.clone(), group=self.group), PLAIN_ADD)
@@ -649,14 +624,7 @@ class TestDeferredProjectionAtTheNextInput(CustomTestCase):
             ),
             residual_rows,
             residual_rows,
-        )
-
-    def moves(self, reduce_scatter):
-        return CpMoves(
-            gather=prepare._then_attn_cp_gather,
-            take_back=None,
-            reduce_scatter=reduce_scatter,
-            reduce_scatter_group=lambda: None,
+            cp_policy=CpTransportPolicy.ATTN_CP_EQUAL,
         )
 
     def prepare_pending(self, entry, output, residual):
@@ -677,9 +645,7 @@ class TestDeferredProjectionAtTheNextInput(CustomTestCase):
         other_axis = ProjectionFusion(SumGroup.ATTN_CP, TokenAxis.ATTN_TP, Mock())
         other_sum = ProjectionFusion(SumGroup.ATTN_TP, TokenAxis.ATTN_CP, Mock())
         kernels = (matching, other_axis, other_sum)
-        entry = bind_entry(
-            self.edge(), cp_moves=self.moves(Mock()), projection_fusions=kernels
-        )
+        entry = bind_entry(self.edge(), projection_fusions=kernels)
         self.assertEqual(entry.prepare.keywords["projection_fusions"], (matching,))
         # An input on every row has no scatter for the kernel to run.
         entry = bind_entry(self.edge(residual_rows=FULL), projection_fusions=kernels)
@@ -687,7 +653,6 @@ class TestDeferredProjectionAtTheNextInput(CustomTestCase):
         # A read followed by a gather over CP would skip that gather.
         entry = bind_entry(
             self.edge(need_rows=FULL),
-            cp_moves=self.moves(Mock()),
             projection_fusions=kernels,
         )
         self.assertEqual(entry.prepare.keywords["projection_fusions"], ())
@@ -718,13 +683,16 @@ class TestDeferredProjectionAtTheNextInput(CustomTestCase):
         written = torch.full((1, 4), 5.0)
         run = Mock(return_value=written)
         reduce_scatter = Mock()
-        entry = bind_entry(
-            self.edge(),
-            cp_moves=self.moves(reduce_scatter),
-            projection_fusions=(
-                ProjectionFusion(SumGroup.ATTN_CP, TokenAxis.ATTN_CP, run),
-            ),
-        )
+        with patch(
+            "sglang.srt.layers.layer_boundary.boundary.attn_cp_reduce_scatter_output",
+            reduce_scatter,
+        ):
+            entry = bind_entry(
+                self.edge(),
+                projection_fusions=(
+                    ProjectionFusion(SumGroup.ATTN_CP, TokenAxis.ATTN_CP, run),
+                ),
+            )
         output, project = deferred(torch.ones(2, 4))
         residual = torch.ones(1, 4)
         value, new_residual = self.prepare_pending(entry, output, residual)
@@ -739,13 +707,16 @@ class TestDeferredProjectionAtTheNextInput(CustomTestCase):
     def test_a_declined_batch_projects_and_takes_the_reduce_scatter(self):
         run = Mock(return_value=None)
         reduce_scatter = Mock(side_effect=lambda h, r, b: (h[:1], r))
-        entry = bind_entry(
-            self.edge(),
-            cp_moves=self.moves(reduce_scatter),
-            projection_fusions=(
-                ProjectionFusion(SumGroup.ATTN_CP, TokenAxis.ATTN_CP, run),
-            ),
-        )
+        with patch(
+            "sglang.srt.layers.layer_boundary.boundary.attn_cp_reduce_scatter_output",
+            reduce_scatter,
+        ):
+            entry = bind_entry(
+                self.edge(),
+                projection_fusions=(
+                    ProjectionFusion(SumGroup.ATTN_CP, TokenAxis.ATTN_CP, run),
+                ),
+            )
         output, project = deferred(torch.ones(2, 4))
         value, new_residual = self.prepare_pending(entry, output, torch.ones(1, 4))
         run.assert_called_once()
@@ -769,11 +740,9 @@ class TestAttnCpGatheringReads(CustomTestCase):
             InputContract(FULL, read=NormReadout()),
             CP_SHARD,
             CP_SHARD,
+            cp_policy=CpTransportPolicy.ATTN_CP_EQUAL,
         )
-        moves = CpMoves(gather=prepare._then_attn_cp_gather, take_back=None)
-        return bind_entry(
-            edge, cp_moves=moves, gathering_read_fusions=gathering_read_fusions
-        )
+        return bind_entry(edge, gathering_read_fusions=gathering_read_fusions)
 
     def run_entry(self, entry):
         gather = Mock(side_effect=lambda h: torch.cat([h, h]))

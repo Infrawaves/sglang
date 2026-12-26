@@ -42,15 +42,15 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
     TRTLLMMLAMultiStepDraftBackend,
 )
+from sglang.srt.layers.dp_attention import (
+    get_cuda_graph_max_batch_size,
+    get_eager_max_batch_size,
+)
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.mem_cache.layout.paged_view import paged_row_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import (
-    get_cuda_graph_max_batch_size,
-    get_eager_max_batch_size,
-    is_flashinfer_available,
-)
+from sglang.srt.utils import is_flashinfer_available
 
 if is_flashinfer_available():
     import flashinfer
@@ -73,8 +73,6 @@ class CuteDslMLABackend(TRTLLMMLABackend):
     without DCP; the default keeps the base cute-dsl path.
     """
 
-    # The cute-dsl DCP kernel's LSE is natural log (is_mla_dcp_lse_base_on_e).
-    dcp_lse_base_on_e: bool = True
     # Its decode kernel takes the global causal bound and returns the
     # rank-local LSE, so it verifies under DCP (`_run_decode_kernel`).
     supports_dcp_target_verify = True
@@ -88,6 +86,7 @@ class CuteDslMLABackend(TRTLLMMLABackend):
         skip_prefill: bool = False,
         kv_indptr_buf: Optional[torch.Tensor] = None,
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
+        speculative_step_id: Optional[int] = None,
     ):
         # Resolve once: graph replay captures this split scalar and workspace.
         self._decode_with_splits = None
@@ -107,6 +106,7 @@ class CuteDslMLABackend(TRTLLMMLABackend):
             kv_indptr_buf,
             q_indptr_decode_buf,
             backend="cute-dsl",
+            speculative_step_id=speculative_step_id,
         )
 
         if self._decode_with_splits is not None:
@@ -425,10 +425,7 @@ class CuteDslMLABackend(TRTLLMMLABackend):
         k_cache = self.kv_layers.read(layer.layer_id).key()
         kv_cache = paged_row_view(k_cache, self.page_size).unsqueeze(1)
 
-        metadata = (
-            getattr(forward_batch, "decode_trtllm_mla_metadata", None)
-            or self.forward_decode_metadata
-        )
+        metadata = self._decode_metadata(forward_batch)
         metadata_batch_size = getattr(metadata, "batch_size", None)
         if (
             metadata_batch_size is not None
@@ -487,6 +484,7 @@ class CuteDslMLAMultiStepDraftBackend(TRTLLMMLAMultiStepDraftBackend):
                 skip_prefill=True,
                 kv_indptr_buf=self.kv_indptr[i],
                 q_indptr_decode_buf=self.q_indptr_decode,
+                speculative_step_id=i,
             )
 
 

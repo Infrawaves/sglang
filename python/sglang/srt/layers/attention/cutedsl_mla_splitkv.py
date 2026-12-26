@@ -1,12 +1,9 @@
-"""Opt-in fixed split-KV planning for FlashInfer 0.6.17-0.7.2 CuTeDSL MLA.
-
-FlashInfer's public MLA API does not expose a split override. Give this backend
-its own copy of the Python launch wrapper, replacing only its planner. The
-upstream module, compiled kernels, and other backend instances stay untouched.
-Remove this adapter once FlashInfer provides a public split-KV argument.
+"""Opt-in CuTeDSL MLA splits. Use FlashInfer's native split argument when
+available and isolate the planner override on older, pinned releases.
 """
 
 import functools
+import inspect
 from importlib import import_module
 from importlib.metadata import version
 from types import FunctionType
@@ -16,7 +13,16 @@ from types import FunctionType
 # natural-log LSE, and 0.7.2 sizes its reducer from the planned split count
 # (capped at 48, above this planner's 32). Keep an explicit allowlist because
 # this adapter uses a private API.
-SUPPORTED_FLASHINFER_VERSIONS = ("0.6.17", "0.6.18", "0.7.1", "0.7.2")
+_PRIVATE_PLANNER_VERSIONS = ("0.6.17", "0.6.18", "0.7.1", "0.7.2")
+SUPPORTED_FLASHINFER_VERSIONS = (*_PRIVATE_PLANNER_VERSIONS, "0.7.7")
+
+
+def _nonempty_splits(num_splits: int, max_seq_len: int) -> int:
+    if max_seq_len <= 0:
+        raise ValueError("CuTeDSL MLA max_seq_len must be positive")
+    k_tiles = (max_seq_len + 127) // 128
+    tiles_per_split = (k_tiles + num_splits - 1) // num_splits
+    return (k_tiles + tiles_per_split - 1) // tiles_per_split
 
 
 @functools.lru_cache(maxsize=1024, typed=True)
@@ -39,11 +45,7 @@ def plan_cutedsl_mla_splits(
     if min(batch_size, q_len, num_heads, kv_lora_rank) <= 0:
         raise ValueError("CuTeDSL MLA batch and query/KV dimensions must be positive")
     if max_seq_len is not None:
-        if max_seq_len <= 0:
-            raise ValueError("CuTeDSL MLA max_seq_len must be positive")
-        k_tiles = (max_seq_len + 127) // 128
-        tiles_per_split = (k_tiles + num_splits - 1) // num_splits
-        num_splits = (k_tiles + tiles_per_split - 1) // tiles_per_split
+        num_splits = _nonempty_splits(num_splits, max_seq_len)
 
     q_tiles = (q_len * num_heads + 127) // 128
     workspace_bytes = (
@@ -66,6 +68,27 @@ def create_cutedsl_mla_decode_with_splits(num_splits: int):
         )
     module = import_module("flashinfer.cute_dsl.attention.monolithic.mla_decode")
     source = module.cute_dsl_mla_decode
+    if installed == "0.7.7":
+        # Native num_kv_splits is an exact launch budget. Keep the short-K
+        # reduction used to size the caller's workspace, without reading GPU lengths.
+        parameters = inspect.signature(source).parameters
+        if "num_kv_splits" not in parameters or "max_seq_len" not in parameters:
+            raise RuntimeError("Unsupported FlashInfer CuTeDSL MLA split ABI")
+        max_len_index = tuple(parameters).index("max_seq_len")
+
+        @functools.wraps(source)
+        def decode_with_splits(*args, **kwargs):
+            max_len = (
+                args[max_len_index]
+                if len(args) > max_len_index
+                else kwargs["max_seq_len"]
+            )
+            return source(
+                *args, **kwargs, num_kv_splits=_nonempty_splits(num_splits, max_len)
+            )
+
+        return decode_with_splits
+
     planner_name = "_get_split_kv_and_workspace_size"
     if (
         not isinstance(source, FunctionType)

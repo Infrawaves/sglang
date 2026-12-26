@@ -80,13 +80,20 @@ class MediaSnapshot:
 
 
 def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
-    from sglang.srt.utils.common import CORRUPT_IMAGE_EXCEPTIONS, corrupt_image_message
+    from sglang.srt.multimodal.media_io import (
+        CORRUPT_IMAGE_EXCEPTIONS,
+        ImageDecodeError,
+        ImageTooLargeError,
+        corrupt_image_message,
+    )
 
     try:
         snapshot = image.copy()
         snapshot.load()
+    except Image.DecompressionBombError as e:
+        raise ImageTooLargeError("image too large, exceeds upper limit.") from e
     except CORRUPT_IMAGE_EXCEPTIONS as e:
-        raise ValueError(corrupt_image_message(e)) from e
+        raise ImageDecodeError(corrupt_image_message(e)) from e
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -144,7 +151,7 @@ def _read_media_bytes(media: str | bytes) -> bytes:
         charge_media_buffer(media)
         return bytes(media)
 
-    from sglang.srt.utils import (
+    from sglang.srt.multimodal.media_io import (
         get_image_bytes,
         image_extension_names,
         read_local_media_file,
@@ -155,8 +162,9 @@ def _read_media_bytes(media: str | bytes) -> bytes:
     if media.startswith(("http://", "https://", "data:")):
         return get_image_bytes(media)
     # ``load_image`` accepts relative local paths only by image extension.
-    # Match that contract instead of probing arbitrary base64 as a filename.
-    if media.lower().endswith(image_extension_names) and Path(media).is_file():
+    # Match that contract instead of probing arbitrary base64 as a filename;
+    # base64 has no ".", so it never takes this branch.
+    if media.lower().endswith(image_extension_names):
         return read_local_media_file(media)
     return get_image_bytes(media)
 
@@ -167,7 +175,7 @@ def snapshot_media(media: Any) -> MediaSnapshot:
     Paths and URLs are deliberately not identities. They are resolved to bytes
     on every untrusted lookup, so changing their contents produces a cache miss.
     """
-    from sglang.srt.utils import ImageData
+    from sglang.srt.multimodal.media_io import ImageData
 
     if isinstance(media, ImageData):
         media = media.url
@@ -178,15 +186,17 @@ def snapshot_media(media: Any) -> MediaSnapshot:
             media = media["image"]
 
     if isinstance(media, (str, bytes)):
-        from sglang.srt.utils import CLIENT_MEDIA_EXCEPTIONS
+        from sglang.srt.multimodal.media_io import (
+            CLIENT_MEDIA_EXCEPTIONS,
+            shorten_media_source,
+        )
 
         try:
             payload = _read_media_bytes(media)
-        except CLIENT_MEDIA_EXCEPTIONS + (OSError,) as e:
-            source = str(media)
-            if len(source) > 100:
-                source = source[:100] + "..."
-            raise ValueError(f"Could not load media {source}: {e}") from e
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            raise ValueError(
+                f"Could not load media {shorten_media_source(str(media))}: {e}"
+            ) from e
         return MediaSnapshot(payload, _digest_bytes(payload), len(payload), "bytes")
     if isinstance(media, Image.Image):
         return _snapshot_pil(media)
@@ -440,7 +450,6 @@ def build_processor_fingerprint(
         "model_config": hf_payload,
         "model_revision": get_model().revision,
         "processor_revision": get_model().revision,
-        "disable_fast_image_processor": get_mm().disable_fast_image_processor,
         "mm_process_config": get_mm().mm_process_config or {},
         "processor": processor_payload,
         "extra": extra or {},

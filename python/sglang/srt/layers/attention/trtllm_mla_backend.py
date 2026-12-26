@@ -51,6 +51,7 @@ from sglang.kernels.ops.attention.utils import (
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.layers.attention.dsa.dsa_dcp import dcp_trtllm_sparse_attention
 from sglang.srt.layers.attention.flashinfer_mla_backend import (
     FlashInferMLAAttnBackend,
     FlashInferMLAMultiStepDraftBackend,
@@ -60,7 +61,11 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
     prepare_kv_shard_forward,
 )
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
-from sglang.srt.layers.dcp.layout import get_dcp_lens, get_dcp_page_lens
+from sglang.srt.layers.dcp.layout import (
+    get_dcp_lens,
+    get_dcp_page_lens,
+    is_mla_dcp_lse_base_on_e,
+)
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.mem_cache.layout.paged_view import paged_row_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -94,12 +99,11 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.speculative.spec_info import SpecInput
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 logger = logging.getLogger(__name__)
 
 # Constants
-# Memory workspace size in MB
 DEFAULT_WORKSPACE_SIZE_MB = envs.SGLANG_TRTLLM_MLA_WORKSPACE_MB.get()
 
 # Block constraint from flashinfer requirements
@@ -120,6 +124,11 @@ def _multi_ctas_kv_counter_bytes(
     return flashinfer.utils.get_trtllm_gen_multi_ctas_kv_counter_bytes(
         batch_size, num_q_heads, sm_count
     )
+
+
+def trtllm_padded_heads(num_heads: int) -> int:
+    """Pad the unsupported 65-127 MLA query-head range for trtllm-gen."""
+    return 128 if 64 < num_heads < 128 else num_heads
 
 
 def make_persistent_multi_ctas_kv_counter_buffer(
@@ -189,8 +198,7 @@ def varlen_absorbed_mla_supported(kv_cache_dtype: Union[str, torch.dtype]) -> bo
     """Whether trtllm_mla can serve a captured-graph extend with absorbed MLA
     over a ragged query, instead of the slower FlashInfer paged-MLA fallback.
 
-    Shared by the backend (torch dtype) and ServerArgs (--kv-cache-dtype
-    string) so config and kernel can't disagree.
+    Accepts both the resolved torch dtype and the --kv-cache-dtype string.
 
     - Arch: flashinfer's backend="auto" resolves to XQA off SM100, and XQA
       raises on cum_seq_lens_q.
@@ -264,16 +272,6 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     supports_ragged_verify_graph: bool = True
     ragged_verify_needs_padding_slot: bool = False
 
-    # Sliding-window layers of a DFlash MLA draft run the verify window through
-    # trtllm-gen sparse MLA (_forward_sliding_window).
-    supports_dflash_sliding_window: bool = True
-    # Log base of the LSE the DCP merge expects from this backend's partials
-    # (is_mla_dcp_lse_base_on_e): trtllm-gen returns base 2.
-    dcp_lse_base_on_e: bool = False
-
-    def update_verify_buffers_to_fill_after_draft(self, spec_info, cuda_graph_bs):
-        pass
-
     # Opt out when this backend cannot run absorbed MLA with a ragged query under
     # a piecewise prefill CUDA graph.
     supports_varlen_absorbed_mla: bool = True
@@ -288,12 +286,14 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         kv_indptr_buf: Optional[torch.Tensor] = None,
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
         backend: str = "trtllm-gen",
+        speculative_step_id: Optional[int] = None,
     ):
         super().__init__(
             model_runner,
             skip_prefill,
             kv_indptr_buf,
             q_indptr_decode_buf,
+            speculative_step_id=speculative_step_id,
         )
 
         config = model_runner.model_config
@@ -316,9 +316,6 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
         # Runtime parameters
         if backend == "trtllm-gen" and 64 < self.num_decode_q_heads < 128:
-            # flashinfer has no trtllm-gen MLA decode variant for this head
-            # count (e.g. a TP1 pipeline stage of a 96-head model) and would
-            # reject the multi-CTA counter buffer; run decode on cute-dsl.
             logger.info(
                 "trtllm_mla: %d decode q heads per rank has no trtllm-gen MLA "
                 "decode kernel; using the cute-dsl runner for decode.",
@@ -327,7 +324,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             backend = "cute-dsl"
         self.backend = backend
         self.data_type = model_runner.kv_cache_dtype
-        # Static hw/dtype eligibility -- ServerArgs reads the same predicate.
+        # Static hardware and dtype eligibility for graph prefill.
         self._varlen_absorbed_arch_dtype_ok = varlen_absorbed_mla_supported(
             self.data_type
         )
@@ -389,8 +386,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self.disable_chunked_prefix_cache = get_schedule().disable_chunked_prefix_cache
 
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
-        # Per-row window indices, built at the first sliding layer of a forward
-        # and reused by the next ones: (forward_batch, layer_id, indices, counts).
+        # (id(forward_batch), layer_id, indices, counts); a new forward restarts lower.
         self._window_index_cache = None
         self._window_counter_buffer = None
         self._window_row_indptr = None
@@ -410,18 +406,18 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             )
             else None
         )
-        # Without DCP the window path drops the LSE and every row owns a key.
         self._swa_need_lse = get_parallel().dcp_enabled or not (
             envs.SGLANG_OPT_DFLASH_SWA_SKIP_LSE.get()
         )
         if model_runner.sliding_window_size is not None and (
             model_runner.sliding_window_size >= 0
         ):
-            max_rows = model_runner.max_running_requests * max(
-                self.num_draft_tokens or 1, 1
-            )
+            # Padded graph batch, which can exceed max_running_requests.
+            max_rows = (self.q_indptr_decode.numel() - 1) * (self.num_draft_tokens or 1)
             self._window_counter_buffer = make_persistent_multi_ctas_kv_counter_buffer(
-                torch.device(self.device), 128, max_batch_size=max_rows
+                torch.device(self.device),
+                trtllm_padded_heads(self.num_decode_q_heads),
+                max_batch_size=max_rows,
             )
             self._window_row_indptr = torch.arange(
                 max_rows + 1, dtype=torch.int32, device=self.device
@@ -434,8 +430,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self._verify_mask = None
         # Tree-mask scratch is fetched from the target backend only.
         self.is_draft_runner = model_runner.is_draft_worker
-        # The DFLASH worker attaches the draft KV ring after the backends exist.
-        self._draft_runner = model_runner if self.is_draft_runner else None
+        self._draft_kv_ring = None
 
         # Fused KV-scatter + q-concat on the decode dense-loc path (one launch
         # instead of set_mla_kv_buffer + concat_mla_absorb_q). Disabled under
@@ -460,6 +455,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self._fused_set_kv_concat_q_fp8 = (
             self.data_type == torch.float8_e4m3fn
             and not envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
+            and not (get_parallel().dcp_enabled and self.runner_ids.is_translating)
             and self.kv_lora_rank == 512
             and self.qk_rope_head_dim == 64
             and can_use_set_mla_kv_concat_q_fp8(
@@ -635,7 +631,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     ):
         """Initialize CUDA graph state for TRTLLM MLA."""
 
-        max_blocks_per_seq = self._calc_padded_blocks(self.max_context_len)
+        max_blocks_per_seq = self._calc_padded_blocks(self.max_kv_len)
 
         self.decode_cuda_graph_kv_indices = torch.full(
             (max_bs, max_blocks_per_seq), -1, dtype=torch.int32, device=self.device
@@ -679,7 +675,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             is_draft_runner=self.is_draft_runner,
             skip_prefill=self.skip_prefill,
             max_bs=max_bs,
-            max_context_len=self.max_context_len,
+            max_kv_len=self.max_kv_len,
             num_draft_tokens=self.num_draft_tokens,
             device=self.device,
             is_read=False,
@@ -700,9 +696,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     def _init_cuda_graph_metadata(
         self,
         bs: int,
-        num_tokens: int,
         forward_mode: ForwardMode,
-        seq_lens: torch.Tensor,
         device: torch.device,
     ):
         """Allocate persistent metadata buffers for CUDA graph capture."""
@@ -740,10 +734,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             metadata.seq_lens_k = torch.zeros((bs,), dtype=torch.int32, device=device)
 
         # Capture with full width so future longer sequences are safe during replay.
-        max_blocks_per_seq = self._calc_padded_blocks(self.max_context_len)
+        max_blocks_per_seq = self._calc_padded_blocks(self.max_kv_len)
         block_kv_indices = self.decode_cuda_graph_kv_indices[:bs, :max_blocks_per_seq]
         metadata.block_kv_indices = block_kv_indices
-        metadata.max_seq_len_k = self.max_context_len
+        metadata.max_seq_len_k = self.max_kv_len
 
         if get_parallel().dcp_enabled:
             if metadata.global_seq_lens_k is None:
@@ -753,7 +747,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                     (bs,), dtype=torch.int32, device=device
                 )
             metadata.max_seq_len_k = self._get_dcp_local_max_seq_len(
-                self.max_context_len
+                self.max_kv_len
                 + (self.num_draft_tokens if forward_mode.is_target_verify() else 0)
             )
 
@@ -762,25 +756,20 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
     def _apply_cuda_graph_metadata(
         self,
-        plan: IterationIds,
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
         forward_mode: ForwardMode,
-        spec_info: Optional[SpecInput] = None,
+        ragged_verify: bool = False,
     ):
-        """Shared decode / target-verify / draft-extend capture+replay body.
-
-        Public entry: :py:meth:`init_forward_metadata_out_graph` (which routes
-        the non-decode-family modes to the FlashInferMLA parent).
-        """
+        """Graph-recorded decode / target-verify / draft-extend metadata refresh."""
         metadata = self.decode_cuda_graph_metadata[
             self._graph_metadata_key(bs, forward_mode)
         ]
 
         if get_parallel().dcp_enabled:
             return self._apply_dcp_cuda_graph_metadata(
-                bs, req_pool_indices, seq_lens, forward_mode, metadata, spec_info
+                bs, req_pool_indices, seq_lens, forward_mode, metadata, ragged_verify
             )
 
         if forward_mode.is_target_verify():
@@ -798,60 +787,62 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             metadata.sum_seq_lens_q = num_tokens_per_req * bs
             seq_lens = seq_lens[:bs]
             metadata.seq_lens_k.copy_(seq_lens)
+        elif step_tokens := self._draft_step_tokens(forward_mode):
+            # Intentional int64 -> int32 same-kind out= downcast.
+            torch.add(seq_lens[:bs], step_tokens, out=metadata.seq_lens_k)
+            seq_lens = metadata.seq_lens_k
         elif metadata.seq_lens_k is not None:
             # Plain decode: int64 -> int32 downcast copy into the static
             # buffer (once per step, replacing the per-layer conversion).
             metadata.seq_lens_k.copy_(seq_lens[:bs])
 
-        # Update block indices for new sequences.
+        # A translated page table is copied from the host plan before replay.
         if self.runner_ids.is_translating:
-            # The plan's table reaches a verify's draft tail.
-            self.runner_ids.copy_page_table(plan, out=metadata.block_kv_indices[:bs])
-        else:
-            create_flashmla_kv_indices_triton[
-                (
-                    bs,
-                    get_num_kv_index_blocks_flashmla(
-                        metadata.block_kv_indices.shape[1], self.page_size
-                    ),
-                )
-            ](
-                self.req_to_token,
-                req_pool_indices[:bs],
-                seq_lens,
-                None,
-                metadata.block_kv_indices,
-                self.req_to_token.stride(0),
-                metadata.block_kv_indices.shape[1],
-                PAGED_SIZE=self.page_size,
+            return
+        create_flashmla_kv_indices_triton[
+            (
+                bs,
+                get_num_kv_index_blocks_flashmla(
+                    metadata.block_kv_indices.shape[1], self.page_size
+                ),
             )
+        ](
+            self.req_to_token,
+            req_pool_indices[:bs],
+            seq_lens,
+            None,
+            metadata.block_kv_indices,
+            self.req_to_token.stride(0),
+            metadata.block_kv_indices.shape[1],
+            PAGED_SIZE=self.page_size,
+        )
+
+    @staticmethod
+    def _stage_dcp_verify_lens(
+        forward_batch: ForwardBatch, metadata: TRTLLMMLADecodeMetadata
+    ) -> None:
+        # The captured layout can extend the last row to fill a token bucket.
+        # Keep the unpadded lengths at a stable address for KV reads and Q packing.
+        layout = forward_batch.ragged_verify_layout
+        live_bs = (
+            0
+            if getattr(forward_batch.spec_info, "is_padding_only", False)
+            else layout.bs
+        )
+        if metadata.seq_lens_q is None:
+            metadata.seq_lens_q = torch.empty_like(metadata.global_seq_lens_k)
+        metadata.seq_lens_q[:live_bs].copy_(layout.verify_lens[:live_bs])
+        metadata.seq_lens_q[live_bs:].zero_()
 
     @staticmethod
     def _dcp_verify_physical_kv_lens(
-        prefix_lens: torch.Tensor,
-        spec_info: Optional[SpecInput],
-        metadata: TRTLLMMLADecodeMetadata,
+        prefix_lens: torch.Tensor, metadata: TRTLLMMLADecodeMetadata
     ) -> torch.Tensor:
-        """Return written KV lengths while keeping the fixed-Q causal end intact."""
-        layout = getattr(spec_info, "ragged_verify_layout", None)
-        if layout is None:
-            return metadata.global_seq_lens_k
-
-        # Read the live layout before graph-tier padding can extend its last row.
-        # Keep the real query lengths in a stable buffer for in-graph pad/unpad.
-        live_bs = 0 if getattr(spec_info, "is_padding_only", False) else layout.bs
-        verify_lens = layout.verify_lens[:live_bs]
-        if metadata.seq_lens_q is None:
-            metadata.seq_lens_q = torch.empty_like(metadata.global_seq_lens_k)
-        metadata.seq_lens_q[:live_bs].copy_(verify_lens)
-        metadata.seq_lens_q[live_bs:].zero_()
-
-        # FlashInfer clears V beyond its physical K. Reporting unwritten KV
-        # inside that boundary would allow a masked 0 * NaN into a real row.
-        physical_lens = torch.empty_like(metadata.global_seq_lens_k)
-        torch.add(prefix_lens[:live_bs], verify_lens, out=physical_lens[:live_bs])
-        physical_lens[live_bs:].zero_()
-        return physical_lens
+        # The causal end is prefix + fixed width, but FlashInfer must clear V
+        # past the last written key. An idle or padded slot owns no keys.
+        verify_lens = metadata.seq_lens_q
+        physical_lens = prefix_lens.to(torch.int32) + verify_lens
+        return physical_lens.masked_fill_(verify_lens == 0, 0)
 
     def _apply_dcp_cuda_graph_metadata(
         self,
@@ -860,7 +851,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         seq_lens: torch.Tensor,
         forward_mode: ForwardMode,
         metadata: TRTLLMMLADecodeMetadata,
-        spec_info: Optional[SpecInput],
+        ragged_verify: bool,
     ):
         """DCP variant of the capture+replay body.
 
@@ -874,8 +865,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 self.num_draft_tokens,
                 out=metadata.global_seq_lens_k,
             )
-            physical_lens = self._dcp_verify_physical_kv_lens(
-                seq_lens[:bs], spec_info, metadata
+            physical_lens = (
+                self._dcp_verify_physical_kv_lens(seq_lens[:bs], metadata)
+                if ragged_verify
+                else metadata.global_seq_lens_k
             )
             metadata.seq_lens_k.copy_(self._get_dcp_local_seq_lens(physical_lens))
             local_seq_lens = metadata.seq_lens_k
@@ -889,6 +882,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             local_seq_lens = metadata.seq_lens_k
         else:
             seq_lens = seq_lens[:bs]
+            if step_tokens := self._draft_step_tokens(forward_mode):
+                seq_lens = seq_lens + step_tokens
             metadata.global_seq_lens_k.copy_(seq_lens)
             metadata.seq_lens_k.copy_(self._get_dcp_local_seq_lens(seq_lens))
             local_seq_lens = metadata.seq_lens_k
@@ -935,21 +930,44 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
         bs = forward_batch.batch_size
         if in_capture:
-            num_tokens = forward_batch.positions.numel()
             self._init_cuda_graph_metadata(
-                bs,
-                num_tokens,
-                forward_mode,
-                forward_batch.seq_lens,
-                forward_batch.seq_lens.device,
+                bs, forward_mode, forward_batch.seq_lens.device
             )
+        if (
+            forward_mode.is_target_verify()
+            and get_parallel().dcp_enabled
+            and forward_batch.ragged_verify_layout is not None
+        ):
+            metadata = self.decode_cuda_graph_metadata[
+                self._graph_metadata_key(bs, forward_mode)
+            ]
+            self._stage_dcp_verify_lens(forward_batch, metadata)
+        if self.runner_ids.is_translating and not get_parallel().dcp_enabled:
+            # The plan's table reaches a verify's draft tail.
+            metadata = self.decode_cuda_graph_metadata[
+                self._graph_metadata_key(bs, forward_mode)
+            ]
+            self.runner_ids.copy_page_table(
+                forward_batch.iteration_ids, out=metadata.block_kv_indices[:bs]
+            )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        forward_mode = forward_batch.forward_mode
+        if (
+            not forward_mode.is_decode_or_idle()
+            and not forward_mode.is_target_verify()
+            and not forward_mode.is_draft_extend_v2()
+        ):
+            return super().init_forward_metadata_in_graph(forward_batch)
         self._apply_cuda_graph_metadata(
-            plan=forward_batch.iteration_ids,
-            bs=bs,
+            bs=forward_batch.batch_size,
             req_pool_indices=forward_batch.req_pool_indices,
             seq_lens=forward_batch.seq_lens,
             forward_mode=forward_mode,
-            spec_info=getattr(forward_batch, "spec_info", None),
+            ragged_verify=(
+                forward_mode.is_target_verify()
+                and forward_batch.ragged_verify_layout is not None
+            ),
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -1023,7 +1041,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 if forward_batch.seq_lens_cpu is not None:
                     max_seq_k = int(forward_batch.seq_lens_cpu.max().item())
                 else:
-                    max_seq_k = self.max_context_len
+                    max_seq_k = self.max_kv_len
                 seq_lens_k = forward_batch.seq_lens
                 max_seqlen_pad = self._calc_padded_blocks(max_seq_k)
                 self.forward_prefill_metadata.block_kv_indices = (
@@ -1055,10 +1073,13 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             # Never read max_seq from the GPU tensor (.max().item() blocks the
             # host on the stream backlog); max_seq only sizes the block table /
             # scheduling hint, so the static context bound is a safe fallback.
-            if forward_batch.seq_lens_cpu is not None:
-                max_seq = forward_batch.seq_lens_cpu.max().item()
+            seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+            if seq_lens_cpu is None:
+                max_seq = self.max_kv_len
+            elif seq_lens_cpu.numel() == 0:
+                max_seq = 1
             else:
-                max_seq = self.max_context_len
+                max_seq = seq_lens_cpu.max().item()
 
             seq_lens = forward_batch.seq_lens
 
@@ -1069,13 +1090,21 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 self.forward_decode_metadata.global_seq_lens_k = (
                     self.forward_decode_metadata.seq_lens_k
                 )
-                if get_parallel().dcp_enabled:
+                if (
+                    get_parallel().dcp_enabled
+                    and forward_batch.ragged_verify_layout is not None
+                ):
+                    self._stage_dcp_verify_lens(
+                        forward_batch, self.forward_decode_metadata
+                    )
                     seq_lens = self._dcp_verify_physical_kv_lens(
-                        forward_batch.seq_lens,
-                        getattr(forward_batch, "spec_info", None),
-                        self.forward_decode_metadata,
+                        forward_batch.seq_lens, self.forward_decode_metadata
                     )
             elif forward_batch.forward_mode.is_decode_or_idle():
+                step_tokens = self._draft_step_tokens(forward_batch.forward_mode)
+                if step_tokens:
+                    max_seq = max_seq + step_tokens
+                    seq_lens = seq_lens + step_tokens
                 # One int32 conversion per step; forward_decode reads it back
                 # so the per-layer .to(int32) in _run_decode_kernel stays a
                 # no-op (24 elementwise copies/step otherwise).
@@ -1499,7 +1528,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             return None
         # `loc` is WIDENED: the kernel resolves the owner rule itself, and that
         # is also its only skip in token mode. A DCP-resolved loc never reaches
-        # here -- see `_resolve_fused_write_loc`.
+        # here because the fused path is disabled for translating DCP pools.
         assert not (parallel.dcp_enabled and self.runner_ids.is_translating), (
             "fused fp8 KV write reached with a DCP-resolved loc"
         )
@@ -1538,6 +1567,16 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             device=q.device,
         )
         return output, lse
+
+    def _decode_metadata(self, forward_batch: ForwardBatch) -> TRTLLMMLADecodeMetadata:
+        # A multi-step draft plans all its steps on one batch before any step
+        # decodes, so that batch holds only the last step's metadata.
+        if self.speculative_step_id is not None:
+            return self.forward_decode_metadata
+        return (
+            getattr(forward_batch, "decode_trtllm_mla_metadata", None)
+            or self.forward_decode_metadata
+        )
 
     def forward_decode(
         self,
@@ -1650,10 +1689,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         kv_cache = paged_row_view(k_cache, self.page_size).unsqueeze(1)
 
         # Get metadata
-        metadata = (
-            getattr(forward_batch, "decode_trtllm_mla_metadata", None)
-            or self.forward_decode_metadata
-        )
+        metadata = self._decode_metadata(forward_batch)
 
         # Backstop: metadata was built pre-pad (marked) and DP padding then
         # grew the batch. The marker path deliberately does not re-plan
@@ -1728,35 +1764,38 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         )
         return output.flatten(1), lse
 
+    def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
+        """Read a DFLASH draft's sliding-window keys from its per-request KV ring
+        instead of the request table."""
+        self._draft_kv_ring = ring
+
     def _window_sparse_indices(
         self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """This rank's window indices / counts for every query row; built once
-        per forward and reused by the following sliding layers (one window)."""
         cache = self._window_index_cache
         if (
             cache is not None
-            and cache[0] is forward_batch
+            and cache[0] == id(forward_batch)
             and cache[1] == layer.layer_id - 1
         ):
-            self._window_index_cache = (forward_batch, layer.layer_id, *cache[2:])
+            self._window_index_cache = (cache[0], layer.layer_id, *cache[2:])
             return cache[2], cache[3]
         parallel = get_parallel()
-        ring = self._draft_runner.draft_kv_ring if self._draft_runner else None
+        ring = self._draft_kv_ring
         positions, window_left = self._window_key_positions(layer, forward_batch)
         indices, counts = mla_window_sparse_indices(
             req_to_token=self.req_to_token,
             req_pool_indices=forward_batch.req_pool_indices,
             positions=positions,
             window_left=window_left,
-            dcp_size=parallel.dcp_size if parallel.dcp_enabled else 1,
-            dcp_rank=parallel.dcp_rank if parallel.dcp_enabled else 0,
+            dcp_size=parallel.attn_dcp_size,
+            dcp_rank=parallel.attn_dcp_rank,
             page_size=self.page_size,
-            v2p=None if ring else self.runner_ids.full_v2p_table,
-            ring_rows_per_req=ring.rows_per_req if ring else 0,
-            min_pos=ring.min_pos if ring else None,
+            v2p=None if ring is not None else self.runner_ids.full_v2p_table,
+            ring_rows_per_req=ring.rows_per_req if ring is not None else 0,
+            min_pos=ring.min_pos if ring is not None else None,
         )
-        self._window_index_cache = (forward_batch, layer.layer_id, indices, counts)
+        self._window_index_cache = (id(forward_batch), layer.layer_id, indices, counts)
         return indices, counts
 
     def _window_key_positions(
@@ -1781,28 +1820,21 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         forward_batch: ForwardBatch,
         metadata: TRTLLMMLADecodeMetadata,
     ):
-        """A sliding-window layer of a dense ``[bs, q_len]`` query window:
-        each row (position p) attends [p - sliding_window_size, p] through
-        trtllm-gen sparse MLA over its own index list. Under DCP the lists hold
-        this rank's keys and the rank-local (out, lse) goes to the caller's
-        merge, like the dense DCP path."""
-        from sglang.srt.layers.attention.dsa.dsa_dcp import (
-            dcp_trtllm_sparse_attention,
-        )
-
+        """Row p attends [p - window, p]; under DCP returns the rank-local (out, lse)."""
         bs, q_len, heads, head_dim = q.shape
         rows = bs * q_len
+        assert rows < self._window_row_indptr.numel(), (
+            f"{rows} window rows exceed the {self._window_row_indptr.numel() - 1} "
+            "sized at init"
+        )
         if get_in_autotune_dummy_run():
-            # The autotune dummy discards attention, and its synthetic metadata
-            # overflows the trtllm-gen workspace for full-head windows (no DCP),
-            # as for the DCP decode.
+            # Autotune discards attention; its metadata overflows the workspace.
             out, lse = self._dummy_dcp_decode_for_autotune(
                 q.reshape(rows, heads, head_dim), layer
             )
             return (out, lse) if get_parallel().dcp_enabled else out
         indices, counts = self._window_sparse_indices(layer, forward_batch)
-        # trtllm-gen MLA has no 64 < heads < 128 variant (96-head draft under DCP8).
-        kernel_heads = 128 if 64 < heads < 128 else heads
+        kernel_heads = trtllm_padded_heads(heads)
         query = q.reshape(rows, 1, heads, head_dim)
         if kernel_heads != heads:
             padded = query.new_zeros((rows, 1, kernel_heads, head_dim))
@@ -1830,8 +1862,9 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         if not get_parallel().dcp_enabled:
             return out.reshape(rows, -1)
         lse = lse[:, :heads]
-        if self.dcp_lse_base_on_e:
-            lse = lse * math.log(2.0)  # -inf rows (no owned key) stay -inf
+        # trtllm-gen returns a base-2 LSE; -inf rows (no owned key) stay -inf.
+        if is_mla_dcp_lse_base_on_e(self.decode_attention_backend_str):
+            lse = lse * math.log(2.0)
         return out.contiguous().flatten(1), lse.contiguous()
 
     def forward_extend(
@@ -1897,7 +1930,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self.data_type == torch.float8_e4m3fn
             and (
                 forward_batch.forward_mode.is_target_verify()
-                or forward_batch.forward_mode.is_draft_extend_v2()
+                or (
+                    forward_batch.forward_mode.is_draft_extend_v2()
+                    and q_rope is not None
+                )
             )
             and not prebuilt_fp8_query
         ):
@@ -1974,7 +2010,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             # absorbed (attn_mqa) only -- never the MHA companion layer
             and layer.head_dim == self.kv_lora_rank + self.qk_rope_head_dim
         ):
-            k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+            k_cache = self.kv_layers.read(layer.layer_id).key()
             # Per-layer views may be strided (unified memory); never .view() them.
             kv_cache = paged_row_view(k_cache, self.page_size).unsqueeze(1)
             raw_out = self._run_varlen_absorbed_kernel(
@@ -2117,6 +2153,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 )
 
             if get_parallel().dcp_enabled:
+                if needs_unpad and not forward_batch.forward_mode.is_target_verify():
+                    raise NotImplementedError("DCP MLA requires a dense draft window")
                 query_tokens_per_req = q.shape[1]
                 raw_out, lse = self._run_decode_kernel(
                     query=q,
@@ -2289,6 +2327,7 @@ class TRTLLMMLAMultiStepDraftBackend(FlashInferMLAMultiStepDraftBackend):
                 kv_indptr_buf=self.kv_indptr[i],
                 q_indptr_decode_buf=self.q_indptr_decode,
                 backend=backend,
+                speculative_step_id=i,
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

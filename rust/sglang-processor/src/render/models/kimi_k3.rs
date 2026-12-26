@@ -105,21 +105,7 @@ pub(crate) fn render(
         .cloned()
         .unwrap_or_default();
     let kwargs_effort = kwargs.remove("reasoning_effort").filter(|e| !e.is_null());
-    let thinking_config = if continuing {
-        &request["thinking"]
-    } else {
-        &Value::Null
-    };
-    let configured_effort = thinking_config
-        .get("effort")
-        .filter(|value| !value.is_null());
-    let requested_thinking = thinking_config["type"]
-        .as_str()
-        .map(|kind| kind != "disabled")
-        .or_else(|| configured_effort.map(|effort| effort != "none"))
-        .or_else(|| requested_thinking(request))
-        .or_else(|| (!thinking_config.is_null()).then_some(true));
-    if let Some(thinking) = requested_thinking {
+    if let Some(thinking) = requested_thinking(request) {
         kwargs.entry("thinking").or_insert(thinking.into());
     }
     for (key, value) in defaults {
@@ -142,7 +128,6 @@ pub(crate) fn render(
     };
     let effort = kwargs_effort
         .as_ref()
-        .or(configured_effort)
         .or_else(|| requested_effort(request))
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
     // The tokenizer's default is `max`.
@@ -158,7 +143,7 @@ pub(crate) fn render(
             }
             Some("low" | "minimal") => "low".into(),
             Some("high") => "high".into(),
-            Some("max" | "xhigh" | "none") | None => "max".into(),
+            Some("max" | "xhigh" | "ultra" | "none") | None => "max".into(),
             Some(other) => return Err(format!("unsupported thinking effort {other}").into()),
         },
         None => effort
@@ -170,20 +155,6 @@ pub(crate) fn render(
     if thinking && !supported(&thinking_effort) {
         return Err(format!("unsupported thinking_effort {thinking_effort}").into());
     }
-    // Dynamo drops whitespace-only reasoning, which SGLang renders.
-    if thinking
-        && messages.iter().any(|m| {
-            m["role"] == "assistant"
-                && m["reasoning_content"]
-                    .as_str()
-                    .is_some_and(|r| !r.is_empty() && r.trim().is_empty())
-        })
-    {
-        return Err(RenderError::Declined(
-            "whitespace-only Kimi K3 reasoning".into(),
-        ));
-    }
-
     let tools = match request["tools"].as_array() {
         Some(tools) if !tools.is_empty() => {
             Some(tools.iter().map(tool_dump).collect::<Result<Value, _>>()?)
@@ -200,13 +171,16 @@ pub(crate) fn render(
     {
         return Err("tool_choice required needs tools".into());
     }
+    // The encoder renders tool_choice="none" with or without tools, so a
+    // client's explicit "none" reaches it either way. The "none" SGLang fills
+    // in for a request without tools is never in the body, so it does not.
     let choice = &request["tool_choice"];
     let allowed = &choice["allowed_tools"];
     let prompt_choice = match choice.as_str() {
-        Some("none") if has_tools || continuing => Some("none"),
+        Some("none") => Some("none"),
         Some("required") if has_tools => Some("required"),
-        _ if continuing && allowed["tools"].as_array().is_some_and(Vec::is_empty) => Some("none"),
-        _ if continuing && allowed["mode"] == "required" => Some("required"),
+        _ if allowed["tools"].as_array().is_some_and(Vec::is_empty) => Some("none"),
+        _ if allowed["mode"] == "required" => Some("required"),
         _ => None,
     };
     if let Some(prompt_choice) = prompt_choice {
@@ -235,6 +209,21 @@ pub(crate) fn render(
         format.insert("json_schema".into(), json!({ "schema": schema }));
     }
 
+    // A forced tool call uses its own constraint. Otherwise a strict answer
+    // schema must start with an empty response, even on a continued turn.
+    if partial.as_ref().is_some_and(has_answer)
+        && request["response_format"]["type"] == "json_schema"
+        && request["response_format"]["json_schema"]["strict"] != false
+        && choice != "required"
+        && !choice["function"]["name"].is_string()
+    {
+        return Err(
+            "To enforce a strict json_schema response format with Kimi K3, \
+                    remove the assistant answer prefix. To keep the prefix with \
+                    prompt-only schema guidance, set response_format.json_schema.strict to false."
+                .into(),
+        );
+    }
     messages.extend(partial);
     let encoder_input = KimiRequest {
         messages,
@@ -281,6 +270,12 @@ fn has_answer(message: &Value) -> bool {
 }
 
 fn prepare_partial(message: Value) -> Result<Value, RenderError> {
+    if message["tool_calls"]
+        .as_array()
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        return Err("a partial assistant message must not have tool_calls".into());
+    }
     if message["content"]
         .as_array()
         .is_some_and(|parts| parts.iter().any(|part| part["type"] != "text"))
@@ -301,9 +296,8 @@ fn prepare_partial(message: Value) -> Result<Value, RenderError> {
     Ok(message)
 }
 
-/// Dynamo 7.1.1 renders a partial message with a closed think channel before
-/// the response. Python omits an empty think channel, keeps whitespace, and
-/// leaves think open when the message contains reasoning alone.
+/// Python omits an empty think channel and leaves reasoning-only partials
+/// open. Dynamo already preserves whitespace in the reasoning text.
 fn align_partial_thinking(
     prompt: RenderedPrompt,
     message: &Value,
@@ -311,31 +305,35 @@ fn align_partial_thinking(
     let reasoning = message["reasoning_content"]
         .as_str()
         .filter(|text| !text.is_empty());
-    let has_answer = has_answer(message);
-    if has_answer && reasoning.is_some_and(|text| !text.trim().is_empty()) {
+    if has_answer(message) && reasoning.is_some() {
         return Ok(prompt);
     }
     let mut segments = prompt
         .segments()
         .ok_or("K3 partial prompt must be segmented")?
         .to_vec();
+    // Only rewrite the final turn, even if the formatter already omitted
+    // its empty think channel and an earlier turn still has one.
+    let start = segments
+        .iter()
+        .rposition(|s| s.allow_special && s.text == "<|end_of_msg|>")
+        .map_or(0, |i| i + 1);
     let opener = |name: &str| {
-        segments
+        segments[start..]
             .windows(3)
             .rposition(|tag| channel_opener(tag) == Some(name))
-            .ok_or("missing channel opener in K3 partial prompt")
+            .map(|i| start + i)
     };
-    let think = opener("think")?;
     match reasoning {
         None => {
-            let response = opener("response")?;
-            segments.drain(think..response);
-        }
-        Some(text) if has_answer => {
-            // Dynamo elided whitespace-only reasoning.
-            segments.insert(think + 3, RenderedSegment::new(text, false));
+            let response =
+                opener("response").ok_or("missing response opener in K3 partial prompt")?;
+            if let Some(think) = opener("think").filter(|i| *i < response) {
+                segments.drain(think..response);
+            }
         }
         Some(text) => {
+            let think = opener("think").ok_or("missing think opener in K3 partial prompt")?;
             segments.truncate(think + 3);
             segments.push(RenderedSegment::new(text, false));
         }
@@ -447,12 +445,9 @@ fn tool_dump(tool: &Value) -> Result<Value, String> {
         dump.insert("type".into(), kind.clone());
     }
     dump.insert("function".into(), function.into());
-    if let Some(defer) = tool.get("defer_loading") {
-        let defer = match defer {
-            Value::Null => Value::Null,
-            defer => pydantic_bool(defer)?.into(),
-        };
-        dump.insert("defer_loading".into(), defer);
+    // `Tool._serialize` drops an unset `defer_loading`, null included.
+    if let Some(defer) = tool.get("defer_loading").filter(|v| !v.is_null()) {
+        dump.insert("defer_loading".into(), pydantic_bool(defer)?.into());
     }
     Ok(dump.into())
 }

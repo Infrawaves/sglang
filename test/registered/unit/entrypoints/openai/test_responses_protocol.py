@@ -350,6 +350,19 @@ class ResponsesResponseFromRequestTestCase(CustomTestCase):
         )
         self.assertIsNone(completed.incomplete_details)
 
+    def test_usage_accepts_top_level_reasoning_from_upstream(self):
+        request = ResponsesRequest(model="x", input="hi", store=False)
+        response = _in_progress_response(request)
+        response.usage = UsageInfo(
+            prompt_tokens=11,
+            completion_tokens=102,
+            total_tokens=113,
+            reasoning_tokens=7,
+        )
+        usage = response.model_dump()["usage"]
+        self.assertEqual(usage["output_tokens_details"], {"reasoning_tokens": 7})
+        self.assertNotIn("reasoning_tokens", usage)
+
     def test_usage_serialized_in_responses_shape(self):
         request = ResponsesRequest(model="x", input="hi", store=False)
         resp = ResponsesResponse.from_request(

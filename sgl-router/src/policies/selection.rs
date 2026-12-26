@@ -953,6 +953,8 @@ mod tests {
             query_blocks,
             pending_winners: Vec::new(),
             block_hashes: None,
+            media_hashes: None,
+            media_winners: Vec::new(),
         }
     }
 
@@ -1539,6 +1541,7 @@ mod tests {
                         total_prefill_busy_us: 0,
                         total_prefill_input_tokens: None,
                     }),
+                    telemetry: None,
                 };
                 table.set(&worker.url, dp_rank, load, now);
             }

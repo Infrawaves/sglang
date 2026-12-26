@@ -1,6 +1,6 @@
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 import sys
 
@@ -28,7 +28,7 @@ from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
 from sglang.test.test_utils import CustomTestCase
 
 
-class TestMmapAllocator(unittest.TestCase):
+class TestMmapAllocator(CustomTestCase):
     def _assert_resident(self, mm, alloc_bytes):
         # mincore() reports per-page residency, so the invariant is checked
         # rather than inferred from the flags that were passed.
@@ -40,6 +40,9 @@ class TestMmapAllocator(unittest.TestCase):
             self.skipTest("mincore unavailable")
         self.assertTrue(all(v & 1 for v in vec), "mapping was not fully pre-faulted")
 
+    @unittest.skipUnless(
+        sys.platform == "linux", "MAP_POPULATE and MADV_POPULATE_WRITE need Linux"
+    )
     def test_mmap_prefaulted_leaves_no_lazy_page(self):
         """Both populate paths must return a mapping with every page resident.
 
@@ -71,6 +74,9 @@ class TestMmapAllocator(unittest.TestCase):
             finally:
                 mm.close()
 
+    @unittest.skipUnless(
+        sys.platform == "linux", "Private allocation needs Linux MADV_DONTFORK"
+    )
     def test_private_parallel_prefaulted_is_resident_and_zeroed(self):
         """Fully resident and zeroed, including a ragged non-THP-aligned tail."""
         alloc_bytes = 9 * 2 * 1024 * 1024 + 3 * mmap.PAGESIZE
@@ -84,6 +90,9 @@ class TestMmapAllocator(unittest.TestCase):
                 finally:
                     mm.close()
 
+    @unittest.skipUnless(
+        sys.platform == "linux", "Fork isolation needs Linux MADV_DONTFORK"
+    )
     def test_private_parallel_mapping_is_not_inherited_by_fork(self):
         """MADV_DONTFORK: a forked child touching the buffer must SIGSEGV."""
         alloc_bytes = 4 * mmap.PAGESIZE
@@ -100,6 +109,9 @@ class TestMmapAllocator(unittest.TestCase):
         finally:
             mm.close()
 
+    @unittest.skipUnless(
+        sys.platform == "linux", "Parallel allocation needs Linux MADV_DONTFORK"
+    )
     def test_alloc_mmap_parallel_flag(self):
         from sglang.srt.environ import envs
 
@@ -132,19 +144,26 @@ class TestMmapAllocator(unittest.TestCase):
             tensor = alloc_mmap((2, 1024), torch.uint8)
         self.assertEqual(tensor.shape, (2, 1024))
 
+    @unittest.skipUnless(
+        sys.platform == "linux", "Shared allocation needs memfd or /dev/shm"
+    )
     def test_alloc_shm_hugepage_warning(self):
         from sglang.srt.environ import envs
 
-        envs.SGLANG_HUGEPAGE_SIZE.override("2MB")
-        try:
-            # Should succeed by falling back to plain page size mapping
-            dims = (2, 2)
-            tensor, fd, mm = alloc_shm(dims, torch.float32)
-            self.assertEqual(tensor.shape, dims)
-            mm.close()
-            os.close(fd)
-        finally:
-            envs.SGLANG_HUGEPAGE_SIZE.override(None)
+        with (
+            envs.SGLANG_HUGEPAGE_SIZE.override("2MB"),
+            self.assertLogs(
+                "sglang.srt.mem_cache.storage.mmap.mmap_allocator", level="WARNING"
+            ) as logs,
+        ):
+            tensor, fd, mm = alloc_shm((2, 2), torch.float32)
+            try:
+                self.assertEqual(tensor.shape, (2, 2))
+                self.assertIn("Falling back to plain page-size mmap", logs.output[0])
+            finally:
+                del tensor
+                mm.close()
+                os.close(fd)
 
     def test_shm_host_tensor_allocator_invalid_device(self):
         allocator = ShmHostTensorAllocator()

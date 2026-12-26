@@ -18,6 +18,7 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 import os
 import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -47,7 +48,10 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-from sglang.srt.mem_cache.storage.file.lru_file_evictor import _parse_size_to_bytes
+from sglang.srt.mem_cache.storage.file.lru_file_evictor import (
+    LRUFileEvictor,
+    _parse_size_to_bytes,
+)
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.test_utils import CustomTestCase
 
@@ -168,6 +172,21 @@ class HiCacheFileLRUTestBase(CustomTestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
+class TestShardedEviction(HiCacheFileLRUTestBase):
+    def test_kv_sharded_store_refuses_eviction_before_scanning_files(self):
+        config = replace(
+            _make_config(extra_config={"max_size": 1}),
+            kv_sharded_store=True,
+            unified_suffixes=["ukv1-test_L0-1_H0"],
+        )
+        with (
+            mock.patch.object(LRUFileEvictor, "_scan_existing_files") as scan,
+            self.assertRaisesRegex(ValueError, "eviction"),
+        ):
+            HiCacheFile(config, file_path=self.tmpdir)
+        scan.assert_not_called()
+
+
 class TestEvictionDisabledByDefault(HiCacheFileLRUTestBase):
     def test_no_config_no_eviction(self):
         b = self.make_backend(max_size="0", min_free="0")
@@ -252,7 +271,7 @@ class TestScanExistingFiles(HiCacheFileLRUTestBase):
             extra_config={"max_size": "1000", "min_free_space": "0"},
         )
         # Files must end with the expected suffix for the rank/model.
-        suffix = f"_seedmodel_0_1"
+        suffix = "_seedmodel_0_1"
         # Create older "old.bin" first, then newer "new.bin".
         old_path = os.path.join(d, f"old{suffix}.bin")
         new_path = os.path.join(d, f"new{suffix}.bin")
@@ -468,7 +487,7 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
             model="seedmodel",
             extra_config={"metadata_ttl": 5.0, "enable_metadata_cache": True},
         )
-        suffix = f"_seedmodel_0_1"
+        suffix = "_seedmodel_0_1"
 
         # Pre-create a suffixed bin file on disk
         with open(os.path.join(d, f"k1{suffix}.bin"), "wb") as f:
@@ -517,7 +536,6 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
 
     def test_batch_exists_bypass_scandir(self):
         b = self.make_backend(metadata_ttl=5.0, enable_metadata_cache=True)
-        suffix = b.config_suffix
 
         b.set("k1", _t(50))
         b.set("k2", _t(50))
@@ -587,6 +605,7 @@ class TestDcpStorage(unittest.TestCase):
                     cfg = _dcp_config(rank, tp, dcp, is_mla_model=mla)
                     backend = HiCacheFile(cfg)
                     controller = HiCacheController.__new__(HiCacheController)
+                    controller.storage_backend = backend
                     controller.storage_config = cfg
                     owner = not mla or rank < dcp
                     self.assertEqual(cfg.is_storage_writer, owner)
@@ -700,6 +719,7 @@ class TestDcpStorage(unittest.TestCase):
                 )
                 for rank, backend in enumerate(backends):
                     cc = HybridCacheController.__new__(HybridCacheController)
+                    cc.storage_backend = backend
                     cc.storage_config = _dcp_config(rank, dcp=dcp)
                     self.assertTrue(cc.should_backup(transfer))
                     self.assertEqual(cc.backup_skip, rank >= dcp)
@@ -727,7 +747,18 @@ class TestDcpStorage(unittest.TestCase):
 
     def test_sparse_checkpoint_intersection_and_cancelled_rank(self):
         tokens = list(range(1024))
-        keys = get_storage_hash_str(tokens, None, page_size=128)
+        if sys.platform == "linux":
+            keys = get_storage_hash_str(tokens, None, page_size=128)
+        else:
+            # Native hashing requires Linux. Keep the real checkpoint and rank
+            # intersection logic on other CPU platforms using fixed page IDs.
+            keys = [f"page-{i}" for i in range(8)]
+            self.enterContext(
+                mock.patch(
+                    "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller.get_storage_hash_str",
+                    return_value=keys,
+                )
+            )
         transfer = PoolTransfer(
             name=PoolName.MAMBA,
             keys=["__placeholder__"],
@@ -747,6 +778,8 @@ class TestDcpStorage(unittest.TestCase):
             cc.storage_backend = backend
             cc.page_size = 128
             cc.prefetch_hits_sync_groups = []
+            cc.mem_pool_host = SimpleNamespace(entry_map={})
+            cc._host_pool_schemas = []
             op = PrefetchOperation(
                 CacheRequestHandle("test", 0), tokens, pool_transfers=[transfer]
             )
@@ -761,9 +794,11 @@ class TestDcpStorage(unittest.TestCase):
             peer[0] = 1
             peer[other.pool_storage_result.restorable_prefix_pages] = 1
 
-            def reduce(tensor, op, groups, peer=peer):
+            schema = cc._host_pool_schema(cc.prefetch_hits_sync_groups)
+
+            def reduce(tensor, op, groups, peer=peer, schema=schema):
                 # Restorable flags lead; per-pool verdicts trail them.
-                self.assertEqual(tensor.numel(), peer.numel() + len(PoolName))
+                self.assertEqual(tensor.numel(), peer.numel() + len(schema))
                 self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                 tensor[: peer.numel()] = torch.minimum(tensor[: peer.numel()], peer)
 
@@ -846,6 +881,8 @@ class TestDcpStorage(unittest.TestCase):
             host.kv_buffer = None if case == "dummy" else object()
             host.layout = "page_first"
             host.size = 1024
+            host.dcp_size = 2
+            host.page_size = 64
             if case == "split":
                 host.layout = "page_first_kv_split"
             cc = HiCacheController.__new__(HiCacheController)
@@ -889,6 +926,7 @@ class TestDcpStorage(unittest.TestCase):
             )
             with (
                 self.subTest(case=case),
+                mock.patch("sglang.srt.managers.cache_controller.ensure_native_hash"),
                 mock.patch(
                     "sglang.srt.managers.cache_controller.get_memory",
                     return_value=SimpleNamespace(

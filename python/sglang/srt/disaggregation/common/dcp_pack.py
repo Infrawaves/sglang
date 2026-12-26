@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -71,18 +71,20 @@ def try_pack_dcp_src(
         return None
 
     pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
-    # Transfer worker threads start on device 0: leaving torch.cuda.stream()
-    # would restore it and create a stray context on GPU 0 in every rank.
-    torch.cuda.set_device(pack.device)
     row_indices = torch.as_tensor(
         src_token_indices, device=pack.device, dtype=torch.int64
     )
     gather_stream = pack_buffer.get_gather_stream()
     gather_stream.wait_stream(pack_buffer.producer_stream())
     with device_stream_context(gather_stream):
-        copy_mla_rows_into_pack(
-            kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
-        )
+        if pack.device.type == "npu":
+            pack_buffer.pack_rows(
+                kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
+            )
+        else:
+            copy_mla_rows_into_pack(
+                kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
+            )
     gather_stream.synchronize()
 
     packed_ptrs: List[int] = []
@@ -95,8 +97,6 @@ def try_pack_dcp_src(
 
 
 def dsa_index_k_item_lens(kv_args) -> List[int]:
-    """Page bytes of the DSA index-K buffers a PD DCP relayout moves token by
-    token, or [] when the pool has none it can move that way."""
     if getattr(kv_args, "dsa_index_k_token_bytes", None) is None:
         return []
     from sglang.srt.disaggregation.base.conn import StateType
@@ -110,7 +110,7 @@ def dsa_index_k_item_lens(kv_args) -> List[int]:
 
 
 def init_dcp_pack_buffers(
-    register_buffers,
+    register_fn,
     kv_args,
     count: int,
     dcp_size: int,
@@ -118,12 +118,29 @@ def init_dcp_pack_buffers(
     *,
     device_type: str,
     include_draft: bool = False,
+    register_buffers: Optional[Callable[[List[StagingBuffer]], None]] = None,
 ) -> List[StagingBuffer]:
+    """Register CUDA buffers as a batch when rollback is supported.
+
+    The NPU allocator registers one (ptr, size) region at a time.
+    """
     from sglang.srt.disaggregation.common.staging_handler import (
         _bare_device_type,
     )
 
     device_type = _bare_device_type(device_type)
+    if device_type == "npu":
+        from sglang.srt.hardware_backend.npu.dcp_pack import init_npu_dcp_pack_buffers
+
+        return init_npu_dcp_pack_buffers(
+            register_fn,
+            kv_args,
+            count,
+            dcp_size,
+            max_tokens,
+            device_type=device_type,
+            include_draft=include_draft,
+        )
     # copy_mla_rows_into_pack packs kv_data_ptrs as int64, which rejects XPU
     # pointers with bit 63 set; no buffers routes callers to per-token RDMA.
     if device_type != "cuda":
@@ -139,13 +156,37 @@ def init_dcp_pack_buffers(
     size_bytes = dcp_pack_buffer_bytes(
         kv_item_lens, kv_args.page_size, max_tokens, dcp_size
     )
-    # DSA index-K moves with the target KV rows (see dsa_index_k_dcp_entries).
     index_k_token_bytes = sum(
         item_len // kv_args.page_size for item_len in dsa_index_k_item_lens(kv_args)
     )
     size_bytes += dcp_size * -(-max_tokens // dcp_size) * index_k_token_bytes
     buffers = allocate_pack_buffers(kv_args.gpu_id, count, size_bytes)
-    register_buffers(buffers)
+    if register_buffers is not None:
+        register_buffers(buffers)
+    else:
+        for buf in buffers:
+            register_fn(buf.get_ptr(), buf.get_size())
+    logger.info(
+        "PD DCP pack buffers allocated: %d x %.1f MB (max_tokens=%d)",
+        count,
+        size_bytes / (1024 * 1024),
+        max_tokens,
+    )
+    return buffers
+
+
+def allocate_registered_pack_buffers(
+    register_fn,
+    make_buffer: Callable[[], StagingBuffer],
+    count: int,
+    size_bytes: int,
+    max_tokens: int,
+) -> List[StagingBuffer]:
+    buffers = []
+    for _ in range(count):
+        buf = make_buffer()
+        register_fn(buf.get_ptr(), buf.get_size())
+        buffers.append(buf)
     logger.info(
         "PD DCP pack buffers allocated: %d x %.1f MB (max_tokens=%d)",
         count,

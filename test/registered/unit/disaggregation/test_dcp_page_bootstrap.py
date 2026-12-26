@@ -12,7 +12,11 @@ from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 import test_register_to_bootstrap as bootstrap_tests
-from disagg_test_utils import complete_receiver_setup, make_decode_kv_manager
+from disagg_test_utils import (
+    complete_receiver_setup,
+    make_decode_kv_manager,
+    prefill_info_stub,
+)
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import (
@@ -20,13 +24,15 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     ParallelInfoState,
 )
+from sglang.srt.disaggregation.common.header import TransportId, WireCodec
 from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
-    KVArgsRegisterInfo,
     MooncakeKVManager,
     MooncakeKVReceiver,
 )
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.wire import legacy
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -44,7 +50,7 @@ def _run_control_message(manager, start_listener, *messages):
     ) as thread:
         start_listener()
         try:
-            thread.call_args.kwargs["target"]()
+            thread.call_args.kwargs["target"](*thread.call_args.kwargs["args"])
         except SystemExit:
             pass
 
@@ -100,22 +106,12 @@ class _RouteRequest:
 
 
 class TestBootstrapDcpPageSupport(CustomTestCase):
-    def _make_server(self, *, dp_size=1, tp_size=1):
-        server = object.__new__(CommonKVBootstrapServer)
-        server.attn_tp_size = tp_size
-        server.attn_cp_size = 1
-        server.dp_size = dp_size
-        server.pp_size = 1
-        server.page_size = 16
-        server.kv_cache_dtype = "auto"
-        server.supports_dcp_page = None
-        server.follow_bootstrap_room = True
-        server.enable_dsa_cache_layer_split = False
-        server.prefill_http_port = None
-        server.prefill_port_table = {}
-        server._registered_count = 0
-        server.lock = asyncio.Lock()
-        return server
+    def setUp(self):
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        )
+        override.install()
+        self.addCleanup(override.restore)
 
     @staticmethod
     def _registration(*, dp_rank=0, tp_rank=0, supports_dcp_page=None):
@@ -161,6 +157,8 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             "enable_dsa_cache_layer_split": False,
             "prefill_http_port": None,
             "decode_allocation_policy": "early",
+            "enable_kv_cache_sharding": False,
+            "stores_to_linker": False,
             "target_tp_rank": None,
             "target_tp_ranks": None,
             "target_cp_ranks": None,
@@ -170,7 +168,8 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         }
         for supported in (None, False, True):
             with self.subTest(supported=supported):
-                server = self._make_server(tp_size=2)
+                with patch.object(CommonKVBootstrapServer, "run"):
+                    server = CommonKVBootstrapServer("127.0.0.1", 0)
                 for rank in range(2):
                     asyncio.run(
                         server._handle_route_put(
@@ -184,6 +183,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
 
                 for query_fields, support_fields in (
                     ({}, {}),
+                    ({"include_dcp_topology": "1"}, {"dcp_size": 1}),
                     ({"include_dcp_page_support": "0"}, {}),
                     (
                         {"include_dcp_page_support": "1"},
@@ -201,7 +201,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
                         self.assertEqual(response.status, 200)
                         data = json.loads(response.text)
                         self.assertEqual(data, {**legacy_info, **support_fields})
-                        if support_fields:
+                        if "supports_dcp_page" in support_fields:
                             self.assertIs(data["supports_dcp_page"], supported)
 
     @staticmethod
@@ -214,8 +214,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             time.sleep(0.005)
         raise AssertionError("topology fetch never completed")
 
-    @patch("sglang.srt.disaggregation.common.conn._get_bootstrap_session")
-    def test_decode_checks_page_support_before_caching_prefill_info(self, mock_session):
+    def test_decode_checks_page_support_before_caching_prefill_info(self):
         bootstrap_addr = "127.0.0.1:30000"
         prefill_info = {
             "attn_tp_size": 1,
@@ -240,11 +239,13 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
                 manager = make_decode_kv_manager(
                     self,
                     kv_args=SimpleNamespace(page_size=16),
+                    dcp_size=2,
+                    is_mla_backend=True,
+                    supported_versions=MooncakeKVManager.supported_versions,
                     kv_cache_dtype_str="auto",
                     dcp_kv_layout=decode_layout,
                 )
                 manager._resolve_rank_mapping = MagicMock()
-                # The fetch goes through a per-address Session (#39).
                 manager._fetch_parallel_info_payload = MagicMock(
                     return_value={**prefill_info, **support_fields}
                 )
@@ -288,53 +289,66 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             CommonKVManager._fetch_parallel_info_payload("127.0.0.1:30000")
         query = parse_qs(urlsplit(session.get.call_args.args[0]).query)
         self.assertEqual(query.get("include_dcp_page_support"), ["1"])
+        self.assertEqual(query.get("include_dcp_topology"), ["1"])
 
     def test_token_and_page_share_cached_registration_and_room_metadata(self):
         bootstrap_addr = "127.0.0.1:30000"
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
-        for layout in ("token", "page"):
-            with self.subTest(layout=layout):
-                manager = make_decode_kv_manager(
-                    self,
-                    kv_args=SimpleNamespace(
-                        kv_data_ptrs=[4096],
-                        aux_data_ptrs=[],
-                        state_data_ptrs=[],
-                        state_item_lens=[],
-                        state_dim_per_tensor=[],
-                        state_layer_ids=[],
-                        kv_layer_ids=[0],
-                        engine_rank=0,
-                        kv_item_lens=[64],
-                        page_size=16,
-                    ),
-                    attn_tp_size=2,
-                    dcp_size=2,
-                    dcp_rank=0,
-                    dcp_kv_layout=layout,
-                    is_mla_backend=True,
-                    enable_staging=False,
-                    defer_decode_allocation=False,
-                    request_status={},
-                    local_ip="127.0.0.1",
-                    rank_port=30001,
-                    get_session_id=lambda: "session",
-                    prefill_info_table={
-                        bootstrap_addr: SimpleNamespace(
-                            pp_size=1,
-                            attn_cp_size=1,
-                            target_tp_rank=0,
-                            target_tp_ranks=[0],
-                            target_cp_ranks=[0],
-                            target_pp_ranks=[0],
-                            required_dst_info_num=1,
-                            required_prefill_response_num=1,
-                            decode_allocation_policy="early",
-                        )
-                    },
+        for layout, version in (
+            ("token", 0),
+            ("page", 0),
+            ("token", 1),
+            ("token", 2),
+            ("page", 2),
+        ):
+            with self.subTest(layout=layout, transport_ver=version):
+                manager = object.__new__(MooncakeKVManager)
+                manager.connection_lock = threading.Lock()
+                manager.connection_pool = {}
+                manager._init_decode_handshake_state()
+                self.addCleanup(manager._bootstrap_executor.shutdown, wait=True)
+                self.addCleanup(manager._parallel_info_executor.shutdown, wait=True)
+                manager.request_status = {}
+                manager.required_prefill_response_num_table = {}
+                manager.prefill_response_tracker = {}
+                manager.addr_to_rooms_tracker = {bootstrap_addr: set()}
+                manager._deferred_ack_targets = {}
+                manager._deferred_ack_poisoned_rooms = set()
+                manager._staging_outstanding = {}
+                manager.kv_args = SimpleNamespace(
+                    kv_data_ptrs=[4096],
+                    aux_data_ptrs=[],
+                    state_data_ptrs=[],
+                    state_item_lens=[],
+                    state_dim_per_tensor=[],
+                    state_layer_ids=[],
+                    kv_layer_ids=[0],
+                    engine_rank=0,
+                    kv_item_lens=[64],
+                    page_size=16,
+                    num_draft_entries=0,
+                    draft_rows_dcp_collapsed=False,
                 )
+                manager.attn_tp_size = manager.dcp_size = 2
+                manager.dcp_rank = 0
+                manager.dcp_kv_layout = layout
+                manager.is_mla_backend = True
+                manager.enable_staging = manager.exchange_aux_item_lens = False
+                manager.decode_enable_radix_cache = False
+                manager.local_ip, manager.rank_port = "127.0.0.1", 30001
+                manager.get_session_id = lambda: "session"
+                manager._peer_sessions = {}
+                manager.wire_codec = WireCodec(
+                    transport=TransportId.MOONCAKE,
+                    versions=manager.supported_versions,
+                    bodies=manager.wire_bodies,
+                )
+                manager.prefill_info_table = {
+                    bootstrap_addr: prefill_info_stub(
+                        aux_item_lens=None,
+                        header_ver=int(version > 0),
+                        transport_ver=version,
+                    )
+                }
                 socket = MagicMock()
                 with (
                     patch.object(
@@ -363,21 +377,33 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
                 messages = [
                     call.args[0] for call in socket.send_multipart.call_args_list
                 ]
-                self.assertEqual(
-                    [len(message) for message in messages],
-                    [21, 10, 10],
-                )
-                registration = KVArgsRegisterInfo.from_zmq(messages[0])
+                self.assertEqual(len(messages), 3)
+                registration = manager._parse_prefill_inbound(messages[0])
                 self.assertEqual(registration.dcp_kv_layout, layout)
                 self.assertEqual(registration.dst_kv_item_lens, [64])
-                self.assertEqual(messages[0][19], struct.pack("Q", 64))
-                self.assertEqual(messages[0][20], layout.encode("ascii"))
+                self.assertEqual(registration.num_draft_entries, 0)
                 self.assertEqual(
-                    KVArgsRegisterInfo.from_zmq(
-                        messages[0][:19] + [layout.encode("ascii")]
-                    ).dcp_kv_layout,
-                    layout,
+                    manager.peer_wire_version(
+                        manager.local_ip, manager.rank_port
+                    ).transport_ver,
+                    version,
                 )
+                for room, frames in zip((9, 10), messages[1:]):
+                    transfer = manager._parse_prefill_inbound(frames)
+                    self.assertEqual(transfer.room, room)
+                    self.assertEqual(transfer.mooncake_session_id, "session")
+                    np.testing.assert_array_equal(transfer.dst_kv_indices, [1])
+                if version == 0:
+                    suffix = [b"page", b"0", b"0"] if layout == "page" else [b"0", b"0"]
+                    self.assertEqual(
+                        messages[0][20:], [struct.pack("Q", 64), b"0", *suffix]
+                    )
+                    self.assertEqual([len(m) for m in messages[1:]], [10, 10])
+                    old = legacy.parse_register(
+                        messages[0][:22] + [layout.encode("ascii")]
+                    )
+                    self.assertEqual(old.dcp_kv_layout, layout)
+                    self.assertIsNone(old.num_draft_entries)
 
     def test_prefill_registers_decode_layout_and_validates_geometry(self):
         manager = object.__new__(MooncakeKVManager)
@@ -387,12 +413,24 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         manager._worker_threads = []
         manager._stopped = False
         manager.kv_args = SimpleNamespace(
-            page_size=4, num_draft_entries=0, kv_item_lens=[8]
+            page_size=4,
+            num_draft_entries=0,
+            kv_item_lens=[8],
+            kv_layer_ids=[0],
+            aux_data_ptrs=[],
+            state_types=[],
         )
         manager.dcp_size = 1
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.decode_kv_args_table = {}
+        manager._peers = {}
+        manager.transport = MooncakeTransport(engine=MagicMock())
+        manager.failed_session_probes = {}
+        manager.enable_deferred_decode_kv_release = True
+        manager._deferred_ack_targets = {}
+        manager._deferred_ack_poisoned_rooms = set()
+        manager._staging_outstanding = {}
         manager.transfer_infos = {}
         manager.local_ip = "127.0.0.1"
         manager.rank_port = 30000
@@ -403,6 +441,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         manager.state_layout_rejections = {}
         manager.state_strides_validated = set()
         manager._init_dcp_pack_buffers_once = MagicMock()
+        # Legacy K31 page registration without the trailing U draft fields.
         message = [
             b"None",
             b"127.0.0.1",
@@ -411,6 +450,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             struct.pack("Q", 4096),
             b"",
             b"",
+            b"",  # KV, aux, aux lengths, state
             b"0",
             b"2",
             b"12",
@@ -422,7 +462,9 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             b"",
             b"2",
             b"0",
-            b"",
+            b"",  # staging, DCP size/rank, slot ids
+            struct.pack("Q", 12),
+            b"0",
             b"page",
         ]
 
@@ -432,7 +474,6 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         manager.failure_lock = threading.Lock()
         manager._transfer_lifetime = TransferLifetimeTracker()
         manager._abort_drain_lock = threading.RLock()
-        manager._drain_ack_targets = {}
         manager._prefill_unique_rank = lambda: 0
         manager._kv_replica_factor = 1
 
@@ -450,7 +491,8 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
 
         healthy = message.copy()
         healthy[3] = b"healthy"
-        healthy[9] = b"8"
+        healthy[10] = b"8"
+        healthy[20] = struct.pack("Q", 8)
         retry = healthy.copy()
         retry[3] = b"session"
         with self.assertLogs("sglang.srt.disaggregation.mooncake.conn", "ERROR"):
@@ -461,7 +503,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
                 room(4, b"session"),
                 message,
                 room(1, b"session"),
-                [b"ABORT", b"1", b"127.0.0.1", b"30001", b"token"],
+                [b"ABORT", b"1", b"127.0.0.1", b"30001", b"7"],
                 healthy,
                 room(2, b"healthy"),
                 retry,
@@ -492,10 +534,9 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             [call.args[1] for call in manager._send_multipart_locked.call_args_list],
             [
                 [b"1", str(int(KVPoll.Failed)).encode(), b"0"],
-                [b"ABORT_ACK", b"1", b"0", b"token"],
+                [b"ABORT_ACK", b"1", b"0", b"7"],
             ],
         )
-        message[9] = b"8"
         self.assertEqual(
             manager.decode_kv_args_table["session"].dcp_kv_layout,
             "page",
@@ -504,7 +545,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         self.assertNotIn("session", manager.failed_sessions)
         self.assertNotIn("session", manager.session_failures)
 
-        token_message = message[:19]
+        token_message = healthy[:22]
         token_message[3] = b"token-session"
         _run_control_message(manager, manager.start_prefill_thread, token_message)
         manager._init_dcp_pack_buffers_once.assert_called_once_with(

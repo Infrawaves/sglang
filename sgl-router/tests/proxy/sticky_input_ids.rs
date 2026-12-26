@@ -61,6 +61,7 @@ fn config() -> Config {
             decode_policy: Default::default(),
             dp_aware: false,
             dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
             load_based_metric: Default::default(),
             load_based_token_gate: Default::default(),
             bucket_config: None,
@@ -112,7 +113,7 @@ fn build_ctx(worker_urls: &[String]) -> Arc<AppContext> {
         });
     }
     // Sticky needs no cache-aware deps, so the defaults registry is fine — the
-    // ingress tokenizes via `ctx.tokenizers`, not the policy.
+    // ingress tokenizes via `ctx.preprocessor.tokenizers()`, not the policy.
     let policies = Arc::new(build_policy_registry(&cfg).unwrap());
     let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
     Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))

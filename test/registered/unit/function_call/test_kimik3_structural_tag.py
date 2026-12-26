@@ -242,14 +242,28 @@ def test_required_allows_response_prefix_but_requires_tools():
     assert not _accepts(grammar, response)
 
 
-def test_required_inside_an_open_response_channel_must_close_it_first():
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        "required",
+        ToolChoice(function=ToolChoiceFuncName(name="weather")),
+        _allowed_choice(mode="required"),
+    ],
+    ids=["required", "named", "allowed_required"],
+)
+def test_required_inside_an_open_response_channel_must_close_it_first(tool_choice):
     """With reasoning off the generation prompt leaves the response channel open.
 
     Free text there is a trap: the model answers in that channel, never reaches
     the tools section the grammar still requires, and so cannot stop either --
     generation runs to max_tokens with no tool call.
     """
-    grammar = _grammar([_tool()], tool_choice="required", response_channel_open=True)
+    parser = FunctionCallParser([_tool(), _tool("search")], "kimi_k3")
+    constraint = parser.get_structure_constraint(
+        tool_choice, response_channel_open=True
+    )
+    assert constraint is not None and constraint[0] == "structural_tag"
+    grammar = xgr.Grammar.from_structural_tag(constraint[1])
     call = _tools_section(_valid_weather_call())
 
     assert _accepts(grammar, RESPONSE_CLOSE + call)
@@ -268,6 +282,21 @@ def test_required_without_an_open_response_channel_is_unchanged():
     assert _accepts(grammar, response + call)
     assert _accepts(grammar, call)
     assert not _accepts(grammar, response)
+
+
+def test_auto_gate_does_not_disable_explicit_allowlists():
+    with envs.SGLANG_TOOL_STRICT_LEVEL.override(ToolStrictLevel.OFF):
+        parser = FunctionCallParser([_tool(strict=False)], "kimi_k3")
+    assert (
+        parser.get_structure_constraint("auto", allow_auto_structural_tag=False) is None
+    )
+    constraint = parser.get_structure_constraint(
+        _allowed_choice(names=()), allow_auto_structural_tag=False
+    )
+    assert constraint is not None and constraint[0] == "structural_tag"
+    grammar = xgr.Grammar.from_structural_tag(constraint[1])
+    assert _accepts(grammar, "No tool needed.")
+    assert not _accepts(grammar, _tools_section(_valid_weather_call()))
 
 
 def test_required_rejects_message_close_before_tools():

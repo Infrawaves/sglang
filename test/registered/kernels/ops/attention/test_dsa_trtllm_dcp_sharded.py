@@ -14,6 +14,7 @@ import torch
 
 from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
 from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_cast_triton
+from sglang.srt.arg_groups.overrides import _kimi_k31_dsa_backends
 from sglang.srt.layers.attention.dsa.dsa_dcp import dcp_trtllm_sparse_attention
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import _localize_compact_kernel
 from sglang.srt.layers.attention.dsa.prims_ts import (
@@ -21,11 +22,8 @@ from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
     check_prims_ts_sparse_mla_support,
 )
-from sglang.srt.layers.attention.dsa_backend import (
-    _validate_dcp_backend,
-    _validate_prims_ts_dcp,
-)
-from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla
+from sglang.srt.layers.attention.dsa_backend import _validate_prims_ts_dcp
+from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -198,9 +196,6 @@ class TestShardedDcpPrimsTs(CustomTestCase):
             )
         except ValueError as exc:
             self.skipTest(str(exc))
-        except RuntimeError as exc:
-            # The image's FlashInfer 0.7.2 lacks the D576 native-FP8 kernel.
-            self.skipTest(f"Skipped until the FlashInfer bump: {exc}")
 
     def _check_dcp8_partials_merge_to_full(self, rows: int):
         """Per-rank Prims-TS partials (natural-log LSE; a rank owning none of a
@@ -287,11 +282,11 @@ class TestPrimsTsDcpLseBase(CustomTestCase):
         )
         with (
             mock.patch.object(
-                forward_mla, "dsa_shards_index_k", return_value=shards_index_k
+                dcp_layout, "dsa_shards_index_k", return_value=shards_index_k
             ),
-            mock.patch.object(forward_mla, "get_exec", return_value=exec_),
+            mock.patch.object(dcp_layout, "get_exec", return_value=exec_),
         ):
-            return forward_mla.is_mla_dcp_lse_base_on_e("dsa")
+            return dcp_layout.is_mla_dcp_lse_base_on_e("dsa")
 
     def test_sharded_index_k_merges_base_e(self):
         _validate_prims_ts_dcp(dcp_size=8, shards_index_k=True)
@@ -316,17 +311,28 @@ class TestPrimsTsDcpLseBase(CustomTestCase):
 
 class TestValidateDcpBackend(CustomTestCase):
     def test_both_phases_one_backend(self):
-        common = dict(kimi_k31=True, use_fused_topk=True, use_topk_v2=True)
-        for impl in ("flashmla_kv", "trtllm", "prims_ts"):
-            _validate_dcp_backend(prefill_impl=impl, decode_impl=impl, **common)
-        for prefill, decode in (
-            ("flashmla_kv", "trtllm"),
-            ("trtllm", "prims_ts"),
-        ):
-            with self.assertRaisesRegex(ValueError, "both flashmla_kv, both trtllm"):
-                _validate_dcp_backend(
-                    prefill_impl=prefill, decode_impl=decode, **common
+        def resolve(prefill, decode):
+            return _kimi_k31_dsa_backends(
+                SimpleNamespace(
+                    dsa_prefill_backend=prefill,
+                    dsa_decode_backend=decode,
+                    enable_hisparse=False,
                 )
+            )
+
+        with mock.patch(
+            "sglang.srt.arg_groups.overrides.get_platform",
+            return_value=SimpleNamespace(is_hip=False),
+        ):
+            for impl in ("flashmla_kv", "trtllm", "prims_ts"):
+                self.assertEqual(resolve(impl, impl), {})
+                self.assertEqual(resolve(impl, None), {"dsa_decode_backend": impl})
+            for prefill, decode in (
+                ("flashmla_kv", "trtllm"),
+                ("trtllm", "prims_ts"),
+            ):
+                with self.assertRaisesRegex(ValueError, "same --dsa-prefill-backend"):
+                    resolve(prefill, decode)
 
 
 if __name__ == "__main__":

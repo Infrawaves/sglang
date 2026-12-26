@@ -26,9 +26,11 @@ from sglang.srt.constrained.base_grammar_backend import (
     create_grammar_backend,
     register_grammar_backend,
 )
+from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2.0, "base-a-test-cpu")
 
@@ -418,7 +420,14 @@ class TestNulByteGrammarRejection(unittest.TestCase):
                 dispatch.assert_called_once_with(key_string)
 
 
-class TestGrammarCacheLimit(unittest.TestCase):
+class TestGrammarObjectRepr(unittest.TestCase):
+    def test_repr_matches_across_instances(self):
+        first = ReasonerGrammarObject(None, think_end_ids=[1])
+        second = ReasonerGrammarObject(None, think_end_ids=[1])
+        self.assertEqual(repr(first), repr(second))
+
+
+class TestGrammarCacheLimit(CustomTestCase):
     """Bug regression: unbounded BaseGrammarBackend.cache and XGrammar
     GrammarCompiler cache caused linear host RSS growth on workloads with many
     distinct structural_tags."""
@@ -427,10 +436,7 @@ class TestGrammarCacheLimit(unittest.TestCase):
         with envs.SGLANG_GRAMMAR_CACHE_MAX_SIZE.override(2):
             backend = BaseGrammarBackend()
             self.addCleanup(backend.executor.shutdown, wait=True)
-            g1 = MagicMock(spec=BaseGrammarObject)
-            g1.copy.return_value = BaseGrammarObject()
-            g2 = MagicMock(spec=BaseGrammarObject)
-            g3 = MagicMock(spec=BaseGrammarObject)
+            g1, g2, g3 = BaseGrammarObject(), BaseGrammarObject(), BaseGrammarObject()
 
             backend.set_cache(("structural_tag", "k1"), g1)
             backend.set_cache(("structural_tag", "k2"), g2)
@@ -449,20 +455,21 @@ class TestGrammarCacheLimit(unittest.TestCase):
             self.addCleanup(backend.executor.shutdown, wait=True)
             backend.set_cache(("structural_tag", "k1"), BaseGrammarObject())
             self.assertEqual(len(backend.cache), 0)
+            self.assertEqual(backend.cache_size_bytes, 0)
 
     def test_reasoner_backend_zero_cache_and_reset_propagates(self):
         from sglang.srt.constrained.reasoner_grammar_backend import (
             ReasonerGrammarBackend,
         )
 
-        inner = MagicMock(spec=BaseGrammarBackend)
-        inner.is_support_token_filter = False
+        inner = BaseGrammarBackend()
+        self.addCleanup(inner.executor.shutdown, wait=True)
+        inner.set_cache(("json", "k0"), BaseGrammarObject())
         parser = MagicMock()
-        parser.detector = MagicMock()
-        parser.detector.think_start_token = "<think>"
-        parser.detector.think_end_token = "</think>"
+        parser.detector.get_think_end_token_ids.return_value = [42]
+        parser.detector.get_answer_frame.return_value = None
+        parser.detector.tool_start_token = None
         tokenizer = MagicMock()
-        tokenizer.encode.return_value = [42]
 
         with envs.SGLANG_GRAMMAR_CACHE_MAX_SIZE.override(0):
             rb = ReasonerGrammarBackend(inner, parser, tokenizer)
@@ -470,38 +477,44 @@ class TestGrammarCacheLimit(unittest.TestCase):
             rb.set_cache(("structural_tag:think_budget=64", "k1"), BaseGrammarObject())
             self.assertEqual(len(rb.cache), 0)
             self.assertEqual(len(rb._budget_variant_keys), 0)
+            self.assertIn(("json", "k0"), inner.cache)
             rb.reset()
-            inner.reset.assert_called_once()
+            self.assertEqual(len(inner.cache), 0)
 
     def test_xgrammar_backend_passes_cache_limit_bytes(self):
+        import xgrammar as xgr
+
         from sglang.srt.constrained import xgrammar_backend
 
+        tokenizer_info = xgr.TokenizerInfo([bytes([i]) for i in range(256)])
         mock_tok = MagicMock()
-        mock_tok.init_xgrammar.return_value = (MagicMock(), None)
+        mock_tok.init_xgrammar.return_value = (tokenizer_info, None)
+        schema = json.dumps(
+            {"type": "object", "properties": {"a": {"type": "integer"}}}
+        )
 
-        with (
-            envs.SGLANG_XGRAMMAR_CACHE_LIMIT_MB.override(128),
-            patch.object(xgrammar_backend, "GrammarCompiler") as mock_compiler,
+        for limit_mb, expected_bytes, expect_cached in (
+            (128, 128 * 1024 * 1024, True),
+            (0, 0, False),
+            (-1, -1, True),
         ):
-            backend = xgrammar_backend.XGrammarGrammarBackend(
-                tokenizer=mock_tok, vocab_size=1024
-            )
-            self.addCleanup(backend.executor.shutdown, wait=True)
-            first_call = mock_compiler.call_args_list[0]
-            self.assertTrue(first_call.kwargs["cache_enabled"])
-            self.assertEqual(first_call.kwargs["cache_limit_bytes"], 128 * 1024 * 1024)
-
-        with (
-            envs.SGLANG_XGRAMMAR_CACHE_LIMIT_MB.override(0),
-            patch.object(xgrammar_backend, "GrammarCompiler") as mock_compiler,
-        ):
-            backend = xgrammar_backend.XGrammarGrammarBackend(
-                tokenizer=mock_tok, vocab_size=1024
-            )
-            self.addCleanup(backend.executor.shutdown, wait=True)
-            first_call = mock_compiler.call_args_list[0]
-            self.assertFalse(first_call.kwargs["cache_enabled"])
-            self.assertEqual(first_call.kwargs["cache_limit_bytes"], 0)
+            with self.subTest(limit_mb=limit_mb):
+                with envs.SGLANG_XGRAMMAR_CACHE_LIMIT_MB.override(limit_mb):
+                    backend = xgrammar_backend.XGrammarGrammarBackend(
+                        tokenizer=mock_tok, vocab_size=256
+                    )
+                    self.addCleanup(backend.executor.shutdown, wait=True)
+                    self.assertEqual(
+                        backend.grammar_compiler.cache_limit_bytes, expected_bytes
+                    )
+                    self.assertNotIsInstance(
+                        backend.dispatch_json(schema), InvalidGrammarObject
+                    )
+                    cache_bytes = backend.grammar_compiler.get_cache_size_bytes()
+                    if expect_cached:
+                        self.assertGreater(cache_bytes, 0)
+                    else:
+                        self.assertEqual(cache_bytes, 0)
 
 
 if __name__ == "__main__":

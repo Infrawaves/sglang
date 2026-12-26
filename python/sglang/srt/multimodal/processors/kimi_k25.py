@@ -1,17 +1,22 @@
+import functools
 import math
 import re
 from collections import defaultdict
-from typing import Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-
-from sglang.kernels.ops.mm.process import normalize_and_patchify
+from sglang.kernels.ops.mm.process import resize_rgb
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.kimi_k25 import KimiK25ForConditionalGeneration
+from sglang.srt.multimodal import kimi_float_image_preprocess
+from sglang.srt.multimodal.kimi_float_image_preprocess import (
+    _normalize_and_patchify as normalize_and_patchify,
+)
+from sglang.srt.multimodal.kimi_k3_image_processing import to_pil_image
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -23,6 +28,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.runtime_context import get_mm
+from sglang.srt.utils import is_cuda, is_hip
 
 _FORCE_CPU_IMAGE_PREPROCESSING = envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
 
@@ -443,7 +449,7 @@ def _preprocess_group_streamed(
 _UNSET = object()
 
 
-def _gpu_preprocess_images(
+def _gpu_preprocess_float_images(
     images: list[Union[torch.Tensor, Image.Image]],
     resize_configs: list[dict],
     image_scale: torch.Tensor,
@@ -555,6 +561,149 @@ def _gpu_preprocess_images(
     return pixel_values, grid_thws
 
 
+@functools.lru_cache(maxsize=8)
+def normalization_lut(
+    image_mean: tuple[float, ...], image_std: tuple[float, ...]
+) -> torch.Tensor:
+    """[3, 256] float32 values of the checkpoint's ``normalize`` for each uint8 level.
+
+    It rounds ``u / 255`` to float32, then applies ``-= mean`` and ``*= 1 / std``
+    in float64, rounding to float32 after each; the table keeps that rounding.
+    """
+    values = (np.arange(256)[:, None] / 255.0).astype(np.float32).repeat(3, axis=1)
+    values -= np.asarray(image_mean, dtype=np.float64)
+    values *= 1.0 / np.asarray(image_std, dtype=np.float64)
+    return torch.from_numpy(np.ascontiguousarray(values.T))
+
+
+def _to_hwc_rgb(image: Union[torch.Tensor, Image.Image], resize_config: dict):
+    """Stage an image as HWC uint8 RGB, as K2.5's ``convert("RGB")`` before resizing.
+
+    Tensor inputs (nvJPEG or cached) are CHW uint8 with 1, 3 or 4 channels.
+    """
+    if isinstance(image, Image.Image):
+        return torch.from_numpy(np.asarray(image.convert("RGB")))
+    if image.dtype != torch.uint8:
+        raise ValueError(
+            f"Kimi GPU preprocessing expects raw uint8 pixels, got {image.dtype}"
+        )
+    if image.dim() == 2:
+        image = image.unsqueeze(0)
+    image = image.permute(1, 2, 0)
+    if image.shape[-1] == 1:
+        return image.expand(-1, -1, 3)
+    return image[..., :3]
+
+
+def _gpu_preprocess_images(
+    images: list[Union[torch.Tensor, Image.Image]],
+    resize_configs: list[dict],
+    image_scale: Optional[torch.Tensor] = None,
+    image_bias: Optional[torch.Tensor] = None,
+    patch_size: Optional[int] = None,
+    *,
+    image_mean: Optional[Sequence[float]] = None,
+    image_std: Optional[Sequence[float]] = None,
+    output_dtype: Optional[torch.dtype] = None,
+    max_gpu_resize_pixels: Optional[int] = _UNSET,
+    to_chw: Callable = _to_cuda_chw,
+    post_resize: Optional[Callable] = None,
+    per_image: bool = False,
+    device: Optional[torch.device] = None,
+    to_hwc: Callable[[Any, dict], torch.Tensor] = _to_hwc_rgb,
+    composite: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+) -> tuple[Union[torch.Tensor, list[torch.Tensor]], torch.Tensor]:
+    """Use checkpoint-exact CUDA resize for a mean/std, streamed float for scale/bias.
+
+    ``to_hwc`` stages each image as HWC uint8 RGB, or RGBA that ``composite``
+    flattens to RGB after the resize (K3 fills transparent backgrounds there).
+    Returns ``[patches, 3, patch_size, patch_size]`` float32 and ``[N, 3]`` grids.
+    """
+    if patch_size is None:
+        raise TypeError("Kimi preprocessing requires patch_size")
+    if image_scale is not None or image_bias is not None:
+        if (
+            image_scale is None
+            or image_bias is None
+            or image_mean is not None
+            or image_std is not None
+        ):
+            raise ValueError(
+                "Expected either image_scale/image_bias or image_mean/image_std"
+            )
+        return _gpu_preprocess_float_images(
+            images,
+            resize_configs,
+            image_scale,
+            image_bias,
+            patch_size,
+            to_chw=to_chw,
+            post_resize=post_resize,
+            per_image=per_image,
+            output_dtype=output_dtype,
+            max_gpu_resize_pixels=max_gpu_resize_pixels,
+        )
+    if image_mean is None or image_std is None:
+        raise ValueError("Expected image_mean and image_std for exact Kimi resize")
+    if max_gpu_resize_pixels is _UNSET:
+        max_gpu_resize_pixels = _default_max_gpu_resize_pixels()
+    if device is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    lut = normalization_lut(tuple(image_mean), tuple(image_std))
+    grids = [
+        _grid_thw_from_resize_config(config, patch_size) for config in resize_configs
+    ]
+    counts = [math.prod(grid) for grid in grids]
+    pixel_values = torch.empty(
+        (sum(counts), 3, patch_size, patch_size),
+        dtype=output_dtype or torch.float32,
+        device=device,
+    )
+    start = 0
+    for image, config, count in zip(images, resize_configs, counts):
+        source = to_hwc(image, config)
+        size = (config["new_height"], config["new_width"])
+        if (
+            max_gpu_resize_pixels is not None
+            and max_gpu_resize_pixels > 0
+            and source.shape[0] * source.shape[1] > max_gpu_resize_pixels
+            and source.shape[:2] != size
+        ):
+            # Keep Pillow's premultiplied alpha and rounding for oversized sources.
+            resized = Image.fromarray(source.cpu().numpy()).resize(
+                size[::-1], resample=Image.Resampling.BICUBIC
+            )
+            source = torch.from_numpy(np.array(resized, copy=True))
+        source = source.to(device)
+        if source.shape[-1] == 4:
+            source = composite(
+                resize_rgb(source, *size, filter="bicubic", reference="pillow")
+            )
+        target = pixel_values[start : start + count]
+        # resize_rgb writes fp32. Only the current image needs a wide scratch.
+        output = (
+            target
+            if target.dtype == torch.float32
+            else torch.empty_like(target, dtype=torch.float32)
+        )
+        resize_rgb(
+            source,
+            *size,
+            filter="bicubic",
+            reference="pillow",
+            pad=(config["pad_height"], config["pad_width"]),
+            lut=lut,
+            patches=(patch_size, 1, 1),
+            out=output.view(count, -1),
+        )
+        if output is not target:
+            target.copy_(output)
+        del output, source
+        start += count
+    result = list(pixel_values.split(counts)) if per_image else pixel_values
+    return result, torch.tensor(grids, dtype=torch.int64).reshape(-1, 3)
+
+
 # ---------------------------------------------------------------------------
 # Kimi K2.5 GPU processor wrapper
 # ---------------------------------------------------------------------------
@@ -582,6 +731,7 @@ class KimiGPUProcessorWrapper:
         fixed_output_tokens,
         image_mean,
         image_std,
+        device=None,
     ):
         self._hf_processor = hf_processor
         self._image_token = image_token
@@ -593,7 +743,9 @@ class KimiGPUProcessorWrapper:
         self._fixed_output_tokens = fixed_output_tokens
         self._image_mean = image_mean
         self._image_std = image_std
-        self._gpu_norm_tensors = None
+        # The engine's device for the float path, which runs on processor
+        # worker threads whose current device is GPU 0.
+        self._device = device
 
         # Explicitly expose attributes that base class process_mm_data needs:
         # - image_processor: checked via isinstance(..., BaseImageProcessor)
@@ -604,7 +756,7 @@ class KimiGPUProcessorWrapper:
         self.media_processor = hf_processor.media_processor
 
     def preprocess_fingerprint_payload(self):
-        return {
+        payload = {
             "patch_size": self._patch_size,
             "merge_kernel_size": self._merge_kernel_size,
             "in_patch_limit": self._in_patch_limit,
@@ -614,15 +766,25 @@ class KimiGPUProcessorWrapper:
             "image_std": self._image_std,
             "hf_media_config": self.media_processor.media_proc_cfg,
             "force_cpu": _FORCE_CPU_IMAGE_PREPROCESSING,
-            "cuda_available": torch.cuda.is_available(),
+            "cuda_available": is_cuda() or is_hip(),
         }
+        if is_hip() and not _FORCE_CPU_IMAGE_PREPROCESSING:
+            # The float path's patches differ from the exact path's.
+            payload["image_preprocessing"] = "float"
+        return payload
 
     def __call__(self, text=None, images=None, **kwargs):
         # process_mm_data passes images via kwargs["images"]
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
 
-        if images and not _FORCE_CPU_IMAGE_PREPROCESSING and torch.cuda.is_available():
+        # device="cpu" is the base processor's retry after a GPU OOM.
+        if (
+            images
+            and not _FORCE_CPU_IMAGE_PREPROCESSING
+            and (is_cuda() or is_hip())
+            and kwargs.get("device") != "cpu"
+        ):
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -670,11 +832,24 @@ class KimiGPUProcessorWrapper:
             input_text, resize_configs, original_input_ids
         )
 
-        # 3. GPU image preprocessing
-        image_scale, image_bias = self._get_gpu_norm_tensors()
-        pixel_values, grid_thws = _gpu_preprocess_images(
-            images, resize_configs, image_scale, image_bias, self._patch_size
-        )
+        # 3. GPU image preprocessing; mm.resize_rgb runs on NVIDIA CUDA only.
+        if is_cuda():
+            pixel_values, grid_thws = _gpu_preprocess_images(
+                images,
+                resize_configs,
+                image_mean=self._image_mean,
+                image_std=self._image_std,
+                patch_size=self._patch_size,
+            )
+        else:
+            pixel_values, grid_thws = kimi_float_image_preprocess.preprocess_images(
+                images,
+                resize_configs,
+                image_mean=self._image_mean,
+                image_std=self._image_std,
+                patch_size=self._patch_size,
+                device=self._device,
+            )
 
         return {
             "input_ids": input_ids,
@@ -689,6 +864,11 @@ class KimiGPUProcessorWrapper:
         input_text = text[0] if isinstance(text, list) else text
 
         if images:
+            # A GPU-decoded image reaches here when a GPU OOM is retried on CPU.
+            images = [
+                to_pil_image(image) if isinstance(image, torch.Tensor) else image
+                for image in images
+            ]
             # Token expansion via media_tokens_calculator
             image_token_counts = [
                 int(
@@ -718,21 +898,6 @@ class KimiGPUProcessorWrapper:
         if grid_thws is not None:
             out["image_grid_thw"] = grid_thws
         return out
-
-    def _get_gpu_norm_tensors(self, device="cuda"):
-        if self._gpu_norm_tensors is None:
-            image_scale = torch.tensor(
-                [1.0 / (255.0 * std) for std in self._image_std],
-                device=device,
-                dtype=torch.float32,
-            ).view(1, 3, 1, 1)
-            image_bias = torch.tensor(
-                [-mean / std for mean, std in zip(self._image_mean, self._image_std)],
-                device=device,
-                dtype=torch.float32,
-            ).view(1, 3, 1, 1)
-            self._gpu_norm_tensors = (image_scale, image_bias)
-        return self._gpu_norm_tensors
 
 
 # ---------------------------------------------------------------------------
@@ -773,6 +938,7 @@ class KimiK2_5VLImageProcessor(KimiGridMMDataMixin, SGLangBaseProcessor):
             fixed_output_tokens=media_proc_cfg.get("fixed_output_tokens"),
             image_mean=media_proc_cfg["image_mean"],
             image_std=media_proc_cfg["image_std"],
+            device=torch.device("cuda", server_args.base_gpu_id),
         )
         # Initialize the executor from the final GPU wrapper. Cloning the raw
         # HF processor here would silently bypass Kimi's GPU preprocessing.

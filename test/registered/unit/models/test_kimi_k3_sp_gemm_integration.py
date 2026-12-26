@@ -10,6 +10,7 @@ import copy
 import importlib.util
 import sys
 import unittest
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -102,31 +103,37 @@ class TestKimiK3DeferredOutputProjection(unittest.TestCase):
             set_attn_inputs=Mock(), clear_attn_inputs=Mock()
         )
         gemm_fusion = SimpleNamespace(clear_fused_qkv_projection=Mock())
-        run_self_attn = _definitions(
+        layer = _definitions(
             MODEL,
-            ["_run_self_attn"],
+            ["_run_self_attn", "_attend"],
             {
+                "get_forward": lambda: SimpleNamespace(sp_active=False),
+                "nullcontext": nullcontext,
+                "maybe_prefetch_next_kimi_full_attention_kv": Mock(),
                 "k3_sp_gemm_fusion": gemm_fusion,
                 "DeferredProjection": lambda **fields: SimpleNamespace(**fields),
             },
             "KimiK3DecoderLayer",
-        )._run_self_attn
+        )
         self_attn = Mock(return_value=("native", None))
+        self_attn.defer_cp_decode_attn_tp = False
         self_attn.forward_pre_o_proj = Mock(return_value="pre_o_proj")
         owner = SimpleNamespace(
             self_attn=self_attn,
+            next_full_attention_layer_id=None,
             _prefetch_shared_weights=Mock(),
             _output_projection_fusion=object() if fusion else None,
             _output_projection_sum_group="ATTN_CP",
             _project_output=Mock(),
             _fused_attn_input_gather=object() if gather else None,
         )
+        owner._attend = partial(layer._attend, owner)
         hidden = torch.ones(4, 2)
         boundary = SimpleNamespace(
             AttentionInputs=Mock(), get_attn_tp_context=lambda: attn_tp_context
         )
         with patch.dict(sys.modules, {"sglang.srt.layers.layer_boundary": boundary}):
-            result = run_self_attn(
+            result = layer._run_self_attn(
                 owner,
                 hidden,
                 torch.zeros(4),
@@ -201,7 +208,8 @@ class TestKimiK3MlaOutputGateOrdering(unittest.TestCase):
         namespace = {
             "_uses_split_gguf_kv_b": lambda quant_config: False,
             "_o_proj_takes_output": lambda o_proj: True,
-            "_k3_side_stream_max_tokens": lambda config: 0,
+            "_k3_side_stream_max_tokens": lambda: 0,
+            "is_kimi_k31": lambda config: False,
             "_route_sp_o_proj_output": route,
             "get_parallel": lambda: SimpleNamespace(attn_dcp_size=1),
             "set_dsa_shards_index_k": Mock(),
@@ -282,16 +290,23 @@ class TestKimiK3KdaRankMajorProjections(unittest.TestCase):
         self.order = torch.tensor([0, 3, 1, 4, 2, 5])
 
     def _forward_qkvbfg_fused(self):
+        namespace = {
+            "_is_hip": False,
+            "get_is_capture_mode": lambda: False,
+            "torch": torch,
+        }
+        _definitions(MODEL, ["_qkvg_forward"], namespace)
         return _definitions(
             MODEL,
             ["forward_qkvbfg_fused"],
-            {"_is_hip": False, "get_is_capture_mode": lambda: False, "torch": torch},
+            namespace,
             "KimiK3DeltaAttention",
         ).forward_qkvbfg_fused
 
     def _attention(self):
         return SimpleNamespace(
             use_full_rank_gate=True,
+            _qkvg_gate_float_shard=False,
             _bfa_w=self.bfa_weight,
             _bfa_fa_size=3,
             _bfa_b_size=2,

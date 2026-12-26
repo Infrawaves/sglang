@@ -34,7 +34,7 @@ class TestDSparkVerifyBudget(CustomTestCase):
             patch.object(
                 planner_module,
                 "get_schedule",
-                return_value=SimpleNamespace(disable_overlap_schedule=False),
+                return_value=SimpleNamespace(launches_before_result=True),
             ),
             patch.object(planner_module, "is_dp_attention_enabled", return_value=False),
             planner_module.envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
@@ -66,15 +66,21 @@ class TestDSparkVerifyBudget(CustomTestCase):
                 resolved = None if rank0_budget is None else ready
                 group.broadcast_object.side_effect = lambda value: value
                 leader._budget_planner.compute_budget = Mock(return_value=rank0_budget)
-                result = leader._budget_from_resolved(
-                    resolved=resolved, req_pool_indices_cpu=indices
-                )
+                with planner_module.get_parallel().override(
+                    attn_dp_enabled=False, tp_group=group
+                ):
+                    result = leader._budget_from_resolved(
+                        resolved=resolved, req_pool_indices_cpu=indices
+                    )
                 group.broadcast_object.assert_called_with(rank0_budget)
                 peer_group.broadcast_object.return_value = result
-                result = peer._budget_from_resolved(
-                    resolved=ready if resolved is None else None,
-                    req_pool_indices_cpu=indices,
-                )
+                with planner_module.get_parallel().override(
+                    attn_dp_enabled=False, tp_group=peer_group
+                ):
+                    result = peer._budget_from_resolved(
+                        resolved=ready if resolved is None else None,
+                        req_pool_indices_cpu=indices,
+                    )
                 peer_group.broadcast_object.assert_called_with(None)
                 self.assertEqual(result, rank0_budget)
 
@@ -98,7 +104,9 @@ class TestDSparkVerifyBudget(CustomTestCase):
                 dp_tier_num_tokens=7,
             )
             self.assertEqual(topk.call_args.kwargs["budget"], 5)
-            pack.assert_called_once_with(verify_lens=lens, graph_num_tokens=8)
+            pack.assert_called_once_with(
+                verify_lens=lens, graph_num_tokens=8, graph_max_bs=4
+            )
 
     def test_overflow_uses_eager_before_aligning_or_scheduling_topk(self):
         planner = self._make_tp_planner(Mock(world_size=1, rank_in_group=0))

@@ -57,7 +57,7 @@ from sglang.srt.function_call.kimik3_format import (
 )
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.sampling.sampling_params import get_request_reasoning_in_grammar
-from sglang.srt.utils import request_logger
+from sglang.srt.observability import request_logger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kimi_k3_tool_schema_utils import (
     run_on_tool_schema_loop,

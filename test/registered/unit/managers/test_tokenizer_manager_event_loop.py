@@ -67,7 +67,9 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
             return await tokenize_task
 
         try:
-            input_ids, token_type_ids = asyncio.run(tokenize_and_probe_loop())
+            input_ids, token_type_ids, special_tokens_mask = asyncio.run(
+                tokenize_and_probe_loop()
+            )
         finally:
             release_tokenization.set()
             watchdog.join(timeout=2)
@@ -77,6 +79,7 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
 
         self.assertEqual(input_ids, [1])
         self.assertIsNone(token_type_ids)
+        self.assertIsNone(special_tokens_mask)
         self.assertFalse(tokenization_did_not_start.is_set())
         self.assertFalse(watchdog.is_alive())
         self.assertFalse(

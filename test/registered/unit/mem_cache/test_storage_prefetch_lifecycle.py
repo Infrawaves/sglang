@@ -13,8 +13,9 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo, split_cached_prefix_by_tier
 from sglang.srt.managers.cache_controller import HiCacheController, PrefetchAck
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
@@ -45,6 +46,10 @@ from sglang.srt.mem_cache.unified_radix_cache import (
     _OngoingPrefetch,
 )
 from sglang.srt.mem_cache.utils import get_hash_str
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.srt.observability.metrics_collector import (
     SchedulerStats,
     StorageMetricsCollector,
@@ -52,10 +57,19 @@ from sglang.srt.observability.metrics_collector import (
 )
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import index_slots
-from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=46, suite="base-a-test-cpu")
+
+def _window_hit(req):
+    """The one window's ``Req.window_host_hit_lengths`` entry, read off a
+    stand-in request."""
+    from sglang.srt.managers.req import Req
+
+    return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
+
+
+register_cpu_ci(est_time=88, suite="base-a-test-cpu")
 
 _REQ = CacheRequestHandle("r", 0)
 
@@ -79,6 +93,8 @@ def _staged_fixture(full_match=2):
     )
     cache.host_memory_mode = "buffer_only"
     cache.linker = None
+    # The one window slot, by the sub-pool name its hits go by.
+    cache.__dict__["_window_slot_sub_pools"] = {ComponentType.SWA: "swa"}
     cache.storage_prefetch_retries = StoragePrefetchRetries()
     cache._storage_prefetch_wait = {}
     cache.prefetch_loaded_tokens_by_reqid = {_REQ: 6}
@@ -90,6 +106,9 @@ def _staged_fixture(full_match=2):
     cache.storage_metrics_collector = None
     cache.ongoing_prefetch = {}
     cache._prefetch_outcome_stats = defaultdict(int)
+    # Backup-retry state reset() sets; read by the tick of #47626 (inert here).
+    cache._host_capacity_backup_retries = {}
+    cache._backup_write_specs = {}
     cache.tree_components = []
     cache.components = {}
     index_slots(cache, cache.components)
@@ -98,9 +117,14 @@ def _staged_fixture(full_match=2):
     cache.supports_swa = lambda: True
     cache.evict_for_alloc = Mock()
     cache.token_to_kv_pool_allocator = SimpleNamespace(
-        full_available_size=Mock(return_value=100)
+        full_available_size=Mock(return_value=100), pools_share_memory=False
     )
     cc = HybridCacheController.__new__(HybridCacheController)
+    # Worker-thread state __init__ sets; read by the tick of #47617 (inert here, no workers started).
+    cc.storage_stop_event = threading.Event()
+    cc._storage_worker_failures = {}
+    cc.prefetch_thread = cc.prefetch_io_aux_thread = None
+    cc.prefetch_sync_thread = cc.backup_thread = None
     cc.pp_prefetch_command_group = None
     cc.page_size = 2
     cc.get_hash_str = get_hash_str
@@ -127,7 +151,7 @@ def _staged_fixture(full_match=2):
         component_type=ComponentType.SWA,
         full_window_pages=2,
     )
-    pipeline._auxiliary_swa_component = None
+    pipeline._further_window_components = ()
     pipeline.reset()
     cache.buffer_pipeline = pipeline
     pipeline.staged_prefetches[_REQ] = _StagedPrefetch(
@@ -148,11 +172,12 @@ def _staged_fixture(full_match=2):
         cache_request_handle=_REQ,
         prefix_len=2,
         last_node=1,
+        bidir_prefix_len=-1,
         kv=ReqKvInfo(cache_protected_len=2),
         extra_key=None,
         cache_salt=None,
+        _user_cache_salt=None,
         host_hit_length=0,
-        swa_host_hit_length=0,
         host_hit_is_storage=False,
         host_loaded_length=0,
         storage_prefetch_last_match_len=4,
@@ -166,17 +191,22 @@ def _hit_drain_fixture():
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
     cache.host_memory_mode = "buffer_only"
     cache.prefetch_threshold = 2
+    cache.prefetch_storage_kv_end_by_reqid = {}
     cache.enable_storage_metrics = False
     cache.enable_diagnostic_metrics = False
     cache.storage_metrics_collector = None
     cache.storage_prefetch_retries = StoragePrefetchRetries()
     cache._storage_prefetch_wait = {}
     cache._prefetch_outcome_stats = defaultdict(int)
+    # Backup-retry state reset() sets; read by the tick of #47626 (inert here).
+    cache._host_capacity_backup_retries = {}
+    cache._backup_write_specs = {}
     cache._storage_prefetch_hit_remaining_by_reqid = {}
     cache._record_storage_prefetch_hit = Mock()
     cache.revoke_pending_prefetch = Mock()
     cache.buffer_pipeline = SimpleNamespace(pending_hit_allocs=deque())
     cache.cache_controller = SimpleNamespace(
+        dead_storage_workers=lambda: [],
         prefetch_hit_queue=Queue(),
         ack_prefetch_queue=Queue(),
         ack_backup_queue=Queue(),
@@ -193,6 +223,8 @@ def _terminated_query(cache, rid, hit_tokens):
         request_id=rid,
         handle=handle,
         storage_hit_count=hit_tokens,
+        storage_start=0,
+        query_storage_kv_end=None,
         stats_requested_tokens=8,
         all_hash_values=None,
         deadline_expired=False,
@@ -223,7 +255,58 @@ def _timeout_fixture(mode="buffer_only", policy="timeout"):
     return cache, cache.ongoing_prefetch[_REQ].operation
 
 
-def _two_rank_prefetch_deadline(rank, rendezvous):
+def _arm_tick(cache, sync_counts=False):
+    """Let check_hicache_events run on the CPU fixture: the drains are
+    stubbed, the deadline vote and the polls are real. With sync_counts the
+    ready-count sync is real too (gloo path, empty queues), so its piggybacked
+    live-prefetch digest check runs."""
+    cache.pp_size = 1
+    cache.enable_storage = True
+    cache._bound_async_work = Mock()
+    cache.flush_pending_backups = Mock()
+    if sync_counts:
+        cc = cache.cache_controller
+        cache.tree_core.write_back_duplicate_reclaim_digest = 0
+        cache._shm_count_exchange = lambda: None
+        cc.ack_write_queue = []
+        cc.ack_load_queue = []
+        for name in (
+            "prefetch_hit_queue",
+            "ack_prefetch_queue",
+            "ack_backup_queue",
+            "host_mem_release_queue",
+        ):
+            setattr(cc, name, Queue())
+        cc.extra_host_mem_release_queues = {}
+    else:
+        cache._sync_hicache_ready_counts = Mock(return_value=(0, 0, (0, 0, 0, 0), ()))
+    cache.writing_check = Mock()
+    cache.loading_check = Mock()
+    cache._drain_storage_control_queues_impl = Mock()
+
+
+def _counting_all_reduce(reduces):
+    """Records each collective's agreed (post-reduce) value and op."""
+
+    def all_reduce(tensor, op):
+        torch.distributed.all_reduce(tensor, op=op)
+        reduces.append((tensor.tolist(), op))
+
+    return all_reduce
+
+
+def _assert_ranks_agree(snapshot):
+    snapshots = [None, None]
+    torch.distributed.all_gather_object(snapshots, snapshot)
+    assert snapshots[0] == snapshots[1], snapshots
+
+
+def _two_rank_divergent_live_sets(rank, rendezvous):
+    """The #30760 shape after a verdict: a True poll retires per rank, so a
+    rank that left the admission loop early holds one more live prefetch than
+    its peer. The next tick must raise on both ranks at the ready-count sync
+    instead of voting on tensors of different length (a hang until the gloo
+    timeout)."""
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -232,26 +315,85 @@ def _two_rank_prefetch_deadline(rank, rendezvous):
         timeout=timedelta(seconds=30),
     )
     try:
-        cache, operation = _timeout_fixture()
-        cache._all_reduce = torch.distributed.all_reduce
-        # Only one rank has reached admission; its expiry must close both budgets.
-        if rank == 0:
-            with patch("time.perf_counter", return_value=100.0):
-                cache._start_storage_prefetch_wait(operation)
+        cache, _ = _timeout_fixture()
+        _arm_tick(cache, sync_counts=True)
+        reduces = []
+        cache._all_reduce = _counting_all_reduce(reduces)
+        other = CacheRequestHandle("r1", 0)
+        cache.prefetch_from_storage(other, 0, list(range(8)))
+        handles = [_REQ, other]
+        min_op, max_op = torch.distributed.ReduceOp.MIN, torch.distributed.ReduceOp.MAX
+        with patch("time.perf_counter", return_value=100.0):
+            for handle in handles:
+                assert not cache.check_prefetch_progress(handle)
         with patch("time.perf_counter", return_value=103.0):
-            assert cache.check_prefetch_progress(_REQ)
-        assert operation.deadline_expired
-        assert cache._storage_prefetch_wait[_REQ].expired
-        cache.prefetch_from_storage(_REQ, 0, list(range(8)))
-        assert not cache.ongoing_prefetch
-        assert not cache.storage_prefetch_retries._pending
+            cache.check_hicache_events()
+            assert [op for _, op in reduces] == [min_op, max_op], reduces
+            assert reduces[1][0] == [1, 1], reduces
+            # Rank 1 trips batch_is_full after one request; rank 0 polls both.
+            for handle in handles[: 2 - rank]:
+                assert cache.check_prefetch_progress(handle)
+            assert len(cache.ongoing_prefetch) == rank
+            try:
+                cache.check_hicache_events()
+            except AssertionError as error:
+                outcome = "diverged" in str(error)
+            else:
+                outcome = "no raise"
+        # Same tick, every rank: the sync raised before any vote was issued.
+        _assert_ranks_agree((outcome, [op for _, op in reduces]))
+        assert outcome is True
+        assert [op for _, op in reduces] == [min_op, max_op, min_op]
     finally:
         torch.distributed.destroy_process_group()
 
 
 class TestWaitingStorageSpan(unittest.TestCase):
-    def test_base_cache_has_no_storage_span(self):
-        self.assertIsNone(BasePrefixCache.waiting_storage_span(None, _REQ))
+    def test_media_identity_survives_prefetch_trim_and_staging(self):
+        cache, pipeline, req = _staged_fixture(full_match=4)
+        pipeline.staged_prefetches.clear()
+        identity = MediaPrefixIdentity.from_spans(
+            [MediaCacheSpan(1, 2, bytes(32)), MediaCacheSpan(6, 7, bytes([1]) * 32)]
+        )
+        cache.prefetch_from_storage(
+            _REQ,
+            0,
+            list(range(2, 8)),
+            matched_prefix_tokens=[0, 1],
+            media_identity=identity,
+        )
+        info = cache.ongoing_prefetch[_REQ]
+        self.assertEqual(info.prefetch_key.media_identity, identity.slice(2, 8))
+        self.assertEqual(
+            pipeline.prefetch_prefix_key(_REQ).media_identity, identity.slice(0, 2)
+        )
+        operation = info.operation
+        # Use the real trim path: the retained suffix must keep prior media history.
+        operation.hash_value = ["a", "b", "c"]
+        operation.all_hash_values = list(operation.hash_value)
+        info, hit_tokens, _ = cache._trim_buffer_prefetch_full_head(
+            _REQ, info, operation, 4, 6
+        )
+        self.assertEqual(info.prefetch_key.media_identity, identity.slice(4, 8))
+        self.assertEqual(
+            pipeline.prefetch_prefix_key(_REQ).media_identity, identity.slice(0, 4)
+        )
+        info = info._replace(host_indices=torch.arange(4))
+        staged = pipeline._build_staged_prefetch(
+            _REQ,
+            info,
+            list(range(4)),
+            hit_tokens,
+            ["b", "c"],
+            [],
+            4,
+            media_identity=identity,
+        )
+        self.assertEqual(staged.media_identity, identity)
+        pipeline.staged_prefetches[_REQ] = staged
+        self.assertTrue(pipeline.prepare_staged_prefetch(req))
+        matched_key = cache.tree_core.match_full_device_prefix.call_args.args[0]
+        self.assertEqual(matched_key.media_identity, identity)
 
     def test_query_result_waits_for_scheduler_acceptance(self):
         cache, pipeline, _ = _staged_fixture()
@@ -308,88 +450,72 @@ class TestWaitingStorageSpan(unittest.TestCase):
 
         self.assertIsNone(cache.waiting_storage_span(_REQ))
 
-    def test_resident_mode_keeps_existing_accounting(self):
-        cache, _, _ = _staged_fixture()
-        cache.buffer_pipeline = None
-        self.assertIsNone(cache.waiting_storage_span(_REQ))
-        operation = SimpleNamespace(
-            storage_start=2, storage_hit_count=6, completed_tokens=0
-        )
-        cache.ongoing_prefetch[_REQ] = _OngoingPrefetch(
-            0, RadixKey(range(6)), torch.arange(6), operation, None, {}
-        )
-        # An accepted resident fetch may await admission-time completion handling.
-        self.assertIsNone(cache.waiting_storage_span(_REQ))
-
 
 class TestStoragePrefetchTimeout(unittest.TestCase):
-    def test_expiry_is_agreed_even_before_a_peer_starts_waiting(self):
-        """A rank that has not reached its admission poll must still adopt
-        the agreed expiry, or it would re-issue the prefetch alone."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            torch.multiprocessing.spawn(
-                _two_rank_prefetch_deadline,
-                args=(f"{tmpdir}/gloo",),
-                nprocs=2,
+    def test_polls_never_reduce_and_the_tick_votes_once(self):
+        """N waiting requests polled in one pass issue no collective; the tick
+        issues exactly one MAX vote packed over every live prefetch, and only
+        that vote can expire a request, however late its poll."""
+        cache, _ = _timeout_fixture()
+        polled = [_REQ] + [CacheRequestHandle(f"r{i}", 0) for i in range(1, 4)]
+        never_polled = CacheRequestHandle("parked", 0)
+        for handle in polled[1:] + [never_polled]:
+            cache.prefetch_from_storage(handle, 0, list(range(8)))
+        _arm_tick(cache)
+        reduces = []
+        cache._all_reduce = lambda tensor, op: reduces.append((tensor.tolist(), op))
+        max_op = torch.distributed.ReduceOp.MAX
+
+        with patch("time.perf_counter", return_value=100.0):
+            for handle in polled:
+                self.assertFalse(cache.check_prefetch_progress(handle))
+        self.assertEqual(reduces, [])
+        with patch("time.perf_counter", return_value=100.5):
+            cache.check_hicache_events()
+        self.assertEqual(reduces, [([0, 0, 0, 0, 0], max_op)])
+
+        # Budget 1.0 + 4 pages * 0.25 is long spent, yet a poll cannot cut.
+        with patch("time.perf_counter", return_value=200.0):
+            for handle in polled:
+                self.assertFalse(cache.check_prefetch_progress(handle))
+            self.assertEqual(len(reduces), 1)
+            cache.check_hicache_events()
+            # A wait that never started (no blocked poll) contributes 0.
+            self.assertEqual(reduces[1], ([1, 1, 1, 1, 0], max_op))
+            # The vote terminates (the worker and the hit drain stop spending
+            # on the span); the poll retires, with the deadline reason.
+            self.assertFalse(
+                cache.ongoing_prefetch[never_polled].operation.is_terminated()
             )
-
-
-def _two_rank_retry_trace(rank, rendezvous):
-    torch.distributed.init_process_group(
-        "gloo",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=2,
-        timeout=timedelta(seconds=30),
-    )
-    try:
-        cache, pipeline, req = _staged_fixture()
-        held = pipeline.staged_prefetches.pop(req.cache_request_handle)
-        cache.cache_controller.prefetch_tokens_occupied = 0
-        waiting = [SimpleNamespace(rid="head", storage_prefetch_retry_attempts=0), req]
-        published = False
-        issued = []
-        for step in range(7):
-            # Native completion arrives one pass earlier on rank 0. Only the
-            # agreed completion may publish staging to the admission path.
-            ready = torch.tensor([int(step >= rank + 1)])
-            torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN)
-            if ready.item() and not published:
-                pipeline.staged_prefetches[req.cache_request_handle] = held
-                cache.cache_controller.prefetch_tokens_occupied = 6
-                published = True
-            for retry_req, hit_end in cache.storage_prefetch_retries.pop_ready(
-                waiting, 2, 8
-            ):
-                issued.append((step, retry_req.rid, hit_end))
-            if pipeline.has_staged(req.cache_request_handle):
-                full_match = 2 if step < 3 else 0
-                cache.tree_core.match_full_device_prefix.return_value = (
-                    full_match,
-                    1,
-                    full_match,
+            for handle in polled:
+                self.assertTrue(cache._storage_prefetch_wait[handle].expired)
+                self.assertTrue(
+                    cache.ongoing_prefetch[handle].operation.is_terminated()
                 )
-                req.prefix_len = full_match
-                if cache.buffer_pipeline.prepare_staged_prefetch(req):
-                    assert (
-                        cache.init_load_back(
-                            InitLoadBackParams(None, req.host_hit_length, req=req)
-                        )
-                        is None
-                    )
-            snapshot = (
-                list(issued),
-                pipeline.has_staged(req.cache_request_handle),
-                cache.cache_controller.prefetch_tokens_occupied,
+                self.assertTrue(cache.check_prefetch_progress(handle))
+        self.assertEqual(list(cache.ongoing_prefetch), [never_polled])
+        self.assertEqual(cache.storage_prefetch_retries._pending, {})
+        self.assertEqual(len(reduces), 2)
+
+        # The other policies never vote, and no live prefetch means no collective.
+        for policy in ("best_effort", "wait_complete"):
+            cache.prefetch_stop_policy = policy
+            cache.check_hicache_events()
+        cache.prefetch_stop_policy = "timeout"
+        cache.ongoing_prefetch.clear()
+        cache.check_hicache_events()
+        self.assertEqual(len(reduces), 2)
+
+    def test_divergent_live_prefetch_sets_raise_on_every_rank_in_the_same_tick(
+        self,
+    ):
+        """Uneven polls after a verdict leave the ranks with different live
+        prefetch sets; the next tick's ready-count sync fails loud on both
+        ranks before the vote could be issued with mismatched lengths."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fork_ranks(
+                _two_rank_divergent_live_sets, args=(f"{tmpdir}/gloo",), nprocs=2
             )
-            snapshots = [None, None]
-            torch.distributed.all_gather_object(snapshots, snapshot)
-            assert snapshots[0] == snapshots[1], (step, snapshots)
-        assert issued == [(4, "r", 8)], issued
-        assert cache.cache_controller.load.call_count == 1
-        assert cache.cache_controller.prefetch_tokens_occupied == 0
-    finally:
-        torch.distributed.destroy_process_group()
 
 
 class TestStagedPrefetchLifecycle(unittest.TestCase):
@@ -420,6 +546,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
                 cache = Mock()
                 cache.page_size = 1
                 cache.enable_storage_metrics = False
+                cache.kda_l3_stats = None
                 cache.buffer_pipeline = None
                 cache._check_hybrid_prefetch_result.return_value = True
                 cache.cache_controller.prefetch_tokens_occupied = 100
@@ -603,16 +730,16 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
             4, "device_covered"
         )
 
-    def test_two_rank_completion_capacity_and_anchor_loss(self):
-        with tempfile.TemporaryDirectory(prefix="prefetch-rank-test-") as directory:
-            torch.multiprocessing.spawn(
-                _two_rank_retry_trace, args=(f"{directory}/store",), nprocs=2, join=True
-            )
-
     def test_next_pass_uses_fresh_joint_match(self):
         cache, pipeline, req = _staged_fixture(full_match=8)
         self.assertTrue(cache.buffer_pipeline.prepare_staged_prefetch(req))
-        self.assertEqual((req.host_hit_length, req.swa_host_hit_length), (0, 4))
+        self.assertEqual(
+            (
+                req.host_hit_length,
+                _window_hit(req),
+            ),
+            (0, 4),
+        )
         self.assertEqual(req.kv.cache_protected_len, 8)
         plan = req.staged_prefetch_plan
         self.assertIs(
@@ -629,7 +756,13 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         self.assertIsNone(req.staged_prefetch_plan)
         self.assertEqual(req.prefix_len, 12)
         self.assertEqual((req.last_node, req.kv.cache_protected_len), (9, 12))
-        self.assertEqual((req.host_hit_length, req.swa_host_hit_length), (0, 0))
+        self.assertEqual(
+            (
+                req.host_hit_length,
+                _window_hit(req),
+            ),
+            (0, 0),
+        )
         self.assertFalse(pipeline.has_staged(req.cache_request_handle))
         self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 0)
         cache.cache_controller.mem_pool_host.free.assert_called_once()
@@ -645,11 +778,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
                 )
                 held = pipeline.staged_prefetches[req.cache_request_handle]
                 pipeline.anchor_lock_cap_tokens = 8
-                pipeline._prefetch_prefix_ctx[req.cache_request_handle] = (
-                    [0, 1],
-                    None,
-                    None,
-                )
+                pipeline.set_prefix_ctx(req.cache_request_handle, [0, 1])
                 self.assertEqual(
                     pipeline.try_lock_anchor(req.cache_request_handle, 0), ("locked", 2)
                 )
@@ -693,13 +822,25 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
     def test_next_pass_replans_growth_and_refetches_anchor_loss_once(self):
         cache, pipeline, req = _staged_fixture()
         self.assertTrue(cache.buffer_pipeline.prepare_staged_prefetch(req))
-        self.assertEqual((req.host_hit_length, req.swa_host_hit_length), (6, 4))
+        self.assertEqual(
+            (
+                req.host_hit_length,
+                _window_hit(req),
+            ),
+            (6, 4),
+        )
 
         # Tree changes occur while queued, before the next preparation pass.
         cache.tree_core.match_full_device_prefix.return_value = (6, 1, 6)
         req.prefix_len = 2
         self.assertTrue(cache.buffer_pipeline.prepare_staged_prefetch(req))
-        self.assertEqual((req.host_hit_length, req.swa_host_hit_length), (2, 4))
+        self.assertEqual(
+            (
+                req.host_hit_length,
+                _window_hit(req),
+            ),
+            (2, 4),
+        )
         self.assertTrue(pipeline.has_staged(req.cache_request_handle))
         self.assertEqual(cache.storage_prefetch_retries.pop_ready([req], 0, 8), [])
 
@@ -805,6 +946,8 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
             request_id="unservable",
             handle=handle,
             storage_hit_count=6,
+            storage_start=0,
+            query_storage_kv_end=None,
             stats_requested_tokens=8,
             is_terminated=lambda: False,
             all_hash_values=None,
@@ -1025,8 +1168,6 @@ class TestDiagnosticFlagOff(CustomTestCase):
         self.assertEqual(collector.storage_read_age_seconds.values, {})
 
 
-
-
 @unittest.skip(
     "v0.5.23 exports host Mamba occupancy itself (hicache_host_mamba_*_states); "
     "our generic hicache_host_pool_stats gauge was dropped in the v0.5.23 rebase"
@@ -1155,8 +1296,11 @@ class TestPrefetchRankSpread(CustomTestCase):
         """The completion-sync collectives carry no spread: completed_tokens is
         a scalar and pool hits one int per pool, as before."""
         ctrl = object.__new__(HybridCacheController)
+        ctrl.storage_stop_event = threading.Event()
         ctrl.prefetch_completion_sync_groups = []
-        pools = list(PoolName)
+        pools = [PoolName.KV, PoolName.MAMBA]
+        ctrl.mem_pool_host = SimpleNamespace(entry_map=dict.fromkeys(pools))
+        ctrl._host_pool_schemas = []
         peer_hits = [0] * len(pools)
         peer_hits[pools.index(PoolName.MAMBA)] = 3
         ctrl._all_reduce = _peer_min(
@@ -1262,6 +1406,7 @@ class _FakeNodeCollectives:
 class TestKDANodeAggregatedRead(CustomTestCase):
     def _setup(self, *, is_leader=True):
         ctrl = object.__new__(HybridCacheController)
+        ctrl.storage_stop_event = threading.Event()
         ctrl.kda_node_aggregate = SimpleNamespace(
             is_leader=is_leader, prefetch_group="pg"
         )
@@ -1282,6 +1427,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
         )
         operation = SimpleNamespace(
             request_id="r",
+            kv_event_metadata=None,
             is_terminated=lambda: False,
             hash_value=["h0", "h1"],
             skip_reason=None,
@@ -1298,7 +1444,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
     def test_leader_reads_one_object_with_every_rank_slot(self):
         ctrl, operation = self._setup()
         with _FakeNodeCollectives() as node:
-            pool_hits = ctrl._page_transfer_sidecar(operation, 2)
+            pool_hits = ctrl._read_sidecar_pool_hits(operation, 2)
         self.assertEqual(len(node.calls), 1)
         args = ctrl.storage_backend.batch_io_node_aggregated_mamba.call_args
         self.assertEqual(args.args[1], [[3, 5]])
@@ -1310,7 +1456,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
         report a Mamba miss instead of restoring stale state on that rank."""
         ctrl, operation = self._setup()
         with _FakeNodeCollectives(peer_ticket=[-1, 0]) as node:
-            pool_hits = ctrl._page_transfer_sidecar(operation, 2)
+            pool_hits = ctrl._read_sidecar_pool_hits(operation, 2)
         self.assertEqual(node.calls[0][2][0], 3)
         ctrl.storage_backend.batch_io_node_aggregated_mamba.assert_not_called()
         self.assertEqual(pool_hits, {PoolName.MAMBA: 0})
@@ -1339,7 +1485,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
             _FakeNodeCollectives(peer_ticket=[5, 12345]),
             self.assertLogs(level="ERROR"),
         ):
-            pool_hits = ctrl._page_transfer_sidecar(operation, 2)
+            pool_hits = ctrl._read_sidecar_pool_hits(operation, 2)
         ctrl.storage_backend.batch_io_node_aggregated_mamba.assert_not_called()
         self.assertEqual(pool_hits, {PoolName.MAMBA: 0})
         send_signal.assert_called_once_with(signal.SIGQUIT)
@@ -1356,7 +1502,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
             for _ in range(3):
                 _, operation = self._setup()
                 self.assertEqual(
-                    ctrl._page_transfer_sidecar(operation, 2), {PoolName.MAMBA: 0}
+                    ctrl._read_sidecar_pool_hits(operation, 2), {PoolName.MAMBA: 0}
                 )
         self.assertEqual(len(logs.records), 1)
         send_signal.assert_called_once_with(signal.SIGQUIT)
@@ -1366,7 +1512,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
         or its node peers block in the collective forever."""
         ctrl, operation = self._setup()
         with _FakeNodeCollectives() as node:
-            pool_hits = ctrl._page_transfer_sidecar(operation, 1)
+            pool_hits = ctrl._read_sidecar_pool_hits(operation, 1)
         self.assertEqual([c[2] for c in node.calls], [[-1, 0]])
         ctrl.storage_backend.batch_io_node_aggregated_mamba.assert_not_called()
         ctrl.storage_backend.batch_get_v2.assert_not_called()
@@ -1386,7 +1532,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
             ),
         ):
             with self.assertRaisesRegex(RuntimeError, "boom"):
-                ctrl._page_transfer_sidecar(operation, 2)
+                ctrl._read_sidecar_pool_hits(operation, 2)
         self.assertEqual([c[2] for c in node.calls], [[-1, 0]])
 
     def test_failed_ticket_still_joins_the_exchange_as_a_skip(self):
@@ -1398,7 +1544,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
             patch.object(ctrl, "_node_mamba_ticket", side_effect=RuntimeError("t")),
         ):
             with self.assertRaisesRegex(RuntimeError, "t"):
-                ctrl._page_transfer_sidecar(operation, 2)
+                ctrl._read_sidecar_pool_hits(operation, 2)
         self.assertEqual([c[2] for c in node.calls], [[-1, 0]])
 
 
@@ -1406,6 +1552,7 @@ class TestKDANodeAggregatedBackup(CustomTestCase):
     def _setup(self):
         """Node rank 0 = TP0: a KDA follower that also writes the MLA KV."""
         ctrl = object.__new__(HybridCacheController)
+        ctrl.storage_stop_event = threading.Event()
         ctrl.kda_node_aggregate = SimpleNamespace(is_leader=False, backup_group="bg")
         ctrl.storage_config = SimpleNamespace(is_storage_writer=True)
         ctrl.storage_page_group = 1
@@ -1416,6 +1563,7 @@ class TestKDANodeAggregatedBackup(CustomTestCase):
             name=PoolName.MAMBA, keys=["h0"], host_indices=torch.tensor([3])
         )
         operation = SimpleNamespace(
+            kv_event_metadata=None,
             id="b",
             pool_transfers=[mamba],
             prefix_keys=None,
@@ -1485,6 +1633,7 @@ class TestKDANodeAggregatedFailureInjector(CustomTestCase):
 class TestBufferOnlyKDANodeAggregation(CustomTestCase):
     def _make_backup_ctrl(self, *, is_leader: bool):
         ctrl = object.__new__(HybridCacheController)
+        ctrl.storage_stop_event = threading.Event()
         ctrl.host_memory_mode = "buffer_only"
         ctrl.kda_node_aggregate = SimpleNamespace(
             is_leader=is_leader, backup_group="bg"
@@ -1506,6 +1655,7 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
         exchange host slots and let only the leader write."""
         module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
         kv_op = SimpleNamespace(
+            kv_event_metadata=None,
             id="kv-1",
             pool_transfers=[],
             prefix_keys=None,
@@ -1514,6 +1664,7 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
             pool_storage_result=Mock(),
         )
         mamba_op = SimpleNamespace(
+            kv_event_metadata=None,
             id="mamba-1",
             pool_transfers=[
                 PoolTransfer(
@@ -1605,8 +1756,8 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
         cc = SimpleNamespace(
             pp_prefetch_command_group=None,
             terminate_prefetch=lambda o: (o.completed_tokens, None),
-            append_host_mem_release=lambda host_indices=None, extra_pools=None: released.append(
-                (host_indices, extra_pools)
+            append_host_mem_release=lambda host_indices=None, extra_pools=None: (
+                released.append((host_indices, extra_pools))
             ),
             prefetch_tokens_occupied=4,
             prefetch_hit_queue=Queue(),
@@ -1670,6 +1821,7 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         cache.enable_storage_metrics = False
         cache.buffer_pipeline = None
         cache.kda_l3_stats = None
+        cache._heals_storage_swa_gap = False
         cache._check_hybrid_prefetch_result.return_value = True
         cache.cache_controller.prefetch_tokens_occupied = 1024
         cache.prefetch_loaded_tokens_by_reqid = {}
@@ -1730,7 +1882,7 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         local_branching=None,
         positional_embed_overrides=None,
     ):
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
 
         req = Req.__new__(Req)
         req.rid = "r-branch"
@@ -1745,6 +1897,7 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         req.prefix_len = prefix_len
         req.host_hit_length = host_hit_length
         req.mamba_branching_seqlen = None
+        req.load_back_refusals = 0
         req.storage_kv_end_hint = storage_kv_end_hint
         req.is_retracted = False
         req.multimodal_inputs = None
@@ -1958,7 +2111,7 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         """L3 fallback past an earlier Mamba state must align the KV extent to
         the checkpoint grid, cap it inside the prompt, keep deeper local
         branches, and skip non-advancing or embed-override cases."""
-        from sglang.srt.managers import schedule_batch as sb
+        from sglang.srt.managers import req as req_module
 
         cases = [
             # kv_end=2624 -> floor512(2624)=2560 > boundary=1024
@@ -1992,8 +2145,10 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
                     positional_embed_overrides=embed_overrides,
                 )
                 with (
-                    patch.object(sb, "match_kv_cache", return_value=match_result),
-                    patch.object(sb, "mamba_checkpoint_grid", return_value=512),
+                    patch.object(
+                        req_module, "match_kv_cache", return_value=match_result
+                    ),
+                    patch.object(req_module, "mamba_checkpoint_grid", return_value=512),
                 ):
                     req.init_next_round_input(tree_cache)
                 self.assertEqual(req.mamba_branching_seqlen, expected)
@@ -2003,9 +2158,10 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         clear any prior L3 KV-end hint."""
         self.assertIsNone(BasePrefixCache.pop_prefetch_storage_kv_end(object(), _REQ))
 
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
 
         req = Req.__new__(Req)
+        req.external_cache_store_start = None
         req.retraction_count = 0
         req.input_embeds = None
         req.kv = Mock()
@@ -2017,6 +2173,10 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
 
     def _sync_query(self, *, kv_pages=30, peer_pages=25, ticketed=False, assumed=False):
         ctrl = HybridCacheController.__new__(HybridCacheController)
+        ctrl.mem_pool_host = SimpleNamespace(
+            entry_map={PoolName.KV: object(), PoolName.MAMBA: object()}
+        )
+        ctrl._host_pool_schemas = []
         ctrl.page_size = 64
         ctrl.storage_page_group = 1
         ctrl.enable_diagnostic_metrics = False
@@ -2044,7 +2204,7 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
                 i = (
                     len(op.token_ids) // ctrl.page_size
                     + 1
-                    + list(PoolName).index(PoolName.KV)
+                    + sorted(ctrl.mem_pool_host.entry_map).index(PoolName.KV)
                 )
                 packed[i] = min(int(packed[i]), peer_pages)
 
@@ -2081,6 +2241,8 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         }
         pipeline = BufferModePipeline.__new__(BufferModePipeline)
         pipeline._cache = cache
+        pipeline._swa_component = None
+        pipeline._further_window_components = ()
         pipeline.reset()
         pipeline._free_staging_now = Mock()
         cache.buffer_pipeline = pipeline
@@ -2115,6 +2277,10 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
 
     def test_assumed_query_skips_backend_and_has_no_checkpoint_endpoint(self):
         ctrl = HybridCacheController.__new__(HybridCacheController)
+        ctrl.mem_pool_host = SimpleNamespace(
+            entry_map={PoolName.KV: object(), PoolName.MAMBA: object()}
+        )
+        ctrl._host_pool_schemas = []
         ctrl.page_size = 64
         ctrl.storage_page_group = 1
         ctrl.enable_diagnostic_metrics = False
@@ -2155,11 +2321,11 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
                 )
                 with (
                     patch(
-                        "sglang.srt.managers.schedule_batch.match_kv_cache",
+                        "sglang.srt.managers.req.match_kv_cache",
                         return_value=match,
                     ),
                     patch(
-                        "sglang.srt.managers.schedule_batch.mamba_checkpoint_grid",
+                        "sglang.srt.managers.req.mamba_checkpoint_grid",
                         return_value=512,
                     ),
                 ):

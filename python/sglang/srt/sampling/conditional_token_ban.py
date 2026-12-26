@@ -33,10 +33,10 @@ from sglang.srt.sampling.sampling_params import (
     MAX_CONDITIONAL_TOKEN_BAN_PREVS,
     get_request_conditional_token_ban,
 )
-from sglang.srt.utils.common import is_pin_memory_available
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,10 @@ def last_input_token_ids(forward_batch) -> Optional[torch.Tensor]:
         or getattr(forward_batch, "input_ids_from_graph", False)
     ):
         return None
+    # MLP sync trims the decode batch and logits, but not padded input_ids.
+    batch_size = getattr(forward_batch, "batch_size", None)
+    if batch_size is not None and input_ids.shape[0] > batch_size:
+        return input_ids[:batch_size]
     return input_ids
 
 
@@ -98,7 +102,12 @@ class ConditionalTokenBan:
         return len(self.rules)
 
     @classmethod
-    def from_reqs(cls, reqs: Sequence[Req], device) -> Optional[ConditionalTokenBan]:
+    def from_reqs(
+        cls,
+        reqs: Sequence[Req],
+        device,
+        previous: Optional[ConditionalTokenBan] = None,
+    ) -> Optional[ConditionalTokenBan]:
         """State for a batch, or None when no request carries a rule."""
         rules = tuple(
             get_request_conditional_token_ban(
@@ -108,23 +117,17 @@ class ConditionalTokenBan:
         )
         if not any(rules):
             return None
-        prev_ids: List[List[int]] = []
-        banned_ids: List[int] = []
+        # A decode batch can launch many times with the same rules. The
+        # immutable device rows are safe to share with a forward in flight.
+        if previous is not None and rules == previous.rules:
+            return previous
+        entries: List[List[int]] = []
         for rule in rules:
             banned, prevs = rule if rule is not None else (0, ())
             padding = MAX_CONDITIONAL_TOKEN_BAN_PREVS - len(prevs)
-            prev_ids.append(list(prevs) + [_NEVER] * padding)
-            banned_ids.append(banned)
-        pin = is_pin_memory_available(device)
-        return cls._assemble(
-            rules,
-            torch.tensor(prev_ids, dtype=torch.int64, pin_memory=pin).to(
-                device, non_blocking=True
-            ),
-            torch.tensor(banned_ids, dtype=torch.int64, pin_memory=pin).to(
-                device, non_blocking=True
-            ),
-        )
+            entries.append([banned, *prevs, *([_NEVER] * padding)])
+        packed = async_h2d(entries, dtype=torch.int64, device=device)
+        return cls._assemble(rules, packed[:, 1:], packed[:, 0])
 
     @classmethod
     def _assemble(

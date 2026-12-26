@@ -172,6 +172,23 @@ def cute_dsl_mla_decode(
                 self.assertEqual(decode(), ((4, 134479872), "preserved"))
                 self.assertEqual(self.original(), ((1, 0), "preserved"))
 
+    def test_native_split_budget_keeps_short_context_and_dcp_geometry(self):
+        self.version.return_value = "0.7.7"
+
+        def native(max_seq_len, *, cp_world, cp_rank, num_kv_splits=None):
+            return num_kv_splits, cp_world, cp_rank
+
+        self.module.cute_dsl_mla_decode = native
+        decode = create_cutedsl_mla_decode_with_splits(8)
+        self.assertEqual(decode(129, cp_world=4, cp_rank=2), (2, 4, 2))
+        self.assertEqual(decode(max_seq_len=1048576, cp_world=1, cp_rank=0), (8, 1, 0))
+        self.assertEqual(native(129, cp_world=4, cp_rank=2), (None, 4, 2))
+
+    def test_native_version_rejects_wrapper_without_split_argument(self):
+        self.version.return_value = "0.7.7"
+        with self.assertRaisesRegex(RuntimeError, "split ABI"):
+            create_cutedsl_mla_decode_with_splits(4)
+
     def test_missing_flashinfer_distribution_is_rejected(self):
         self.version.side_effect = importlib.metadata.PackageNotFoundError(
             "flashinfer-python"

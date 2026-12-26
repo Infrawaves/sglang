@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
@@ -16,7 +17,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class ReplicateConfigWithGroupIds:
@@ -88,6 +89,7 @@ def _fake_store_class():
         instances = []
 
         def __init__(self):
+            self.setup_calls = []
             self.batch_put_calls = []
             self.batch_exist_calls = []
             self.existing_keys = set()
@@ -95,6 +97,7 @@ def _fake_store_class():
             type(self).instances.append(self)
 
         def setup(self, *args, **kwargs):
+            self.setup_calls.append((args, kwargs))
             return 0
 
         def register_buffer(self, *args, **kwargs):
@@ -295,6 +298,137 @@ def _make_store(
 
 
 class TestMooncakeGroupSemantics(CustomTestCase):
+    def test_c128_query_restores_only_complete_block_boundaries(self):
+        for pages, endpoints, expected in (
+            (0, (), []),
+            (15, (), []),
+            (16, (16,), [16]),
+            (32, (16, 32), [16, 32]),
+            (35, (16, 32), [16, 32]),
+            # Regression: the 6016-token reproduction must restore 4096 tokens.
+            (47, (16, 32), [16, 32]),
+            (48, (16, 32, 48), [16, 32, 48]),
+            (48, (16, 48), [16]),
+            (48, (32, 48), []),
+        ):
+            with self.subTest(pages=pages, endpoints=endpoints):
+                store, fake = _make_store(extra_backend_tag="tag", is_mla_model=True)
+                # DSV4 uses a logical anchor with no physical FULL KV object.
+                store.mem_pool_host = types.SimpleNamespace(kv_buffer=None)
+                store.register_mem_host_pool_v2(
+                    FakeIndexerPool(), PoolName.DEEPSEEK_V4_C128
+                )
+                fake.existing_keys.update(
+                    f"tag_H{i}__deepseek_v4_c128" for i in endpoints
+                )
+                transfer = PoolTransfer(
+                    name=PoolName.DEEPSEEK_V4_C128,
+                    keys=["__placeholder__"] * (pages // 16),
+                    hit_policy=PoolHitPolicy.BLOCK_GROUPS,
+                    block_pages=16,
+                    group_pages=1,
+                )
+                result = store.batch_exists_v2(
+                    [f"H{i}" for i in range(1, pages + 1)], [transfer]
+                )
+                boundary = expected[-1] if expected else 0
+                self.assertEqual(result.kv_hit_pages, boundary)
+                self.assertEqual(result.restorable_prefix_pages, expected)
+                self.assertEqual(
+                    result.extra_pool_hit_pages.get(PoolName.DEEPSEEK_V4_C128, 0),
+                    boundary,
+                )
+
+    def test_c128_query_intersects_other_pool_restore_boundaries(self):
+        for trailing_endpoints, expected in (
+            ((16, 24, 32), [16]),
+            ((24,), []),
+        ):
+            for reverse in (False, True):
+                with self.subTest(endpoints=trailing_endpoints, reverse=reverse):
+                    store, fake = _make_store(
+                        extra_backend_tag="tag", is_mla_model=True
+                    )
+                    store.mem_pool_host = types.SimpleNamespace(kv_buffer=None)
+                    for name in (
+                        PoolName.DEEPSEEK_V4_C128,
+                        PoolName.DEEPSEEK_V4_C4,
+                        PoolName.SWA,
+                    ):
+                        store.register_mem_host_pool_v2(FakeIndexerPool(), name)
+                    fake.existing_keys.update(
+                        f"tag_H{i}__deepseek_v4_c128" for i in (16, 32)
+                    )
+                    # C4 supports the first 30 pages; SWA has sparse endpoints.
+                    fake.existing_keys.update(
+                        f"tag_H{i}__deepseek_v4_c4" for i in range(1, 31)
+                    )
+                    fake.existing_keys.update(
+                        f"tag_H{i}__swa" for i in trailing_endpoints
+                    )
+                    transfers = [
+                        PoolTransfer(
+                            name=PoolName.DEEPSEEK_V4_C128,
+                            keys=["__placeholder__"] * 2,
+                            hit_policy=PoolHitPolicy.BLOCK_GROUPS,
+                            block_pages=16,
+                            group_pages=1,
+                        ),
+                        PoolTransfer(name=PoolName.DEEPSEEK_V4_C4),
+                        PoolTransfer(
+                            name=PoolName.SWA,
+                            keys=["__placeholder__"],
+                            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                        ),
+                    ]
+                    result = store.batch_exists_v2(
+                        [f"H{i}" for i in range(1, 48)],
+                        list(reversed(transfers)) if reverse else transfers,
+                    )
+                    self.assertEqual(result.restorable_prefix_pages, expected)
+                    self.assertEqual(
+                        result.kv_hit_pages, expected[-1] if expected else 0
+                    )
+
+    def test_kv_shard_unified_keys_keep_heads_and_drop_cp_ownership(self):
+        keys = {}
+        for rank in range(4):
+            plan = plan_unified_kv(
+                model_id="model",
+                dtype="bfloat16",
+                page_size=1,
+                rank_replicated=False,
+                local_kv_heads=1,
+                attn_tp_rank=rank % 2,
+                attn_tp_size=2,
+                attn_cp_size=2,
+                start_layer=0,
+                end_layer=2,
+                is_final_stage=True,
+                head_group=1,
+                layer_partition=1,
+            )
+            cfg = replace(
+                _make_config(model_name="model", tp_size=4, tp_rank=rank),
+                attn_cp_rank=rank // 2,
+                attn_cp_size=2,
+                is_page_first_layout=False,
+                kv_sharded_store=True,
+                unified_suffixes=plan.suffixes,
+                unified_chunk_spans=[(0, 4), (4, 4)],
+            )
+            store, fake = _make_store(storage_config=cfg)
+            store.register_mem_pool_host(FakeHostKVCache(1))
+            self.assertEqual(store.batch_set_v1(["page"], torch.arange(1)), [True])
+            keys[rank] = fake.batch_put_calls[-1]["keys"]
+            expected_keys = [f"model_page_{suffix}" for suffix in plan.suffixes]
+            self.assertEqual(keys[rank], expected_keys)
+            self.assertEqual(store.local_rank, rank)
+            self.assertEqual(fake.setup_calls[0][0][2], 1024 * 1024 // 4)
+        self.assertEqual(keys[0], keys[2])
+        self.assertEqual(keys[1], keys[3])
+        self.assertTrue(set(keys[0]).isdisjoint(keys[1]))
+
     def test_dcp_shard_keys_and_replicas(self):
         base = replace(
             _make_config(is_mla_model=True, tp_size=4),
@@ -399,6 +533,8 @@ class TestMooncakeGroupSemantics(CustomTestCase):
                 )
                 host = store.mem_pool_host
                 host.kv_buffer = torch.empty(8, dtype=torch.uint8)
+                host.layout = "page_first"
+                host.allocator = None
                 host.page_size = 1
                 host.get_ksize_per_token = lambda: 1
                 registrations = []
@@ -746,29 +882,6 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             ["sglang-hicache:page0", "sglang-hicache:page1"],
         )
 
-    def test_v2_indexer_group_ids_use_logical_page_key(self):
-        store, fake_store = _make_store(extra_backend_tag="tag", is_mla_model=True)
-        indexer_pool = FakeIndexerPool()
-        store.register_mem_host_pool_v2(indexer_pool, PoolName.INDEXER)
-
-        result = store.batch_set_v2(
-            [
-                PoolTransfer(
-                    name=PoolName.INDEXER,
-                    keys=["page0", "page1"],
-                    host_indices=torch.tensor([0, 1]),
-                )
-            ]
-        )
-
-        self.assertEqual(result[PoolName.INDEXER], [True, True])
-        call = fake_store.batch_put_calls[0]
-        self.assertEqual(call["keys"], ["tag_page0__indexer", "tag_page1__indexer"])
-        self.assertEqual(
-            call["args"][0].group_ids,
-            ["sglang-hicache:tag_page0", "sglang-hicache:tag_page1"],
-        )
-
     def test_v2_put_attributes_keys_to_the_writing_session(self):
         store, fake_store = _make_store(
             enable_group_semantics=False,
@@ -791,94 +904,6 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         self.assertEqual(result[PoolName.DEEPSEEK_V4_C4], [True, True])
         config = fake_store.batch_put_calls[0]["args"][0]
         self.assertEqual(config.session_ids, ["session-a", "session-a"])
-
-    def test_v2_put_skips_session_ids_without_mooncake_support(self):
-        store, fake_store = _make_store(
-            enable_group_semantics=False,
-            replicate_config_cls=ReplicateConfigWithGroupIds,
-            is_mla_model=True,
-        )
-        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
-
-        result = store.batch_set_v2(
-            [
-                PoolTransfer(
-                    name=PoolName.INDEXER,
-                    keys=["page0"],
-                    host_indices=torch.tensor([0]),
-                )
-            ],
-            HiCacheStorageExtraInfo(extra_info={"session_id": "session-a"}),
-        )
-
-        self.assertEqual(result[PoolName.INDEXER], [True])
-        self.assertEqual(fake_store.batch_put_calls[0]["args"], ())
-
-    def test_v2_multi_buffer_put_passes_group_ids(self):
-        store, fake_store = _make_store(extra_backend_tag="tag", is_mla_model=True)
-        multi_buffer_pool = FakeMultiBufferPool()
-        store.register_mem_host_pool_v2(multi_buffer_pool, PoolName.DEEPSEEK_V4_C4)
-
-        result = store.batch_set_v2(
-            [
-                PoolTransfer(
-                    name=PoolName.DEEPSEEK_V4_C4,
-                    keys=["page0", "page1"],
-                    host_indices=torch.tensor([0, 1]),
-                )
-            ]
-        )
-
-        self.assertEqual(result[PoolName.DEEPSEEK_V4_C4], [True, True])
-        call = fake_store.batch_put_calls[0]
-        self.assertEqual(call["method"], "batch_put_from_multi_buffers")
-        self.assertEqual(
-            call["keys"],
-            ["tag_page0__deepseek_v4_c4", "tag_page1__deepseek_v4_c4"],
-        )
-        self.assertEqual(call["ptrs"], [[4000, 4001], [4010, 4011]])
-        self.assertEqual(call["sizes"], [[8, 16], [8, 16]])
-        self.assertEqual(
-            call["args"][0].group_ids,
-            ["sglang-hicache:tag_page0", "sglang-hicache:tag_page1"],
-        )
-
-    def test_v2_batches_scalar_and_multi_buffer_pools_in_one_rpc(self):
-        store, fake_store = _make_store(extra_backend_tag="tag", is_mla_model=True)
-        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
-        store.register_mem_host_pool_v2(FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4)
-
-        results = store.batch_set_v2(
-            [
-                PoolTransfer(
-                    name=PoolName.INDEXER,
-                    keys=["page0"],
-                    host_indices=torch.tensor([0]),
-                ),
-                PoolTransfer(
-                    name=PoolName.DEEPSEEK_V4_C4,
-                    keys=["page0"],
-                    host_indices=torch.tensor([0]),
-                ),
-            ]
-        )
-
-        self.assertEqual(results[PoolName.INDEXER], [True])
-        self.assertEqual(results[PoolName.DEEPSEEK_V4_C4], [True])
-        self.assertEqual(len(fake_store.batch_exist_calls), 1)
-        self.assertEqual(len(fake_store.batch_put_calls), 1)
-        call = fake_store.batch_put_calls[0]
-        self.assertEqual(call["method"], "batch_put_from_multi_buffers")
-        self.assertEqual(
-            call["keys"],
-            ["tag_page0__indexer", "tag_page0__deepseek_v4_c4"],
-        )
-        self.assertEqual(call["ptrs"], [[3000], [4000, 4001]])
-        self.assertEqual(call["sizes"], [[8], [8, 16]])
-        self.assertEqual(
-            call["args"][0].group_ids,
-            ["sglang-hicache:tag_page0", "sglang-hicache:tag_page0"],
-        )
 
     def test_v2_mixed_hits_build_metadata_only_for_missing_pages(self):
         """Pages already in the store must not have buffer metadata built for them."""

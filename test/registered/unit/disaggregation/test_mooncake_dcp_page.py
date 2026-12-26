@@ -15,8 +15,11 @@ import numpy as np
 from disagg_test_utils import CopyTransport
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common.messages import Inbound
+from sglang.srt.disaggregation.common.negotiation import WireVersion
 from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
 from sglang.srt.disaggregation.common.utils import pack_int_lists
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake import draft_peer_gather
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
@@ -27,10 +30,11 @@ from sglang.srt.disaggregation.mooncake.draft_peer_gather import (
     DraftPeerGather,
     DraftPeerRecord,
 )
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mooncake.wire import legacy, v1
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
@@ -81,7 +85,13 @@ class TestMooncakeDcpPage(CustomTestCase):
         manager.pp_size = 1
         manager.attn_tp_size = 1
         transport = CopyTransport(sources, destinations)
-        manager._transfer_data = transport
+        manager.engine = engine_writes(transport)
+        attach_mooncake_transport(
+            manager,
+            manager.engine,
+            kv=manager.kv_args.kv_data_ptrs,
+            peer_kv=[buffer.ctypes.data for buffer in reversed(destinations)],
+        )
         return manager, sources, destinations, transport
 
     def _send(self, manager, destinations, *, executor=None, **kwargs):
@@ -214,15 +224,21 @@ class TestMooncakeDcpPage(CustomTestCase):
                 manager, _, destinations, _ = self._case(custom_pool=custom_pool)
                 with (
                     concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor,
-                    patch.object(manager, "_transfer_data", return_value=-9),
+                    patch.object(
+                        manager.engine, "batch_transfer_sync", return_value=-9
+                    ),
                 ):
                     self.assertEqual(
-                        self._send(manager, destinations, executor=executor), -9
+                        self._send(manager, destinations, executor=executor), -1
                     )
 
     def test_generic_send_merges_pages_without_crossing_physical_gaps(self):
         manager, sources, destinations, transport = self._case()
-        with patch.object(manager, "_transfer_data", wraps=transport) as transfer:
+        with patch.object(
+            manager.engine,
+            "batch_transfer_sync",
+            wraps=manager.engine.batch_transfer_sync,
+        ) as transfer:
             self.assertEqual(
                 self._send(
                     manager,
@@ -244,7 +260,10 @@ class TestMooncakeDcpPage(CustomTestCase):
             for source, destination, width in zip(sources, destinations, self.widths)
             for src_page, dst_page, page_count in ((10, 1, 2), (3, 3, 1), (4, 8, 2))
         ]
-        transfer.assert_called_once_with("session", expected)
+        transfer.assert_called_once()
+        session, srcs, dsts, sizes, _ = transfer.call_args.args
+        self.assertEqual(session, "session")
+        self.assertEqual(list(zip(srcs, dsts, sizes, strict=True)), expected)
         self.assertEqual(transport.bytes_sent, 20 * sum(self.widths))
 
 
@@ -387,6 +406,8 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
             kv_item_lens=[buffer[0].nbytes * self.page_size for buffer in buffers],
             kv_layer_ids=list(self.layer_ids),
             num_draft_entries=self.num_draft,
+            dsa_index_k_replicated_on_decode=False,
+            aux_data_ptrs=[],
             state_types=[],
         )
         manager.server_args = SimpleNamespace(enable_pd_role_switch=False)
@@ -410,7 +431,13 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         manager._worker_threads = []
         manager._transfer_lifetime = TransferLifetimeTracker()
         manager._abort_drain_lock = threading.RLock()
-        manager._drain_ack_targets = {}
+        manager._deferred_ack_targets = {}
+        manager._deferred_ack_poisoned_rooms = set()
+        manager._staging_outstanding = {}
+        manager.state_layout_rejections = {}
+        manager.state_strides_validated = set()
+        manager.failed_session_probes = {}
+        manager.exchange_aux_item_lens = False
         manager._dcp_pack_buffers = None
         manager._dcp_pack_max_tokens = None
         manager._draft_peer_gather = gather
@@ -426,14 +453,16 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         manager.failure_records = {}
         manager.transfer_queues = [queue.Queue()]
         manager._registered_pack_buffers = {}
-        manager.engine = SimpleNamespace(
-            batch_register=MagicMock(return_value=0),
-            batch_deregister=MagicMock(return_value=0),
+        manager.copy_transport = CopyTransport(sources, destinations)
+        manager.engine = engine_writes(manager.copy_transport)
+        attach_mooncake_transport(
+            manager, manager.engine, kv=manager.kv_args.kv_data_ptrs, sessions=()
         )
+        manager.engine.batch_register = MagicMock(return_value=None)
+        manager.engine.batch_deregister = MagicMock(return_value=0)
         manager.server_socket = None
         manager.bootstrap_port = 30000
         manager._send_multipart_locked = MagicMock()
-        manager._transfer_data = CopyTransport(sources, destinations)
         return manager
 
     def _session(self, decode_rank):
@@ -454,6 +483,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
                 f"{len(decode_buffers)}Q", *(b.ctypes.data for b in decode_buffers)
             ),
             b"",
+            b"",  # optional aux item lengths
             pack_int_lists([], "Q"),
             str(decode_rank).encode(),
             str(decode_tp).encode(),
@@ -468,6 +498,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
             str(decode_rank % self.dcp_size).encode(),
             b"",
             struct.pack(f"{len(dst_item_lens)}Q", *dst_item_lens),
+            b"0",  # uncollapsed draft rows
             b"page",
         ]
         messages = iter([message])
@@ -493,6 +524,25 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
             for thread in manager._worker_threads:
                 thread.join(timeout=5)
         self.assertIn(self._session(decode_rank), manager.decode_kv_args_table)
+        return message
+
+    def test_page_layout_survives_legacy_and_versioned_registration(self):
+        self._cluster = cluster = self._build(4, 2)
+        manager = cluster.managers[0]
+        with get_context().override_server_args(chunked_prefill_size=5):
+            frames = self._register(manager, 0, 2, cluster.decode_buffers[0])
+        info = legacy.parse_register(frames)
+        self.assertEqual(info.dcp_kv_layout, "page")
+        info.num_draft_entries = 2
+        info.dst_needs_full_draft_kv = False
+        self.assertEqual(legacy.parse_register(legacy.encode_register(info)), info)
+        body, blobs = v1.encode_register(info, transport_ver=2)
+        self.assertEqual(
+            v1.parse_register(Inbound(WireVersion(1, 2), body, blobs)), info
+        )
+        with self.assertRaisesRegex(ValueError, "page"):
+            v1.encode_register(info, transport_ver=1)
+        self.assertEqual(legacy.parse_register(frames[:22]).dcp_kv_layout, "token")
 
     def _pack_buffer(self, size_bytes, *args, **kwargs):
         buffer = _host_pack_buffer(size_bytes)
@@ -622,7 +672,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
                             * self.target_width
                             + self.num_tokens * dst_width * self.num_draft
                         )
-                    self.assertEqual(manager._transfer_data.bytes_sent, expected_bytes)
+                    self.assertEqual(manager.copy_transport.bytes_sent, expected_bytes)
                 # The 8-row pack window splits each 12/10-token chunk in two.
                 self.assertEqual(launches, [8, 4, 8, 2] * decode_tp)
 
@@ -645,7 +695,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         ):
             self._drain(sender)
         self.assertEqual(launches, [])
-        self.assertGreater(sender._transfer_data.bytes_sent, 0)
+        self.assertGreater(sender.copy_transport.bytes_sent, 0)
         for destination in cluster.decode_buffers[0][1:]:
             self.assertTrue((destination == 0xEE).all())
         self.assertEqual(sender.request_status[self.room], KVPoll.Failed)
@@ -659,7 +709,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         sender = cluster.managers[0]
         self._enqueue(sender, 0)
         with (
-            patch.object(sender, "_transfer_data", return_value=1),
+            patch.object(sender.engine, "batch_transfer_sync", return_value=1),
             patch.object(sender, "_wait_for_draft_peers") as wait,
         ):
             self._drain(sender)
@@ -683,7 +733,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         polls = []
 
         def peer_scheduler_syncs_forward(_):
-            polls.append((list(launches), sender._transfer_data.bytes_sent))
+            polls.append((list(launches), sender.copy_transport.bytes_sent))
             for manager in cluster.managers:
                 manager.mark_prefill_forward_synced()
 
@@ -822,14 +872,19 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
                     "No valid KV registration", sender.failure_records[self.room]
                 )
                 self.assertTrue(sender._transfer_lifetime.is_drained(self.room))
-                self.assertEqual(sender._transfer_data.bytes_sent, 0)
+                self.assertEqual(sender.copy_transport.bytes_sent, 0)
 
     def test_pack_registration_rolls_back_and_can_retry(self):
         self._cluster = cluster = self._build(4, 2)
         manager = cluster.managers[0]
         info = self._registration_info(2, self.draft_src_width * 2)
         manager.transfer_queues *= 2
-        manager.engine.batch_register.side_effect = [0, -7, 0, 0]
+        manager.engine.batch_register.side_effect = [
+            None,
+            RuntimeError("registration failed (ret=-7)"),
+            None,
+            None,
+        ]
         with (
             get_context().override_server_args(chunked_prefill_size=5),
             patch(
@@ -847,6 +902,20 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
             self.assertEqual(manager._registered_pack_buffers, {})
             self.assertEqual(manager._resolve_draft_peer_ranks(info), [0, 1])
             self.assertEqual(len(manager._draft_pack_buffers), 2)
+
+    def test_rollback_holds_pack_until_engine_confirms_deregistration(self):
+        self._cluster = self._build(4, 2)
+        manager = self._cluster.managers[0]
+        first, second = _host_pack_buffer(64), _host_pack_buffer(64)
+        manager.engine.batch_register.side_effect = [None, RuntimeError("register")]
+        manager.engine.batch_deregister.side_effect = [-1, 0]
+        with self.assertLogs("sglang.srt.disaggregation.mooncake.conn", "ERROR"):
+            with self.assertRaisesRegex(RuntimeError, "register"):
+                manager._register_pack_buffers([first, second])
+        self.assertEqual(manager._registered_pack_buffers, {first.get_ptr(): first})
+        manager._release_pack_buffers([first.get_ptr()])
+        self.assertEqual(manager._registered_pack_buffers, {})
+        self.assertEqual(manager.engine.batch_deregister.call_count, 2)
 
     def test_partial_ipc_open_rolls_back_new_peers(self):
         cluster = self._build(4, 1)

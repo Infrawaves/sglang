@@ -11,15 +11,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Token filters for CPU masks and accelerator torch fallbacks.
-
-CPU masks use a shared NumPy view to avoid per-token tensor operations.
-"""
+"""Token filters for CPU masks and accelerator torch fallbacks."""
 
 import ctypes
+from functools import lru_cache
 from typing import List
 
 import torch
+
+
+@lru_cache(maxsize=128)
+def _cached_cpu_filter(width: int, token_ids: tuple[int, ...], is_allowed: bool):
+    mask = torch.full(
+        (1, width), 0 if is_allowed else -1, dtype=torch.int32, device="cpu"
+    )
+    set_token_filter_torch(mask, token_ids, 0, is_allowed, reset_vocab_mask=False)
+    return mask[0]
 
 
 def set_token_filter_torch(
@@ -29,10 +36,16 @@ def set_token_filter_torch(
     is_allowed: bool = True,
     reset_vocab_mask: bool = True,
 ):
-    if vocab_mask.device.type == "cpu":
-        row = vocab_mask.numpy()[batch_idx]
+    if vocab_mask.device.type == "cpu" and vocab_mask.dtype == torch.int32:
         if reset_vocab_mask:
-            row.fill(-1 if not is_allowed else 0)
+            # Copy out so request masks never alias the cached row.
+            vocab_mask[batch_idx].copy_(
+                _cached_cpu_filter(vocab_mask.shape[-1], tuple(token_ids), is_allowed)
+            )
+            return
+
+        # A shared NumPy view avoids tensor indexing for each partial update.
+        row = vocab_mask.numpy()[batch_idx]
         for token_id in token_ids:
             element_idx, bit_idx = divmod(token_id, 32)
             bitmask = ctypes.c_int32(1 << bit_idx).value

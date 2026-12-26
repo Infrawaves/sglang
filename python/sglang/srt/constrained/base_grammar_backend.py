@@ -19,7 +19,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -28,7 +28,6 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
-    get_resources,
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
@@ -63,6 +62,11 @@ class BaseGrammarObject:
         self.grammar_stats = None
         self.current_token = None
 
+    def __repr__(self):
+        # Req.__repr__ prints the grammar, and rank consensus checks compare
+        # those reprs across ranks; the default repr carries a per-process address.
+        return f"{type(self).__name__}()"
+
     def maybe_init_reasoning(self, reasoning: bool):
         pass
 
@@ -74,6 +78,11 @@ class BaseGrammarObject:
 
     def rollback(self, k: int):
         raise NotImplementedError()
+
+    def try_accept_tokens(self, tokens: List[int]) -> bool:
+        """Accept all of ``tokens`` if the grammar allows them; otherwise leave the
+        state untouched and return False. Backends that cannot probe return False."""
+        return False
 
     def is_terminated(self):
         return False
@@ -110,6 +119,12 @@ class BaseGrammarObject:
     def copy(self) -> "BaseGrammarObject":
         return self
 
+    def memory_size_bytes(self) -> Optional[int]:
+        """Approximate host memory held by the compiled artifact behind this
+        grammar, or None when the backend cannot report it (the cache then
+        charges ``BaseGrammarBackend.NOMINAL_GRAMMAR_BYTES``)."""
+        return None
+
     @property
     def finished(self):
         return self._finished
@@ -117,34 +132,6 @@ class BaseGrammarObject:
     @finished.setter
     def finished(self, finished):
         self._finished = finished
-
-    def try_jump_forward(self, tokenizer) -> Optional[Tuple[List[int], str]]:
-        """
-        Try to jump forward in the grammar.
-
-        Returns:
-            A jump forward helper which may be used in `jump_forward_str_state`.
-            None if the jump forward is not possible.
-        """
-        raise NotImplementedError()
-
-    def jump_forward_str_state(self, helper: Tuple[List[int], str]) -> Tuple[str, int]:
-        """
-        Jump forward for the grammar.
-
-        Returns:
-            A tuple of the jump forward string and the next state of the grammar
-            (which can be used in `jump_and_retokenize` if needed).
-        """
-        raise NotImplementedError()
-
-    def jump_and_retokenize(
-        self, old_output_ids: List[int], new_output_ids: List[int], next_state: int
-    ) -> None:
-        """
-        Jump forward occurs, and update the grammar state if needed.
-        """
-        raise NotImplementedError()
 
 
 class GrammarMask(NamedTuple):
@@ -199,25 +186,36 @@ class InvalidGrammarObject(BaseGrammarObject):
     def __repr__(self):
         return f"InvalidGrammarObject(error_message={self.error_message!r})"
 
+    def memory_size_bytes(self) -> int:
+        # The scheduler caches failed compilations too, so a stream of distinct
+        # invalid grammars must still count against the budget.
+        return len(self.error_message.encode("utf-8", "replace"))
+
 
 class BaseGrammarBackend:
     _enable_strict_thinking: bool = False
-    max_cache_size: int = -1
 
-    def __init__(self):
+    # Bound both entry count and bytes. Small grammars can hit the count
+    # first, while large schemas can exhaust the byte budget in a few entries.
+    # xgrammar's ``memory_size_bytes`` undercounts the RSS a compiled grammar
+    # adds, so the real footprint can exceed the budget by a few times.
+    # In-flight requests keep their own ``copy()`` of a grammar, so evicting an
+    # entry is safe.
+    DEFAULT_CACHE_LIMIT_BYTES = 1 << 30
+    # Charged per entry when the backend has no size API (outlines, llguidance).
+    NOMINAL_GRAMMAR_BYTES = 1 << 20
+
+    def __init__(self, cache_limit_bytes: Optional[int] = None):
         self.executor = ThreadPoolExecutor()
+        if cache_limit_bytes is None:
+            cache_limit_bytes = self.DEFAULT_CACHE_LIMIT_BYTES
+        # Zero entries disables caching. Negative removes the count limit.
+        self.max_cache_size = envs.SGLANG_GRAMMAR_CACHE_MAX_SIZE.get()
+        # <= 0 disables only the byte bound.
+        self.cache_limit_bytes = int(cache_limit_bytes)
         self.cache: OrderedDict[Tuple[str, str], BaseGrammarObject] = OrderedDict()
-        self.max_cache_size: int = envs.SGLANG_GRAMMAR_CACHE_MAX_SIZE.get()
-
-    def initialize_vocab_mask_buffer(
-        self,
-        name: str,
-        vocab_size: int,
-        max_rows: int,
-        device,
-    ) -> Optional[torch.Tensor]:
-        """Initialize a reusable mask buffer when supported by the backend."""
-        return None
+        self._cache_entry_bytes: Dict[Tuple[str, str], int] = {}
+        self.cache_size_bytes = 0
 
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
         logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
@@ -233,9 +231,10 @@ class BaseGrammarBackend:
         *,
         input_ids: Sequence[int],
         thinking_budget: Optional[int],
+        answer_frame: Optional[str] = None,
     ) -> Tuple[str, str]:
-        """Cache key for this request's grammar; may depend on how the prompt ends
-        and on the request's thinking budget."""
+        """Cache key for this request's grammar; may depend on how the prompt ends,
+        on the request's thinking budget, and on its answer frame mode."""
         return key
 
     def reserve_framing_tokens(self, token_ids: Sequence[int]) -> None:
@@ -310,69 +309,69 @@ class BaseGrammarBackend:
     ) -> Tuple[BaseGrammarObject | Future[BaseGrammarObject], bool]:
         value = self.cache.get(key)
         if value:
-            self.cache.move_to_end(key)
+            self.cache.move_to_end(key)  # mark as most recently used
             copied_value = value.copy()
             copied_value.maybe_init_reasoning(require_reasoning)
             return copied_value, True
         value = self.executor.submit(self._init_value_dispatch, key, require_reasoning)
         return value, False
 
-    def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject):
+    @staticmethod
+    def key_bytes(key: Tuple[str, str]) -> int:
+        """Bytes the cache holds for the key itself (the schema / regex /
+        EBNF text); for an InvalidGrammarObject this is most of the entry."""
+        return sum(len(str(part).encode("utf-8", "replace")) for part in key)
+
+    def _charge_bytes(self, key: Tuple[str, str], value: BaseGrammarObject) -> int:
+        size = value.memory_size_bytes()
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            size = self.NOMINAL_GRAMMAR_BYTES
+        return size + self.key_bytes(key)
+
+    def _over_budget(self) -> bool:
+        return (
+            0 < self.cache_limit_bytes < self.cache_size_bytes
+            or 0 < self.max_cache_size < len(self.cache)
+        )
+
+    def set_cache(
+        self,
+        key: Tuple[str, str],
+        value: BaseGrammarObject,
+        *,
+        charge_bytes: Optional[int] = None,
+    ):
         if self.max_cache_size == 0:
             return
+        if key in self._cache_entry_bytes:
+            self.cache_size_bytes -= self._cache_entry_bytes[key]
         self.cache[key] = value
         self.cache.move_to_end(key)
-        if self.max_cache_size > 0:
-            while len(self.cache) > self.max_cache_size:
-                self.cache.popitem(last=False)
+        size = self._charge_bytes(key, value) if charge_bytes is None else charge_bytes
+        self._cache_entry_bytes[key] = size
+        self.cache_size_bytes += size
+        # The entry just inserted always stays, so an immediately repeated
+        # grammar still hits even when it alone exceeds the budget.
+        while len(self.cache) > 1 and self._over_budget():
+            evicted_key = next(iter(self.cache))
+            self.discard_cache(evicted_key)
+            logger.debug(
+                "Grammar cache over budget (%d bytes, %d entries); evicted %s grammar",
+                self.cache_limit_bytes,
+                self.max_cache_size,
+                evicted_key[0],
+            )
+
+    def discard_cache(self, key: Tuple[str, str]) -> None:
+        """Drop one entry (if present) and release its share of the budget."""
+        if key in self.cache:
+            del self.cache[key]
+            self.cache_size_bytes -= self._cache_entry_bytes.pop(key, 0)
 
     def reset(self):
         self.cache.clear()
-
-
-def register_vocab_mask_buffer(
-    name: str, vocab_mask: torch.Tensor, max_rows: int
-) -> torch.Tensor:
-    """Register a fixed-capacity mask buffer, preserving an equivalent one."""
-    if max_rows <= 0:
-        raise ValueError(f"Grammar mask max_rows must be positive, got {max_rows}")
-    if vocab_mask.ndim == 0 or vocab_mask.shape[0] != max_rows:
-        raise ValueError(
-            f"Grammar mask buffer {name!r} must have {max_rows} rows, "
-            f"got shape {tuple(vocab_mask.shape)}"
-        )
-
-    buffers = get_resources().buffers
-    existing = buffers.get(name)
-    if existing is not None:
-        if (
-            existing.shape != vocab_mask.shape
-            or existing.dtype != vocab_mask.dtype
-            or existing.device != vocab_mask.device
-        ):
-            raise RuntimeError(
-                f"Grammar mask buffer {name!r} was already initialized as "
-                f"{tuple(existing.shape)}, {existing.dtype}, {existing.device}; "
-                f"new buffer is {tuple(vocab_mask.shape)}, {vocab_mask.dtype}, "
-                f"{vocab_mask.device}"
-            )
-        return existing
-
-    buffers[name] = vocab_mask
-    return vocab_mask
-
-
-def get_vocab_mask_buffer(name: str, rows: int) -> Optional[torch.Tensor]:
-    """Return the active rows of a registered mask buffer, if available."""
-    vocab_mask = get_resources().buffers.get(name)
-    if vocab_mask is None:
-        return None
-    if rows > vocab_mask.shape[0]:
-        raise ValueError(
-            f"Grammar batch needs {rows} mask rows, exceeding initialized "
-            f"capacity {vocab_mask.shape[0]} for {name!r}"
-        )
-    return vocab_mask[:rows]
+        self._cache_entry_bytes.clear()
+        self.cache_size_bytes = 0
 
 
 def register_grammar_backend(name, init_func):

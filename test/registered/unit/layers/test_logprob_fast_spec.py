@@ -6,7 +6,6 @@ inference, ``token_ids_logprobs``, ``max_k > 16`` small-``R`` fallback,
 ``max_k > 32``), and end-to-end ``compute_spec_logprobs`` parity.
 """
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,6 +20,8 @@ from sglang.srt.layers.logprob_processor import (
     _can_use_fast_spec_logprobs,
     compute_spec_logprobs,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,7 +41,7 @@ def _make_spec_batch(
         seq_lens=torch.ones(bs, dtype=torch.int32),
         sampling_info=SimpleNamespace(
             temperatures=temperatures,
-            is_all_greedy=is_all_greedy,
+            facts=SamplingFacts(all_greedy=is_all_greedy),
         ),
         top_logprobs_nums=top_logprobs_nums,
         token_ids_logprobs=token_ids_logprobs,
@@ -99,6 +100,9 @@ def _assert_spec_outputs_match(
         test.assertIsNone(got_out.next_token_top_logprobs_idx, msg)
         return
 
+    if len(set(top_nums_expanded)) == 1:
+        test.assertIsInstance(got_out.next_token_top_logprobs_val, torch.Tensor)
+        test.assertIsInstance(got_out.next_token_top_logprobs_idx, torch.Tensor)
     test.assertEqual(
         len(got_out.next_token_top_logprobs_val), len(top_nums_expanded), msg
     )
@@ -146,8 +150,8 @@ class TestFastSpecLogprobs(CustomTestCase):
         self.assertLessEqual(_SPEC_FUSED_MAX_K, FUSED_LOGPROBS_MAX_K)
         self.assertLessEqual(_SPEC_FUSED_MAX_COLS, _FUSED_MAX_COLS)
         self.assertTrue(callable(fused_row_logprobs))
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SGLANG_ENABLE_FAST_SPEC_LOGPROBS", None)
+        with envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(True):
+            envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.clear()
             self.assertFalse(envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.get())
 
     def test_can_use_fast_spec_logprobs_guards(self):
@@ -161,7 +165,7 @@ class TestFastSpecLogprobs(CustomTestCase):
         small_temps = SimpleNamespace(device=dev, numel=lambda: 2)
         large_temps = SimpleNamespace(device=dev, numel=lambda: 20)
 
-        with patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "1"}):
+        with envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(True):
             # 0 <= k <= 16: allowed for any R.
             for k in (0, 8, 12, 16):
                 self.assertTrue(
@@ -282,7 +286,7 @@ class TestFastSpecLogprobs(CustomTestCase):
                     )
                 )
 
-        with patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "0"}):
+        with envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(False):
             self.assertFalse(
                 _can_use_fast_spec_logprobs(
                     small_cuda,
@@ -316,10 +320,10 @@ class TestFastSpecLogprobs(CustomTestCase):
         batch = _make_spec_batch(bs, temperatures=temps, top_logprobs_nums=[4, 0])
         out_fast = LogitsProcessorOutput(next_token_logits=logits)
         out_eager = LogitsProcessorOutput(next_token_logits=logits)
-        with patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "0"}):
-            compute_spec_logprobs(batch, out_eager, predict, chain_stride=stride)
+        with envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(False):
+            compute_spec_logprobs(batch, out_eager, logits, predict, stride)
         with (
-            patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "1"}),
+            envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(True),
             patch(
                 "sglang.srt.layers.logprob_processor._can_use_fast_spec_logprobs",
                 return_value=True,
@@ -329,9 +333,16 @@ class TestFastSpecLogprobs(CustomTestCase):
                 side_effect=fake_fused,
             ) as mock_fused,
         ):
-            compute_spec_logprobs(
-                batch, out_fast, predict.view(bs, stride), chain_stride=stride
+            accept_lens = torch.full((bs,), stride, dtype=torch.int32)
+            tokens = predict.view(bs, stride)
+            accept = BlockAccept(
+                tokens=tokens,
+                accept_lens=accept_lens,
+                num_correct_drafts=accept_lens - 1,
+                bonus_tokens=tokens[:, -1],
+                new_seq_lens=batch.seq_lens + accept_lens,
             )
+            accept.compute_logprobs(batch, out_fast)
             mock_fused.assert_called_once()
         flat_t = temps.repeat_interleave(stride, dim=0).squeeze(1)
         _, _, _, all_lp = _eager_reference(logits, predict, flat_t, 4)
@@ -342,13 +353,13 @@ class TestFastSpecLogprobs(CustomTestCase):
         # 2) SGLANG_ENABLE_FAST_SPEC_LOGPROBS=0 bypasses fast path even on CUDA.
         out_off = LogitsProcessorOutput(next_token_logits=logits)
         with (
-            patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "0"}),
+            envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(False),
             patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
             patch(
                 "sglang.srt.layers.logprob_processor._compute_spec_logprobs_fast"
             ) as mock_fast,
         ):
-            compute_spec_logprobs(batch, out_off, predict, chain_stride=stride)
+            compute_spec_logprobs(batch, out_off, logits, predict, stride)
             mock_fast.assert_not_called()
 
         # 3) token_ids_logprobs bypasses fast path even if logits claim CUDA.
@@ -360,13 +371,13 @@ class TestFastSpecLogprobs(CustomTestCase):
         )
         out_tids = LogitsProcessorOutput(next_token_logits=logits)
         with (
-            patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "1"}),
+            envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(True),
             patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
             patch(
                 "sglang.srt.layers.logprob_processor._compute_spec_logprobs_fast"
             ) as mock_fast,
         ):
-            compute_spec_logprobs(batch_tids, out_tids, predict, chain_stride=stride)
+            compute_spec_logprobs(batch_tids, out_tids, logits, predict, stride)
             mock_fast.assert_not_called()
         self.assertEqual(len(out_tids.next_token_token_ids_logprobs_val), bs * stride)
 
@@ -533,9 +544,9 @@ class TestFastSpecLogprobs(CustomTestCase):
                     [n for n in top_nums for _ in range(stride)] if max_k > 0 else None
                 )
                 for is_greedy, orig_env in (
-                    (False, "0"),
-                    (True, "0"),
-                    (False, "1"),
+                    (False, False),
+                    (True, False),
+                    (False, True),
                 ):
                     batch = _make_spec_batch(
                         bs,
@@ -545,27 +556,17 @@ class TestFastSpecLogprobs(CustomTestCase):
                     )
                     ref_out = LogitsProcessorOutput(next_token_logits=logits)
                     got_out = LogitsProcessorOutput(next_token_logits=logits)
-                    with patch.dict(
-                        os.environ,
-                        {
-                            "SGLANG_RETURN_ORIGINAL_LOGPROB": orig_env,
-                            "SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "0",
-                        },
+                    with (
+                        envs.SGLANG_RETURN_ORIGINAL_LOGPROB.override(orig_env),
+                        envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(False),
                     ):
-                        compute_spec_logprobs(
-                            batch, ref_out, predict, chain_stride=stride
-                        )
-                    with patch.dict(
-                        os.environ,
-                        {
-                            "SGLANG_RETURN_ORIGINAL_LOGPROB": orig_env,
-                            "SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "1",
-                        },
+                        compute_spec_logprobs(batch, ref_out, logits, predict, stride)
+                    with (
+                        envs.SGLANG_RETURN_ORIGINAL_LOGPROB.override(orig_env),
+                        envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(True),
                     ):
-                        compute_spec_logprobs(
-                            batch, got_out, predict, chain_stride=stride
-                        )
-                    skip_temp = is_greedy or orig_env == "1"
+                        compute_spec_logprobs(batch, got_out, logits, predict, stride)
+                    skip_temp = is_greedy or orig_env
                     flat_t = (
                         None
                         if skip_temp
@@ -594,8 +595,8 @@ class TestFastSpecLogprobs(CustomTestCase):
                 top_logprobs_nums=[8, 0],
             )
             got_out = LogitsProcessorOutput(next_token_logits=bf16_logits)
-            with patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "1"}):
-                compute_spec_logprobs(batch, got_out, bf16_predict, chain_stride=5)
+            with envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(True):
+                compute_spec_logprobs(batch, got_out, bf16_logits, bf16_predict, 5)
             self.assertEqual(got_out.next_token_logprobs.dtype, torch.float32)
             scaled64 = (
                 bf16_logits.double()
@@ -629,10 +630,15 @@ class TestFastSpecLogprobs(CustomTestCase):
         batch = _make_spec_batch(bs, temperatures=temps, top_logprobs_nums=top_nums)
         ref_out = LogitsProcessorOutput(next_token_logits=logits)
         got_out = LogitsProcessorOutput(next_token_logits=logits)
-        with patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "0"}):
-            compute_spec_logprobs(batch, ref_out, predict, accept_index=accept_index)
-        with patch.dict(os.environ, {"SGLANG_ENABLE_FAST_SPEC_LOGPROBS": "1"}):
-            compute_spec_logprobs(batch, got_out, predict, accept_index=accept_index)
+        accept = TreeAccept(
+            tokens=predict,
+            accept_lens=(accept_index >= 0).sum(dim=1),
+            accept_index=accept_index,
+        )
+        with envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(False):
+            accept.compute_logprobs(batch, ref_out)
+        with envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.override(True):
+            accept.compute_logprobs(batch, got_out)
         flat_idx = accept_index.long().reshape(-1)
         flat_t = temps.repeat_interleave(max_accept, dim=0).squeeze(1)
         _, _, _, all_lp = _eager_reference(

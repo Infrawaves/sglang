@@ -41,6 +41,10 @@ from sglang.srt.managers.mm_utils import (  # noqa: E402
 )
 from sglang.srt.managers.req_types import MultimodalProcessorOutput  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
+from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
+    IndexedReqList,
+    ListKind,
+)
 from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ReqState,
     TokenizerManager,
@@ -49,6 +53,7 @@ from sglang.srt.multimodal.demand_preprocess import (  # noqa: E402
     DemandImageSources,
     ImageDemandStatus,
 )
+from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.utils.network import await_zmq_send  # noqa: E402
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
@@ -329,11 +334,13 @@ def test_images_ready_remote_rank_error_releases_local_items():
 
 def test_failed_request_missing_from_the_waiting_queue_is_logged():
     scheduler = _scheduler()
-    scheduler.disaggregation_mode = DisaggregationMode.PREFILL
-    scheduler.waiting_queue = SimpleNamespace(take=Mock(return_value=[]))
+    scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
     req = _registered(scheduler)
 
-    with patch("sglang.srt.managers.scheduler.logger") as logger:
+    with (
+        get_context().override_server_args(disaggregation_mode="prefill"),
+        patch("sglang.srt.managers.scheduler.logger") as logger,
+    ):
         scheduler._abort_demand_image_failures([req])
 
     logger.warning.assert_called_once()

@@ -25,7 +25,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=60, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=51, stage="extra-b", runner_config="8-gpu-h200")
 
 TOPK = 2048
 PAGE_SIZE = 64
@@ -65,12 +65,14 @@ def _rows(kind: str, seed: int) -> list[torch.Tensor]:
             torch.randint(0, 200, (32768 - 100 * i,), generator=g).float() / 8
             for i in range(4)
         ]
-    if kind == "periodic":
-        # one rank owns the whole top-k: its candidates cannot certify it
+    if kind.startswith("periodic"):
+        # one, two or three ranks own the whole top-k: their candidates cannot
+        # certify it (up to two take the register fallback, three the union)
+        owners = {"periodic": (3,), "periodic2": (3, 5), "periodic3": (2, 3, 5)}[kind]
         rows = []
         for n in (65536, 20000):
             base = torch.randn(8, generator=g)
-            base[3] += 10
+            base[list(owners)] += 10
             # distinct scores keep the local top-k exact, so only the merge is tested
             rows.append(
                 base.repeat(n // 8 + 1)[:n] + 4.0 * torch.randperm(n, generator=g) / n
@@ -184,7 +186,8 @@ class _Case:
 
 @pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.parametrize(
-    "kind", ["random", "ties", "periodic", "signed_zeros", "short"]
+    "kind",
+    ["random", "ties", "periodic", "periodic2", "periodic3", "signed_zeros", "short"],
 )
 @torch.inference_mode()
 def test_dcp_topk_merge(kind: str, ordered: bool) -> None:
@@ -192,8 +195,8 @@ def test_dcp_topk_merge(kind: str, ordered: bool) -> None:
     position, as SGLANG_ENABLE_DSA_CANONICAL_TOPK selects."""
     merge = _init_once()[ordered]
     world, rank = ps._WORLD.world_size, ps._WORLD.rank_in_group
-    if world != 8:
-        pytest.skip("the merge needs 8 ranks")
+    if world not in (2, 4, 8):
+        pytest.skip("the merge needs 2, 4 or 8 ranks")
     if merge is None:
         pytest.skip("multimem multicast unavailable")
     span = PAGE_SIZE * world
@@ -205,8 +208,8 @@ def test_dcp_topk_merge(kind: str, ordered: bool) -> None:
         bad = case.failures(rank, ordered)
         assert _all_ranks_ok(not bad), bad or "failed on another rank"
         fell_back = merge.fallback[: case.rows].tolist()
-        if kind == "periodic":
-            assert all(fell_back), fell_back
+        if kind.startswith("periodic"):
+            assert world != 8 or all(fell_back), fell_back
         elif kind in ("random", "short"):
             assert not any(fell_back), fell_back
 
@@ -223,4 +226,4 @@ def test_dcp_topk_merge(kind: str, ordered: bool) -> None:
 
 
 if __name__ == "__main__":
-    multigpu_pytest_main(__name__, __file__, num_gpus=(8,))
+    multigpu_pytest_main(__name__, __file__, num_gpus=(2, 4, 8))

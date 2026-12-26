@@ -355,6 +355,7 @@ mod tests {
                 decode_policy: Default::default(),
                 dp_aware: false,
                 dp_rank_policy: Default::default(),
+                decode_dp_rank_policy: None,
                 load_based_metric: Default::default(),
                 load_based_token_gate: Default::default(),
                 bucket_config: None,
@@ -572,6 +573,58 @@ mod tests {
             "expected LoadBasedPolicy debug repr, got: {dbg}",
         );
         assert!(p.needs_load_snapshot());
+    }
+
+    #[test]
+    fn configured_token_policies_apply_both_inclusive_gates() {
+        use clap::Parser;
+        let model = ModelId("modelA".into());
+        let ctx = SelectionContext::new(&model, None);
+        for policy in [
+            "load_based",
+            "fused_score --fuse load_based",
+            "score_policy --fuse load_based",
+            "sticky --sticky-fallback-policy load_based",
+        ] {
+            let args = [
+                "router",
+                "--model-id",
+                "modelA",
+                "--worker-urls",
+                "http://localhost:30000",
+                "--load-based-metric",
+                "tokens",
+                "--policy",
+            ];
+            let cli = crate::config::Cli::try_parse_from(
+                args.into_iter().chain(policy.split_whitespace()),
+            )
+            .unwrap();
+            assert_eq!(
+                cli.routing.chat_routing,
+                crate::config::ChatRoutingKind::Legacy
+            );
+            let cfg = cli.into_config().unwrap();
+            let selector = build_registry_with_defaults(&cfg)
+                .unwrap()
+                .get(&model)
+                .unwrap();
+            assert!(selector.needs_token_count());
+            for (extra_requests, extra_tokens, winner) in
+                [(8, 16_384, 1), (8, 16_385, 0), (9, 16_385, 1)]
+            {
+                let ws = [worker("w0"), worker("w1")];
+                let _short: Vec<_> = (0..=extra_requests)
+                    .map(|_| ws[0].timestamped_load_guard(1))
+                    .collect();
+                let _long = ws[1].timestamped_load_guard(1 + extra_requests + extra_tokens);
+                assert_eq!(
+                    selector.select(&ws, &ctx).unwrap().id,
+                    ws[winner].id,
+                    "{policy}: request gap {extra_requests}, token gap {extra_tokens}"
+                );
+            }
+        }
     }
 
     #[test]

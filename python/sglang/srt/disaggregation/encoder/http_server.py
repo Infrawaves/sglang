@@ -18,16 +18,16 @@ from http import HTTPStatus
 from itertools import count
 from typing import Annotated, List, Optional
 
-import orjson
+import meteorjson
 import requests as http_requests
 import uvicorn
 import zmq
 from fastapi import Body, FastAPI, Request
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
-from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.disaggregation.encoder.flow_control import (
     OVERLOAD_HEADER,
     MediaReservation,
@@ -35,6 +35,7 @@ from sglang.srt.disaggregation.encoder.flow_control import (
     WindowFull,
 )
 from sglang.srt.disaggregation.encoder.runtime import (
+    MINIMUM_PNG_PICTURE_BASE64,
     DPDispatcher,
     EncoderRuntime,
     EncoderScheduler,
@@ -46,11 +47,11 @@ from sglang.srt.disaggregation.encoder.runtime import (
     validate_encode_request,
 )
 from sglang.srt.disaggregation.encoder.server import (
-    EncoderProfiler,
     MMEncoder,
     MMError,
 )
 from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin
+from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     ProfileReq,
@@ -69,10 +70,9 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import (
-    add_prometheus_middleware,
-    configure_logger,
-)
+from sglang.srt.utils import configure_logger
+from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
@@ -90,9 +90,6 @@ _LOAD_PUB_TOPIC = b"encoder_load"
 _LOAD_PUB_DEBOUNCE_S = 0.01
 _LOAD_PUB_HEARTBEAT_S = 0.5
 _LOAD_PUB_HWM = 16
-
-# Minimal 32x32 black PNG for health check dummy encode
-MINIMUM_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAbUlEQVRYhe3VsQ2AMAxE0Y/lIgNQULD/OqyCMgCihCKSG4yRuKuiNH6JLsoEbMACOGBcua9HOR7Y6w6swBwMy0qLTpkeI77qdEBpBFAHBBDAGH8WrwJKI4AAegUCfAKgEgpQDvh3CR3oQCuav58qlAw73kKCSgAAAABJRU5ErkJggg=="
 
 # Minimal WAV: 16kHz mono 16-bit PCM, 160 samples (0.01s) of silence
 MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
@@ -227,7 +224,7 @@ class EncoderLoadPublisher:
                 (
                     _LOAD_PUB_TOPIC,
                     payload["seq"].to_bytes(8, "big"),
-                    orjson.dumps(payload),
+                    meteorjson.dumps(payload),
                 ),
                 flags=zmq.NOBLOCK,
             )
@@ -342,10 +339,6 @@ def _healthy_response() -> Response:
     return ORJSONResponse(content=_load_snapshot(), status_code=200)
 
 
-def is_health_check_request(rid: Optional[str]) -> bool:
-    return isinstance(rid, str) and rid.startswith(HEALTH_CHECK_RID_PREFIX)
-
-
 @contextlib.asynccontextmanager
 async def _lifespan(app: FastAPI):
     global _load_publisher, _binary_ingress
@@ -398,6 +391,8 @@ async def _lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=_lifespan, **fastapi_telemetry_disabled_kwargs())
+# Peers call the data routes without a key, so only the admin levels are enforced here.
+add_api_key_middleware(app, get_keys=lambda: (None, get_serving().admin_api_key))
 
 
 _register_stop_event: Optional[threading.Event] = None
@@ -1237,8 +1232,6 @@ async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = Non
     req.req_type = ProfileReqType.START_PROFILE
     for socket in send_sockets:
         sock_send(socket, req)
-    if encoder.profiler is None:
-        encoder.profiler = EncoderProfiler(encoder.rank)
     ok, msg = encoder.profiler.start(req)
     if ok:
         detail = (
@@ -1261,10 +1254,6 @@ async def stop_profile_async():
         return _summarise_dp_broadcast(results)
     if encoder is None:
         return Response(content="encoder not ready\n", status_code=503)
-    if encoder.profiler is None:
-        return Response(
-            content="profiling not initialized\n", status_code=HTTPStatus.BAD_REQUEST
-        )
     req = ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
     for socket in send_sockets:
         sock_send(socket, req)

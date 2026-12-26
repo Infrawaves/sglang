@@ -1,7 +1,9 @@
+import argparse
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.srt.arg_groups.choices import reject_removed_choice
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import (
     _resolve_dflash_draft_attention_backend,
@@ -51,6 +53,10 @@ class TestOOTDFlashHooks(CustomTestCase):
         args = _make_dflash_args(draft_backend)
         with (
             patch(f"{HOOK_MODULE}.current_platform", platform),
+            patch(
+                f"{HOOK_MODULE}.get_platform",
+                return_value=SimpleNamespace(is_gfx95=False),
+            ),
             patch(f"{HOOK_MODULE}.attention_backends_of", return_value=(None, None)),
         ):
             # Call the resolver directly: the full hook also resolves the
@@ -123,7 +129,7 @@ class TestDFlashDraftBackendResolution(CustomTestCase):
             patch(
                 f"{HOOK_MODULE}.get_platform",
                 return_value=SimpleNamespace(
-                    is_xpu=False, is_hip=False, is_sm100=False
+                    is_xpu=False, is_hip=False, is_sm100=False, is_gfx95=False
                 ),
             ),
             patch(
@@ -131,7 +137,7 @@ class TestDFlashDraftBackendResolution(CustomTestCase):
                 return_value=(target_backend, target_backend),
             ),
             patch(
-                "sglang.srt.utils.hf_transformers.get_config",
+                "sglang.srt.hf_transformers.get_config",
                 return_value=config,
             ),
         ):
@@ -139,24 +145,27 @@ class TestDFlashDraftBackendResolution(CustomTestCase):
         return resolution_result(args, "speculative_draft_attention_backend")
 
     def test_layout_specific_backends(self):
-        self.assertEqual(self._resolve("tokenspeed_mla", mla=True), "tokenspeed_mla")
-        self.assertEqual(self._resolve("tokenspeed_mla", mla=False), "flashinfer")
-        # A DeepSeek target's tokenspeed_mla must not reach a GQA draft.
-        self.assertEqual(
-            self._resolve(None, mla=False, target_backend="tokenspeed_mla"),
-            "flashinfer",
-        )
+        for backend in ("trtllm_mla", "cutedsl_mla"):
+            with self.subTest(backend=backend):
+                self.assertEqual(self._resolve(backend, mla=True), backend)
+                self.assertEqual(self._resolve(backend, mla=False), "flashinfer")
+                self.assertEqual(
+                    self._resolve(None, mla=False, target_backend=backend), "flashinfer"
+                )
         self.assertEqual(self._resolve("trtllm_mha", mla=False), "trtllm_mha")
         self.assertEqual(self._resolve("trtllm_mha", mla=True), "flashinfer")
 
     def test_draft_worker_does_not_inherit_tokenspeed_mla(self):
-        """A GQA DSpark draft inherits its backend in the worker, so an MLA target's
-        tokenspeed_mla must fall back unless the draft names it."""
+        """The removed backend must not leak into a DSpark draft."""
         from sglang.srt.speculative import draft_worker_common as common
 
+        with self.assertRaisesRegex(argparse.ArgumentTypeError, "cutedsl_mla"):
+            reject_removed_choice("speculative_draft_attention_backend")(
+                "tokenspeed_mla"
+            )
         target = ("tokenspeed_mla", "tokenspeed_mla")
         platform = SimpleNamespace(is_xpu=False)
-        for named, expected in ((None, "flashinfer"), ("tokenspeed_mla",) * 2):
+        for named, expected in ((None, "flashinfer"), ("fa3", "fa3")):
             spec = SimpleNamespace(speculative_draft_attention_backend=named)
             with (
                 patch.object(common, "get_spec", return_value=spec),

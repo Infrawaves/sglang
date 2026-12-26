@@ -94,7 +94,7 @@ from sglang.srt.multimodal.processors.kimi_k3 import (  # noqa: E402
 )
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.utils import ImageData  # noqa: E402
+from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -208,6 +208,7 @@ class _HFProcessor:
         self.media_processor = SimpleNamespace(
             media_proc_cfg=dict(_MEDIA_PROC_CFG),
             media_tokens_calculator=self._calc_tokens,
+            preprocess=self._preprocess,
         )
 
     @staticmethod
@@ -218,7 +219,11 @@ class _HFProcessor:
         gh = max(2, (h // 14) // 2 * 2)
         return (gw // 2) * (gh // 2)
 
-    def __call__(self, text, medias=None, **_kwargs):
+    def __call__(self, text, medias=None, **kwargs):
+        return self._preprocess(medias, **kwargs)
+
+    @staticmethod
+    def _preprocess(medias, **_kwargs):
         grids = []
         patches = []
         for media in medias or []:
@@ -718,7 +723,7 @@ def test_video_chunk_local_fallback_decodes_and_marks_video_chunk(monkeypatch):
         proc = _make_k3_processor(language_only=True)
         try:
             with patch(
-                "sglang.srt.utils.common.load_video",
+                "sglang.srt.multimodal.processors.kimi_k3.load_video",
                 side_effect=lambda payload, **_kw: _PyAVDecoder(payload),
             ):
                 meta, demand = await proc.process_mm_metadata_async(
