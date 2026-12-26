@@ -565,13 +565,25 @@ async fn pd_leg_closed_with_a_caller_rid_is_retried_on_another_pair() {
             assert_eq!(retried["rid"], rid, "reorg={reorg}");
         }
         assert_ne!(legs[0]["bootstrap_room"], retried["bootstrap_room"]);
-        let mut rooms = Vec::new();
-        for prefill in &prefills {
-            if hit(prefill) {
-                rooms.push(prefill.captured_json().await["bootstrap_room"].clone());
+        // A mock decode can finish before the detached prefill receives the retry.
+        let start = std::time::Instant::now();
+        loop {
+            let mut rooms = Vec::new();
+            for prefill in &prefills {
+                if hit(prefill) {
+                    rooms.push(prefill.captured_json().await["bootstrap_room"].clone());
+                }
             }
+            if rooms.contains(&retried["bootstrap_room"]) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "missing retry room {} in {rooms:?}, reorg={reorg}, n={n}",
+                retried["bootstrap_room"]
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(rooms.contains(&retried["bootstrap_room"]), "reorg={reorg}");
         assert_eq!(closed_connections(&ctx, &closing_url, "redispatched"), 0);
         assert_eq!(closed_connections(&ctx, &closing_url, "failed"), 1);
     }
