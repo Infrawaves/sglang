@@ -101,6 +101,9 @@ def _source(args, pipe):
     manager._deferred_ack_poisoned_rooms = set()
     manager._staging_outstanding = defaultdict(int)
     manager.request_status = {args.room: KVPoll.Transferring}
+    manager._status_lock = threading.Lock()
+    manager.failure_lock = threading.Lock()
+    manager.failure_records = {}
     manager._zmq_ctx = context
     manager._socket_cache = {}
     manager._monitor_cache = {}
@@ -165,7 +168,10 @@ def _source(args, pipe):
     try:
         while True:
             if abort_socket.poll(10):
-                manager._handle_abort_notification(abort_socket.recv_multipart())
+                body = manager._parse_prefill_inbound(abort_socket.recv_multipart())
+                manager._on_prefill_inbound(body)
+                assert manager.request_status[args.room] == KVPoll.Failed
+                assert args.room in manager.failure_records
                 closed = manager._transfer_lifetime.is_closed(args.room)
                 rejected = not manager._transfer_lifetime.try_acquire(args.room)
                 pipe.send(
@@ -220,11 +226,9 @@ def _probe(args):
     import torch
     import zmq
 
-    from sglang.srt.disaggregation.common.conn import (
-        AbortAck,
-        AbortNotification,
-        CommonKVManager,
-    )
+    from sglang.srt.disaggregation.common import legacy
+    from sglang.srt.disaggregation.common.messages import AbortAck, AbortNotification
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
     from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
         MooncakeTransferEngine,
     )
@@ -235,8 +239,8 @@ def _probe(args):
     destination = _tensor(args, args.destination_gpu, 0x11)
     engine = MooncakeTransferEngine(args.hostname, args.destination_gpu, args.ib_device)
     engine.register(destination.data_ptr(), destination.numel())
-    manager = CommonKVManager.__new__(CommonKVManager)
-    manager.requires_transfer_drain = True
+    manager = MooncakeKVManager.__new__(MooncakeKVManager)
+    manager.enable_deferred_decode_kv_release = True
     manager._deferred_abort_ack_tracker = {}
     manager._deferred_abort_generation = 0
     generation = manager.arm_deferred_abort_room(args.room, None)
@@ -267,6 +271,14 @@ def _probe(args):
             f"Destination does not contain 0x{marker:02x}"
         )
 
+    def accept_ack(parts):
+        expected = AbortAck(args.room, 0, generation)
+        assert parts == legacy.encode(expected), parts
+        body = manager._parse_decode_inbound(parts)
+        assert body == expected, body
+        manager._on_decode_inbound(body)
+        assert manager.is_abort_release_safe(args.room, 1, generation=generation)
+
     def assert_held(stage):
         assert not ack.poll(args.quiet_ms), f"Premature abort ACK at {stage}"
         assert not manager.is_abort_release_safe(args.room, 1, generation=generation), (
@@ -285,12 +297,15 @@ def _probe(args):
             }
         )
         _recv(parent, args.timeout, "before_write")
-        message = AbortNotification(
-            room=args.room,
-            decode_ip="127.0.0.1",
-            decode_port=ack_port,
-            generation=generation,
-        ).to_zmq()
+        # The probe has no /route negotiation, so both peers use legacy frames.
+        message = legacy.encode(
+            AbortNotification(
+                room=args.room,
+                decode_ip="127.0.0.1",
+                decode_port=ack_port,
+                generation=generation,
+            )
+        )
         abort.send_multipart(message)
         cancelled = _recv(parent, args.timeout, "cancelled")
         assert cancelled["closed"] and cancelled["new_admission_rejected"]
@@ -307,10 +322,7 @@ def _probe(args):
         assert ack.poll(int(args.timeout * 1000)), (
             "No ACK after production chunk completion"
         )
-        parts = ack.recv_multipart()
-        assert parts == AbortAck(args.room, 0, generation).to_zmq(), parts
-        manager.note_abort_ack(args.room, 0, generation)
-        assert manager.is_abort_release_safe(args.room, 1, generation=generation)
+        accept_ack(ack.recv_multipart())
         assert _recv(parent, args.timeout, "completed")["drained"]
         observe("drained_ack_received", reuse_allowed=True)
 
@@ -325,7 +337,7 @@ def _probe(args):
         assert ack.poll(int(args.timeout * 1000)), (
             "Duplicate abort was not acknowledged"
         )
-        assert ack.recv_multipart() == parts
+        accept_ack(ack.recv_multipart())
         time.sleep(args.quiet_ms / 1000)
         verify_marker(0x5A)
         observe("reused_as_B", marker="0x5a", unchanged=True)
