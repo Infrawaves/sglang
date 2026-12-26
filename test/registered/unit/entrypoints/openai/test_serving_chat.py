@@ -8987,6 +8987,28 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
         tail = [names[token_id] for token_id in result.prompt_ids[3:]]
         return request, result, call, tail
 
+    def test_continuation_preserves_template_options(self):
+        options = dict(
+            reasoning_effort="minimal",
+            tools=[{"type": "function", "function": {"name": "lookup"}}],
+            tool_choice="none",
+            response_format={"type": "json_object"},
+            chat_template_kwargs={"tokenize": False, "add_generation_prompt": True},
+        )
+        _, _, normal, _ = self._render([self.USER], **options)
+        _, _, partial, _ = self._render(
+            [self.USER, {"role": "assistant", "partial": True, "content": "{"}],
+            **options,
+        )
+        self.assertEqual(normal.kwargs["thinking_effort"], "low")
+        self.assertEqual(normal.kwargs["tool_choice"], "none")
+        self.assertEqual(normal.kwargs["tools"][0]["function"]["name"], "lookup")
+        self.assertEqual(normal.kwargs["response_format"], {"type": "json_object"})
+        self.assertIs(normal.kwargs["add_generation_prompt"], True)
+        self.assertEqual(
+            partial.kwargs, {**normal.kwargs, "add_generation_prompt": False}
+        )
+
     def test_final_assistant_message_is_reopened_where_it_continues(self):
         answer = [("1, 2,", False)]
         off = {"chat_template_kwargs": {"thinking": False}}

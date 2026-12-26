@@ -1401,73 +1401,16 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> list[int]:
         # Use the adapter's media slots and escaping, but reopen the exact
         # assistant channel instead of appending text to a generation prompt.
-        messages, image_prompts, _ = adapter._prepare_messages(
+        messages, template_kwargs, _ = adapter.prepare_template(
             messages, request.model_copy(update={"continue_final_message": False})
         )
         partial = messages.pop()
-        template_kwargs = dict(request.chat_template_kwargs or {})
-        template_kwargs.pop("tokenize", None)
-        template_kwargs.pop("return_dict", None)
-        template_kwargs.pop("image_prompts", None)
-        template_kwargs.pop("add_generation_prompt", None)
-        for key in ("conversation", "tools"):
-            if key in template_kwargs:
-                raise ValueError(
-                    f"chat_template_kwargs cannot set {key!r}; "
-                    "use the request fields instead."
-                )
-        if image_prompts:
-            template_kwargs["image_prompts"] = image_prompts
-
-        tiers = adapter._level_by_tier
-        effort = template_kwargs.get("thinking_effort")
-        if effort is not None and effort not in tiers.values():
-            supported = ", ".join(repr(t) for t in dict.fromkeys(tiers.values()))
-            raise ValueError(
-                f"chat_template_kwargs.thinking_effort must be one of "
-                f"{supported}; got {effort!r}."
-            )
-        if (
-            "thinking_effort" not in template_kwargs
-            and template_kwargs.get("thinking") is not False
-        ):
-            effort = _map_kimi_k3_effort(request.reasoning_effort, tiers)
-            if effort is not None:
-                template_kwargs["thinking_effort"] = effort
-
-        effective_tools = self._effective_tools(request)
-        # The encoder renders tool_choice="none" with or without tools, so a
-        # client's explicit "none" reaches it either way; the default "none"
-        # of a request without tools does not.
-        passes_tool_choice = (
-            request.tool_choice == "required" and effective_tools
-        ) or (
-            request.tool_choice == "none"
-            and (effective_tools or request._tool_choice_explicit)
-        )
-        if passes_tool_choice:
-            template_kwargs.setdefault("tool_choice", request.tool_choice)
-        if request.response_format is not None:
-            template_kwargs.setdefault(
-                "response_format",
-                request.response_format.model_dump(exclude_unset=True, by_alias=True),
-            )
-
-        request_tools = (
-            [
-                tool.model_dump(exclude_unset=True, by_alias=True)
-                for tool in request.tools
-            ]
-            if request.tools
-            else None
-        )
         tokenizer = self.tokenizer_manager.tokenizer
         prompt_ids = tokenizer.apply_chat_template(
             messages,
             tokenize=True,
             # A continued message reopens its own channel instead.
             add_generation_prompt=False,
-            tools=request_tools,
             return_dict=False,
             **template_kwargs,
         )

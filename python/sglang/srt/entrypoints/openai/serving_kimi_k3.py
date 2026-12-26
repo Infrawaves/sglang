@@ -152,6 +152,26 @@ class KimiK3ChatEncodingAdapter:
     ) -> list[int]:
         # The encoder renders tools from the request and thinking from the
         # template kwargs; the handler collects the media.
+        messages, template_kwargs, assistant_prefix = self.prepare_template(
+            messages, request
+        )
+        prompt_ids = self._tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=False,
+            **template_kwargs,
+        )
+        if assistant_prefix:
+            prompt_ids = self._hooks.append_assistant_prefix(
+                prompt_ids, assistant_prefix
+            )
+        return prompt_ids
+
+    def prepare_template(
+        self, messages: list[dict[str, Any]], request: ChatCompletionRequest
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], str | None]:
+        """Prepare the same media, effort and tool arguments for new and continued turns."""
         messages, image_prompts, assistant_prefix = self._prepare_messages(
             messages, request
         )
@@ -159,7 +179,6 @@ class KimiK3ChatEncodingAdapter:
         template_kwargs.pop("tokenize", None)
         template_kwargs.pop("return_dict", None)
         template_kwargs.pop("image_prompts", None)
-        # The encoder call below always passes add_generation_prompt=True.
         template_kwargs.pop("add_generation_prompt", None)
         for key in ("conversation", "tools"):
             if key in template_kwargs:
@@ -202,7 +221,7 @@ class KimiK3ChatEncodingAdapter:
                 request.response_format.model_dump(exclude_unset=True, by_alias=True),
             )
 
-        request_tools = (
+        template_kwargs["tools"] = (
             [
                 tool.model_dump(exclude_unset=True, by_alias=True)
                 for tool in request.tools
@@ -210,19 +229,7 @@ class KimiK3ChatEncodingAdapter:
             if request.tools
             else None
         )
-        prompt_ids = self._tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            tools=request_tools,
-            return_dict=False,
-            **template_kwargs,
-        )
-        if assistant_prefix:
-            prompt_ids = self._hooks.append_assistant_prefix(
-                prompt_ids, assistant_prefix
-            )
-        return prompt_ids
+        return messages, template_kwargs, assistant_prefix
 
     def _prepare_messages(
         self,
