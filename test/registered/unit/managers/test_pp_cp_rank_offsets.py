@@ -70,23 +70,14 @@ class TestRequestReceiverBroadcast(CustomTestCase):
         # broadcast should remain in SchedulerRequestReceiver.
         receiver = _make_receiver()
         control_req = SimpleNamespace(kind="control")
-        parallel = SimpleNamespace(
-            attn_dp_enabled=True,
-            enable_dp_attention_local_control_broadcast=True,
-            attn_tp_rank=0,
-            attn_cp_rank=0,
-            attn_tp_size=1,
-            attn_cp_size=1,
-            tp_size=32,
-        )
-
         with (
-            patch(
-                "sglang.srt.managers.scheduler_components.request_receiver."
-                "get_parallel",
-                return_value=parallel,
+            published_topology(
+                role="scheduler",
+                ranks={"dp_rank": 0},
+                tp_size=32,
+                attn_dp_size=32,
+                enable_dp_attention_local_control_broadcast=True,
             ),
-            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver."
                 "attn_cp_tp_broadcast_pyobj",
@@ -105,30 +96,16 @@ class TestRequestReceiverBroadcast(CustomTestCase):
     def test_default_control_uses_full_tp_broadcast(self):
         receiver = _make_receiver()
         control_req = SimpleNamespace(kind="control")
-        parallel = SimpleNamespace(
-            attn_dp_enabled=True,
-            enable_dp_attention_local_control_broadcast=False,
-            attn_tp_rank=0,
-            attn_cp_rank=0,
-            attn_tp_size=1,
-            attn_cp_size=1,
-            tp_size=32,
-            tp_group=_fake_group(),
-        )
-
+        tp_group = _fake_group()
         with (
-            patch(
-                "sglang.srt.managers.scheduler_components.request_receiver."
-                "get_parallel",
-                return_value=parallel,
+            published_topology(
+                role="scheduler",
+                ranks={"dp_rank": 0},
+                tp_size=32,
+                attn_dp_size=32,
+                enable_dp_attention_local_control_broadcast=False,
             ),
-            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
-            patch(
-                "sglang.srt.runtime_context.get_exec",
-                return_value=SimpleNamespace(
-                    moe=SimpleNamespace(is_ep_offset_joiner=False)
-                ),
-            ),
+            get_parallel().override(tp_group=tp_group),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver."
                 "attn_cp_tp_broadcast_pyobj",
@@ -145,9 +122,9 @@ class TestRequestReceiverBroadcast(CustomTestCase):
         self.assertEqual(result, [control_req])
         broadcast.assert_called_once_with(
             [control_req],
-            parallel.tp_group.rank,
-            parallel.tp_group.cpu_group,
-            src=parallel.tp_group.ranks[0],
+            tp_group.rank,
+            tp_group.cpu_group,
+            src=tp_group.ranks[0],
         )
 
 

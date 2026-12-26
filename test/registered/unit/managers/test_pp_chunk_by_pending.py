@@ -68,8 +68,7 @@ def _scheduler(
 
 def _chunk(waiting, chunk=16384, pp_size=8, **kwargs):
     scheduler = _scheduler(waiting, **kwargs)
-    parallel = SimpleNamespace(pp_size=pp_size)
-    with patch(f"{_MOD}.get_parallel", return_value=parallel):
+    with published_topology(pp_size=pp_size):
         return scheduler._pp_chunk_size_for_pending(chunk)
 
 
@@ -92,9 +91,8 @@ class _FakeTree:
 
 def _chunk_unmatched(waiting, tree, chunk=16384, **kwargs):
     scheduler = _scheduler(waiting, policy_matched=False, **kwargs)
-    parallel = SimpleNamespace(pp_size=8)
     with (
-        patch(f"{_MOD}.get_parallel", return_value=parallel),
+        published_topology(pp_size=8),
         patch(f"{_MOD}.peek_uncached_tokens", side_effect=tree.peek),
     ):
         return scheduler._pp_chunk_size_for_pending(chunk)
@@ -214,7 +212,7 @@ class TestPPChunkByLoad(CustomTestCase):
         tree = _FakeTree({id(r): 0 for r in waiting})
         scheduler = _scheduler(waiting, policy_matched=False, overhead=1500)
         with (
-            patch(f"{_MOD}.get_parallel", return_value=SimpleNamespace(pp_size=4)),
+            published_topology(pp_size=4),
             patch(f"{_MOD}.peek_uncached_tokens", side_effect=tree.peek),
         ):
             self.assertEqual(scheduler._pp_chunk_size_for_pending(16384), 16384)
@@ -230,7 +228,7 @@ class TestPPChunkByLoad(CustomTestCase):
 
         def size(waiting):
             scheduler.waiting_queue = waiting
-            with patch(f"{_MOD}.get_parallel", return_value=SimpleNamespace(pp_size=4)):
+            with published_topology(pp_size=4):
                 return scheduler._pp_chunk_size_for_pending(16384)
 
         self.assertEqual(size(two), 16384)
@@ -246,7 +244,7 @@ class TestPPChunkByLoad(CustomTestCase):
         # The hint said 13100 uncached tokens; the admission match found 131000.
         req = _req(131000, 0, hint=13100)
         adder = SimpleNamespace(rem_chunk_tokens=4096)
-        with patch(f"{_MOD}.get_parallel", return_value=SimpleNamespace(pp_size=4)):
+        with published_topology(pp_size=4):
             chunk = scheduler._pp_restore_full_chunk(req, adder, 4096, 16384)
         self.assertEqual((chunk, adder.rem_chunk_tokens), (8192, 8192))
         self.assertEqual(scheduler._pp_pending_tokens, 131000)
