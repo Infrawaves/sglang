@@ -3749,7 +3749,14 @@ class ServingChatTestCase(CustomTestCase):
         self.template_manager.chat_template_name = None
         _use_chat_encoding(self.chat, "kimi_k3")
         self.tm.model_config.is_multimodal = True
-        self.tm.tokenizer.apply_chat_template.return_value = [7, 99, 8]
+        slots = {"<|media_pad|>": 99, "<|media_content|>": 98}
+        self.tm.tokenizer.apply_chat_template.side_effect = (
+            lambda messages, *, image_prompts, **_: [
+                7,
+                *(slots[s] for s in image_prompts),
+                8,
+            ]
+        )
         request = ChatCompletionRequest(
             model="x",
             messages=[
@@ -3771,10 +3778,13 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(request.messages, original_messages)
 
         call = self.tm.tokenizer.apply_chat_template.call_args
-        self.assertEqual(call.kwargs["image_prompts"], ["<|media_content|>"])
+        self.assertEqual(call.kwargs["image_prompts"], ["<|media_pad|>"])
         self.assertEqual(
             call.args[0][0]["content"][0],
             {"type": "image_url", "image_url": {"url": ""}},
+        )
+        self.assertEqual(
+            self.chat._engine_prompt(result, True), ("input_ids", [7, 99, 8])
         )
         self.assertIsNone(result.image_data)
         self.assertEqual(result.video_data, ["https://example.com/video.mp4"])
@@ -3814,7 +3824,7 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(result.modalities, ["video", "video"])
         self.assertIsNone(result.image_data)
         call = self.tm.tokenizer.apply_chat_template.call_args
-        self.assertEqual(call.kwargs["image_prompts"], ["<|media_content|>"] * 2)
+        self.assertEqual(call.kwargs["image_prompts"], ["<|media_pad|>"] * 2)
         slot = {"type": "image_url", "image_url": {"url": ""}}
         self.assertEqual(
             call.args[0][0]["content"],
@@ -3869,7 +3879,7 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(result.modalities, ["video", "video"])
         self.assertIsNone(result.image_data)
         call = self.tm.tokenizer.apply_chat_template.call_args
-        self.assertEqual(call.kwargs["image_prompts"], ["<|media_content|>"] * 2)
+        self.assertEqual(call.kwargs["image_prompts"], ["<|media_pad|>"] * 2)
         slot = {"type": "image_url", "image_url": {"url": ""}}
         self.assertEqual(
             [msg["content"] for msg in call.args[0] if msg["role"] == "user"],

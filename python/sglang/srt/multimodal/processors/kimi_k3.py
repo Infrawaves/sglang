@@ -761,6 +761,70 @@ def _probe_video_header_for_planner(payload: bytes) -> Optional[KimiK3VideoHeade
     return _probe_video_metadata_from_decoder(payload)
 
 
+def _k3_sample_count(total_frames: int, avg_fps: float, media_proc_cfg: dict) -> int:
+    if total_frames <= 0:
+        raise ValueError("Kimi-K3 video input must contain at least one frame.")
+    if not math.isfinite(avg_fps) or avg_fps <= 0:
+        raise ValueError("Kimi-K3 video input must report a positive frame rate.")
+
+    sample_fps = min(float(media_proc_cfg.get("sample_fps", 8.0)), avg_fps)
+    sampled_nframes = max(round(total_frames * sample_fps / avg_fps), 1)
+    max_frames = media_proc_cfg.get("max_num_frames_each_video")
+    if max_frames is not None:
+        sampled_nframes = min(sampled_nframes, max(1, int(max_frames)))
+    return min(sampled_nframes, total_frames)
+
+
+def _check_k3_frame_limit(total_sampled_frames: int, video_count: int) -> None:
+    max_sampled_frames = envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.get()
+    if 0 < max_sampled_frames < total_sampled_frames:
+        raise HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail=(
+                "Kimi-K3 video request rejected: "
+                f"{video_count} video(s) in this request "
+                f"sampled {total_sampled_frames} frames total, "
+                "exceeding this server's "
+                "SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES="
+                f"{max_sampled_frames} safety limit -- this is "
+                "checked cumulatively across every video in the "
+                "request, not per video. This backend cannot "
+                "process this request right now -- retry "
+                "against a different backend, or send fewer/"
+                "shorter videos per request."
+            ),
+        )
+
+
+def _admit_k3_videos(videos, media_proc_cfg: dict, *, slot_config=None):
+    """Reject the entire request before any worker starts fetching frame batches."""
+    total = 0
+    plans = []
+    try:
+        for video in videos:
+            num_frames = len(video)
+            fps = float(getattr(video, "avg_fps", 0) or 0)
+            if slot_config is None:
+                # Geometry is read from the decoded frames on the shared-pad path.
+                total += _k3_sample_count(num_frames, fps, media_proc_cfg)
+                plans.append((num_frames, fps))
+            else:
+                height, width = video.frame_shape
+                indices, resize_config = _plan_k3_slot_video(
+                    num_frames, fps, width, height, media_proc_cfg, slot_config
+                )
+                total += len(indices)
+                plans.append(((width, height), fps, indices, resize_config))
+        _check_k3_frame_limit(total, len(videos))
+        return plans
+    except BaseException:
+        for video in videos:
+            close = getattr(video, "close", None)
+            if close is not None:
+                close()
+        raise
+
+
 def _plan_k3_video(
     total_frames: int,
     avg_fps: float,
@@ -770,18 +834,8 @@ def _plan_k3_video(
     preprocess_config: Optional[KimiK3PreprocessConfig] = None,
 ) -> KimiK3VideoPlan:
     """Single source of truth for K3 video frame sampling, chunking, and grids."""
-    if total_frames <= 0:
-        raise ValueError("Kimi-K3 video input must contain at least one frame.")
     avg_fps = float(avg_fps or 0)
-    if avg_fps <= 0:
-        raise ValueError("Kimi-K3 video input must report a positive frame rate.")
-
-    sample_fps = min(float(media_proc_cfg.get("sample_fps", 8.0)), avg_fps)
-    sampled_nframes = max(round(total_frames * sample_fps / avg_fps), 1)
-    max_frames = media_proc_cfg.get("max_num_frames_each_video")
-    if max_frames is not None:
-        sampled_nframes = min(sampled_nframes, max(1, int(max_frames)))
-    sampled_nframes = min(sampled_nframes, total_frames)
+    sampled_nframes = _k3_sample_count(total_frames, avg_fps, media_proc_cfg)
 
     frame_indices = tuple(
         int(i)
@@ -949,21 +1003,13 @@ def _split_k3_video(
     source_index: int,
     *,
     content_digest: Optional[str] = None,
+    timing: Optional[tuple[int, float]] = None,
 ) -> list[_KimiK3VisualItem]:
-    total_frames = len(video)
-    if total_frames <= 0:
-        raise ValueError("Kimi-K3 video input must contain at least one frame.")
-
-    avg_fps = float(getattr(video, "avg_fps", 0) or 0)
-    if avg_fps <= 0:
-        raise ValueError("Kimi-K3 video input must report a positive frame rate.")
-
-    sample_fps = min(float(media_proc_cfg.get("sample_fps", 8.0)), avg_fps)
-    sampled_nframes = max(round(total_frames * sample_fps / avg_fps), 1)
-    max_frames = media_proc_cfg.get("max_num_frames_each_video")
-    if max_frames is not None:
-        sampled_nframes = min(sampled_nframes, max(1, int(max_frames)))
-    sampled_nframes = min(sampled_nframes, total_frames)
+    total_frames, avg_fps = timing or (
+        len(video),
+        float(getattr(video, "avg_fps", 0) or 0),
+    )
+    sampled_nframes = _k3_sample_count(total_frames, avg_fps, media_proc_cfg)
 
     frame_indices = (
         np.linspace(0, total_frames - 1, sampled_nframes).round().astype(int).tolist()
@@ -986,6 +1032,8 @@ def _split_k3_video(
         if is_corrupt_video_error(e):
             raise ValueError(CORRUPT_VIDEO_MESSAGE) from e
         raise
+    if len(decoded_frames) != len(frame_indices):
+        raise ValueError(CORRUPT_VIDEO_MESSAGE)
     frames = [_video_frame_to_chw(frame) for frame in decoded_frames]
     width, height = _get_image_dimensions(frames[0])
 
@@ -1196,7 +1244,7 @@ def _plan_k3_slot_video(
         raise ValueError(
             f"Unsupported timestamp_mode: {media_proc_cfg['timestamp_mode']}"
         )
-    if num_frames <= 0 or fps is None or not fps > 0:
+    if num_frames <= 0 or fps is None or not math.isfinite(fps) or not fps > 0:
         raise ValueError(f"Invalid video: {num_frames} frames at {fps} fps")
     resize_config = navit_resize_config(
         width,
@@ -1281,11 +1329,16 @@ def _preprocess_k3_video(
     media_proc_cfg: dict,
     config: KimiK3PreprocessConfig,
     pixel_values_dtype: Optional[torch.dtype],
+    plan=None,
 ) -> tuple[tuple[int, int], list[str], int, list]:
-    height, width = video.frame_shape
-    indices, resize_config = _plan_k3_slot_video(
-        len(video), video.avg_fps, width, height, media_proc_cfg, config
-    )
+    if plan is None:
+        height, width = video.frame_shape
+        fps = video.avg_fps
+        indices, resize_config = _plan_k3_slot_video(
+            len(video), fps, width, height, media_proc_cfg, config
+        )
+    else:
+        (width, height), fps, indices, resize_config = plan
     lut = normalization_lut(config.image_mean, config.image_std)
     if pixel_values_dtype is not None:
         # Each gathered value is cast alike, so the gather writes the transport dtype.
@@ -1295,11 +1348,18 @@ def _preprocess_k3_video(
     timestamps, chunks = [], []
     for start in range(0, len(indices), chunk_size):
         chunk = indices[start : start + chunk_size]
-        frames = np.asarray(video.get_frames_at(chunk))
+        try:
+            frames = np.asarray(video.get_frames_at(chunk))
+        except RuntimeError as exc:
+            if is_corrupt_video_error(exc):
+                raise ValueError(CORRUPT_VIDEO_MESSAGE) from exc
+            raise
+        if len(frames) != len(chunk):
+            raise ValueError(CORRUPT_VIDEO_MESSAGE)
         pixel_values = _host_preprocess_frames(
             frames, resize_config, lut=lut, patch_size=config.patch_size
         )
-        timestamps.append(_format_k3_slot_timestamp(chunk[0], video.avg_fps))
+        timestamps.append(_format_k3_slot_timestamp(chunk[0], fps))
         chunks.append((pixel_values, (len(chunk), grid_h, grid_w)))
     return (width, height), timestamps, resize_config["num_tokens"], chunks
 
@@ -2970,7 +3030,6 @@ class KimiK3ImageProcessor(
         img_idx = 0
         vid_idx = 0
         total_sampled_frames = 0
-        max_sampled_frames = envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.get()
 
         visual_items: list[_KimiK3VisualItem] = []
         resize_configs: list[dict] = []
@@ -3081,23 +3140,7 @@ class KimiK3ImageProcessor(
                 return None
 
             total_sampled_frames += plan.sampled_nframes
-            if 0 < max_sampled_frames < total_sampled_frames:
-                raise HTTPException(
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    detail=(
-                        "Kimi-K3 video request rejected: "
-                        f"{vid_idx} video(s) in this request "
-                        f"sampled {total_sampled_frames} frames total, "
-                        "exceeding this server's "
-                        "SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES="
-                        f"{max_sampled_frames} safety limit -- this is "
-                        "checked cumulatively across every video in the "
-                        "request, not per video. This backend cannot "
-                        "process this request right now -- retry "
-                        "against a different backend, or send fewer/"
-                        "shorter videos per request."
-                    ),
-                )
+            _check_k3_frame_limit(total_sampled_frames, vid_idx)
 
             for chunk in plan.chunks:
                 artifact_key = _k3_video_chunk_artifact_key(
@@ -3436,6 +3479,8 @@ class KimiK3ImageProcessor(
                     if is_corrupt_video_error(e):
                         raise ValueError(CORRUPT_VIDEO_MESSAGE) from e
                     raise
+                if len(decoded) != len(unique_frames):
+                    raise ValueError(CORRUPT_VIDEO_MESSAGE)
                 frame_map = {
                     idx: _video_frame_to_chw(frame)
                     for idx, frame in zip(unique_frames, decoded)
@@ -3597,6 +3642,8 @@ class KimiK3ImageProcessor(
             input_text, self.mm_tokens.image_token_id
         )
         if video_data:
+            if isinstance(input_text, torch.Tensor):
+                input_text = input_text.flatten().tolist()
             base_output = await self.fast_load_mm_data(
                 prompt=input_text,
                 image_data=image_data,
@@ -3638,11 +3685,14 @@ class KimiK3ImageProcessor(
         total_sampled_frames = 0
         if video_data:
             modalities = self._resolve_visual_modalities(
-                request_obj, expected_image_count, len(video_data)
+                request_obj, len(image_data), len(video_data)
+            )
+            timing = await asyncio.get_running_loop().run_in_executor(
+                self.io_executor, _admit_k3_videos, loaded_videos, self.media_proc_cfg
             )
             image_iter = iter(loaded_images)
             image_src_iter = iter(raw_image_sources)
-            video_iter = iter(loaded_videos)
+            video_iter = iter(zip(loaded_videos, timing, strict=True))
             video_src_iter = iter(video_data)
             visual_items = []
             for source_index, modality in enumerate(modalities):
@@ -3678,7 +3728,7 @@ class KimiK3ImageProcessor(
                     )
                     continue
 
-                video = next(video_iter)
+                video, (total_frames, avg_fps) = next(video_iter)
                 raw_video_source = next(video_src_iter)
                 try:
                     video_content_digest = (
@@ -3706,13 +3756,12 @@ class KimiK3ImageProcessor(
                         functools.partial(
                             _split_k3_video,
                             content_digest=video_content_digest,
+                            timing=(total_frames, avg_fps),
                         ),
                         video,
                         self.media_proc_cfg,
                         source_index,
                     )
-                    total_frames = len(video)
-                    avg_fps = float(getattr(video, "avg_fps", 0) or 0)
                     sampled_frames = sum(len(item.frames) for item in chunks)
                     total_sampled_frames += sampled_frames
                     logger.info(
@@ -3728,24 +3777,6 @@ class KimiK3ImageProcessor(
                         len(chunks),
                         total_sampled_frames,
                     )
-                    max_sampled_frames = envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.get()
-                    if 0 < max_sampled_frames < total_sampled_frames:
-                        raise HTTPException(
-                            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                            detail=(
-                                "Kimi-K3 video request rejected: "
-                                f"{source_index + 1} video(s) in this request "
-                                f"sampled {total_sampled_frames} frames total, "
-                                "exceeding this server's "
-                                "SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES="
-                                f"{max_sampled_frames} safety limit -- this is "
-                                "checked cumulatively across every video in the "
-                                "request, not per video. This backend cannot "
-                                "process this request right now -- retry "
-                                "against a different backend, or send fewer/"
-                                "shorter videos per request."
-                            ),
-                        )
                     visual_items.extend(chunks)
                 finally:
                     close = getattr(video, "close", None)
@@ -3864,6 +3895,15 @@ class KimiK3ImageProcessor(
         # Videos need no processor clone, so they decode on the IO pool and do
         # not hold the processor workers that image requests wait on.
         loop = asyncio.get_running_loop()
+        plans = await loop.run_in_executor(
+            self.io_executor,
+            functools.partial(
+                _admit_k3_videos,
+                base_output.videos,
+                self.media_proc_cfg,
+                slot_config=self._processor.preprocess_config,
+            ),
+        )
         video_futures = [
             loop.run_in_executor(
                 self.io_executor,
@@ -3872,8 +3912,9 @@ class KimiK3ImageProcessor(
                 self.media_proc_cfg,
                 self._processor.preprocess_config,
                 self._pixel_values_dtype,
+                plan,
             )
-            for video in base_output.videos
+            for video, plan in zip(base_output.videos, plans, strict=True)
         ]
         try:
             if not base_output.images:
@@ -4006,42 +4047,38 @@ class KimiK3ImageProcessor(
 
         image_data = list(image_data or [])
         video_data = list(request_obj.video_data or [])
-        # Upstream uses a dedicated slot. K31 emits one media pad per source
-        # and shares its sampling plan with metadata-only P/D and EPD workers.
-        if video_data and self.video_slot_token_id is not None:
-            has_slot = (
-                KIMI_K3_VIDEO_SLOT in input_text
+        expected_media_count = len(image_data) + len(video_data)
+        placeholder_count = self.count_image_placeholders(
+            input_text, self.mm_tokens.image_token_id
+        )
+        if video_data and isinstance(input_text, str):
+            placeholder_count = input_text.count(self.mm_tokens.image_token)
+        # Chat and metadata-first P/D use a pad per source. A media_content
+        # token elsewhere in such a prompt must not change video sampling.
+        if (
+            video_data
+            and placeholder_count == len(image_data)
+            and self.video_slot_token_id is not None
+        ):
+            slot_count = (
+                input_text.count(KIMI_K3_VIDEO_SLOT)
                 if isinstance(input_text, str)
                 else self.count_image_placeholders(input_text, self.video_slot_token_id)
             )
-            if has_slot:
+            if slot_count == len(video_data):
                 with _preprocess_cache_scope(self._preprocess_release_threshold_bytes):
                     return await self._process_video_request(
                         image_data, input_text, request_obj
                     )
-        expected_image_count = len(image_data)
-        expected_media_count = expected_image_count + len(video_data)
-        placeholder_count = self.count_image_placeholders(
-            input_text, self.mm_tokens.image_token_id
-        )
-        if placeholder_count is not None:
-            if placeholder_count != expected_media_count:
-                raise ValueError(
-                    "Kimi visual placeholders must map one-to-one to source media: "
-                    f"expected {expected_media_count}, found {placeholder_count} "
-                    "token(s)"
-                )
-        elif video_data:
-            placeholder_count = input_text.count(self.mm_tokens.image_token)
-            if placeholder_count != expected_media_count:
-                raise ValueError(
-                    "Kimi visual placeholders must map one-to-one to source media: "
-                    f"expected {expected_media_count}, found {placeholder_count}."
-                )
+        if placeholder_count is not None and placeholder_count != expected_media_count:
+            raise ValueError(
+                "Kimi visual placeholders must map one-to-one to source media: "
+                f"expected {expected_media_count}, found {placeholder_count} token(s)"
+            )
 
         if video_data:
             self._resolve_visual_modalities(
-                request_obj, expected_image_count, len(video_data)
+                request_obj, len(image_data), len(video_data)
             )
         with _preprocess_cache_scope(self._preprocess_release_threshold_bytes):
             if (

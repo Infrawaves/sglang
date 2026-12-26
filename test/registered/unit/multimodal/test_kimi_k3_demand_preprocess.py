@@ -457,7 +457,10 @@ def test_process_mm_data_async_offloads_video_sha256_to_io_executor(processor):
             nonlocal closed
             closed = True
 
-    def fake_split(video, media_proc_cfg, source_index, *, content_digest=None):
+    def fake_split(
+        video, media_proc_cfg, source_index, *, content_digest=None, timing=None
+    ):
+        assert timing == (4, 2.0)
         captured_split_digests.append(content_digest)
         return [SimpleNamespace(frames=(torch.zeros((3, 28, 28), dtype=torch.uint8),))]
 

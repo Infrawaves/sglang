@@ -22,7 +22,7 @@ KIMI_K3_IMAGE_PLACEHOLDER = "<|kimi_image_placeholder|>"
 KIMI_K3_IMAGE_PLACEHOLDER_ESCAPED = "<| kimi_image_placeholder |>"
 
 KIMI_K3_IMAGE_SLOT = "<|media_pad|>"
-# Kimi has no dedicated video padding token, so we use "<|media_content|>" instead.
+# Dedicated slot accepted by the processor for explicitly pre-rendered prompts.
 KIMI_K3_VIDEO_SLOT = "<|media_content|>"
 
 
@@ -254,9 +254,10 @@ class KimiK3ChatEncodingAdapter:
                         parts.append({"type": "image_url", "image_url": image})
                         image_prompts.append(KIMI_K3_IMAGE_SLOT)
                     elif part_type == "video_url":
-                        # The encoder renders each media part as an image slot.
+                        # Chat uses one pad per source. modalities carries their order
+                        # through ordinary P/D and demand encoding.
                         parts.append({"type": "image_url", "image_url": {"url": ""}})
-                        image_prompts.append(KIMI_K3_VIDEO_SLOT)
+                        image_prompts.append(KIMI_K3_IMAGE_SLOT)
                 message["content"] = parts
             elif isinstance(content, str):
                 message["content"] = neutralize_kimi_k3_image_placeholder(content)

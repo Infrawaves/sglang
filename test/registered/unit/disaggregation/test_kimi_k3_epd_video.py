@@ -39,6 +39,8 @@ from sglang.srt.disaggregation.encoder.preprocessor import (  # noqa: E402
 )
 from sglang.srt.disaggregation.encoder.receiver import (  # noqa: E402
     EmbeddingData,
+    EncodedItemResult,
+    EncoderItemError,
     MMReceiverHTTP,
 )
 from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin  # noqa: E402
@@ -112,7 +114,18 @@ def _png_bytes(width: int = 28, height: int = 28, seed: int = 1) -> bytes:
 
 
 class _Tokenizer:
-    def encode(self, text, allowed_special=None):
+    chat_template = None
+
+    def apply_chat_template(self, messages, *, image_prompts=(), **kwargs):
+        return [7, *(self.encode(slot)[0] for slot in image_prompts), 8]
+
+    def encode(self, text, allowed_special=None, **kwargs):
+        if text == "<|media_pad|>":
+            return [_IMAGE_TOKEN_ID]
+        if text == "<|media_content|>":
+            return [98]
+        if text == "answer":
+            return [71]
         if text.startswith("<|media_begin|>image "):
             return [10, 11]
         if text.endswith("<|media_begin|>video<|media_content|>"):
@@ -157,6 +170,7 @@ class _HFProcessor:
 def _make_k3_processor(
     *,
     language_only: bool = False,
+    local_fallback: bool = False,
     mm_feature_transport: str = "cpu",
     mm_preprocess_cache_size_mb: int = 0,
 ) -> KimiK3ImageProcessor:
@@ -173,6 +187,7 @@ def _make_k3_processor(
     server_args = ServerArgs(
         model_path="dummy",
         language_only=language_only,
+        epd_enable_local_fallback=local_fallback,
         encoder_transfer_backend="zmq_to_tokenizer" if language_only else "auto",
         mm_feature_transport=mm_feature_transport,
         mm_process_config={},
@@ -435,6 +450,17 @@ def test_encoder_video_preprocess_token_count_and_cfg_hash_check():
 # ---------------------------------------------------------------------------
 
 
+def _video_manager(proc, receiver=None):
+    # Exercise real EPD methods without starting tokenizer sockets or a scheduler.
+    tm = object.__new__(TokenizerManager)
+    tm.disaggregation_mode = DisaggregationMode.PREFILL
+    tm.mm_processor = proc
+    tm.mm_receiver = receiver or SimpleNamespace(encode_and_recv_items=AsyncMock())
+    tm.enable_trace = False
+    tm.max_req_input_len = 8192
+    return tm
+
+
 def test_end_to_end_video_chunk_prefix_hit_and_auto_slicing():
     mp4 = _make_synthetic_mp4(num_frames=12, width=56, height=28, fps=4)
     prompt = [1, _IMAGE_TOKEN_ID, 2]
@@ -523,11 +549,7 @@ def test_end_to_end_video_chunk_prefix_hit_and_auto_slicing():
             receiver._http_session = None
             receiver._dropped_stale_embeddings = 0
 
-            tm = object.__new__(TokenizerManager)
-            tm.disaggregation_mode = DisaggregationMode.PREFILL
-            tm.mm_processor = proc
-            tm.mm_receiver = receiver
-            tm.enable_trace = False
+            tm = _video_manager(proc, receiver)
             tm.rid_to_state = {
                 "vid-e2e": ReqState(
                     out_list=[],
@@ -1266,6 +1288,293 @@ def test_encoder_preprocessor_video_decode_follows_gpu_flag_and_defaults():
     assert TokenizerManager._resolve_epd_video_group_max_patches() == 90000
     with envs.SGLANG_ENCODER_VIDEO_GROUP_MAX_PATCHES.override(0):
         assert TokenizerManager._resolve_epd_video_group_max_patches() == 90000
+
+
+def _chat_media_request(proc, parts, *, partial=False, model_type="kimi_k31"):
+    """Render real Chat media slots, including the partial-assistant path."""
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+    from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+    from sglang.srt.parser.template_manager import TemplateManager
+
+    tm = _video_manager(proc)
+    tm.server_args = proc.server_args
+    tm.model_path = "dummy"
+    tm.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type=model_type,
+            architectures=[
+                "KimiK31ForConditionalGeneration"
+                if model_type == "kimi_k31"
+                else "KimiK3ForConditionalGeneration"
+            ],
+        ),
+        get_default_sampling_params=lambda: {},
+        is_multimodal=True,
+    )
+    tm.tokenizer = proc._tokenizer
+    with envs.SGLANG_ENABLE_KIMI_K3_WALLE.override(False):
+        chat = OpenAIServingChat(tm, TemplateManager())
+    messages = [{"role": "user", "content": parts}]
+    if partial:
+        messages.append({"role": "assistant", "partial": True, "content": "answer"})
+    request = ChatCompletionRequest(model="dummy", messages=messages)
+    result = chat._process_messages(request, is_multimodal=True)
+    key, ids = chat._engine_prompt(result, is_multimodal=True)
+    assert key == "input_ids"
+    return GenerateReqInput(
+        rid="chat-video",
+        input_ids=ids,
+        image_data=result.image_data,
+        video_data=result.video_data,
+        modalities=result.modalities,
+    )
+
+
+def _media_part(kind, payload):
+    mime = "video/mp4" if kind == "video" else "image/png"
+    url = f"data:{mime};base64," + base64.b64encode(payload).decode()
+    return {"type": f"{kind}_url", f"{kind}_url": {"url": url}}
+
+
+@pytest.mark.parametrize("partial,model_type", [(False, "kimi_k3"), (True, "kimi_k31")])
+def test_chat_video_epd_dispatch_and_local_fallback(partial, model_type):
+    """A different Chat video slot used to reject this before remote dispatch."""
+    video = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
+    parts = [_media_part("video", video)]
+    if partial:
+        parts.append(_media_part("image", _png_bytes()))
+    proc = _make_k3_processor(language_only=True, local_fallback=True)
+    try:
+        obj = _chat_media_request(proc, parts, partial=partial, model_type=model_type)
+        original = list(obj.input_ids)
+        assert obj.modalities == (["video", "image"] if partial else ["video"])
+        tm = _video_manager(proc)
+
+        async def encode(req_key, specs, **kwargs):
+            assert kwargs["media_proc_cfg_hash"] == proc.media_proc_cfg_hash()
+            results = []
+            for spec in specs:
+                if spec.modality == Modality.IMAGE:
+                    results.append(
+                        EncodedItemResult(
+                            item_index=spec.item_index,
+                            modality=Modality.IMAGE,
+                            embedding=torch.ones(1, 6),
+                            grid_thw=[[1, 2, 2]],
+                        )
+                    )
+                else:
+                    assert spec.payload == video
+                    assert [c["frame_indices"] for c in spec.video_chunks] == [
+                        [0, 1, 2, 3],
+                        [4, 5, 6, 7],
+                    ]
+                    if partial:
+                        results.append(EncoderItemError("overloaded", 503))
+                    else:
+                        results.append(
+                            EncodedItemResult(
+                                item_index=spec.item_index,
+                                modality=Modality.VIDEO,
+                                embedding=torch.arange(24).reshape(4, 6),
+                                grid_thw=[[4, 2, 4]] * 2,
+                            )
+                        )
+            return results
+
+        tm.mm_receiver.encode_and_recv_items.side_effect = encode
+        with patch(
+            "sglang.srt.multimodal.processors.kimi_k3.load_video",
+            side_effect=lambda payload, **_: _PyAVDecoderStub(payload),
+        ) as decode:
+            output = asyncio.run(tm._encode_epd_sync(obj, obj.input_ids))
+        # The scheduler may ask for just the final video chunk after a prefix hit.
+        if not partial:
+            meta, demand = asyncio.run(
+                proc.process_mm_metadata_async(
+                    obj.image_data,
+                    obj.input_ids,
+                    obj,
+                    ticket=7,
+                    require_preprocess_cache=False,
+                    allow_video=True,
+                    raise_on_corrupt_media=True,
+                )
+            )
+            tm.mm_receiver.encode_and_recv_items = AsyncMock(
+                return_value=[
+                    EncodedItemResult(
+                        item_index=0,
+                        modality=Modality.VIDEO,
+                        embedding=torch.full((2, 6), 5.0),
+                        grid_thw=[[4, 2, 4]],
+                    )
+                ]
+            )
+            ready = asyncio.run(
+                tm._materialize_images_epd(
+                    MaterializeImagesReq(
+                        rid=obj.rid, ticket=7, materialization_id=1, image_indices=[1]
+                    ),
+                    demand,
+                )
+            )
+            (spec,) = tm.mm_receiver.encode_and_recv_items.await_args.args[1]
+            assert [c["frame_indices"] for c in spec.video_chunks] == [[4, 5, 6, 7]]
+            (item,) = ready.mm_items
+            assert item.identity == meta.mm_items[1].identity
+            assert item.offsets == meta.mm_items[1].offsets
+            assert torch.equal(item.precomputed_embeddings, torch.full((2, 6), 5.0))
+        assert obj.input_ids == original
+        assert output.input_ids[0] == 7 and output.input_ids[-1] == (
+            71 if partial else 8
+        )
+        assert decode.call_count == int(partial)
+        assert len(output.mm_items) == (3 if partial else 2)
+        if partial:
+            assert [tuple(it.feature.shape) for it in output.mm_items[:2]] == [
+                (4, 3, 28, 56)
+            ] * 2
+            assert torch.equal(
+                output.mm_items[2].precomputed_embeddings, torch.ones(1, 6)
+            )
+        else:
+            assert [
+                it.precomputed_embeddings[0, 0].item() for it in output.mm_items
+            ] == [0, 12]
+        decoded = asyncio.run(
+            proc.process_mm_metadata_only_async(obj.image_data, obj.input_ids, obj)
+        )
+        assert decoded.input_ids == output.input_ids
+        assert [(it.offsets, it.identity) for it in decoded.mm_items] == [
+            (it.offsets, it.identity) for it in output.mm_items
+        ]
+        assert all(it.feature is None for it in decoded.mm_items)
+        with patch(
+            "sglang.srt.multimodal.multimodal_processor_mixin.load_video",
+            side_effect=lambda data, **_: _PyAVDecoderStub(video),
+        ):
+            full = _run_full_mm_data_async(proc, obj.image_data, obj.input_ids, obj)
+        proc.finalize_cache_identities(output)
+        assert full.input_ids == output.input_ids
+        assert [(it.offsets, it.identity) for it in full.mm_items] == [
+            (it.offsets, it.identity) for it in output.mm_items
+        ]
+    finally:
+        proc.shutdown()
+        reset_context()
+
+
+def test_chat_video_retains_frames_and_limits_request_before_decode():
+    """Keep 64 frames under patch pressure, reject two such clips before frame reads."""
+    from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+
+    class Video(VideoDecoderWrapper):
+        avg_fps = 8.0
+
+        @property
+        def frame_shape(self):
+            assert not self.probed
+            self.probed = True
+            return (448, 448)
+
+        _source_bytes = b"video"
+
+        def __init__(self, *args, **kwargs):
+            self.closed = False
+            self.probed = False
+
+        def __len__(self):
+            return 64
+
+        def get_frames_as_tensor(self, indices, **kwargs):
+            assert not self.closed
+            reads.append(indices)
+            return torch.zeros(1, 448, 448, 3, dtype=torch.uint8).expand(
+                len(indices), -1, -1, -1
+            )
+
+        def get_frames_at(self, indices):
+            return self.get_frames_as_tensor(indices).numpy()
+
+        def close(self):
+            self.closed = True
+
+    proc = _make_k3_processor()
+    proc.media_proc_cfg["sample_fps"] = 8.0
+    reads = []
+    videos = []
+
+    def open_video(*args, **kwargs):
+        videos.append(Video())
+        return videos[-1]
+
+    try:
+        with (
+            patch(
+                "sglang.srt.multimodal.multimodal_processor_mixin.load_video",
+                side_effect=open_video,
+            ),
+            envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.override(64),
+        ):
+            part = _media_part("video", b"video")
+            obj = _chat_media_request(proc, [part])
+            full = _run_full_mm_data_async(proc, [], obj.input_ids, obj)
+            assert reads == [list(range(64))]
+            assert [it.image_grid_thw.tolist() for it in full.mm_items] == [
+                [[4, 8, 8]]
+            ] * 16
+            reads.clear()
+            # An unrelated media_content ID cannot change a complete K31 prompt.
+            obj.video_data = [b"video"]
+            raw = torch.tensor([[7, 98, _IMAGE_TOKEN_ID, 8]])
+            replay = _run_full_mm_data_async(proc, [], raw, obj)
+            assert replay.input_ids == [7, 98, *full.input_ids[1:]]
+            assert reads == [list(range(64))]
+            reads.clear()
+            obj = _chat_media_request(proc, [part, part])
+            with pytest.raises(HTTPException) as exc:
+                _run_full_mm_data_async(proc, [], obj.input_ids, obj)
+            assert exc.value.status_code == 503
+            assert reads == []
+            assert all(video.closed for video in videos)
+            assert all(not video.probed for video in videos)
+            with envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.override(7):
+                # The explicit slot planner selects four full-size frames per clip.
+                with pytest.raises(HTTPException) as exc:
+                    _run_full_mm_data_async(proc, [], [7, 98, 98, 8], obj)
+                assert exc.value.status_code == 503
+                assert reads == []
+                assert all(video.closed for video in videos)
+            # Explicit original IDs still use the upstream high-resolution planner.
+            obj.video_data = [b"video"]
+            output = _run_full_mm_data_async(proc, [], [7, 98, 8], obj)
+            assert reads == [[0, 21, 42, 63]]
+            assert output.mm_items[0].image_grid_thw.tolist() == [[4, 32, 32]]
+    finally:
+        proc.shutdown()
+        reset_context()
+
+
+def test_chat_video_bad_media_never_dispatches():
+    proc = _make_k3_processor(language_only=True, local_fallback=True)
+    try:
+        obj = _chat_media_request(proc, [_media_part("video", b"not a video")])
+        tm = _video_manager(proc)
+        with pytest.raises(ValueError, match="video is corrupted or truncated"):
+            asyncio.run(tm._encode_epd_sync(obj, obj.input_ids))
+        with pytest.raises(ValueError, match="placeholder count"):
+            asyncio.run(tm._encode_epd_sync(obj, [7, 8]))
+        clip = _media_part("video", _make_synthetic_mp4(num_frames=4))
+        obj = _chat_media_request(proc, [clip, clip])
+        with envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.override(7):
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(tm._encode_epd_sync(obj, obj.input_ids))
+            assert exc.value.status_code == 503
+        tm.mm_receiver.encode_and_recv_items.assert_not_awaited()
+    finally:
+        proc.shutdown()
+        reset_context()
 
 
 if __name__ == "__main__":
