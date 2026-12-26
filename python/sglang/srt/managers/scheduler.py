@@ -282,7 +282,10 @@ from sglang.srt.managers.schedule_batch import (
     schedule_batch_field_names,
     schedule_batch_field_values,
 )
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
+    SchedulePlanner,
+)
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
@@ -357,6 +360,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
     mamba_prefill_chunk_grid,
+    prefill_cp_dcp_cut_grain,
 )
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
@@ -397,7 +401,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    peek_uncached_tokens,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -487,7 +495,7 @@ from sglang.srt.utils import (
     suppress_other_loggers,
     triton_load_watch,
 )
-from sglang.srt.utils.common import TypeBasedDispatcher
+from sglang.srt.utils.common import TypeBasedDispatcher, ceil_align, ceil_div
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
@@ -522,6 +530,7 @@ TEST_RETRACT_INTERVAL = envs.SGLANG_TEST_RETRACT_INTERVAL.get()
 TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 
 
+_PP_DIP_STEPS_PER_STAGE = 4
 STEP_MAX_US = 2_000_000
 # Min wall-clock between load publishes on the stalled no-batch path, which
 # spins on_idle without sleeping. Bounds the O(queue) get_loads for both the
@@ -590,6 +599,7 @@ class Scheduler(
     # Class-level default so a scheduler built without init_chunked_prefill
     # registers no round-robin lists.
     enable_chunked_prefill_round_robin: bool = False
+    pp_min_chunked_prefill_size: Optional[int] = None
     _confidence_budget_pre_sync = None
     total_prefill_input_tokens: int = 0
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
@@ -1655,6 +1665,20 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        minimum = get_schedule().pp_min_chunked_prefill_size
+        self.pp_min_chunked_prefill_size = (
+            min(minimum, self.chunked_prefill_size)
+            if minimum is not None
+            and self.chunked_prefill_size is not None
+            and get_parallel().pp_size > 1
+            else None
+        )
+        self.pp_chunk_overhead_tokens = (
+            get_schedule().pp_chunk_overhead_tokens
+            if self.pp_min_chunked_prefill_size is not None
+            else None
+        )
+        self._pp_pending_tokens = self._pp_held_chunk = self._pp_dip_steps = 0
 
     def _validate_prefill_round_robin(self) -> None:
         if not self.enable_chunked_prefill_round_robin:
@@ -2242,6 +2266,20 @@ class Scheduler(
         longer than the chunk would wait in the queue forever."""
         align = self.truncation_align_size
         chunk = self.chunked_prefill_size
+        if (minimum := self.pp_min_chunked_prefill_size) is not None:
+            # CP with DCP cuts on the combined grid. Ordinary first chunks
+            # round down to a page before applying the runtime alignment.
+            minimum_cut = prefill_cp_dcp_cut_grain(self.page_size, align or 1)
+            if minimum_cut is None:
+                minimum_cut = ceil_align(align or 1, self.page_size)
+            if (
+                minimum < minimum_cut
+                and self.disaggregation_mode != DisaggregationMode.DECODE
+            ):
+                raise ValueError(
+                    f"--pp-min-chunked-prefill-size must allow at least {minimum_cut} "
+                    f"tokens per chunk, got {minimum}."
+                )
         if align is None or chunk is None or chunk >= align:
             return
         if self.disaggregation_mode == DisaggregationMode.DECODE:
@@ -5865,6 +5903,100 @@ class Scheduler(
             or req.session is not None
         )
 
+    def _pp_chunk_size_for_pending(self, full_chunk: int) -> int:
+        """Choose the PP compute budget after ranking and dynamic prediction.
+
+        The binary rule uses the largest uncached prompt. With an overhead
+        estimate, use the sum and count a continuation at its initial size
+        so the pipeline need not switch sizes near the end of a long prompt.
+        """
+        minimum = self.pp_min_chunked_prefill_size
+        by_load = self.pp_chunk_overhead_tokens is not None
+        pending = 0
+        if (req := self.chunked_req) is not None:
+            pending = req.seqlen - req.prefix_len
+            if by_load:
+                pending = max(pending, req.pp_uncached_hint or 0)
+
+        cap = self._pp_min_pending_for(full_chunk) if by_load else full_chunk
+        recheck_at = minimum if by_load else full_chunk
+        matched = self.schedule_planner.waiting_queue_prefix_matched(self.waiting_queue)
+        for req in self.waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]:
+            if pending >= cap:
+                break
+            # When ranking did not match, reuse short hints. Never split a
+            # radix node or refresh LRU just to size a chunk.
+            uncached = req.pp_uncached_hint
+            if matched:
+                uncached = self._pp_record_uncached(req)
+            elif uncached is None or uncached >= recheck_at:
+                uncached = peek_uncached_tokens(req, self.tree_cache)
+                if uncached is None:
+                    return full_chunk
+                req.pp_uncached_hint = uncached
+            pending = pending + uncached if by_load else max(pending, uncached)
+
+        if not by_load:
+            return full_chunk if pending >= full_chunk else min(minimum, full_chunk)
+        self._pp_pending_tokens = pending
+        return self._pp_hold_chunk(self._pp_load_chunk(pending, full_chunk), full_chunk)
+
+    def _pp_hold_chunk(self, chunk: int, full_chunk: int) -> int:
+        """Grow immediately and hold through short dips. Count sizing passes
+        instead of wall time so every pipeline stage shrinks on the same pass."""
+        if chunk >= self._pp_held_chunk:
+            self._pp_held_chunk, self._pp_dip_steps = chunk, 0
+        else:
+            self._pp_dip_steps += 1
+            if self._pp_dip_steps > _PP_DIP_STEPS_PER_STAGE * get_parallel().pp_size:
+                self._pp_held_chunk, self._pp_dip_steps = chunk, 0
+        return min(self._pp_held_chunk, full_chunk)
+
+    def _pp_load_chunk(self, pending: int, full_chunk: int) -> int:
+        """Double the small chunk while the doubled one gets pending through
+        the pipeline faster, i.e. pending * overhead >= 2 * (pp - 1) * C^2."""
+        chunk = min(self.pp_min_chunked_prefill_size, full_chunk)
+        while chunk * 2 <= full_chunk and pending >= self._pp_min_pending_for(
+            chunk * 2
+        ):
+            chunk *= 2
+        return chunk
+
+    def _pp_min_pending_for(self, chunk: int) -> int:
+        """Pending uncached tokens from which chunk beats chunk / 2."""
+        half = chunk // 2
+        stages = get_parallel().pp_size - 1
+        return ceil_div(2 * stages * half * half, self.pp_chunk_overhead_tokens)
+
+    @staticmethod
+    def _pp_record_uncached(req: Req) -> int:
+        """Store the uncached tokens of req's latest prefix match as its hint."""
+        req.pp_uncached_hint = max(1, req.seqlen - req.num_matched_prefix_tokens)
+        return req.pp_uncached_hint
+
+    def _pp_restore_full_chunk(
+        self, req: Req, adder: PrefillAdder, chunk: int, full_chunk: int
+    ) -> int:
+        """Correct an underestimate after matching, without reclaiming any
+        budget already spent on earlier requests in this batch."""
+        hint = req.pp_uncached_hint
+        uncached = self._pp_record_uncached(req)
+        if self.pp_chunk_overhead_tokens is None:
+            target = full_chunk if uncached >= full_chunk else chunk
+        else:
+            self._pp_pending_tokens += max(0, uncached - (hint or 0))
+            target = self._pp_load_chunk(self._pp_pending_tokens, full_chunk)
+            if target > chunk:
+                self._pp_held_chunk, self._pp_dip_steps = target, 0
+        # A bidirectional prompt admitted against the full budget cannot be
+        # split. A smaller PP budget must not leave it waiting forever.
+        if req.bidir_prefix_len >= 0 and len(req.origin_input_ids) > chunk:
+            target = full_chunk
+        if target > chunk and adder.rem_chunk_tokens is not None:
+            adder.rem_chunk_tokens += target - chunk
+            return target
+        return chunk
+
     def _coalesce_pending_tokens(self) -> int:
         budget = self.prefill_delayer._coalesce_params.chunk
         pending = 0
@@ -5993,6 +6125,10 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        pp_full_chunk = None
+        if get_parallel().pp_size > 1 and self.pp_min_chunked_prefill_size is not None:
+            pp_full_chunk = chunked_prefill_size
+            chunked_prefill_size = self._pp_chunk_size_for_pending(pp_full_chunk)
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
 
@@ -6250,6 +6386,10 @@ class Scheduler(
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
                 break
+            if pp_full_chunk is not None:
+                chunked_prefill_size = self._pp_restore_full_chunk(
+                    req, adder, chunked_prefill_size, pp_full_chunk
+                )
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):

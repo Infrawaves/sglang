@@ -4,16 +4,30 @@ Waiting requests are probed about once while they wait: later steps read their
 uncached hint."""
 
 import unittest
+from array import array
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import torch
+
+from sglang.srt.configs.model_config import ModelImpl
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
 )
+from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.scheduler_test_utils import empty_request_lists
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -22,6 +36,8 @@ _MOD = "sglang.srt.managers.scheduler"
 
 def _req(input_len, matched, prefix_len=0, hint=None):
     return SimpleNamespace(
+        owner_list=None,
+        bidir_prefix_len=-1,
         seqlen=input_len,
         num_matched_prefix_tokens=matched,
         prefix_len=prefix_len,
@@ -40,10 +56,11 @@ def _scheduler(
     scheduler._pp_dip_steps = 0
     scheduler.page_size = 64
     scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-    scheduler.chunked_req = chunked_req
+    if chunked_req is not None:
+        move([chunked_req], scheduler.chunked_reqs)
     scheduler.waiting_queue = waiting
     scheduler.tree_cache = None
-    scheduler.policy = SimpleNamespace(
+    scheduler.schedule_planner = SimpleNamespace(
         waiting_queue_prefix_matched=lambda q: policy_matched
     )
     return scheduler
@@ -233,6 +250,209 @@ class TestPPChunkByLoad(CustomTestCase):
             chunk = scheduler._pp_restore_full_chunk(req, adder, 4096, 16384)
         self.assertEqual((chunk, adder.rem_chunk_tokens), (8192, 8192))
         self.assertEqual(scheduler._pp_pending_tokens, 131000)
+
+
+def _prompt(length, token=1, **kwargs):
+    return Req(
+        str(token),
+        "",
+        array("q", [token]) * length,
+        SamplingParams(max_new_tokens=1),
+        **kwargs,
+    )
+
+
+def _topology(stages=4, minimum=4096, overhead=None):
+    return published_topology(
+        pp_size=stages,
+        pp_max_micro_batch_size=8,
+        chunked_prefill_size=16384,
+        pp_min_chunked_prefill_size=minimum,
+        pp_chunk_overhead_tokens=overhead,
+    )
+
+
+def _admission_scheduler():
+    s = _scheduler([])
+    empty_request_lists(s)
+    s.model_config = SimpleNamespace(
+        is_multimodal=False,
+        _resolved_model_impl=ModelImpl.SGLANG,
+        token_id_vocab_size=128,
+    )
+    s.page_size = 64
+    s.init_chunked_prefill()
+    s.dynamic_chunk_sizer = None
+    s.truncation_align_size = None
+    s.grammar_manager.has_waiting_grammars = lambda: False
+    s.enable_priority_scheduling = s.enable_priority_preemption = False
+    s.enable_hierarchical_cache = s.enable_hicache_storage = s.enable_lmcache = False
+    s.enable_lora = s.enable_unified_cache_external_linker = s.is_hybrid_swa = False
+    s.schedule_low_priority_values_first = False
+    s.schedule_policy = "fcfs"
+    s.processed_tokens_counter = 0
+    s.tree_cache = RadixCache.create_simulated(page_size=s.page_size)
+    s.init_schedule_planner()
+    s.min_free_slots_delayer = s.prefill_delayer = None
+    s.tp_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(attn_backend=None, prefill_aware_swa=False)
+    )
+    s.token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
+        size=1 << 20,
+        page_size=s.page_size,
+        dtype=torch.float16,
+        device="cpu",
+        kvcache=None,
+        need_sort=False,
+    )
+    s.req_to_token_pool = SimpleNamespace(available_size=lambda: 8, device="cpu")
+    s.beam_coordinator = SimpleNamespace(
+        pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+    )
+    s.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+    s.max_prefill_tokens = 16384
+    s.priority_scheduling_preemption_threshold = 0
+    s.max_prefill_bs = s.max_running_requests = 8
+    s.spec_algorithm = SpeculativeAlgorithm.NONE
+    s.invariant_checker = Mock()
+    s.sampling_params_pool = Mock()
+    s.load_inquirer = SimpleNamespace(_get_num_pending_tokens=lambda **kwargs: 0)
+    return s
+
+
+class TestPPChunkAdmission(CustomTestCase):
+    def _run(self, s, *waiting):
+        move(waiting, s.waiting_queue)
+        sizes = []
+
+        def new_adder(*args, **kwargs):
+            adder = PrefillAdder(*args, **kwargs)
+            sizes.append(adder.rem_chunk_tokens)
+            return adder
+
+        # Run ranking, matching, admission and ownership transitions. Stop
+        # short of materializing device rows for the selected batch.
+        with (
+            patch.object(s, "get_prefill_adder_class", return_value=new_adder),
+            patch.object(ScheduleBatch, "prepare_for_extend"),
+        ):
+            plan = s.get_new_batch_prefill(ScheduleBatch(reqs=[]))
+        self.assertEqual(len(sizes), 1)
+        self.assertIsNotNone(plan.batch_to_run)
+        return sizes[0], plan.batch_to_run
+
+    def test_pp_size_and_flag_gate_the_admission_budget(self):
+        for stages, minimum, expected in (
+            (4, 4096, 4096),
+            (1, 4096, 16384),
+            (4, None, 16384),
+        ):
+            with (
+                self.subTest(stages=stages, minimum=minimum),
+                _topology(stages, minimum),
+            ):
+                s = _admission_scheduler()
+                req = _prompt(8192)
+                with patch.object(
+                    s.tree_cache, "supports_fast_match_prefix", return_value=True
+                ):
+                    size, batch = self._run(s, req)
+                self.assertEqual(size, expected)
+                self.assertEqual(req.extend_end, min(expected, 8192))
+                if expected == 4096:
+                    self.assertIs(batch.chunked_req, req)
+                    self.assertIs(req.owner_list, s.chunked_reqs)
+                else:
+                    self.assertIsNone(batch.chunked_req)
+                    self.assertIs(req.owner_list, s.prefill_launched_reqs)
+
+    def test_load_boundary_after_a_real_prefix_match(self):
+        with _topology(overhead=1500):
+            for uncached, expected in ((67108, 4096), (67109, 8192)):
+                with self.subTest(uncached=uncached):
+                    s = _admission_scheduler()
+                    req = _prompt(uncached + 256)
+                    s.tree_cache.insert(
+                        InsertParams(key=RadixKey(req.origin_input_ids[:256]))
+                    )
+                    with patch.object(
+                        s.tree_cache, "supports_fast_match_prefix", return_value=True
+                    ):
+                        size, batch = self._run(s, req)
+                    self.assertEqual(
+                        (size, req.prefix_len, req.extend_len),
+                        (expected, 256, expected),
+                    )
+                    self.assertIs(batch.chunked_req, req)
+                    self.assertEqual(req.pp_uncached_hint, uncached)
+                    req.reset_for_retract()
+                    self.assertIsNone(req.pp_uncached_hint)
+
+    def test_repricing_preserves_rows_already_admitted(self):
+        with _topology(overhead=1500):
+            s = _admission_scheduler()
+            head, stale = _prompt(1024), _prompt(70000, 2)
+            stale.pp_uncached_hint = 512
+            with patch.object(s.tree_cache, "peek_prefix_len", return_value=0) as peek:
+                size, batch = self._run(s, head, stale)
+            self.assertEqual(peek.call_count, 1)
+            self.assertEqual(size, 4096)
+            self.assertEqual(batch.reqs, [head, stale])
+            self.assertEqual((head.extend_len, stale.extend_len), (1024, 7168))
+            self.assertIs(stale.owner_list, s.chunked_reqs)
+            self.assertEqual(stale.pp_uncached_hint, 70000)
+            self.assertEqual(s._pp_pending_tokens, 71024)
+
+    def test_continuation_respects_the_dynamic_ceiling_and_held_row(self):
+        with _topology(overhead=1500):
+            s = _admission_scheduler()
+            req = _prompt(8192)
+            req.prefix_len = 4096
+            req.kv.req_pool_idx = 0
+            req.pp_uncached_hint = 8192
+            move([req], s.chunked_reqs)
+            s.dynamic_chunk_sizer = Mock()
+            s.dynamic_chunk_sizer.predict.return_value = 2048
+            size, batch = self._run(s)
+            self.assertEqual((size, req.extend_end), (2048, 6144))
+            self.assertIs(batch.chunked_req, req)
+            self.assertIs(req.owner_list, s.chunked_reqs)
+            self.assertEqual(req.pp_uncached_hint, 8192)
+
+    def test_short_budget_does_not_strand_an_indivisible_prompt(self):
+        with _topology():
+            s = _admission_scheduler()
+            req = _prompt(8192, bidir_prefix_len=2048)
+            with patch.object(s.tree_cache, "peek_prefix_len", return_value=0):
+                size, batch = self._run(s, req)
+            self.assertEqual((size, req.extend_end), (4096, 8192))
+            self.assertIsNone(batch.chunked_req)
+            self.assertIs(req.owner_list, s.prefill_launched_reqs)
+
+    def test_binary_hint_recovery_keeps_the_cut_grid(self):
+        with _topology():
+            s = _admission_scheduler()
+            s.truncation_align_size = 1024
+            s.check_truncation_align_fits_chunk()
+            head, stale = _prompt(256), _prompt(32768, 2)
+            stale.pp_uncached_hint = 1024
+            with patch.object(s.tree_cache, "peek_prefix_len", return_value=0):
+                size, batch = self._run(s, head, stale)
+            # The first 256 tokens are already charged. The 16128 remaining
+            # tokens allow a 15360-token cut, keeping the same 1024 grid.
+            self.assertEqual(
+                (size, head.extend_len, stale.extend_len), (4096, 256, 15360)
+            )
+            self.assertIs(batch.chunked_req, stale)
+            self.assertIs(head.owner_list, s.prefill_launched_reqs)
+            self.assertIs(stale.owner_list, s.chunked_reqs)
+
+    def test_small_pp_chunk_below_truncation_grid_is_rejected(self):
+        with _topology(minimum=2048):
+            s = _admission_scheduler()
+            s.truncation_align_size = 4096
+            with self.assertRaisesRegex(ValueError, "--pp-min-chunked-prefill-size"):
+                s.check_truncation_align_fits_chunk()
 
 
 if __name__ == "__main__":
