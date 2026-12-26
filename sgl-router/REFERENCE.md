@@ -48,6 +48,9 @@ The router does this only for prefill workers whose `/server_info` reports
 field, or one on the `fake` transfer backend, keeps the normal prefill and
 decode path, so the flag is safe to set during a rolling upgrade. A request
 without an explicit `max_tokens` (or `max_new_tokens`) always uses decode.
+Chat requests with `cache_user_id`, `prompt_cache_options` or internal stream
+options also keep both workers. Decode owns cache accounting and the internal
+stream, even for a single output token.
 
 ### External KV indexer
 
@@ -248,6 +251,14 @@ most `--per-prefill-cold-tokens` (default 20000). Sampling runs every
 `--cold-pressure-interval-secs` seconds (default 5). The endpoint returns 503
 before a usable sample arrives, when the sample is stale or when the pool
 has no routable prefill workers.
+
+### Routing key headers
+
+The router uses `x-sgl-routing-key` when present and accepts the legacy
+`x-smg-routing-key` otherwise. It forwards the selected value under the
+current name and uses it for the default sticky key and for Chat and
+Completions converted to `/generate`. Custom `--routing-key-header` names
+still control sticky selection.
 
 ### DP-rank routing
 
@@ -530,11 +541,15 @@ Some chats additionally forward the rendered tokens to the engine as
 `input_ids`, retaining the original messages, so the engine skips
 re-tokenizing. How many depends on the model's renderer. DeepSeek-V4's, V4.1's
 and Kimi-K3's native encoders and GLM-5.3's, MiniMax-M3's, Qwen3.8's and StepFun's
-templates are fixture-verified against SGLang's request normalization, so they forward every
-chat except multimodal ones, those with caller-provided `input_ids`, and those
-whose assistant history carries a `reasoning` alias or thinking content parts. Renderers
-without that verification (HF Jinja templates)
-forward only plain text chat requests (string `content`, no tools, no template
+templates are fixture-verified against SGLang's request normalization. They can
+forward IDs for text chats except those with caller-provided `input_ids` or those
+whose assistant history carries a `reasoning` alias or thinking content parts.
+For Kimi-K3 requests with cache accounting or internal stream options, the
+router keeps any locally rendered IDs for routing only. The worker needs the
+original messages to identify the generation prefix and report prompt usage.
+Caller-supplied IDs pass through unchanged. Renderers without that verification
+(HF Jinja templates) forward only plain text chat requests (string `content`,
+no tools, no template
 kwargs or reasoning controls or historical `reasoning_content` or `reasoning`, no
 assistant continuation, no consecutive users or non-leading system turns) and warn
 `UNVERIFIED` at startup; every other request shape is rendered for routing
@@ -683,9 +698,10 @@ For a request the router cannot lower, it returns HTTP 400 with
 `openai_lowering_failed` and the lowering reason. It returns 503 while
 the workers have no common OpenAI settings. This also applies to
 `/v1/messages` and to `/v1/responses` with `--responses-via-chat`. Native
-Responses bypasses lowering. Kimi-K3 continuations and requests for
-`stream_options.include_internal_content` require the worker's own OpenAI
-route, so strict lowering rejects them.
+Responses bypasses lowering. Kimi-K3 continuations, `cache_user_id`,
+`prompt_cache_options`, `stream_options.include_internal_content` and
+`stream_options.include_internal_token_positions` require the worker's own
+OpenAI route. Strict lowering rejects them before dispatch.
 
 ## Embeddings
 
@@ -737,8 +753,9 @@ For workers without native Responses support, use `--responses-via-chat`.
 In this mode the router converts each request to a chat completion, so it is
 routed exactly like `/v1/chat/completions`, and converts the reply (or stream)
 back to a Response object or the Responses event sequence, with a gapless
-`sequence_number` and `usage` (including `cached_tokens`) on every finished
-Response. Conversion works on the raw JSON, so sglang chat extensions such as
+`sequence_number` and `usage` (including `cached_tokens` and
+`cache_write_tokens`) on every finished Response. Conversion works on the raw
+JSON, so sglang chat extensions such as
 `top_k` and `chat_template_kwargs` pass through.
 
 Input: a string or input items; `message` items (`developer` is sent as

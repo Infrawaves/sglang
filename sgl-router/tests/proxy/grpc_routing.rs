@@ -359,6 +359,14 @@ async fn generate_preserves_fields_metadata_and_typed_replies() {
             })),
         });
         let mut request = tonic::Request::new(body.clone());
+        request
+            .metadata_mut()
+            .insert("x-smg-routing-key", "legacy".parse().unwrap());
+        if streaming {
+            request
+                .metadata_mut()
+                .insert("x-sgl-routing-key", "current".parse().unwrap());
+        }
         let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         request
             .metadata_mut()
@@ -372,6 +380,10 @@ async fn generate_preserves_fields_metadata_and_typed_replies() {
         );
         let (metadata, sent) = seen.last().await;
         assert_eq!(metadata.get("traceparent").unwrap(), traceparent);
+        assert_eq!(
+            metadata.get("x-sgl-routing-key").unwrap(),
+            if streaming { "current" } else { "legacy" }
+        );
         assert!(metadata.get("authorization").is_none());
         assert!(
             matches!(sent.rid.as_ref().and_then(|r| r.value.as_ref()), Some(string_or_list::Value::One(rid)) if !rid.is_empty())

@@ -35,7 +35,7 @@ use preparation::{
     COMPLETIONS_PATH, EMBEDDINGS_PATH, GENERATE_PATH, RERANK_PATH, RESPONSES_PATH,
 };
 use sglang_api_types::api::v1::{token_ids_or_list, GenerateRequest, TokenIds, TokenIdsOrList};
-use sglang_processor::openai::OpenAiSettings;
+use sglang_processor::openai::{OpenAiSettings, ROUTING_KEY_HEADER};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -201,13 +201,24 @@ pub async fn rerank(
     serve_http(ctx, Endpoint::Rerank, headers, body).await
 }
 
+// Normalize before selection and lowering so sticky routing, DP placement and
+// the worker see the same key. Preserve explicit custom sticky headers.
+fn normalize_routing_key(headers: &mut HeaderMap) {
+    if !headers.contains_key(ROUTING_KEY_HEADER) {
+        if let Some(legacy) = headers.get("x-smg-routing-key").cloned() {
+            headers.insert(ROUTING_KEY_HEADER, legacy);
+        }
+    }
+}
+
 pub(super) async fn serve_http(
     ctx: Arc<AppContext>,
     endpoint: Endpoint,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
+    normalize_routing_key(&mut headers);
     let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
     routing.dispatch(&ctx, request, headers, start).await
 }
@@ -216,9 +227,10 @@ pub(super) async fn serve_http(
 pub async fn route_generate(
     ctx: &AppContext,
     mut request: GenerateRequest,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
 ) -> (Result<GrpcResponse, ApiError>, Option<RequestLogContext>) {
     let start = Instant::now();
+    normalize_routing_key(&mut headers);
     let prepared = (|| {
         let model = ModelId(ctx.config.model.id.clone());
         let routing = ModelRouting::lookup(ctx, &model)?;

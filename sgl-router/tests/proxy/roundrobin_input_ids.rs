@@ -531,6 +531,166 @@ async fn kimi_ids_forward_with_engine_rendering_fallback() {
     }
 }
 
+fn kimi_accounting_ctx(mock: &MockWorker, strict: bool, report_settings: bool) -> Arc<AppContext> {
+    let fixture = kimi_fixture::tokenizer();
+    let mut cfg = config();
+    cfg.model.tokenizer_path = Some(fixture.path().join("tiktoken.model").display().to_string());
+    cfg.server.strict_openai_lowering = strict;
+    let profile = EngineProfile {
+        openai: report_settings.then(|| {
+            Arc::new(OpenAiSettings {
+                reasoning_parser: Some("kimi_k3".into()),
+                tool_call_parser: Some("kimi_k3".into()),
+                context_length: Some(1 << 20),
+                ..Default::default()
+            })
+        }),
+        ..WireProtocol::default().into()
+    };
+    build_ctx_with_profile(mock.url.clone(), cfg, profile)
+}
+
+#[tokio::test]
+async fn kimi_accounting_stays_on_chat_with_original_messages_and_ids() {
+    let mock = MockWorker::start(vec![]).await;
+    for settings in [true, false] {
+        let ctx = kimi_accounting_ctx(&mock, false, settings);
+        for extra in [
+            json!({"cache_user_id": "alice"}),
+            json!({"prompt_cache_options": {"mode": "implicit", "ttl": "5m"}}),
+            json!({"cache_user_id": "bob", "prompt_cache_options": {"mode": "implicit", "ttl": "1h"}}),
+            json!({"cache_user_id": "caller", "input_ids": [101, 102]}),
+        ] {
+            let mut body = json!({"model":MODEL,"messages":[{"role":"user","content":"message ".repeat(300)}],"max_tokens":8});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_forwarded_unchanged(&ctx, &mock, &body).await;
+        }
+        let metrics = ctx.metrics.render();
+        assert!(metrics.contains(&format!(r#"sgl_router_openai_route_total{{model_id="{MODEL}",outcome="cache_accounting"}} 4"#)), "{metrics}");
+    }
+}
+
+#[tokio::test]
+async fn kimi_accounting_internal_stream_keeps_worker_prefix_and_caller_ids() {
+    // Replay the worker's two wire shapes. Only a freshly rendered prompt has a prefix.
+    const PREFIX: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"internal_content\":[{\"token_ids\":[11,12,13,14],\"logprobs\":[-9999,-9999,-9999,-0.5],\"token_positions\":[-3,-2,-1,0]}]}]}\n\n";
+    const RAW: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"internal_content\":[{\"token_ids\":[14],\"logprobs\":[-0.5],\"token_positions\":[0]}]}]}\n\n";
+    const USAGE: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":512}}\n\n";
+    for (extra, first) in [
+        (json!({}), PREFIX),
+        (json!({"input_ids":[101,102]}), RAW),
+        (
+            json!({"messages":[{"role":"user","content":"hi"},{"role":"assistant","partial":true,"content":"yes"}]}),
+            RAW,
+        ),
+    ] {
+        let mock = MockWorker::start(vec![first, USAGE, "data: [DONE]\n\n"]).await;
+        let ctx = kimi_accounting_ctx(&mock, false, true);
+        let mut body = json!({"model":MODEL,"messages":[{"role":"user","content":"hi"}],"stream":true,
+            "stream_options":{"include_internal_content":true,"include_internal_token_positions":true,"include_usage":true}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let reply = build_router(ctx.clone()).oneshot(req).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(without_minted_rid(captured(&mock)), body);
+        let bytes = crate::common::streaming::collect_body(reply.into_body()).await;
+        assert_eq!(
+            bytes.as_ref(),
+            [first, USAGE, "data: [DONE]\n\n"].concat().as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn kimi_accounting_strict_lowering_rejects_before_dispatch() {
+    let mock = MockWorker::start(vec![]).await;
+    let ctx = kimi_accounting_ctx(&mock, true, true);
+    for (extra, reason) in [
+        (json!({"cache_user_id":"alice"}), "cache_accounting"),
+        (
+            json!({"prompt_cache_options":{"ttl":"5m"}}),
+            "cache_accounting",
+        ),
+        (
+            json!({"stream":true,"stream_options":{"include_internal_content":true}}),
+            "include_internal_content",
+        ),
+        (
+            json!({"stream":true,"stream_options":{"include_internal_token_positions":true}}),
+            "include_internal_token_positions",
+        ),
+    ] {
+        let mut body =
+            json!({"model":MODEL,"messages":[{"role":"user","content":"hi"}],"max_tokens":8});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let reply = build_router(ctx.clone()).oneshot(req).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            reply.headers()["x-router-error-code"],
+            "openai_lowering_failed"
+        );
+        let bytes = crate::common::streaming::collect_body(reply.into_body()).await;
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            error["error"]["message"].as_str().unwrap().contains(reason),
+            "{error}"
+        );
+        assert!(mock.captured.lock().unwrap().last_body.is_none());
+    }
+}
+
+#[tokio::test]
+async fn routing_key_alias_reaches_generate_and_chat_with_new_key_first() {
+    for lower in [true, false] {
+        for current in [None, Some("new")] {
+            let mock = MockWorker::start(vec![]).await;
+            let ctx = kimi_accounting_ctx(&mock, false, lower);
+            let mut req = Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-smg-routing-key", "legacy");
+            if let Some(value) = current {
+                req = req.header("x-sgl-routing-key", value);
+            }
+            let body =
+                json!({"model":MODEL,"messages":[{"role":"user","content":"hi"}],"max_tokens":8});
+            let reply = build_router(ctx.clone())
+                .oneshot(req.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let expected = current.unwrap_or("legacy");
+            let sent = captured(&mock);
+            if lower {
+                assert!(sent.get("sampling_params").is_some(), "{sent}");
+                assert_eq!(sent["routing_key"], expected);
+            } else {
+                assert!(sent.get("messages").is_some());
+            }
+            let captured = mock.captured.lock().unwrap();
+            assert_eq!(
+                captured
+                    .headers
+                    .get("x-sgl-routing-key")
+                    .map(String::as_str),
+                Some(expected)
+            );
+        }
+    }
+}
+
 /// With the workers' OpenAI settings and K3's parsers, a Kimi-K3 chat is
 /// lowered to `/generate` on the router's ids, with K3's OpenAI-layer rules.
 #[tokio::test]

@@ -735,7 +735,9 @@ async fn a_retry_with_no_untried_worker_skips_the_backoff() {
             .await
             .expect("no backoff with nowhere to retry")
             .unwrap();
-            if workers[0].2 == WorkerMode::Prefill {
+            // Both PD pools list prefill first. Only a 503 from prefill maps to 502.
+            let failed_role = workers.iter().find(|w| w.1 == failing.url).unwrap().2;
+            if failed_role == WorkerMode::Prefill {
                 // The gateway sees 502, while the original 503 stays visible for backpressure.
                 assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
                 assert_eq!(
@@ -744,6 +746,8 @@ async fn a_retry_with_no_untried_worker_skips_the_backoff() {
                 );
                 assert_eq!(response.headers()["x-router-upstream-status"], "503");
             } else {
+                assert!(!response.headers().contains_key("x-router-error-code"));
+                assert!(!response.headers().contains_key("x-router-upstream-status"));
                 assert_eq!(
                     response.status(),
                     StatusCode::SERVICE_UNAVAILABLE,

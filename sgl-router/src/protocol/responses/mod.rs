@@ -28,6 +28,7 @@ pub(crate) fn usage_from_chat(usage: Option<&Value>) -> Value {
     let input = int(u.and_then(|u| u.get("prompt_tokens")));
     let output = int(u.and_then(|u| u.get("completion_tokens")));
     let cached = int(u.and_then(|u| u.pointer("/prompt_tokens_details/cached_tokens")));
+    let written = int(u.and_then(|u| u.pointer("/prompt_tokens_details/cache_write_tokens")));
     // sglang reports `reasoning_tokens` at the top level; OpenAI nests it.
     let reasoning = u
         .and_then(|u| {
@@ -39,8 +40,7 @@ pub(crate) fn usage_from_chat(usage: Option<&Value>) -> Value {
         .unwrap_or(0);
     json!({
         "input_tokens": input,
-        // Required by the OpenAI SDK; the engine does not report it.
-        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
+        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written},
         "output_tokens": output,
         "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": input + output,

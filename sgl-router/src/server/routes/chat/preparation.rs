@@ -292,6 +292,8 @@ pub(super) struct PreparedRequest {
     pub(super) expected_peak_sequence_tokens: Option<u64>,
     pub(super) caller_set_rid: bool,
     pub(super) fans_out: bool,
+    /// Prefill cannot perform user cache accounting or supply the internal stream.
+    requires_decode: bool,
     /// Media items of chat `messages`, `/generate` or typed `Generate` media
     /// fields, or multimodal embeddings and rerank inputs, for the access log.
     pub(super) media: MediaCounts,
@@ -340,9 +342,9 @@ impl Preprocessor {
             resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?;
         // Native Responses never passes through chat rendering or strict lowering.
         if path != RESPONSES_PATH {
-            let lowered = if fields.include_internal_content {
-                // Only the worker implements the internal stream and its first-token logprob.
-                Err("include_internal_content")
+            let lowered = if let Some(reason) = fields.worker_only {
+                // Generate cannot carry trusted cache identity, TTL or internal stream options.
+                Err(reason)
             } else {
                 let defaults: Vec<_> = sampling_defaults
                     .iter()
@@ -379,9 +381,13 @@ impl Preprocessor {
             }
         }
         // Router-rendered `input_ids` go only into chat; completions and Responses pass through.
+        // With router-rendered IDs the K3 worker treats the three-token generation
+        // prefix as caller input, losing its position and charging it as prompt usage.
+        let worker_renders_kimi = fields.worker_only.is_some()
+            && self.tokenizers.chat_model().chat_encoding_spec.as_deref() == Some("kimi_k3");
         let forwarding_scope = (path == CHAT_PATH).then(|| self.forwarding_scope(&model));
-        let can_forward_input_ids =
-            forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
+        let can_forward_input_ids = !worker_renders_kimi
+            && forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         // Native Responses may contain tools and stored history that chat cannot render.
         let needs_tokens = path != RESPONSES_PATH
             && should_tokenize_request(can_forward_input_ids, needs_request_tokens);
@@ -398,8 +404,13 @@ impl Preprocessor {
                 request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
             });
         // Routing tokens can replace engine tokenization only for supported chat templates.
-        let forwarding = forwarding_scope
-            .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
+        let forwarding = forwarding_scope.map(|scope| {
+            if worker_renders_kimi && scope != ForwardingScope::Never {
+                InputIdsForwarding::Ineligible
+            } else {
+                input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref())
+            }
+        });
         let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
         // A routing weight only; capacity admission keeps `input_tokens`.
@@ -442,6 +453,7 @@ impl Preprocessor {
             prefill_token_override,
             caller_set_rid: fields.caller_set_rid,
             fans_out,
+            requires_decode: fields.worker_only.is_some(),
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
@@ -559,6 +571,7 @@ impl Preprocessor {
             prefill_token_override: None,
             caller_set_rid: !value["rid"].is_null(),
             fans_out,
+            requires_decode: false,
             media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
@@ -689,6 +702,7 @@ impl Preprocessor {
                 .map(|output| (input as u64).saturating_add(output)),
             caller_set_rid,
             fans_out,
+            requires_decode: false,
             media: view.media,
             input_ids_forwarding: None,
             forwarding_booked: false,
@@ -718,6 +732,7 @@ impl PreparedRequest {
     pub(super) fn wants_at_most_one_token(&self) -> bool {
         matches!(self.path, CHAT_PATH | COMPLETIONS_PATH | GENERATE_PATH)
             && !self.fans_out
+            && !self.requires_decode
             && matches!(self.output_tokens, Some(0 | 1))
     }
 
@@ -746,6 +761,7 @@ impl PreparedRequest {
             prefill_token_override: None,
             caller_set_rid: false,
             fans_out: false,
+            requires_decode: false,
             media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
@@ -941,7 +957,8 @@ fn caller_token_rows(input: &Value) -> Option<Vec<Vec<u32>>> {
 #[derive(Debug, Default)]
 pub(super) struct RoutingFields {
     stream: Option<bool>,
-    include_internal_content: bool,
+    /// Reason the original OpenAI route must handle this request.
+    worker_only: Option<&'static str>,
     pub(super) model: Option<String>,
     max_tokens: Option<u64>,
     max_completion_tokens: Option<u64>,
@@ -1116,6 +1133,7 @@ enum RequestKey {
     Rid,
     /// The Responses API request ID (`request_id`).
     RequestId,
+    CacheAccounting,
     StreamOptions,
     Prompt,
     Messages,
@@ -1136,6 +1154,7 @@ impl RequestKey {
                 | Self::Rid
                 | Self::Prompt
                 | Self::Messages
+                | Self::CacheAccounting
                 | Self::StreamOptions
                 | Self::ReturnRoutedExperts
                 | Self::RoutedExpertsStartLen
@@ -1161,6 +1180,7 @@ impl<'de> Deserialize<'de> for RequestKey {
                 Ok(match v {
                     "stream" => RequestKey::Routing(RoutingKey::Stream),
                     "stream_options" => RequestKey::StreamOptions,
+                    "cache_user_id" | "prompt_cache_options" => RequestKey::CacheAccounting,
                     "model" => RequestKey::Routing(RoutingKey::Model),
                     "max_tokens" => RequestKey::Routing(RoutingKey::MaxTokens),
                     "max_completion_tokens" => RequestKey::Routing(RoutingKey::MaxCompletionTokens),
@@ -1255,9 +1275,23 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                 RequestKey::ReturnMetaInfo => {
                     fields.return_meta_info = map.next_value::<Value>()? == true;
                 }
+                RequestKey::CacheAccounting => {
+                    if map.next_value::<Option<IgnoredAny>>()?.is_some() {
+                        fields.worker_only = Some("cache_accounting");
+                    }
+                }
                 RequestKey::StreamOptions => {
                     let options = map.next_value::<Value>()?;
-                    fields.include_internal_content = options["include_internal_content"] == true;
+                    // Leave coercion and validation of non-boolean values to the worker.
+                    for key in [
+                        "include_internal_content",
+                        "include_internal_token_positions",
+                    ] {
+                        if !options[key].is_null() && options[key] != false {
+                            fields.worker_only.get_or_insert(key);
+                            break;
+                        }
+                    }
                 }
                 RequestKey::RequestId | RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.

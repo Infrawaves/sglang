@@ -151,6 +151,28 @@ fn sticky_count(metrics: &str, outcome: &str) -> u64 {
 }
 
 #[tokio::test]
+async fn routing_key_alias_selects_the_same_default_sticky_session() {
+    let w = MockWorker::start(vec![]).await;
+    let ctx = build_sticky_ctx("x-sgl-routing-key", std::slice::from_ref(&w.url));
+    let app = build_router(ctx.clone());
+    for (name, key) in [
+        ("x-smg-routing-key", "alice"),
+        ("x-sgl-routing-key", "alice"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(chat_request(Some((name, key))))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let metrics = ctx.metrics.render();
+    assert_eq!(sticky_count(&metrics, "assigned"), 1);
+    assert_eq!(sticky_count(&metrics, "hit"), 1);
+    assert_eq!(sticky_count(&metrics, "no_routing_key"), 0);
+}
+
+#[tokio::test]
 async fn same_routing_key_pins_to_one_worker() {
     let w0 = MockWorker::start(vec![]).await;
     let w1 = MockWorker::start(vec![]).await;

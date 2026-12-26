@@ -710,6 +710,70 @@ async fn single_token_request_is_answered_by_prefill_alone() {
     );
 }
 
+#[tokio::test]
+async fn single_token_accounting_still_reaches_decode_and_returns_its_usage() {
+    use crate::common::mock_worker::MockWorker;
+    for enabled in [true, false] {
+        let prefill = MockWorker::start(vec![]).await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("msh-usage-cache-write-tokens-5m", "256".parse().unwrap());
+        headers.insert("msh-usage-cache-write-tokens-1h", "0".parse().unwrap());
+        let decode = MockWorker::start_json_with_response_headers(
+            json!({"usage":{"prompt_tokens_details":{"cache_write_tokens":256}}}),
+            headers,
+        )
+        .await;
+        let mut ctx = build_single_token_ctx(&prefill.url, &decode.url, true);
+        Arc::get_mut(&mut ctx)
+            .unwrap()
+            .config
+            .proxy
+            .one_token_on_prefill_only = enabled;
+        let app = build_router(ctx);
+        for extra in [
+            json!({"cache_user_id":"tenant", "prompt_cache_options":{"mode":"implicit","ttl":"5m"}}),
+            json!({"cache_user_id":"tenant-default"}),
+            json!({"prompt_cache_options":{"ttl":"1h"}}),
+            json!({"stream":true,"stream_options":{"include_internal_content":true}}),
+        ] {
+            let mut body = json!({"model":"tiny","messages":[{"role":"user","content":"hello ".repeat(300)}],"max_tokens":1});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let request = Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers()
+                    .get("msh-usage-cache-write-tokens-5m")
+                    .and_then(|v| v.to_str().ok()),
+                Some("256"),
+                "{extra}"
+            );
+            assert_eq!(res.headers()["msh-usage-cache-write-tokens-1h"], "0");
+            if body["stream"] != true {
+                let bytes = crate::common::streaming::collect_body(res.into_body()).await;
+                let usage: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    usage["usage"]["prompt_tokens_details"]["cache_write_tokens"],
+                    256
+                );
+            }
+            let sent = decode.captured_json().await;
+            assert!(bootstrap_room(&sent).is_some());
+            assert_eq!(sent.get("cache_user_id"), body.get("cache_user_id"));
+            assert_eq!(
+                sent.get("prompt_cache_options"),
+                body.get("prompt_cache_options")
+            );
+            assert_eq!(sent.get("stream_options"), body.get("stream_options"));
+        }
+    }
+}
+
 /// A prefill engine that does not report `prefill_answers_alone` (an older
 /// SGLang) keeps the normal prefill and decode dispatch.
 #[tokio::test]

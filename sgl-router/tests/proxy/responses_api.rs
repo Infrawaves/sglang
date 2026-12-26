@@ -112,12 +112,30 @@ async fn buffered_response_object() {
 }
 
 #[tokio::test]
+async fn responses_adapter_retains_worker_cache_writes() {
+    let chat = json!({"model":MODEL,"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":512,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":128,"cache_write_tokens":256}}});
+    let mock = MockWorker::start_json_with_response_headers(chat, Default::default()).await;
+    let body = json!({"model":MODEL,"input":"hi","cache_user_id":"tenant","prompt_cache_options":{"mode":"implicit","ttl":"1h"}});
+    let (status, _, bytes) = post(build_ctx(mock.url.clone()), "/v1/responses", body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = captured(&mock);
+    assert_eq!(sent["cache_user_id"], body["cache_user_id"]);
+    assert_eq!(sent["prompt_cache_options"], body["prompt_cache_options"]);
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        response["usage"]["input_tokens_details"],
+        json!({"cached_tokens":128,"cache_write_tokens":256})
+    );
+}
+
+#[tokio::test]
 async fn streaming_event_sequence() {
     let mock = MockWorker::start(vec![
         "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hm\"},\"finish_reason\":null}]}\n\n",
         "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"O\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"con",
         "tent\":\"K\"},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8,\"prompt_tokens_details\":{\"cache_write_tokens\":3}}}\n\n",
         "data: [DONE]\n\n",
     ])
     .await;
@@ -165,6 +183,10 @@ async fn streaming_event_sequence() {
     assert_eq!(done["response"]["output"][0]["type"], "reasoning");
     assert_eq!(done["response"]["output"][1]["content"][0]["text"], "OK");
     assert_eq!(done["response"]["usage"]["total_tokens"], 8);
+    assert_eq!(
+        done["response"]["usage"]["input_tokens_details"]["cache_write_tokens"],
+        3
+    );
     assert!(!text.contains("[DONE]"));
 
     assert_eq!(captured(&mock)["stream_options"]["include_usage"], true);
