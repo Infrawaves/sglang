@@ -337,7 +337,7 @@ async fn decode_failure_aborts_prefill() {
                     .proxy
                     .stream_after_prefill = wait_for_prefill;
                 let request = tokio::spawn(build_router(ctx.clone()).oneshot(chat(false)));
-                wait_until(|| prefill.captured.lock().unwrap().last_body.is_some()).await;
+                let first = prefill.captured_json().await;
                 release.notify_one();
                 let response = tokio::time::timeout(Duration::from_secs(2), request)
                     .await
@@ -346,16 +346,18 @@ async fn decode_failure_aborts_prefill() {
                     .unwrap();
                 assert_eq!(response.status(), status.unwrap_or(StatusCode::BAD_GATEWAY));
                 let workers = ctx.registry.workers_for(&ModelId("tiny".into()));
+                // A dropped decode connection can redispatch the pair with a
+                // fresh rid. The two aborts may arrive in either order.
                 wait_until(|| {
-                    !prefill.abort_log.lock().unwrap().is_empty()
-                        && workers.iter().all(|w| w.router_inflight_load() == 0)
+                    let last =
+                        parse_body(prefill.captured.lock().unwrap().last_body.as_ref().unwrap());
+                    let aborts = prefill.abort_log.lock().unwrap();
+                    workers.iter().all(|w| w.router_inflight_load() == 0)
+                        && [&first, &last].iter().all(|sent| {
+                            aborts.contains(&json!({"rid": sent["rid"], "abort_all": false}))
+                        })
                 })
                 .await;
-                let sent = parse_body(prefill.captured.lock().unwrap().last_body.as_ref().unwrap());
-                assert_eq!(
-                    prefill.abort_log.lock().unwrap()[0],
-                    json!({"rid": sent["rid"], "abort_all": false})
-                );
                 assert_eq!(outcomes(&ctx, &prefill.url, "prefill"), ["cancelled"]);
             }
         }
