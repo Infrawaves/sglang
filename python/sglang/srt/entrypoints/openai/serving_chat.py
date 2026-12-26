@@ -4388,7 +4388,7 @@ class OpenAIServingChat(OpenAIServingBase):
         reasoning_parser_dict = {}
 
         # State tracking for streaming
-        is_firsts = {}
+        role_ids: dict[int, str] = {}
         stream_offsets = {}
         generated_parts = {}
         n_prev_tokens = {}
@@ -4444,7 +4444,6 @@ class OpenAIServingChat(OpenAIServingBase):
         input_ids: list[int] | None = None
         output_ids: dict[int, list[int]] = {}
 
-        stream_started = False
         usage_headers_set = False
         error_aborted = False
         interrupted = False
@@ -4453,10 +4452,11 @@ class OpenAIServingChat(OpenAIServingBase):
         def end_frames(close_open_choices: bool):
             finishes = dict(finish_reasons)
             if close_open_choices:
-                for idx in range(request.n):
+                for idx in role_ids:
                     finishes.setdefault(idx, {"type": "abort"})
             for idx, finish_reason_data in finishes.items():
-                if idx in ended_choices:
+                # An abort can arrive before its choice has emitted a role.
+                if idx in ended_choices or (close_open_choices and idx not in role_ids):
                     continue
                 ended_choices.add(idx)
                 finish_reason_type = finish_reason_data["type"]
@@ -4489,7 +4489,12 @@ class OpenAIServingChat(OpenAIServingBase):
                         cached_tokens=cached_tokens.get(idx, 0) or 0,
                     )
                 yield self._build_sse(
-                    chunk_id=wire.response_id(content["meta_info"]["id"]),
+                    # A held event leaves content unset if the engine raises.
+                    chunk_id=(
+                        role_ids[idx]
+                        if wire.errors_end_choices
+                        else wire.response_id(content["meta_info"]["id"])
+                    ),
                     created=created,
                     model=request.model,
                     index=idx,
@@ -4637,7 +4642,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     if finish_reason_type == "abort" and isinstance(
                         finish_reason.get("status_code"), HTTPStatus
                     ):
-                        if wire.errors_end_choices and not stream_started:
+                        if wire.errors_end_choices and not role_ids:
                             code = finish_reason["status_code"]
                             # An abort found before any byte is sent is
                             # raised, and /v1/chat/completions (which awaits
@@ -4668,14 +4673,14 @@ class OpenAIServingChat(OpenAIServingBase):
                             raise HTTPException(
                                 status_code=code.value, detail=detail, headers=headers
                             )
-                        wire.check_abort(finish_reason, stream_started=stream_started)
+                        wire.check_abort(finish_reason, stream_started=bool(role_ids))
                         if wire.errors_end_choices:
                             # A mid-stream failure may only be expressed
                             # through finish_reason -- an error-only SSE frame
                             # is exactly what the spec forbids. Record it and
                             # let the end-frame path below emit it, mapped onto
                             # server_interrupted.
-                            finish_reasons[index] = finish_reason
+                            finish_reasons.setdefault(index, finish_reason)
                             interrupted = True
                             break
                         code = finish_reason["status_code"]
@@ -4702,11 +4707,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     usage_headers_set = True
 
                 # First chunk with role
-                if is_firsts.get(index, True):
-                    is_firsts[index] = False
+                if index not in role_ids:
+                    role_id = wire.response_id(content["meta_info"]["id"])
                     # K2 templates require preserved thinking, including empty reasoning.
                     yield self._build_sse(
-                        chunk_id=wire.response_id(content["meta_info"]["id"]),
+                        chunk_id=role_id,
                         created=created,
                         model=request.model,
                         index=index,
@@ -4732,7 +4737,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             else None
                         ),
                     )
-                    stream_started = True
+                    role_ids[index] = role_id
 
                 # Settle the stop token here, where the whole generated text is
                 # known even when chunks carry only increments.
@@ -5058,7 +5063,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 yield f"data: {usage_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
 
         except Exception as e:
-            if not stream_started or not (
+            if not role_ids or not (
                 wire.errors_end_choices or isinstance(e, ValueError)
             ):
                 raise

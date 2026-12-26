@@ -9311,11 +9311,7 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
     def _stream(self, events, req):
         """Stream ``events`` as the chat route does; the wire stays on ``self.wire``."""
 
-        async def _gen():
-            for e in events:
-                yield e
-
-        self.tm.generate_request = Mock(return_value=_gen())
+        self._engine(events)
         self.wire = self.chat.chat_wire.new_response(req, created=1_700_000_000)
 
         async def _run():
@@ -9815,6 +9811,85 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                 }
                 self.assertEqual(
                     ends, {0: "server_interrupted", 1: "server_interrupted"}
+                )
+
+    def test_exception_while_waiting_for_logprobs_finishes_the_published_stream(self):
+        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = {
+            101: b"first",
+            102: b"pending",
+        }.__getitem__
+        first = self._logprob_event("first", [101], completion_tokens=1)
+        pending = self._event(
+            text="pending", completion_tokens=2, output_token_logprobs_length=1
+        )
+        pending["output_ids"] = [102]
+        req = self._req(
+            logprobs=True, stream_options={"include_internal_content": True}
+        )
+        chunks = self._stream([first, pending, RuntimeError("engine died")], req)
+        self.assertEqual(chunks.count("data: [DONE]\n\n"), 1)
+        self.assertEqual(chunks[-1], "data: [DONE]\n\n")
+        frames = self._frames(chunks)
+        self.assertEqual(len({frame["id"] for frame in frames}), 1)
+        role, content, end = [choice for frame in frames for choice in frame["choices"]]
+        self.assertEqual(role["delta"]["role"], "assistant")
+        self.assertEqual(content["delta"]["content"], "first")
+        self.assertEqual(content["internal_content"][0]["token_ids"], [101])
+        self.assertEqual(end["finish_reason"], "server_interrupted")
+        self.assertEqual(end["usage"]["completion_tokens"], 1)
+        self.assertEqual(end["logprobs"]["content"], [])
+        self.assertNotIn("pending", "".join(chunks))
+
+    def test_interruption_finishes_only_choices_with_a_role(self):
+        for started, failure in itertools.product(
+            (0, 1), ("exception", "active", "unseen", "finished")
+        ):
+            with self.subTest(started=started, failure=failure):
+                events = [
+                    self._event(index=started, rid="active", text="partial"),
+                    self._event(
+                        index=2, rid="finished", text="done", finish={"type": "length"}
+                    ),
+                ]
+                if failure == "exception":
+                    events.append(RuntimeError("engine died"))
+                else:
+                    failed = {"active": started, "unseen": 1 - started, "finished": 2}[
+                        failure
+                    ]
+                    events.append(
+                        self._event(
+                            index=failed,
+                            rid=failure,
+                            text="",
+                            finish={
+                                "type": "abort",
+                                "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                                "message": "oom",
+                            },
+                        )
+                    )
+                chunks = self._stream(events, self._req(n=3))
+                self.assertEqual(chunks.count("data: [DONE]\n\n"), 1)
+                self.assertEqual(chunks[-1], "data: [DONE]\n\n")
+                frames = self._frames(chunks)
+                self.assertEqual(len({frame["id"] for frame in frames}), 1)
+                choices = [choice for frame in frames for choice in frame["choices"]]
+                self.assertEqual(
+                    [
+                        c["index"]
+                        for c in choices
+                        if c["delta"].get("role") == "assistant"
+                    ],
+                    [started, 2],
+                )
+                self.assertCountEqual(
+                    [
+                        (c["index"], c["finish_reason"])
+                        for c in choices
+                        if c["finish_reason"]
+                    ],
+                    [(started, "server_interrupted"), (2, "length")],
                 )
 
     def test_non_streaming_abort_is_server_interrupted(self):
