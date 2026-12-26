@@ -8926,7 +8926,7 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                 self.assertIn("invalid thinking", self.chat._validate_request(request))
 
 
-class KimiK3PartialModeTestCase(unittest.TestCase):
+class KimiK3PartialModeTestCase(CustomTestCase):
     """Moonshot partial mode: K3 continues the final assistant message."""
 
     USER = {"role": "user", "content": "Count to ten."}
