@@ -34,6 +34,7 @@ from sglang.srt.disaggregation.encoder.runtime import DPDispatcher
 from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -479,6 +480,10 @@ def test_three_stateless_router_replicas_balance_burst_via_p2c():
 
 
 def test_encoder_zmq_load_publisher_syncs_router_live():
+    async def _wait_for_result(_socket):
+        # This test completes the dispatch future itself, without a worker.
+        await asyncio.Future()
+
     async def run():
         http_server.reset_health_cache()
         dispatcher = _make_dispatcher(dp_size=2)
@@ -487,7 +492,9 @@ def test_encoder_zmq_load_publisher_syncs_router_live():
         thread = None
         try:
             with (
+                get_context().override_server_args(host="127.0.0.1"),
                 envs.SGLANG_ENCODER_LOAD_PUB_PORT.override(0),
+                patch.object(encoder_runtime, "async_sock_recv", _wait_for_result),
                 patch.object(encoder_runtime, "async_sock_send", AsyncMock()),
                 patch.object(http_server, "dp_dispatcher", dispatcher),
             ):
