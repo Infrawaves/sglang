@@ -263,6 +263,7 @@ from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
 )
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
+    IdleMemoryReclaim,
     IdleSleeper,
     RustServerIdleSleeper,
 )
@@ -754,6 +755,7 @@ class Scheduler(
         # the request receiver, which reads self.recv_from_tokenizer to pick
         # its ingress transport.
         self.maybe_init_rust_server(port_args)
+        self.init_idle_memory_reclaim()
 
         # Init prefill-decodedisaggregation
         self.init_disaggregation()
@@ -945,6 +947,34 @@ class Scheduler(
             )
         else:
             self.idle_sleeper = None
+
+    def init_idle_memory_reclaim(self) -> None:
+        self._prefill_reclaim: Optional[IdleMemoryReclaim] = None
+        threshold = envs.SGLANG_IDLE_MEMORY_RECLAIM_THRESHOLD_GB.get()
+        if not threshold or self.device != "cuda" or not is_cuda():
+            return
+        interval = envs.SGLANG_IDLE_MEMORY_RECLAIM_INTERVAL.get()
+        if not (0 < threshold < math.inf and 0 < interval < math.inf):
+            logger.warning("Invalid idle memory reclaim settings; disabling reclaim")
+            return
+        self._prefill_reclaim = IdleMemoryReclaim(threshold, interval)
+
+    def _select_idle_reclaim_policy(self) -> None:
+        # Switch roles without charging decode time as idle or losing cooldown.
+        self._fully_idle_since: Optional[float] = None
+        self.idle_memory_reclaim = (
+            self._prefill_reclaim
+            if self.disaggregation_mode == DisaggregationMode.PREFILL
+            else None
+        )
+        if self.idle_sleeper is not None and self._prefill_reclaim is not None:
+            periodic = envs.SGLANG_EMPTY_CACHE_INTERVAL.get()
+            if self.idle_memory_reclaim is not None and periodic > 0:
+                logger.warning(
+                    "Idle memory reclaim overrides SGLANG_EMPTY_CACHE_INTERVAL"
+                )
+                periodic = -1
+            self.idle_sleeper.empty_cache_interval = periodic
 
     def publish_load_snapshot(self, force: bool = False):
         """Returns the LoadSnapshot it published, or None when disabled,
@@ -1832,6 +1862,7 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
+        self._select_idle_reclaim_policy()
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
         )
@@ -2540,6 +2571,7 @@ class Scheduler(
         del self._deferred_input_requests[:num_requests_to_process]
 
         if recv_reqs:
+            self._fully_idle_since = None
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         self.process_input_requests(recv_reqs)
@@ -5548,6 +5580,7 @@ class Scheduler(
 
     def _on_step_launch(self, batch: ScheduleBatch) -> None:
         """The bookkeeping of every step launch, before its forward is issued."""
+        self._fully_idle_since = None
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
@@ -6418,6 +6451,7 @@ class Scheduler(
         # post-flush below.
         fully_idle = self.is_fully_idle()
         if not fully_idle:
+            self._fully_idle_since = None
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
             now = time.monotonic()
             if now - self._last_stall_publish_ts >= LOAD_STALL_REFRESH_S:
@@ -6493,15 +6527,22 @@ class Scheduler(
         )
 
         if self.deferred_responses.has_pending():
+            self._fully_idle_since = None
             # Held responses are released by polling, not by a socket event:
             # keep polling, and yield the GIL to the completion's worker.
             time.sleep(0)
         else:
-            # sleep until next event
+            if self.idle_memory_reclaim is not None and not self._engine_paused:
+                now = time.monotonic()
+                if self._fully_idle_since is None:
+                    self._fully_idle_since = now
+                else:
+                    self.idle_memory_reclaim.maybe_reclaim(now, self._fully_idle_since)
             self.maybe_sleep_on_idle()
         self.metrics_reporter.record_scheduler_idle()
 
     def _record_scheduler_state_for_paused_engine(self) -> None:
+        self._fully_idle_since = None
         if self.deferred_responses.has_pending():
             self.deferred_responses.stream_released()
             time.sleep(0)
