@@ -38,6 +38,7 @@ from sglang.srt.managers.req_types import (
     BaseFinishReason,
 )
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.output_sender import SenderWrapper
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.runtime_context import (
     get_observability,
@@ -71,6 +72,40 @@ class OutputSink(Enum):
     DETOKENIZER = auto()  # Python detokenizer: header once, then deltas
     TOKENIZER = auto()  # --skip-tokenizer-init: per-row route, no decoding
     RUST = auto()  # Rust frontend decodes with its own request state
+
+
+def _should_stream_req(
+    req: Req,
+    default_stream_interval: int,
+    default_force_stream_interval: int,
+) -> bool:
+    if req.finished():
+        return True
+    if req.stream:
+        stream_interval = req.sampling_params.stream_interval or default_stream_interval
+
+        # Send every step at the default interval of 1. Otherwise send
+        # the first token at once, then whenever at least
+        # stream_interval tokens are unsent: a step can append several
+        # tokens (speculative decoding, dLLM), so it can pass a multiple
+        # of the interval without landing on it.
+        num_unsent = len(req.output_ids) - req.send_token_offset
+        should_output = (
+            stream_interval == 1
+            or num_unsent >= stream_interval
+            or (req.send_token_offset == 0 and num_unsent > 0)
+        )
+
+        if should_output:
+            # check_match_stop_str_prefix if  tail_str's suffix match stop_str prefix
+            should_output &= not req.check_match_stop_str_prefix()
+            should_output &= not req.is_matching_stop_token_sequence()
+        return should_output
+    # A sequence stop excludes its tokens, so none may be sent yet.
+    return (
+        len(req.output_ids) % default_force_stream_interval == 0
+        and not req.is_matching_stop_token_sequence()
+    )
 
 
 def _scheduler_decode_latency(time_stats: SchedulerReqTimeStats) -> Optional[float]:
@@ -268,6 +303,54 @@ class SchedulerOutputStreamer:
         skip_req: Optional[Req] = None,
         is_idle_batch: bool = False,
     ):
+        if (
+            self.rust_server is None
+            and not self.has_additional_customized_info
+            and isinstance(self.send_to_detokenizer, SenderWrapper)
+            and self.send_to_detokenizer.socket is None
+        ):
+            default_stream_interval = get_serving().stream_interval
+            for req in reqs:
+                if req is skip_req:
+                    continue
+                if req.finished() and req.finished_output:
+                    continue
+                if req.beam_group is None or (req.is_beam_leader and req.finished()):
+                    if req.finished():
+                        req.finished_output = True
+                        if req.finished_len is None:
+                            req.finished_len = len(req.output_ids)
+                    if (
+                        req.input_embeds is not None
+                        or req.return_sampling_mask
+                        or req.cache_input_metadata is not None
+                    ) and _should_stream_req(
+                        req,
+                        default_stream_interval,
+                        DEFAULT_FORCE_STREAM_INTERVAL,
+                    ):
+                        output_len = req.output_len_through_stop
+                        req.send_token_offset = output_len
+                        if req.return_sampling_mask:
+                            req.sampling_mask_rows.take()
+                        if (
+                            req.cache_input_metadata is not None
+                            and not req.cache_input_metadata_sent
+                            and output_len > 0
+                        ):
+                            finish_reason = (
+                                req.finished_reason.to_json()
+                                if req.finished_reason
+                                else None
+                            )
+                            if finish_reason is None or finish_reason.get(
+                                "type"
+                            ) not in ("abort", "error"):
+                                req.cache_input_metadata_sent = True
+                                req.cache_input_metadata = None
+                self._maybe_log_time_stats(req=req)
+            return
+
         return_hidden_states = any(
             req.return_hidden_states for req in reqs if req is not skip_req
         )
@@ -585,37 +668,11 @@ class _GenerationStreamAccumulator:
             req.finished_output = True
             if req.finished_len is None:
                 req.finished_len = len(req.output_ids)
-            should_output = True
-        else:
-            if req.stream:
-                stream_interval = (
-                    req.sampling_params.stream_interval or self.default_stream_interval
-                )
-
-                # Send every step at the default interval of 1. Otherwise send
-                # the first token at once, then whenever at least
-                # stream_interval tokens are unsent: a step can append several
-                # tokens (speculative decoding, dLLM), so it can pass a multiple
-                # of the interval without landing on it.
-                num_unsent = len(req.output_ids) - req.send_token_offset
-                should_output = (
-                    stream_interval == 1
-                    or num_unsent >= stream_interval
-                    or (req.send_token_offset == 0 and num_unsent > 0)
-                )
-
-                if should_output:
-                    # check_match_stop_str_prefix if  tail_str's suffix match stop_str prefix
-                    should_output &= not req.check_match_stop_str_prefix()
-                    should_output &= not req.is_matching_stop_token_sequence()
-            else:
-                # A sequence stop excludes its tokens, so none may be sent yet.
-                should_output = (
-                    len(req.output_ids) % self.default_force_stream_interval == 0
-                    and not req.is_matching_stop_token_sequence()
-                )
-
-        if not should_output:
+        elif not _should_stream_req(
+            req,
+            self.default_stream_interval,
+            self.default_force_stream_interval,
+        ):
             return
 
         send_token_offset = req.send_token_offset
@@ -626,18 +683,18 @@ class _GenerationStreamAccumulator:
             req.finished_reason.to_json() if req.finished_reason else None
         )
         # Exclude the tokens after stop condition
-        output_ids_ = req.output_ids_through_stop
-        self.output_ids_flat.extend(output_ids_[send_token_offset:])
+        output_len = req.output_len_through_stop
+        self.output_ids_flat.extend(req.output_ids[send_token_offset:output_len])
         self.output_ids_offsets.append(len(self.output_ids_flat))
-        req.send_token_offset = len(output_ids_)
+        req.send_token_offset = output_len
         # A verified token block can extend past the stop position. Report
         # reasoning usage only within the same prefix as completion usage.
-        self.reasoning_tokens.append(min(req.reasoning_tokens, len(output_ids_)))
+        self.reasoning_tokens.append(min(req.reasoning_tokens, output_len))
         cache_input_metadata = None
         finish_reason = self.finished_reasons[-1]
         if (
             self.output_sink is not OutputSink.RUST
-            and len(output_ids_) > 0
+            and output_len > 0
             and (
                 finish_reason is None
                 or finish_reason.get("type") not in ("abort", "error")
@@ -701,7 +758,7 @@ class _GenerationStreamAccumulator:
                 beam_completion_tokens(beam_output)
                 if beam_output is not None
                 # copied document-overlap text was not generated by this request
-                else len(output_ids_) - forced_tokens
+                else output_len - forced_tokens
             )
 
             if req.take_request_stats_due():
@@ -715,7 +772,7 @@ class _GenerationStreamAccumulator:
                 compute_weight_version_spans(
                     req.weight_version_events,
                     current_version=self.current_weight_version,
-                    num_output_tokens=len(output_ids_),
+                    num_output_tokens=output_len,
                 )
             )
             if self.output_sink is OutputSink.RUST and not req.stream:
@@ -729,7 +786,7 @@ class _GenerationStreamAccumulator:
                     (
                         beam_completion_tokens(beam_output)
                         if beam_output is not None
-                        else len(output_ids_)
+                        else output_len
                     ),
                 )
         else:
@@ -793,10 +850,10 @@ class _GenerationStreamAccumulator:
             if req.return_logprob:
                 # An excluded stop sequence leaves no logprob for its tokens.
                 logprob_end = (
-                    len(output_ids_)
+                    output_len
                     if req.is_retracted
                     or isinstance(req.finished_reason, FINISH_MATCHED_TOKEN_SEQUENCE)
-                    else max(len(output_ids_), 1)
+                    else max(output_len, 1)
                 )
                 self.output_token_logprobs_val.append(
                     req.logprob.output_token_logprobs_val[
@@ -890,7 +947,7 @@ class _GenerationStreamAccumulator:
                 elif is_request_level:
                     values = req_values
                 else:
-                    values = req_values[send_token_offset : len(output_ids_)]
+                    values = req_values[send_token_offset:output_len]
                 self.customized_info[key].append(values)
 
         for key, per_request_values in self.customized_info.items():

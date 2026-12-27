@@ -191,7 +191,7 @@ class SchedulerBatchResultProcessor:
         if capturer is None or not capturer.has_host_cache:
             return
         start_len = req.routed_experts_start_len
-        seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
+        seqlen = len(req.origin_input_ids) + req.output_len_through_stop
         req.routed_experts = capturer.get_topk(
             req_pool_idx=req.kv.req_pool_idx,
             seqlen=seqlen,
@@ -221,7 +221,7 @@ class SchedulerBatchResultProcessor:
         capturer = get_global_indexer_capturer()
         if capturer is None:
             return
-        seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
+        seqlen = len(req.origin_input_ids) + req.output_len_through_stop
         req.indexer_topk = capturer.get_topk(
             req_pool_idx=req.kv.req_pool_idx,
             seqlen=seqlen,
