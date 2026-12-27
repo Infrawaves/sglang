@@ -1967,7 +1967,7 @@ def test_kimi_rocm_cpu_retry_does_not_reuse_float_identity(cls):
     grid = (1, 2, 6)
     item = _image_item(torch.ones(12, 2), [grid])
     with (
-        auto_image_preprocessing(),
+        patch.object(cls, "gpu_image_decode", cls.gpu_image_decode),
         _k3_processor(_HFProcessor(), processor_cls=cls) as processor,
         patch("sglang.srt.multimodal.processors.kimi_common.is_hip", return_value=True),
         patch.object(processor, "kimi_content_config_digest", return_value=key),

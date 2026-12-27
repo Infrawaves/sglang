@@ -577,7 +577,11 @@ def test_non_dp_direct_embedding_offloads_blocking_forward_from_event_loop(reque
         started = threading.Event()
         release = threading.Event()
 
+        forward_thread = None
+
         def slow_vit(_items):
+            nonlocal forward_thread
+            forward_thread = threading.current_thread()
             started.set()
             assert release.wait(timeout=2.0)
             return torch.ones((4, 8), dtype=torch.float32)
@@ -615,6 +619,11 @@ def test_non_dp_direct_embedding_offloads_blocking_forward_from_event_loop(reque
             release.set()
             emb = await task
             assert emb.shape == (4, 8)
+            pool = encoder._gpu_forward_executor
+            assert pool is not None
+            assert forward_thread is await asyncio.get_running_loop().run_in_executor(
+                pool, threading.current_thread
+            )
 
     asyncio.run(run())
 
