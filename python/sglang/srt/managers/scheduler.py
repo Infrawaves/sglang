@@ -2552,8 +2552,6 @@ class Scheduler(
         relay_outcomes = getattr(self, "_pp_images_ready_relay", None)
         if relay_outcomes is not None:
             relay_outcomes.clear()
-        if self._engine_paused:
-            self._drain_paused_hicache_completions()
 
         for recv_req in recv_reqs:
             # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -4803,6 +4801,14 @@ class Scheduler(
             or self.enable_unified_cache_external_linker
             or self.enable_lmcache
         ):
+            if (
+                getattr(self, "_engine_paused", False)
+                and getattr(self, "enable_hierarchical_cache", False)
+                and getattr(getattr(self, "tree_cache", None), "enable_storage", False)
+                and hasattr(self.tree_cache, "drain_paused_storage_completions")
+            ):
+                self.tree_cache.drain_paused_storage_completions()
+                return
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
@@ -6744,8 +6750,6 @@ class Scheduler(
 
     def flush_cache(self, empty_cache: bool = True):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
-        if self._engine_paused:
-            self._drain_paused_hicache_completions()
         if self.is_fully_idle(ignore_waiting=self._engine_paused):
             self.cur_batch_for_debug = None
             self.last_batch = None

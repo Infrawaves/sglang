@@ -3949,10 +3949,11 @@ class UnifiedRadixCache(BasePrefixCache):
     def drain_paused_storage_completions(self) -> None:
         """Drain already-submitted storage completions in lockstep while paused.
 
-        Skips prefetch-hit admission and parked-hit allocation so no new storage
-        reads are started while the engine is paused, while allowing in-flight
-        prefetch/backup ACKs and host-memory releases to drain so flush_cache
-        can complete once active I/O finishes.
+        Reuses ``_sync_hicache_ready_counts(paused=True)`` so paused ticks share
+        the exact same PP/TP count-sync wire format as ``check_hicache_events``,
+        while reporting zero write/load/storage-hit counts and skipping
+        ``_drain_and_alloc_storage_hit()`` so no new storage reads are started
+        while paused.
         """
         if self.linker is not None or not self.enable_storage:
             return
@@ -3962,31 +3963,18 @@ class UnifiedRadixCache(BasePrefixCache):
         if getattr(self, "work_list", None):
             self._drain_async_work()
 
-        extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
-        extra_pool_names = tuple(extra_release_queues)
-        if self.pp_rank > 0 and self.host_memory_mode != "buffer_only":
-            local_counts = [0] * (3 + len(extra_pool_names))
-        else:
-            local_counts = [
-                cc.ack_prefetch_queue.qsize(),
-                cc.ack_backup_queue.qsize(),
-                cc.host_mem_release_queue.qsize(),
-                *(extra_release_queues[name].qsize() for name in extra_pool_names),
-            ]
-
-        ready_counts = torch.tensor(local_counts, dtype=torch.int64, device="cpu")
-        if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
-            self._all_reduce_attn_groups(ready_counts, torch.distributed.ReduceOp.MIN)
-        else:
-            self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
-
-        count_values = list(map(int, ready_counts.tolist()))
-        if not any(count_values):
+        _, _, storage_queue_sizes, extra_pool_names = (
+            self._sync_hicache_ready_counts(paused=True)
+        )
+        if not storage_queue_sizes:
             return
-        n_ack_prefetch, n_backup, n_release = count_values[:3]
+        _, n_ack_prefetch, n_backup, n_release = storage_queue_sizes[:4]
+        extra_counts = storage_queue_sizes[4:]
+        if not (n_ack_prefetch or n_backup or n_release or any(extra_counts)):
+            return
         extra_release_counts = {
             pool_name: count
-            for pool_name, count in zip(extra_pool_names, count_values[3:])
+            for pool_name, count in zip(extra_pool_names, extra_counts)
         }
         self._drain_storage_control_queues_impl(
             n_storage_hit=0,
@@ -4114,6 +4102,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _sync_hicache_ready_counts(
         self,
+        *,
+        paused: bool = False,
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
@@ -4128,11 +4118,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 (0,) * (4 + len(extra_pool_names)) if self.enable_storage else ()
             )
         else:
-            write_acks = self._count_ready_acks(cc.ack_write_queue)
-            load_acks = self._count_ready_acks(cc.ack_load_queue)
+            write_acks = 0 if paused else self._count_ready_acks(cc.ack_write_queue)
+            load_acks = 0 if paused else self._count_ready_acks(cc.ack_load_queue)
             storage_queue_sizes = (
                 (
-                    cc.prefetch_hit_queue.qsize(),
+                    0 if paused else cc.prefetch_hit_queue.qsize(),
                     cc.ack_prefetch_queue.qsize(),
                     cc.ack_backup_queue.qsize(),
                     cc.host_mem_release_queue.qsize(),
@@ -4144,7 +4134,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order matched on every rank.
-        digest = self.tree_core.write_back_duplicate_reclaim_digest
+        digest = getattr(self.tree_core, "write_back_duplicate_reclaim_digest", 0)
         exchange = self._shm_count_exchange()
         if exchange is not None:
             values = [write_acks, load_acks, *storage_queue_sizes, *fold_u64(digest)]
