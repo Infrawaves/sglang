@@ -359,7 +359,7 @@ def _make_mock_e_server(behavior):
     return app, encode_ids, release_ids
 
 
-def test_p_retry_on_503_timeout_stale_packet_drop_and_400_fast_fail():
+def test_p_retry_on_503_timeout_stale_packet_drop_and_400_fast_fail(request):
     async def run():
         emb_ok = torch.full((4, 8), 7.0, dtype=torch.float32)
         emb_stale = torch.full((4, 8), -99.0, dtype=torch.float32)
@@ -401,7 +401,7 @@ def test_p_retry_on_503_timeout_stale_packet_drop_and_400_fast_fail():
 
         bootstrap = make_bootstrap([url1, url2])
 
-        receiver = make_receiver(bootstrap._urls, bootstrap=bootstrap)
+        receiver = make_receiver(request, bootstrap._urls, bootstrap=bootstrap)
         try:
             spec = EncodeItemSpec(
                 item_index=0,
@@ -477,7 +477,7 @@ def test_p_retry_on_503_timeout_stale_packet_drop_and_400_fast_fail():
 
 
 @pytest.mark.parametrize("corrupt_body", [False, True])
-def test_p_single_encoder_503_transient_retry(corrupt_body):
+def test_p_single_encoder_503_transient_retry(request, corrupt_body):
     """Single-encoder 503/504 does bounded brief-backoff retry up to MAX_RETRIES."""
 
     async def run():
@@ -500,7 +500,7 @@ def test_p_single_encoder_503_transient_retry(corrupt_body):
         await site.start()
         url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
 
-        receiver = make_receiver([url])
+        receiver = make_receiver(request, [url])
         spec = EncodeItemSpec(
             item_index=0,
             modality=Modality.VIDEO,
@@ -527,7 +527,7 @@ def test_p_single_encoder_503_transient_retry(corrupt_body):
     asyncio.run(run())
 
 
-def test_p_partial_retry_retains_succeeded_sibling_items():
+def test_p_partial_retry_retains_succeeded_sibling_items(request):
     """In a 2-item MaterializeImagesReq, item 0 succeeds on first try while
     item 1 hits 503 on E1 and retries on E2; item 0 must NOT be re-encoded."""
 
@@ -563,7 +563,7 @@ def test_p_partial_retry_retains_succeeded_sibling_items():
         url1 = f"http://127.0.0.1:{s1._server.sockets[0].getsockname()[1]}"
         url2 = f"http://127.0.0.1:{s2._server.sockets[0].getsockname()[1]}"
 
-        receiver = make_receiver([url1, url2])
+        receiver = make_receiver(request, [url1, url2])
         try:
             specs = [
                 EncodeItemSpec(0, Modality.IMAGE, b"a", expected_grid_thw=(1, 2, 2), patch_count=4),
@@ -611,7 +611,7 @@ def test_bootstrap_circuit_breaker_sliding_window_evict_and_revive():
         assert "http://e1:8000" not in bootstrap._evicted_urls
 
 
-def test_p_fail_fast_cancels_and_releases_in_flight_siblings():
+def test_p_fail_fast_cancels_and_releases_in_flight_siblings(request):
     """BUG-6 regression: when encode_and_recv_items(return_exceptions=False)
     fails on one item (e.g. 400), all in-flight sibling tasks are cancelled and
     send POST /release so E does not leak inflight_patches."""
@@ -643,7 +643,7 @@ def test_p_fail_fast_cancels_and_releases_in_flight_siblings():
         await site.start()
         url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
 
-        receiver = make_receiver([url])
+        receiver = make_receiver(request, [url])
         specs = [
             EncodeItemSpec(i, Modality.IMAGE, b"img", expected_grid_thw=(1, 2, 2), patch_count=4)
             for i in range(3)
@@ -1114,9 +1114,9 @@ def test_dp_timeout_rank_deprioritization():
     assert dispatcher._select_rank() == 1
 
 
-def test_receiver_routes_to_least_inflight_encoder_url():
+def test_receiver_routes_to_least_inflight_encoder_url(request):
     async def run():
-        receiver = make_receiver(["http://e1:8000", "http://e2:8000"])
+        receiver = make_receiver(request, ["http://e1:8000", "http://e2:8000"])
         receiver._inflight_patches_by_url = {"http://e1:8000": 90000}
         chosen = []
 
@@ -1440,11 +1440,11 @@ def test_dp_dispatch_blocked_rank_does_not_block_other_rank_or_hang_push():
     asyncio.run(run())
 
 
-def test_tokenizer_recv_socket_fatal_error_rebinds_port_and_skips_breaker():
+def test_tokenizer_recv_socket_fatal_error_rebinds_port_and_skips_breaker(request):
     """#05: Local ZMQ PULL error refreshes port on retry and avoids penalizing E."""
 
     async def run():
-        receiver = make_receiver(["http://e1:8000"])
+        receiver = make_receiver(request, ["http://e1:8000"])
 
         ports = iter([1234, 5678])
         seen_ports: list[int] = []
@@ -1585,11 +1585,13 @@ def test_validate_encode_request_rejects_backend_port_mismatch():
     )
 
 
-def test_legacy_recv_mm_data_allocates_from_router_when_no_static_urls():
+def test_legacy_recv_mm_data_allocates_from_router_when_no_static_urls(request):
     """#11: Legacy recv_mm_data queries router_url when encode_urls is empty."""
 
     async def run():
-        receiver = make_receiver([], router_url="http://router:9000", timeout=5.0)
+        receiver = make_receiver(
+            request, [], router_url="http://router:9000", timeout=5.0
+        )
 
         allocate_calls = []
         encoded_urls = []
@@ -1634,11 +1636,11 @@ def test_legacy_recv_mm_data_allocates_from_router_when_no_static_urls():
     asyncio.run(run())
 
 
-def test_encode_and_recv_items_rejects_wrong_embedding_width_before_success():
+def test_encode_and_recv_items_rejects_wrong_embedding_width_before_success(request):
     """#12: Wrong embedding width triggers retry/failover instead of breaker success."""
 
     async def run():
-        receiver = make_receiver(["http://e1:8000", "http://e2:8000"])
+        receiver = make_receiver(request, ["http://e1:8000", "http://e2:8000"])
         receiver._ensure_tokenizer_recv_loop = lambda: 9001
         receiver._fire_and_forget_release = lambda *_a, **_kw: None
 
@@ -1713,13 +1715,14 @@ def test_dp_broadcast_bounds_blocked_rank_send_and_completes_other_rank():
     asyncio.run(run())
 
 
-def test_legacy_recv_mm_data_prefers_router_and_skips_4xx_429_failure_reports():
+def test_legacy_recv_mm_data_prefers_router_and_skips_4xx_429_failure_reports(request):
     """R03/R07: Legacy recv_mm_data tries router even with static URLs and ignores 400/422/429/421."""
     from sglang.srt.managers.io_struct import EncoderDispatchErrorReq
 
     async def run():
         for status in (400, 422, 429, 421, 503):
             receiver = make_receiver(
+                request,
                 ["http://evicted-static:8000"],
                 router_url="http://router:9000",
                 timeout=5.0,
@@ -1770,11 +1773,11 @@ def test_legacy_recv_mm_data_prefers_router_and_skips_4xx_429_failure_reports():
     asyncio.run(run())
 
 
-def test_encode_and_recv_items_fails_over_on_421_backend_mismatch():
+def test_encode_and_recv_items_fails_over_on_421_backend_mismatch(request):
     """R06: HTTP 421 backend mismatch fails over without penalizing E."""
 
     async def run():
-        receiver = make_receiver(["http://e-sched:8000", "http://e-tok:8000"])
+        receiver = make_receiver(request, ["http://e-sched:8000", "http://e-tok:8000"])
         receiver._ensure_tokenizer_recv_loop = lambda: 9001
         receiver._fire_and_forget_router_outcome = lambda *_a, **_kw: None
         receiver._fire_and_forget_release = lambda *_a, **_kw: None
@@ -2028,14 +2031,16 @@ def test_dp_forward_timeout_keeps_rank_load_until_batch_encode_finishes():
     asyncio.run(run())
 
 
-def test_router_only_explicit_empty_pool_disables_stale_known_urls():
+def test_router_only_explicit_empty_pool_disables_stale_known_urls(request):
     """R3-02: When P configures only Router (no static encode_urls or bootstrap)
     and Router explicitly returns healthy_count=0, neither per-item _pick_encoder
     nor legacy recv_mm_data falls back to stale _router_known_urls; when Router
     is unreachable (allocation is None), _router_known_urls fallback still works."""
 
     async def run():
-        receiver = make_receiver([], router_url="http://router:9000", timeout=2.0)
+        receiver = make_receiver(
+            request, [], router_url="http://router:9000", timeout=2.0
+        )
         receiver._inflight_patches_by_url = {}
         receiver._remember_router_url("http://stale-e:8000")
         assert receiver._router_known_urls == ["http://stale-e:8000"]
@@ -2099,12 +2104,14 @@ def test_router_only_explicit_empty_pool_disables_stale_known_urls():
     asyncio.run(run())
 
 
-def test_legacy_recv_mm_data_local_validation_error_does_not_penalize_encoder():
+def test_legacy_recv_mm_data_local_validation_error_does_not_penalize_encoder(request):
     """R3-04: P-side mm_processor.get_validated_mm_data failure after HTTP 200
     and valid ZMQ embeddings must record 400 and NOT report 'failure' to Router."""
 
     async def run():
-        receiver = make_receiver([], router_url="http://router:9000", timeout=5.0)
+        receiver = make_receiver(
+            request, [], router_url="http://router:9000", timeout=5.0
+        )
         receiver.model_type = "kimi_k31"
         outcomes = []
 
@@ -2221,13 +2228,14 @@ def test_dp_worker_queued_release_cancels_over_4096_items_without_lru_eviction()
     asyncio.run(run())
 
 
-def test_legacy_recv_mm_data_fails_over_on_421_heterogeneous_backend():
+def test_legacy_recv_mm_data_fails_over_on_421_heterogeneous_backend(request):
     """R3-06: Legacy whole-request recv_mm_data retries another healthy encoder
     when the first candidate returns HTTP 421 MISDIRECTED_REQUEST."""
     from sglang.srt.managers.io_struct import EncoderDispatchErrorReq
 
     async def run():
         receiver = make_receiver(
+            request,
             ["http://e-sched:8000", "http://e-tok:8000"],
             router_url="http://router:9000",
             timeout=5.0,
@@ -2512,7 +2520,7 @@ def test_r06_mooncake_wait_metadata_timeout_cleans_req_id_to_rank():
     asyncio.run(run())
 
 
-def test_r07_legacy_http_encode_503_does_not_leak_failed_urls():
+def test_r07_legacy_http_encode_503_does_not_leak_failed_urls(request):
     """R4-R07: Repeated 503 errors on MMReceiverHTTP.encode() (used by
     zmq_to_scheduler / mooncake) must carry failed_url on EncoderDispatchErrorReq
     without accumulating state on the receiver instance."""
@@ -2543,7 +2551,7 @@ def test_r07_legacy_http_encode_503_does_not_leak_failed_urls():
             return _FakeResp()
 
     async def run():
-        receiver = make_receiver(["http://e0:8000"])
+        receiver = make_receiver(request, ["http://e0:8000"])
 
         mm_data = [{"url": "img.png", "modality": Modality.IMAGE}]
         with patch("aiohttp.ClientSession", _FakeSession):
@@ -2693,14 +2701,17 @@ def test_r09_dp_worker_release_after_dequeue_before_scheduler_submit_skips_vit()
     asyncio.run(run())
 
 
-def test_r10_legacy_recv_mm_data_trips_local_breaker_when_router_unreachable():
+def test_r10_legacy_recv_mm_data_trips_local_breaker_when_router_unreachable(request):
     """R4-R10: When Router is unreachable and legacy recv_mm_data falls back to
     static E URLs, 5 consecutive 503s must evict the unhealthy static URL."""
     from sglang.srt.managers.io_struct import EncoderDispatchErrorReq
 
     async def run():
         receiver = make_receiver(
-            ["http://e-static:8000"], router_url="http://router:9000", timeout=5.0
+            request,
+            ["http://e-static:8000"],
+            router_url="http://router:9000",
+            timeout=5.0,
         )
         encode_calls = []
 
@@ -2863,7 +2874,7 @@ def test_r5_02_scheduler_inner_pending_queue_releases_cancelled_media_immediatel
     asyncio.run(run())
 
 
-def test_r5_03_legacy_multi_node_attributes_http_and_zmq_errors_by_part_idx():
+def test_r5_03_legacy_multi_node_attributes_http_and_zmq_errors_by_part_idx(request):
     """R5-P2-03: In multi-node legacy recv_mm_data with [A, B]:
     1) A returns HTTP 400 and B returns HTTP 500 + ZMQ 500 in the same round ->
        5 rounds must evict B (not A), leaving A healthy.
@@ -2887,7 +2898,7 @@ def test_r5_03_legacy_multi_node_attributes_http_and_zmq_errors_by_part_idx():
     async def _run_scenario(*, zmq_first: bool):
         url_a = "http://enc-a:8000"
         url_b = "http://enc-b:8000"
-        receiver = make_receiver([url_a, url_b], timeout=5.0)
+        receiver = make_receiver(request, [url_a, url_b], timeout=5.0)
         receiver.model_type = "kimi_k3"
         receiver._extract_url_data = lambda _obj: [
             {"url": "img0", "modality": Modality.IMAGE},
@@ -2967,7 +2978,7 @@ def test_r5_03_legacy_multi_node_attributes_http_and_zmq_errors_by_part_idx():
     asyncio.run(run())
 
 
-def test_r5_04_legacy_single_item_success_on_b_does_not_clear_a_failures():
+def test_r5_04_legacy_single_item_success_on_b_does_not_clear_a_failures(request):
     """R5-P2-04: With candidates [A, B], alternating single-image requests where
     A fails (503) and B succeeds 5 times must still evict A because B's success
     must only clear B's failure counter, never A's."""
@@ -2989,7 +3000,7 @@ def test_r5_04_legacy_single_item_success_on_b_does_not_clear_a_failures():
     async def run():
         url_a = "http://enc-a:8000"
         url_b = "http://enc-b:8000"
-        receiver = make_receiver([url_a, url_b], timeout=5.0)
+        receiver = make_receiver(request, [url_a, url_b], timeout=5.0)
         receiver.model_type = "kimi_k3"
         receiver._extract_url_data = lambda _obj: [
             {"url": "img0", "modality": Modality.IMAGE}
@@ -3071,12 +3082,12 @@ def test_r5_04_legacy_single_item_success_on_b_does_not_clear_a_failures():
     asyncio.run(run())
 
 
-def _legacy_fanout(monkeypatch, urls, bootstrap, post):
+def _legacy_fanout(resources, monkeypatch, urls, bootstrap, post):
     """Drive real HTTP dispatch and ZMQ aggregation with two parts per attempt."""
     pool = None
     if bootstrap:
         pool = make_bootstrap(list(urls))
-    receiver = make_receiver(urls, bootstrap=pool)
+    receiver = make_receiver(resources, urls, bootstrap=pool)
     receiver.context = object()
     receiver.model_type = "kimi_k3"
     receiver._local_fail_timestamps = {}
@@ -3127,7 +3138,7 @@ def _legacy_fanout(monkeypatch, urls, bootstrap, post):
 @pytest.mark.parametrize("bootstrap", [False, True])
 @pytest.mark.parametrize("status", [400, 421, 503])
 def test_legacy_per_part_http_status_survives_body_error_or_slow_peer(
-    monkeypatch, bootstrap, status
+    request, monkeypatch, bootstrap, status
 ):
     async def run():
         a, b = "http://a", "http://b"
@@ -3149,7 +3160,7 @@ def test_legacy_per_part_http_status_survives_body_error_or_slow_peer(
                 text=AsyncMock(side_effect=UnicodeError("invalid UTF-8")),
             )
 
-        receiver = _legacy_fanout(monkeypatch, [a, b], bootstrap, post)
+        receiver = _legacy_fanout(request, monkeypatch, [a, b], bootstrap, post)
         receiver.recv_timeout = 0.5
         receiver._assign_items_by_modality = lambda _, n: {
             Modality.IMAGE: [1, 1] if n == 2 else [2]
@@ -3179,7 +3190,7 @@ def test_legacy_per_part_http_status_survives_body_error_or_slow_peer(
 @pytest.mark.parametrize("bootstrap", [False, True])
 @pytest.mark.parametrize("zmq_first", [False, True])
 def test_legacy_421_retry_settles_other_nodes_before_retry(
-    monkeypatch, bootstrap, zmq_first
+    request, monkeypatch, bootstrap, zmq_first
 ):
     async def run():
         a, b, c, d = "http://a", "http://b", "http://c", "http://d"
@@ -3196,7 +3207,7 @@ def test_legacy_421_retry_settles_other_nodes_before_retry(
                 json=AsyncMock(return_value={"message": "failed"}),
             )
 
-        receiver = _legacy_fanout(monkeypatch, [a, b, c, d], bootstrap, post)
+        receiver = _legacy_fanout(request, monkeypatch, [a, b, c, d], bootstrap, post)
         # First attempt A/B, then C/D once B is excluded (A may also be evicted).
         receiver._assign_items_by_modality = lambda _, n: {
             Modality.IMAGE: [1, 1, 0, 0] if n == 4 else [0] * (n - 2) + [1, 1]
@@ -3652,7 +3663,7 @@ def test_r5_07_metadata_wait_timeout_or_cancel_clears_rank_busy_since():
 
 @pytest.mark.parametrize("via_router", [False, True])
 @pytest.mark.parametrize("busy", [False, True])
-def test_ingress_overload_not_failure(via_router, busy):
+def test_ingress_overload_not_failure(request, via_router, busy):
     from sglang.srt.disaggregation.encoder.flow_control import OVERLOAD_HEADER
 
     async def reject(req):
@@ -3667,7 +3678,7 @@ def test_ingress_overload_not_failure(via_router, busy):
         site = aiohttp.web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         url = f"http://127.0.0.1:{runner.addresses[0][1]}"
-        receiver = make_receiver([url])
+        receiver = make_receiver(request, [url])
         failures = []
         receiver._record_local_url_failure = failures.append
         receiver._fire_and_forget_router_outcome = lambda u, outcome: failures.append(u)
@@ -3712,9 +3723,9 @@ def _image_specs(n):
     return [EncodeItemSpec(i, Modality.IMAGE, b"img") for i in range(n)]
 
 
-def test_bounded_dispatch():
+def test_bounded_dispatch(request):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         active = peak = 0
 
         async def dispatch(url, rid, spec, *args, **kwargs):
@@ -3741,9 +3752,9 @@ def test_bounded_dispatch():
     asyncio.run(run())
 
 
-def test_shared_retries():
+def test_shared_retries(request):
     async def run():
-        receiver = make_receiver(["http://a", "http://b", "http://c"])
+        receiver = make_receiver(request, ["http://a", "http://b", "http://c"])
         receiver._record_local_url_failure = lambda url: None
         receiver._dispatch_and_wait_item = AsyncMock(
             side_effect=EncoderItemError("fail", 503)
@@ -3761,9 +3772,9 @@ def test_shared_retries():
     asyncio.run(run())
 
 
-def test_shared_deadline():
+def test_shared_deadline(request):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         failures, started, releases = [], [], []
 
         async def dispatch(url, rid, spec, *args, **kwargs):
@@ -3799,11 +3810,11 @@ def test_shared_deadline():
     asyncio.run(run())
 
 
-def test_cancel_upload_waiter():
+def test_cancel_upload_waiter(request):
     from sglang.srt.disaggregation.encoder.flow_control import MediaWindow
 
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         window = receiver._upload_window = MediaWindow(2, 3)
         receiver._dispatch_and_wait_item = AsyncMock(
             return_value=EncodedItemResult(0, torch.ones(1), None, Modality.IMAGE)
@@ -3827,9 +3838,9 @@ def test_cancel_upload_waiter():
     asyncio.run(run())
 
 
-def test_pack_failure_does_not_leave_pending_part():
+def test_pack_failure_does_not_leave_pending_part(request):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         try:
             with (
                 patch.object(
@@ -3866,9 +3877,9 @@ def test_media_held_until_worker_terminal():
     asyncio.run(run())
 
 
-def test_close_with_pending_release():
+def test_close_with_pending_release(request):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         started = asyncio.Event()
 
         async def dispatch(*args, **kwargs):
@@ -3895,12 +3906,12 @@ def test_close_with_pending_release():
 
 
 @pytest.mark.parametrize("return_exceptions", [False, True])
-def test_failed_item_releases_packed_media(return_exceptions):
+def test_failed_item_releases_packed_media(request, return_exceptions):
     import gc
     import weakref
 
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         receiver._get_http_session = lambda: None
         receiver._record_local_url_failure = lambda url: None
         refs = []
@@ -3939,9 +3950,9 @@ def test_failed_item_releases_packed_media(return_exceptions):
     asyncio.run(run())
 
 
-def test_received_embedding_survives_slow_http_ack():
+def test_received_embedding_survives_slow_http_ack(request):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         receiver._get_http_session = lambda: None
         receiver._build_encode_bin_body = lambda *args, **kwargs: b"body"
         cancelled = asyncio.Event()
@@ -4050,9 +4061,9 @@ def test_split_ingress_atomic_charge():
     asyncio.run(run())
 
 
-def test_zmq_429_is_backpressure():
+def test_zmq_429_is_backpressure(request):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         failures = []
         receiver._record_local_url_failure = failures.append
 
@@ -4074,11 +4085,11 @@ def test_zmq_429_is_backpressure():
     asyncio.run(run())
 
 
-def test_failed_pick_preserves_sibling_retry():
+def test_failed_pick_preserves_sibling_retry(request):
     from sglang.srt.disaggregation.encoder.receiver import EncoderIngressFull
 
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         receiver._dispatch_and_wait_item = AsyncMock(
             side_effect=[
                 EncoderIngressFull("busy"),
@@ -4103,9 +4114,9 @@ def test_failed_pick_preserves_sibling_retry():
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_external_cancel_during_http_cleanup_stops_dispatch(fallback):
+def test_external_cancel_during_http_cleanup_stops_dispatch(request, fallback):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         receiver._fire_and_forget_release = lambda *_: None
         cleaning = asyncio.Event()
         cleaners = 0
@@ -4234,7 +4245,7 @@ def test_old_dp_result_cannot_retire_reused_id():
 
 
 @pytest.mark.parametrize("status", [400, 421, 422])
-def test_binary_error_headers_outlive_stalled_body(status):
+def test_binary_error_headers_outlive_stalled_body(request, status):
     async def run():
         gate = asyncio.Event()
 
@@ -4250,7 +4261,9 @@ def test_binary_error_headers_outlive_stalled_body(status):
         runner = aiohttp.web.AppRunner(app)
         await runner.setup()
         await aiohttp.web.TCPSite(runner, "127.0.0.1", 0).start()
-        receiver = make_receiver([f"http://127.0.0.1:{runner.addresses[0][1]}"])
+        receiver = make_receiver(
+            request, [f"http://127.0.0.1:{runner.addresses[0][1]}"]
+        )
         failures = []
         receiver._record_local_url_failure = failures.append
         try:
@@ -4271,11 +4284,11 @@ def test_binary_error_headers_outlive_stalled_body(status):
 
 
 @pytest.mark.parametrize("bootstrap", [False, True])
-def test_legacy_local_serialization_never_evicts(monkeypatch, bootstrap):
+def test_legacy_local_serialization_never_evicts(request, monkeypatch, bootstrap):
     async def run():
         url = "http://e"
         post = AsyncMock(side_effect=TypeError("not JSON"))
-        receiver = _legacy_fanout(monkeypatch, [url], bootstrap, post)
+        receiver = _legacy_fanout(request, monkeypatch, [url], bootstrap, post)
         receiver._extract_url_data = lambda _: [
             {"url": object(), "modality": Modality.IMAGE}
         ]
@@ -4288,9 +4301,9 @@ def test_legacy_local_serialization_never_evicts(monkeypatch, bootstrap):
     asyncio.run(run())
 
 
-def test_shared_retry_reserved_before_router_pick():
+def test_shared_retry_reserved_before_router_pick(request):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         picks = []
 
         async def pick(rid, *args, **kwargs):
@@ -4337,11 +4350,11 @@ def test_mooncake_duplicate_preserves_staged_embedding():
     asyncio.run(run())
 
 
-def test_legacy_image_bytes_round_trip_before_post():
+def test_legacy_image_bytes_round_trip_before_post(request):
     import base64
 
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         payload = b"\x89PNG\r\n\x1a\n\x00\xff"
         bodies = []
 
@@ -4428,9 +4441,9 @@ def test_mooncake_release_keeps_dispatch_generation(release_first):
     asyncio.run(run())
 
 
-def test_refunded_retry_reaches_waiting_sibling():
+def test_refunded_retry_reaches_waiting_sibling(request):
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         receiver._fire_and_forget_router_outcome = lambda *_: None
         calls = []
 
@@ -4461,7 +4474,7 @@ def test_refunded_retry_reaches_waiting_sibling():
     asyncio.run(run())
 
 
-def test_legacy_421_headers_preempt_pending_siblings(monkeypatch):
+def test_legacy_421_headers_preempt_pending_siblings(request, monkeypatch):
     async def run():
         urls = ["http://a", "http://b", "http://c", "http://d"]
 
@@ -4473,7 +4486,7 @@ def test_legacy_421_headers_preempt_pending_siblings(monkeypatch):
             deliver()
             return SimpleNamespace(status=200)
 
-        receiver = _legacy_fanout(monkeypatch, urls, False, post)
+        receiver = _legacy_fanout(request, monkeypatch, urls, False, post)
         receiver.recv_timeout = 0.5
         receiver._assign_items_by_modality = lambda _, n: {
             Modality.IMAGE: [1, 1, 0, 0] if n == 4 else [0, 1, 1]
@@ -4633,11 +4646,11 @@ def test_split_cancel_spares_reused_child_id():
     asyncio.run(run())
 
 
-def test_exhausted_retry_skips_upload_queue():
+def test_exhausted_retry_skips_upload_queue(request):
     from sglang.srt.disaggregation.encoder.flow_control import MediaWindow
 
     async def run():
-        receiver = make_receiver(["http://e"])
+        receiver = make_receiver(request, ["http://e"])
         receiver._upload_window = MediaWindow(1, 100)
         started = asyncio.Event()
 

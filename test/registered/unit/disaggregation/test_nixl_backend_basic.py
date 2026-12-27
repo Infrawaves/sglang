@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import numpy as np
 import requests
-from disagg_test_utils import make_decode_kv_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
@@ -43,6 +42,7 @@ from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Result, Status
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import make_decode_kv_manager
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 

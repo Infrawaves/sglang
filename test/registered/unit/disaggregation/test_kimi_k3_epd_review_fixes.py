@@ -343,7 +343,7 @@ def test_execute_encode_pipeline_else_branch_holds_dispatch_lock():
 # ---------------------------------------------------------------------------
 
 
-def test_kimi_k31_model_type_parity_across_encoder():
+def test_kimi_k31_model_type_parity_across_encoder(request):
     assert _resolve_encoder_batch_policy("kimi_k31", 8, False) == (2, True)
     assert _build_mm_aux_data({"original_image_sizes": [[28, 28]]}, "kimi_k31") == {
         "video_timestamps": None,
@@ -351,7 +351,7 @@ def test_kimi_k31_model_type_parity_across_encoder():
         "original_image_sizes": [[28, 28]],
     }
 
-    enc = make_encoder(config_cls=KimiK31Config)
+    enc = make_encoder(request, config_cls=KimiK31Config)
     preproc = enc.preprocessor
     assert preproc.get_num_tokens([4, 2, 4], Modality.VIDEO) == 2
     assert preproc._grid_count_per_leaf(
@@ -451,7 +451,7 @@ def test_cancel_queued_does_not_steal_running_request_and_conserves_patches():
 # ---------------------------------------------------------------------------
 
 
-def test_materialize_images_epd_reraises_cancelled_error_with_local_fallback():
+def test_materialize_images_epd_reraises_cancelled_error_with_local_fallback(request):
     png = _png_bytes(28, 28, seed=4)
     req_input = SimpleNamespace(
         audio_data=None, video_data=None, mm_content_hashes=None, mm_hashes=None
@@ -466,7 +466,7 @@ def test_materialize_images_epd_reraises_cancelled_error_with_local_fallback():
                 req_input,
                 ticket=1,
             )
-            tm = make_tokenizer_manager()
+            tm = make_tokenizer_manager(request)
             tm.disaggregation_mode = DisaggregationMode.PREFILL
             tm.mm_processor = proc
             tm.mm_receiver = Mock()
@@ -523,13 +523,13 @@ def test_epd_corrupt_media_raises_value_error_not_503():
     asyncio.run(run())
 
 
-def test_epd_sync_path_for_non_demand_request_and_adaptive_local_bypass():
+def test_epd_sync_path_for_non_demand_request_and_adaptive_local_bypass(request):
     png = _png_bytes(28, 28, seed=7)
 
     async def run():
         proc = _make_k3_processor(language_only=True)
         try:
-            tm = make_tokenizer_manager()
+            tm = make_tokenizer_manager(request)
             tm.disaggregation_mode = DisaggregationMode.NULL
             tm.mm_processor = proc
             tm.mm_receiver = Mock()
@@ -758,7 +758,7 @@ def test_video_fallback_sets_defer_cuda_ipc_key_only_for_cuda_ipc():
     asyncio.run(run())
 
 
-def test_k3_video_env_overrides_applied_on_e_and_reflected_in_cfg_hash():
+def test_k3_video_env_overrides_applied_on_e_and_reflected_in_cfg_hash(request):
     base_hash = kimi_k3_media_proc_cfg_hash(_MEDIA_PROC_CFG)
     changed_cfg = dict(_MEDIA_PROC_CFG, sample_fps=2.0)
     assert kimi_k3_media_proc_cfg_hash(changed_cfg) != base_hash
@@ -769,7 +769,9 @@ def test_k3_video_env_overrides_applied_on_e_and_reflected_in_cfg_hash():
         envs.SGLANG_K3_VIDEO_MAX_NUM_FRAMES.override(128),
         envs.SGLANG_K3_VIDEO_IN_PATCH_LIMIT.override(2048),
     ):
-        preproc = make_preprocessor(KimiK31Config, image_processor=fake_img_proc)
+        preproc = make_preprocessor(
+            request, KimiK31Config, image_processor=fake_img_proc
+        )
 
     assert preproc.image_processor.media_proc_cfg["sample_fps"] == 2.0
     assert preproc.image_processor.media_proc_cfg["max_num_frames_each_video"] == 128
@@ -782,9 +784,9 @@ def test_k3_video_env_overrides_applied_on_e_and_reflected_in_cfg_hash():
 # ---------------------------------------------------------------------------
 
 
-def test_tokenizer_recv_loop_recovers_on_fatal_zmq_error_and_bootstrap_safety():
+def test_tokenizer_recv_loop_recovers_on_fatal_zmq_error_and_bootstrap_safety(request):
     async def run():
-        receiver = make_receiver()
+        receiver = make_receiver(request)
         fut = asyncio.get_running_loop().create_future()
         receiver._active_parts["p1"] = fut
         fake_sock = SimpleNamespace(
@@ -819,9 +821,9 @@ def test_tokenizer_recv_loop_recovers_on_fatal_zmq_error_and_bootstrap_safety():
     assert bs.list_urls() == ["http://e1:8000"]
 
 
-def test_abort_request_cancels_active_mm_demand_tasks():
+def test_abort_request_cancels_active_mm_demand_tasks(request):
     async def run():
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm.rid_to_state = {
             "rid-1": ReqState(
                 out_list=[],
@@ -904,7 +906,7 @@ def test_dp_dispatcher_split_multi_image_cancels_siblings_and_strips_dpitem():
 # ---------------------------------------------------------------------------
 
 
-def test_image_cfg_hash_mismatch_is_500_and_malformed_content_hash_is_400():
+def test_image_cfg_hash_mismatch_is_500_and_malformed_content_hash_is_400(request):
     img_proc = SimpleNamespace(media_proc_cfg=dict(_MEDIA_PROC_CFG))
     pil = Image.fromarray(np.zeros((28, 28, 3), dtype=np.uint8))
 
@@ -935,7 +937,7 @@ def test_image_cfg_hash_mismatch_is_500_and_malformed_content_hash_is_400():
         )
 
     # Malformed content_hash in EncoderPreprocessor._load_single_item -> BadRequestError (400).
-    preproc = make_preprocessor()
+    preproc = make_preprocessor(request)
     with pytest.raises(BadRequestError):
         preproc._load_single_item(
             {"bytes": _png_bytes(), "content_hash": "not-a-valid-sha256"},
@@ -943,13 +945,13 @@ def test_image_cfg_hash_mismatch_is_500_and_malformed_content_hash_is_400():
         )
 
 
-def test_two_p_instances_same_rid_generate_distinct_epd_req_keys():
+def test_two_p_instances_same_rid_generate_distinct_epd_req_keys(request):
     """#01: Two P instances using identical external rid get unique remote req_keys."""
 
     async def run():
         seen_keys: list[str] = []
         for idx in range(2):
-            tm = make_tokenizer_manager()
+            tm = make_tokenizer_manager(request)
             tm.mm_processor = SimpleNamespace(
                 mm_tokens=SimpleNamespace(image_token_id=1),
                 media_proc_cfg_hash=lambda: "sha256:cfg",
@@ -1012,6 +1014,7 @@ def _ipc_proxy(generation=1, *, pool_handle=(b"pool", 0), ready=64, ack=128):
 
 @pytest.mark.parametrize("cancel_during_cleanup", [False, True])
 def test_partial_early_fallback_error_releases_completed_cuda_ipc_proxies(
+    request,
     cancel_during_cleanup,
 ):
     """#08: Completed early fallback items are released when a sibling raises 400."""
@@ -1022,7 +1025,7 @@ def test_partial_early_fallback_error_releases_completed_cuda_ipc_proxies(
         cancelled_proxies: list[object] = []
         pool = SimpleNamespace(cancel_proxy=cancelled_proxies.append)
 
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm._epd_local_fallback_enabled = lambda: True
 
         draining = asyncio.Event()
@@ -1103,7 +1106,7 @@ def test_partial_early_fallback_error_releases_completed_cuda_ipc_proxies(
     asyncio.run(run())
 
 
-def test_mixed_media_local_fallback_video_error_cancels_image_cuda_ipc_proxy():
+def test_mixed_media_local_fallback_video_error_cancels_image_cuda_ipc_proxy(request):
     """R05: When image succeeds and video fails during mixed local fallback, image proxy is cancelled."""
 
     async def run():
@@ -1112,7 +1115,7 @@ def test_mixed_media_local_fallback_video_error_cancels_image_cuda_ipc_proxy():
         cancelled_proxies: list[object] = []
         pool = SimpleNamespace(cancel_proxy=cancelled_proxies.append)
 
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm._epd_local_fallback_enabled = lambda: True
 
         async def _materialize_images(demand, indices):
@@ -1171,11 +1174,11 @@ def test_mixed_media_local_fallback_video_error_cancels_image_cuda_ipc_proxy():
     asyncio.run(run())
 
 
-def test_decode_metadata_only_skips_remote_encoder_dispatch():
+def test_decode_metadata_only_skips_remote_encoder_dispatch(request):
     """#09: Eligible PD decode request uses process_mm_metadata_only_async before E."""
 
     async def run():
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm._drop_decode_mm_features = True
         tm._mm_demand_enabled = True
         tm._mm_demand_supported = True
@@ -1231,7 +1234,7 @@ def test_decode_metadata_only_skips_remote_encoder_dispatch():
     asyncio.run(run())
 
 
-def test_cuda_ipc_proxies_released_on_demand_gone_cancel_and_sync_validation():
+def test_cuda_ipc_proxies_released_on_demand_gone_cancel_and_sync_validation(request):
     """R3-03: CUDA IPC proxies produced by local fallback or _encode_epd_sync
     are returned to the pool when:
     1) the request finishes while _materialize_images is running (_MMDemandGone),
@@ -1250,7 +1253,7 @@ def test_cuda_ipc_proxies_released_on_demand_gone_cancel_and_sync_validation():
         pool = SimpleNamespace(cancel_proxy=lambda p: cancelled.append(p))
 
         # --- Case 1: _MMDemandGone after _materialize_images_epd returns ---
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm._epd_demand_enabled = lambda: True
         tm.send_to_scheduler = SimpleNamespace(send_pyobj=Mock())
         tm._dispatch_to_scheduler = Mock(return_value=None)
@@ -1363,7 +1366,7 @@ def _parallel_request(tm):
     return req
 
 
-def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases():
+def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases(request):
     """R4-R01: Parallel sampling (n=2) under cuda_ipc must give warmup and each
     sample an independent active lease/generation so recycling warmup's slice
     cannot leave formal samples holding a stale generation."""
@@ -1416,7 +1419,7 @@ def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases():
     async def _run_case(pre_wrapped: bool):
         pool = _FakePool()
         dispatched_gens: list[int] = []
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm.mm_processor = SimpleNamespace(
             cudaipc_mmfeature_pool=pool,
             use_cuda_ipc=True,
@@ -1493,7 +1496,7 @@ def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases():
     asyncio.run(_run_case(pre_wrapped=True))
 
 
-def test_r03_vmm_cancel_preserves_slices_for_background_rollback():
+def test_r03_vmm_cancel_preserves_slices_for_background_rollback(request):
     """R4-R03: CudaVmmTensorTransportProxy subclasses CudaIpcTensorTransportProxy;
     foreground _cleanup_mm_inputs_proxies / _cancel_cuda_ipc_features must NOT
     cancel or clear VMM proxies so VMM's background rollback cancels all TP slices."""
@@ -1517,7 +1520,7 @@ def test_r03_vmm_cancel_preserves_slices_for_background_rollback():
     )
 
     cancelled_ipc = []
-    tm = make_tokenizer_manager()
+    tm = make_tokenizer_manager(request)
     tm.mm_processor = SimpleNamespace(
         cudaipc_mmfeature_pool=SimpleNamespace(
             cancel_proxy=lambda p: cancelled_ipc.append(p)
@@ -1534,7 +1537,7 @@ def test_r03_vmm_cancel_preserves_slices_for_background_rollback():
     assert item.feature is vmm_proxy
 
 
-def test_r04_early_fallback_cancel_between_completion_and_await_cancels_proxy():
+def test_r04_early_fallback_cancel_between_completion_and_await_cancels_proxy(request):
     """R4-R04: If an early fallback task succeeds and parent _materialize_images_epd
     is cancelled right as it awaits early_task, the materialized CUDA IPC proxy
     must still be cancelled."""
@@ -1552,7 +1555,7 @@ def test_r04_early_fallback_cancel_between_completion_and_await_cancels_proxy():
         early_done = asyncio.Event()
         release_remote = asyncio.Event()
 
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm._epd_local_fallback_enabled = lambda: True
         tm._inc_epd_local_fallback_metric = lambda *_a, **_kw: None
 
@@ -1630,7 +1633,7 @@ def test_r04_early_fallback_cancel_between_completion_and_await_cancels_proxy():
     asyncio.run(run())
 
 
-def test_r05_batch_parallel_sampling_partial_tokenize_failure_cancels_proxies():
+def test_r05_batch_parallel_sampling_partial_tokenize_failure_cancels_proxies(request):
     """R4-R05: In batch parallel_sample_num > 1, if one item fails tokenization
     (e.g., corrupt media), already-succeeded sibling items' CUDA IPC proxies
     must be cancelled instead of leaked."""
@@ -1643,7 +1646,7 @@ def test_r05_batch_parallel_sampling_partial_tokenize_failure_cancels_proxies():
     async def run():
         cancelled = []
         proxy0 = _ipc_proxy(11, pool_handle=(0, 11), ready=0, ack=4)
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm.mm_processor = SimpleNamespace(
             cudaipc_mmfeature_pool=SimpleNamespace(
                 cancel_proxy=lambda p: cancelled.append(p)
@@ -1679,7 +1682,9 @@ def test_r05_batch_parallel_sampling_partial_tokenize_failure_cancels_proxies():
     asyncio.run(run())
 
 
-def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_lease():
+def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_lease(
+    request,
+):
     """R5-P1-01: In parallel sampling (n=2), if the parent task is cancelled in
     the window between await_zmq_send firing mark_dispatched() and the parent
     resuming after _send_with_disconnect_monitor, the already-dispatched CUDA
@@ -1715,7 +1720,7 @@ def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_leas
 
     async def _run_cancel_at_send_index(cancel_at_idx: int):
         pool = _FakePool()
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm.cuda_vmm_feature_transport = SimpleNamespace(
             prepare_for_dispatch_async=AsyncMock(return_value=[]),
             cancel_for_dispatch=Mock(),
@@ -1840,7 +1845,9 @@ def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_leas
     asyncio.run(run())
 
 
-def test_r5_08_parallel_sampling_releases_template_gpu_features_before_generation_ends():
+def test_r5_08_parallel_sampling_releases_template_gpu_features_before_generation_ends(
+    request,
+):
     """R5-P2-08: After dispatching all parallel samples under defer_cuda_ipc_wrap,
     the template's raw GPU feature must be released immediately rather than pinned
     until generation completes."""
@@ -1873,7 +1880,7 @@ def test_r5_08_parallel_sampling_releases_template_gpu_features_before_generatio
                 )
             return items
 
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm.mm_processor = SimpleNamespace(
             cudaipc_mmfeature_pool=SimpleNamespace(cancel_proxy=lambda _p: None),
             use_cuda_ipc=True,

@@ -17,13 +17,6 @@ from unittest.mock import ANY, Mock, call, patch
 import msgspec
 import numpy as np
 import torch
-from disagg_test_utils import (
-    make_decode_kv_manager,
-    make_handoff_queue,
-    make_mooncake_manager,
-    make_prefill_kv_manager,
-    make_transport_manager,
-)
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
@@ -123,6 +116,13 @@ from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import (
+    make_decode_kv_manager,
+    make_handoff_queue,
+    make_mooncake_manager,
+    make_prefill_kv_manager,
+    make_transport_manager,
+)
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.mori_stub import mori_stub
 from sglang.test.nixl_utils import attach_nixl_transport
@@ -4922,46 +4922,40 @@ def _make_state_pool(*, ratio, request_scoped, online=False, ring_size=256):
 
 
 class TestDSV4RequestStateTransfer(unittest.TestCase):
-    def _transfer_indices(self, *pools, slot, seq_len):
-        # Exercise the layer selection and ring agreement with real compressor
-        # pools, including mixed layouts the model factory would reject.
-        layers = SimpleNamespace(compress_state_pools=[None, *pools])
-        return DeepSeekV4TokenToKVPool.request_state_transfer_indices(
-            layers, slot, seq_len
-        )
+    def _kv(self, *pools):
+        kv = object.__new__(DeepSeekV4TokenToKVPool)
+        kv.compress_state_pools = [None, *pools]
+        return kv
 
     def test_pool_delegates_to_its_request_scoped_state_pools(self):
         # One state pool per compressed layer; all c128 layers share the ring layout.
-        pools = [
+        kv = self._kv(
             _make_state_pool(ratio=4, request_scoped=False),
             *[
                 _make_state_pool(ratio=128, request_scoped=True, ring_size=256)
                 for _ in range(20)
             ],
-        ]
+        )
         np.testing.assert_array_equal(
-            self._transfer_indices(*pools, slot=7, seq_len=129),
+            kv.request_state_transfer_indices(7, 129),
             request_scoped_state_transfer_indices(
                 7, 129, ratio=128, online=False, ring_size=256
             ),
         )
         np.testing.assert_array_equal(
-            self._transfer_indices(*pools, slot=7, seq_len=256),
-            np.empty((0,), dtype=np.int32),
+            kv.request_state_transfer_indices(7, 256), np.empty((0,), dtype=np.int32)
         )
 
     def test_requires_request_scoped_pools_with_one_ring_layout(self):
         with self.assertRaises(AssertionError):
-            self._transfer_indices(
-                _make_state_pool(ratio=4, request_scoped=False), slot=0, seq_len=5
-            )
+            self._kv(
+                _make_state_pool(ratio=4, request_scoped=False)
+            ).request_state_transfer_indices(0, 5)
         with self.assertRaises(AssertionError):
-            self._transfer_indices(
+            self._kv(
                 _make_state_pool(ratio=128, request_scoped=True, ring_size=128),
                 _make_state_pool(ratio=128, request_scoped=True, ring_size=256),
-                slot=0,
-                seq_len=5,
-            )
+            ).request_state_transfer_indices(0, 5)
 
     def test_page_scoped_pool_has_no_transfer_indices(self):
         with self.assertRaises(AssertionError):

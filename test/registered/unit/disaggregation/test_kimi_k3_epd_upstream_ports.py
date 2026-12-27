@@ -89,8 +89,8 @@ def _jpeg_bytes(mode="RGB", width=8, height=8):
 # ---------------------------------------------------------------------------
 # #54156: Propagate need_wait_for_mm_inputs to cached batch sub-requests
 # ---------------------------------------------------------------------------
-def test_54156_epd_decision_propagates_to_cached_sub_requests():
-    tm = make_tokenizer_manager()
+def test_54156_epd_decision_propagates_to_cached_sub_requests(request):
+    tm = make_tokenizer_manager(request)
     tm.mm_processor = object()
     tm.mm_receiver = Mock()
 
@@ -238,7 +238,7 @@ def test_54198_video_decoder_runtime_cuda_fallback_and_guarded_pin():
 # ---------------------------------------------------------------------------
 # #53064: await_zmq_send + pending_handles / IPC cleanup on dispatch cancel
 # ---------------------------------------------------------------------------
-def test_53064_await_zmq_send_and_cleanup_on_cancelled_dispatch():
+def test_53064_await_zmq_send_and_cleanup_on_cancelled_dispatch(request):
     async def run():
         # 1. Completed future invokes on_sent even if waiter cancels right after.
         sent_called = []
@@ -256,7 +256,7 @@ def test_53064_await_zmq_send_and_cleanup_on_cancelled_dispatch():
         assert sent_called == []
 
         # 3. _send_one_request unlinks pending_handles & cancels CUDA IPC on send cancel.
-        tm = make_tokenizer_manager()
+        tm = make_tokenizer_manager(request)
         tm.rid_to_state = {"r1": ReqState([], False, asyncio.Event(), Mock(), None)}
         tm.cuda_vmm_feature_transport = SimpleNamespace(
             prepare_for_dispatch_async=AsyncMock(return_value=["vmm-item"]),
@@ -336,7 +336,7 @@ def test_53064_await_zmq_send_and_cleanup_on_cancelled_dispatch():
 # ---------------------------------------------------------------------------
 # #51776: Drain blocking RDMA transfer on event-loop task cancellation
 # ---------------------------------------------------------------------------
-def test_51776_mooncake_transfer_drains_on_all_tasks_cancel():
+def test_51776_mooncake_transfer_drains_on_all_tasks_cancel(request):
     async def run():
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
@@ -350,7 +350,7 @@ def test_51776_mooncake_transfer_drains_on_all_tasks_cancel():
             transfer_finished.set()
             return 0
 
-        encoder = make_encoder("mooncake")
+        encoder = make_encoder(request, "mooncake")
         encoder.engine = SimpleNamespace(
             register=lambda _addr, _nbytes: None,
             transfer_sync=transfer_sync,
@@ -728,8 +728,8 @@ def test_54385_padded_prompt_binds_media_and_env_compat():
 # ---------------------------------------------------------------------------
 # #47243, #51519, #51822, #52502: Safe P2 quick wins
 # ---------------------------------------------------------------------------
-def test_47243_receiver_create_req_handles_none_input_ids():
-    receiver = make_receiver(backend="zmq_to_scheduler")
+def test_47243_receiver_create_req_handles_none_input_ids(request):
+    receiver = make_receiver(request, backend="zmq_to_scheduler")
     receiver.scheduler = SimpleNamespace(
         model_config=SimpleNamespace(hf_eos_token_id=set(), token_id_vocab_size=32000),
         disaggregation_mode=None,
@@ -757,8 +757,8 @@ def test_47243_receiver_create_req_handles_none_input_ids():
     assert len(req.origin_input_ids) == 0
 
 
-def test_51519_abort_in_waiting_requests_order_only():
-    receiver = make_receiver(backend="zmq_to_scheduler")
+def test_51519_abort_in_waiting_requests_order_only(request):
+    receiver = make_receiver(request, backend="zmq_to_scheduler")
     receiver.wait_timeout = 10.0
     receiver.tp_size = 1
     receiver.tp_group = SimpleNamespace(cpu_group=None)

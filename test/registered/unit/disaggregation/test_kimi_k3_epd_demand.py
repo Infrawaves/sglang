@@ -296,12 +296,13 @@ def test_encode_bin_pack_unpack_roundtrip_and_malformed_400():
     )
 
 
-def test_encoder_preprocessor_preserves_rgba_for_kimi_k3_raw_bytes():
+def test_encoder_preprocessor_preserves_rgba_for_kimi_k3_raw_bytes(request):
     rgba_bytes = _png_bytes(28, 28, 12, rgba=True)
     assert KimiK3ForConditionalGeneration.encoder_media_processor_config.discard_alpha_channel is False
 
     preproc = make_preprocessor(
-        media_config=KimiK3ForConditionalGeneration.encoder_media_processor_config
+        request,
+        media_config=KimiK3ForConditionalGeneration.encoder_media_processor_config,
     )
     loaded = preproc._load_single_item(
         {"bytes": rgba_bytes, "content_hash": "sha256:" + "aa" * 32},
@@ -469,32 +470,7 @@ def _make_fake_encoder_app(
     return app
 
 
-class _ImageDemandRound:
-    """Single-stage scheduler state for the tokenizer materialization protocol."""
-
-    def __init__(self):
-        self._image_demand_reqs = weakref.WeakValueDictionary()
-        self.ipc_channels = SimpleNamespace(
-            send_to_tokenizer=Mock(spec=["send_output"])
-        )
-
-    def _request_demand_images(self, req, prefix_len):
-        Scheduler._request_demand_images(self, req, prefix_len)
-
-    def _record_pp_images_ready_relay(self, recv_req, relay_req):
-        Scheduler._record_pp_images_ready_relay(self, recv_req, relay_req)
-
-    def _pp_topology_safe(self):
-        return Scheduler._pp_topology_safe()
-
-    def _attach_demand_features(self, req, indices, items):
-        return Scheduler._attach_demand_features(req, indices, items)
-
-    def _release_demand_items(self, items):
-        Scheduler._release_demand_items(items)
-
-
-def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
+def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit(request):
     """Full pipeline: Stage 1 metadata -> Scheduler prefix match ->
     MaterializeImagesReq only for uncovered images -> /encode_bin + real ZMQ
     PUSH/PULL -> build_precomputed_demand_output -> Scheduler.handle_images_ready."""
@@ -538,10 +514,10 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
 
-            receiver = make_receiver([f"http://127.0.0.1:{port}"])
+            receiver = make_receiver(request, [f"http://127.0.0.1:{port}"])
 
             # Build a minimal TokenizerManager wired to our processor + receiver.
-            tm = make_tokenizer_manager()
+            tm = make_tokenizer_manager(request)
             tm.disaggregation_mode = DisaggregationMode.PREFILL
             tm.mm_processor = proc
             tm.mm_receiver = receiver
@@ -563,8 +539,9 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
             tm._dispatch_to_scheduler = dispatched.append
 
             # Build Scheduler holding the Stage-1 request metadata.
-            scheduler = _ImageDemandRound()
-
+            scheduler = object.__new__(Scheduler)
+            scheduler._image_demand_reqs = weakref.WeakValueDictionary()
+            scheduler.ipc_channels = SimpleNamespace(send_to_tokenizer=Mock())
             class _Req:
                 def __init__(self, rid, origin_input_ids, multimodal_inputs):
                     self.rid = rid
@@ -580,7 +557,7 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
                 origin_input_ids=list(meta.input_ids),
                 multimodal_inputs=MultimodalInputs.from_processor_output(meta),
             )
-            Scheduler._register_image_demand(scheduler, req, demand.ticket)
+            scheduler._register_image_demand(req, demand.ticket)
 
             # Case A: Full prefix hit (prefix covers all 3 images) -> 0 E calls.
             full_prefix = meta.mm_items[2].offsets[0][1] + 1
@@ -593,7 +570,7 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
             partial_prefix = img1_start + 1
             assert req.mm_demand.blocks(partial_prefix)
             failures = []
-            Scheduler._await_demand_images(scheduler, req, failures)
+            scheduler._await_demand_images(req, failures)
             assert failures == []
             mat_req = scheduler.ipc_channels.send_to_tokenizer.send_output.call_args.args[0]
             assert isinstance(mat_req, MaterializeImagesReq)
@@ -616,7 +593,7 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
 
             # Attach reply in Scheduler and verify identities + tensors.
             reply.mm_inputs = MultimodalInputs.from_processor_output(reply.mm_inputs)
-            Scheduler.handle_images_ready(scheduler, reply)
+            scheduler.handle_images_ready(reply)
             assert not req.mm_demand.blocks(partial_prefix)
             targets = req.multimodal_inputs.mm_items
             assert targets[0].precomputed_embeddings is None
@@ -648,7 +625,7 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
     ],
 )
 def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
-    scenario, expected_status
+    request, scenario, expected_status
 ):
     payload = _png_bytes(28, 28, 30)
     prompt = [1, IMAGE_TOKEN_ID, 2]
@@ -694,9 +671,9 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
 
-            receiver = make_receiver([f"http://127.0.0.1:{port}"], timeout=5.0)
+            receiver = make_receiver(request, [f"http://127.0.0.1:{port}"], timeout=5.0)
 
-            tm = make_tokenizer_manager()
+            tm = make_tokenizer_manager(request)
             tm.disaggregation_mode = DisaggregationMode.PREFILL
             tm.mm_processor = proc
             tm.mm_receiver = receiver
@@ -743,7 +720,7 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
     asyncio.run(run())
 
 
-def test_encode_epd_sync_never_exposes_http_429_externally():
+def test_encode_epd_sync_never_exposes_http_429_externally(request):
     """Even when an opt-in encoder cap returns HTTP 429 and retries exhaust,
     TokenizerManager._encode_epd_sync() must surface HTTP 503 (never 429)."""
     import fastapi
@@ -757,7 +734,7 @@ def test_encode_epd_sync_never_exposes_http_429_externally():
             mm_feature_transport="cpu",
             mm_preprocess_cache_size_mb=0,
         ) as proc:
-            tm = make_tokenizer_manager()
+            tm = make_tokenizer_manager(request)
             tm.disaggregation_mode = DisaggregationMode.NULL
             tm.mm_processor = proc
             tm.mm_receiver = SimpleNamespace(
@@ -803,7 +780,9 @@ def test_encode_epd_sync_never_exposes_http_429_externally():
 
 
 def test_stale_reply_releases_precomputed_embeddings_proxies():
-    scheduler = _ImageDemandRound()
+    scheduler = object.__new__(Scheduler)
+    scheduler._image_demand_reqs = weakref.WeakValueDictionary()
+    scheduler.ipc_channels = SimpleNamespace(send_to_tokenizer=Mock())
 
     stale_item = SimpleNamespace(
         offsets=[(1, 4)],
@@ -821,7 +800,7 @@ def test_stale_reply_releases_precomputed_embeddings_proxies():
         image_indices=[0],
         mm_inputs=SimpleNamespace(mm_items=[stale_item]),
     )
-    Scheduler.handle_images_ready(scheduler, reply)
+    scheduler.handle_images_ready(reply)
     stale_item.release_transport_proxies.assert_called_once_with()
     assert stale_item.precomputed_embeddings is None
 

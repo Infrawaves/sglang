@@ -524,9 +524,9 @@ def test_multimodal_encoder_runs_here_tracks_local_fallback(monkeypatch):
 
 
 def _build_tm(
-    proc: KimiK3ImageProcessor, *, local_fallback: bool
+    resources, proc: KimiK3ImageProcessor, *, local_fallback: bool
 ) -> tuple[TokenizerManager, list[ImagesReadyReq]]:
-    tm = make_tokenizer_manager()
+    tm = make_tokenizer_manager(resources)
     tm.disaggregation_mode = DisaggregationMode.PREFILL
     tm.mm_processor = proc
     tm.mm_receiver = Mock()
@@ -561,7 +561,7 @@ def _counter_value(reason: str) -> float:
     return float(collector.labels(reason=reason)._value.get())
 
 
-def test_partial_image_local_fallback_and_mixed_embed_mm_inputs(monkeypatch):
+def test_partial_image_local_fallback_and_mixed_embed_mm_inputs(request, monkeypatch):
     """Item 0 succeeds on remote E; item 1 fails 503 -> only item 1 falls back locally.
 
     Then ``embed_mm_inputs`` runs the mixed request (item 0 precomputed, item 1
@@ -592,7 +592,7 @@ def test_partial_image_local_fallback_and_mixed_embed_mm_inputs(monkeypatch):
             grid0 = tuple(demand.artifacts[0].grid_thw)
             remote_emb0 = torch.full((n_tok0, 8), 7.0, dtype=torch.float32)
 
-            tm, sent = _build_tm(proc, local_fallback=True)
+            tm, sent = _build_tm(request, proc, local_fallback=True)
             _register_demand_state(tm, "rid-mix", demand)
 
             async def _fake_encode(req_key, specs, **kwargs):
@@ -693,7 +693,7 @@ def test_partial_image_local_fallback_and_mixed_embed_mm_inputs(monkeypatch):
     asyncio.run(_run())
 
 
-def test_video_chunk_local_fallback_decodes_and_marks_video_chunk(monkeypatch):
+def test_video_chunk_local_fallback_decodes_and_marks_video_chunk(request, monkeypatch):
     """When remote E returns 429/503 for a video group, local fallback decodes
     only the failed chunks with deferred GPU ``is_video_chunk=True``."""
     monkeypatch.delenv("SGLANG_EPD_ENABLE_LOCAL_FALLBACK", raising=False)
@@ -741,7 +741,7 @@ def test_video_chunk_local_fallback_decodes_and_marks_video_chunk(monkeypatch):
                 assert demand.item_modality_at(0) == "video"
                 assert demand.item_modality_at(1) == "video"
 
-                tm, sent = _build_tm(proc, local_fallback=True)
+                tm, sent = _build_tm(request, proc, local_fallback=True)
                 _register_demand_state(tm, "rid-vid", demand)
                 tm.mm_receiver.encode_and_recv_items = AsyncMock(
                     return_value=[
@@ -787,7 +787,7 @@ def test_video_chunk_local_fallback_decodes_and_marks_video_chunk(monkeypatch):
     asyncio.run(_run())
 
 
-def test_400_client_error_never_falls_back_locally(monkeypatch):
+def test_400_client_error_never_falls_back_locally(request, monkeypatch):
     """400 Bad Request from E must fail immediately even when local fallback is on."""
     monkeypatch.delenv("SGLANG_EPD_ENABLE_LOCAL_FALLBACK", raising=False)
     png = _png_bytes(28, 28, seed=9)
@@ -805,7 +805,7 @@ def test_400_client_error_never_falls_back_locally(monkeypatch):
                 max_req_input_len=4096,
                 ticket=1,
             )
-            tm, sent = _build_tm(proc, local_fallback=True)
+            tm, sent = _build_tm(request, proc, local_fallback=True)
             _register_demand_state(tm, "rid-400", demand)
             tm.mm_receiver.encode_and_recv_items = AsyncMock(
                 return_value=[
@@ -835,7 +835,9 @@ def test_400_client_error_never_falls_back_locally(monkeypatch):
     asyncio.run(_run())
 
 
-def test_router_overloaded_item_overlaps_local_fallback_with_remote_item(monkeypatch):
+def test_router_overloaded_item_overlaps_local_fallback_with_remote_item(
+    request, monkeypatch
+):
     """When router sheds item 1 with EncoderOverloadedError via on_item_error,
     local materialization starts immediately while item 0 is still running on E."""
     monkeypatch.delenv("SGLANG_EPD_ENABLE_LOCAL_FALLBACK", raising=False)
@@ -866,7 +868,7 @@ def test_router_overloaded_item_overlaps_local_fallback_with_remote_item(monkeyp
             grid0 = tuple(demand.artifacts[0].grid_thw)
             remote_emb0 = torch.full((n_tok0, 8), 5.0, dtype=torch.float32)
 
-            tm, sent = _build_tm(proc, local_fallback=True)
+            tm, sent = _build_tm(request, proc, local_fallback=True)
             _register_demand_state(tm, "rid-overlap", demand)
 
             local_started = asyncio.Event()

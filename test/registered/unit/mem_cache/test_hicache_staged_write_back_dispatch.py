@@ -585,14 +585,9 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             builds=True,
             pool_cls=MHATokenToKVPoolHost,
         ):
-            # Quota selection uses only the load layout and kernel geometry.
-            geometry = SimpleNamespace(
-                layout=layout,
-                can_use_jit=jit,
-                page_size=64,
-                element_dim=512,
-                dtype=torch.bfloat16,
-            )
+            host = pool_cls.__new__(pool_cls)
+            host.layout, host.can_use_jit = layout, jit
+            host.page_size, host.element_dim, host.dtype = 64, 512, torch.bfloat16
             with (
                 quota_env.override(quota),
                 mock.patch(f"{MHA_POOL_HOST_MODULE}._is_cuda", True),
@@ -605,7 +600,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                     return_value=True,
                 ),
             ):
-                return pool_cls._resolve_load_block_quota(geometry), can_use
+                return host._resolve_load_block_quota(), can_use
 
         quota, can_use = resolve(quota=8)
         self.assertEqual(quota, 8)

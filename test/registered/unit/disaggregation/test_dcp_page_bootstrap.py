@@ -12,12 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 import test_register_to_bootstrap as bootstrap_tests
-from disagg_test_utils import (
-    complete_receiver_setup,
-    make_decode_kv_manager,
-    make_mooncake_manager,
-    prefill_info_stub,
-)
+from disagg_test_utils import complete_receiver_setup, prefill_info_stub
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import (
@@ -33,6 +28,10 @@ from sglang.srt.disaggregation.mooncake.conn import (
 from sglang.srt.disaggregation.mooncake.wire import legacy
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import (
+    make_decode_kv_manager,
+    make_mooncake_manager,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")

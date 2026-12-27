@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from disagg_test_utils import make_decode_kv_manager
 
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
@@ -19,6 +18,7 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
 from sglang.srt.disaggregation.utils import get_spec_kv_layout
+from sglang.test.disaggregation_fixtures import make_decode_kv_manager
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 PAGE = 64

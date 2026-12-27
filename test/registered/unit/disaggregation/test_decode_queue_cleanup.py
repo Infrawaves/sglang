@@ -10,12 +10,6 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
-from disagg_test_utils import (
-    make_decode_kv_manager,
-    make_handoff_queue,
-    make_prealloc_queue,
-    make_transfer_queue,
-)
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import BaseKVManager, StateType
@@ -53,6 +47,12 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import (
+    make_decode_kv_manager,
+    make_handoff_queue,
+    make_prealloc_queue,
+    make_transfer_queue,
+)
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     empty_request_lists,

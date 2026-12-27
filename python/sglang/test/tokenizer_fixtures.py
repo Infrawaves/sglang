@@ -23,6 +23,7 @@ def make_tokenizer_manager(args, *, hf_config=None):
         patch.object(
             tokenizer_manager.ModelConfig, "from_server_args", return_value=model
         ),
+        patch.object(tokenizer_manager.zmq.asyncio, "Context", return_value=None),
         patch.object(tokenizer_manager, "get_zmq_socket", return_value=None),
         patch.object(
             tokenizer_manager, "create_load_snapshot_reader", return_value=None
@@ -57,6 +58,7 @@ def make_detokenizer(tokenizer, disable_batch_decode):
             disable_tokenizer_batch_decode=disable_batch_decode
         ) as args,
         patch.object(detokenizer_manager, "get_tokenizer", return_value=tokenizer),
+        patch.object(detokenizer_manager.zmq, "Context", return_value=None),
         patch.object(detokenizer_manager, "get_zmq_socket", return_value=None),
     ):
         return detokenizer_manager.DetokenizerManager(args, ports)

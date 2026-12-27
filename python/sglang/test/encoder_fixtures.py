@@ -21,6 +21,7 @@ from sglang.srt.server_args import ServerArgs
 
 @patch.dict("os.environ", SGLANG_HOST_IP="127.0.0.1")
 def make_receiver(
+    request,
     urls=None,
     router_url=None,
     *,
@@ -41,6 +42,8 @@ def make_receiver(
             encode_urls=urls if urls is not None else [],
             bootstrap_server=bootstrap,
         )
+    request.addfinalizer(receiver.context.destroy)
+    request.addfinalizer(receiver.scheduler_context.destroy)
     receiver.recv_timeout = timeout
     return receiver
 
@@ -61,7 +64,7 @@ def make_bootstrap(
     return server
 
 
-def make_tokenizer_manager():
+def make_tokenizer_manager(request):
     # Each case supplies its own processor and scheduler channel.
     args = ServerArgs(
         model_path="dummy",
@@ -72,10 +75,12 @@ def make_tokenizer_manager():
     from sglang.test.tokenizer_fixtures import make_tokenizer_manager as make_manager
 
     with use_context(create_context(args, role="tokenizer")):
-        return make_manager(
+        manager = make_manager(
             args,
             hf_config=KimiK3Config(architectures=["KimiK3ForConditionalGeneration"]),
         )
+    request.addfinalizer(manager._request_preprocessor_executor.shutdown)
+    return manager
 
 
 @contextmanager
@@ -106,16 +111,19 @@ def _encoder_inputs(config_cls, backend="zmq_to_tokenizer", image_processor=None
 
 
 def make_preprocessor(
-    config_cls=KimiK3Config, *, image_processor=None, media_config=None
+    request, config_cls=KimiK3Config, *, image_processor=None, media_config=None
 ):
     with _encoder_inputs(config_cls, image_processor=image_processor) as (args, config):
-        return EncoderPreprocessor(
+        processor = EncoderPreprocessor(
             args, config, media_config or EncoderMediaProcessorConfig()
         )
+    request.addfinalizer(processor.io_executor.shutdown)
+    request.addfinalizer(processor.preproc_executor.shutdown)
+    return processor
 
 
 @patch.dict("os.environ", SGLANG_HOST_IP="127.0.0.1")
-def make_encoder(backend="zmq_to_tokenizer", *, config_cls=KimiK3Config):
+def make_encoder(request, backend="zmq_to_tokenizer", *, config_cls=KimiK3Config):
     # Restrict model loading and distributed setup to CPU-local resources.
     model = torch.nn.Embedding.from_pretrained(torch.zeros(1, 8, dtype=torch.bfloat16))
     with (
@@ -136,7 +144,14 @@ def make_encoder(backend="zmq_to_tokenizer", *, config_cls=KimiK3Config):
             encoder_server.EncoderMetaRegistry(wait_timeout=2, sweep_timeout=2),
         ),
     ):
-        return MMEncoder(args)
+        encoder = MMEncoder(args)
+    # Some scenarios replace the socket context after construction.
+    request.addfinalizer(encoder.context.destroy)
+    request.addfinalizer(encoder.sync_context.destroy)
+    request.addfinalizer(encoder.executor.shutdown)
+    request.addfinalizer(encoder.preprocessor.io_executor.shutdown)
+    request.addfinalizer(encoder.preprocessor.preproc_executor.shutdown)
+    return encoder
 
 
 IMAGE_TOKEN_ID = 42

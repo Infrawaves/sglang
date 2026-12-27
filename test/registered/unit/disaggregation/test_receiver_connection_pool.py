@@ -18,11 +18,7 @@ from unittest.mock import Mock, patch
 import msgspec
 import numpy as np
 import zmq
-from disagg_test_utils import (
-    complete_receiver_setup,
-    make_decode_kv_manager,
-    prefill_info_stub,
-)
+from disagg_test_utils import complete_receiver_setup, prefill_info_stub
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common import legacy
@@ -44,6 +40,7 @@ from sglang.srt.disaggregation.nixl.conn import (
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.runtime_context import get_context
+from sglang.test.disaggregation_fixtures import make_decode_kv_manager
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 

@@ -11,11 +11,6 @@ from unittest import mock
 
 import numpy as np
 import torch
-from disagg_test_utils import (
-    make_decode_kv_manager,
-    make_mooncake_manager,
-    make_transfer_queue,
-)
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
@@ -30,6 +25,11 @@ from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import (
+    make_decode_kv_manager,
+    make_mooncake_manager,
+    make_transfer_queue,
+)
 from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (

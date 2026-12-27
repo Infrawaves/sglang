@@ -11,7 +11,6 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 import zmq
-from disagg_test_utils import make_mooncake_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common import conn as common_mod
@@ -23,6 +22,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
 )
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import make_mooncake_manager
 from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.test_utils import CustomTestCase
 

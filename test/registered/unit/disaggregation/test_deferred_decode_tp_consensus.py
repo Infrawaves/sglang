@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
-from disagg_test_utils import decode_kv_manager, make_transfer_queue
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import DecodeRequest
@@ -21,6 +20,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import decode_kv_manager, make_transfer_queue
 from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase
 

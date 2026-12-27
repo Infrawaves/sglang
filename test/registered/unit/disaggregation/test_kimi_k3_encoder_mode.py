@@ -3,6 +3,7 @@ import pickle
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -157,8 +158,11 @@ def test_epd_rejection_reads_the_resolved_transfer_backend():
         reset_context()
 
 
-def test_epd_scheduler_contains_invalid_embedding_part_metadata():
+def test_epd_scheduler_contains_invalid_embedding_part_metadata(request):
     waiting = _waiting_request(WaitingZmqRequest, "request")
+    request.addfinalizer(waiting.zmq_context.destroy)
+    registration = Future()
+    waiting.registration_future = registration
     invalid = EmbeddingData(
         req_id="request_local_part_2",
         num_parts=2,
@@ -174,9 +178,10 @@ def test_epd_scheduler_contains_invalid_embedding_part_metadata():
 
     assert waiting.status == WaitingMMRequestStatus.FAIL
     assert "part_idx" in waiting.error_msg
+    assert registration.cancelled()
 
 
-def test_epd_tokenizer_contains_duplicate_embedding_part():
+def test_epd_tokenizer_contains_duplicate_embedding_part(request):
     class FakeSocket:
         def __init__(self, messages):
             self.messages = messages
@@ -200,7 +205,7 @@ def test_epd_tokenizer_contains_duplicate_embedding_part():
         )
         frame = [pickle.dumps(part.copy_without_embedding()), embedding.numpy()]
         socket = FakeSocket([frame, frame])
-        receiver = make_receiver()
+        receiver = make_receiver(request)
 
         result = await receiver._recv_mm_data(
             "request", socket, SimpleNamespace(), "prompt"
@@ -212,7 +217,7 @@ def test_epd_tokenizer_contains_duplicate_embedding_part():
     asyncio.run(run_test())
 
 
-def test_epd_tokenizer_ignores_foreign_part_before_current_embedding():
+def test_epd_tokenizer_ignores_foreign_part_before_current_embedding(request):
     class FakeSocket:
         def __init__(self, messages):
             self.messages = list(messages)
@@ -249,7 +254,7 @@ def test_epd_tokenizer_ignores_foreign_part_before_current_embedding():
                 [pickle.dumps(current.copy_without_embedding()), embedding.numpy()],
             ]
         )
-        receiver = make_receiver()
+        receiver = make_receiver(request)
         processor = SimpleNamespace(
             get_mm_data=lambda _prompt, embeddings, **_kwargs: embeddings,
             get_validated_mm_data=lambda _prompt, embeddings, **_kwargs: embeddings,
@@ -263,9 +268,9 @@ def test_epd_tokenizer_ignores_foreign_part_before_current_embedding():
     asyncio.run(run_test())
 
 
-def test_epd_scheduler_routes_many_requests_over_one_receive_socket():
+def test_epd_scheduler_routes_many_requests_over_one_receive_socket(request):
     context = zmq.Context()
-    receiver = make_receiver(backend="zmq_to_scheduler")
+    receiver = make_receiver(request, backend="zmq_to_scheduler")
     receiver.scheduler_recv_socket = context.socket(zmq.PULL)
     port = receiver.scheduler_recv_socket.bind_to_random_port("tcp://127.0.0.1")
     received = []
@@ -303,9 +308,9 @@ def test_epd_scheduler_routes_many_requests_over_one_receive_socket():
         context.term()
 
 
-def test_epd_encoder_reuses_scheduler_zmq_peer():
+def test_epd_encoder_reuses_scheduler_zmq_peer(request):
     async def send_twice():
-        encoder = make_encoder("zmq_to_scheduler")
+        encoder = make_encoder(request, "zmq_to_scheduler")
         context = encoder.context
         receiver = context.socket(zmq.PULL)
         port = receiver.bind_to_random_port("tcp://127.0.0.1")
@@ -337,7 +342,7 @@ def test_epd_encoder_reuses_scheduler_zmq_peer():
     asyncio.run(send_twice())
 
 
-def test_epd_encoder_pipelines_zero_copy_sends_per_peer():
+def test_epd_encoder_pipelines_zero_copy_sends_per_peer(request):
     class FakeTracker:
         done = False
 
@@ -382,7 +387,7 @@ def test_epd_encoder_pipelines_zero_copy_sends_per_peer():
         with get_context().override_server_args(
             encoder_transfer_backend="zmq_to_scheduler"
         ):
-            encoder = make_encoder("zmq_to_scheduler")
+            encoder = make_encoder(request, "zmq_to_scheduler")
             encoder.send_timeout = 1
             encoder.context = FakeContext(socket)
             mm_data = EmbeddingData(
@@ -414,9 +419,9 @@ def test_epd_encoder_pipelines_zero_copy_sends_per_peer():
     asyncio.run(run_test())
 
 
-def test_epd_encoder_reuses_persistent_socket_for_zmq_to_tokenizer():
+def test_epd_encoder_reuses_persistent_socket_for_zmq_to_tokenizer(request):
     async def send_twice():
-        encoder = make_encoder()
+        encoder = make_encoder(request)
         context = encoder.context
         receiver = context.socket(zmq.PULL)
         port = receiver.bind_to_random_port("tcp://127.0.0.1")
@@ -449,7 +454,9 @@ def test_epd_encoder_reuses_persistent_socket_for_zmq_to_tokenizer():
 
 
 @pytest.mark.parametrize("block_send", [False, True])
-def test_epd_encoder_socket_lru_eviction_and_deferred_close_on_timeout(block_send):
+def test_epd_encoder_socket_lru_eviction_and_deferred_close_on_timeout(
+    request, block_send
+):
     """Peer PUSH sockets evict idle/LRU entries, run tracker.wait on a dedicated
     executor, and defer close() until concurrent trackers finish."""
 
@@ -508,7 +515,7 @@ def test_epd_encoder_socket_lru_eviction_and_deferred_close_on_timeout(block_sen
         with get_context().override_server_args(
             encoder_transfer_backend="zmq_to_tokenizer"
         ):
-            encoder = make_encoder("zmq_to_tokenizer")
+            encoder = make_encoder(request, "zmq_to_tokenizer")
             encoder.send_timeout = 2.0
             encoder.context = FakeContext()
             encoder._peer_send_socket_max_entries = 2
@@ -557,14 +564,14 @@ def test_epd_encoder_socket_lru_eviction_and_deferred_close_on_timeout(block_sen
     asyncio.run(run())
 
 
-def test_non_dp_direct_embedding_offloads_blocking_forward_from_event_loop():
+def test_non_dp_direct_embedding_offloads_blocking_forward_from_event_loop(request):
     """Synchronous ViT forward + .cpu() runs on _gpu_forward_executor so the
     FastAPI event loop stays responsive for /health during slow video encodes."""
     from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessResult
     from sglang.srt.disaggregation.encoder.server import EncodeContext
 
     async def run():
-        encoder = make_encoder()
+        encoder = make_encoder(request)
         encoder.cache_namespace = "test"
         encoder.mm_cache = None
 
@@ -630,11 +637,11 @@ def test_kimi_auto_backend_independent_of_tp(arch):
     assert resolve_encoder_transfer_backend("auto", "other", 1) == "zmq_to_scheduler"
 
 
-def test_shared_scheduler_preserves_custom_rid_suffixes():
+def test_shared_scheduler_preserves_custom_rid_suffixes(request):
     from sglang.srt.disaggregation.encoder.receiver import create_part_req_id
 
     ids = ["job", "job_dpitem_1", "job_local_part_0", "job_dpitem_1_local_part_0"]
-    receiver = make_receiver(backend="zmq_to_scheduler")
+    receiver = make_receiver(request, backend="zmq_to_scheduler")
     received = []
     receiver.waiting_by_rid = {
         rid: SimpleNamespace(consume_parts=lambda parts, key=rid: received.append(key))
@@ -661,7 +668,7 @@ def test_shared_scheduler_preserves_custom_rid_suffixes():
     assert received == ids[::-1]
 
 
-def test_grpc_scheduler_uses_exact_external_rid():
+def test_grpc_scheduler_uses_exact_external_rid(request):
     from sglang.srt.disaggregation.encoder.receiver import (
         MMReceiverGrpc,
         WaitingZmqRequestGrpc,
@@ -677,6 +684,8 @@ def test_grpc_scheduler_uses_exact_external_rid():
         use_context(create_context(args, role="tokenizer")),
     ):
         receiver = MMReceiverGrpc(args, encode_urls=[])
+    request.addfinalizer(receiver.context.destroy)
+    request.addfinalizer(receiver.scheduler_context.destroy)
     receiver.scheduler_recv_socket = Mock()
     receiver.scheduler_recv_socket.recv_multipart.side_effect = [
         [pickle.dumps(data)],
@@ -687,15 +696,16 @@ def test_grpc_scheduler_uses_exact_external_rid():
     receiver.waiting_by_rid["job"].consume_parts.assert_not_called()
     receiver.waiting_by_rid[rid].consume_parts.assert_called_once()
     waiting = _waiting_request(WaitingZmqRequestGrpc, rid)
+    request.addfinalizer(waiting.zmq_context.destroy)
     assert waiting._is_valid_embedding_part(data)
 
 
-def test_completed_tracker_bypasses_saturated_executor():
+def test_completed_tracker_bypasses_saturated_executor(request):
     from concurrent.futures import ThreadPoolExecutor
     from unittest.mock import AsyncMock
 
     async def run():
-        enc = make_encoder()
+        enc = make_encoder(request)
         enc.send_timeout = 2
         enc.context = Mock()
         tracker = SimpleNamespace(done=True, wait=Mock())
@@ -721,11 +731,11 @@ def test_completed_tracker_bypasses_saturated_executor():
         asyncio.run(run())
 
 
-def test_peer_lock_handoff_blocks_eviction():
+def test_peer_lock_handoff_blocks_eviction(request):
     from unittest.mock import AsyncMock
 
     async def run():
-        enc = make_encoder()
+        enc = make_encoder(request)
         enc.send_timeout = 2
         enc.context = Mock()
         enc.context.socket.return_value.send_multipart = AsyncMock(

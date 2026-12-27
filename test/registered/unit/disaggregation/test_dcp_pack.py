@@ -6,7 +6,6 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
-from disagg_test_utils import make_transport_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.dcp_pack import (
@@ -25,6 +24,7 @@ from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import make_transport_manager
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")

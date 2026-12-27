@@ -97,6 +97,10 @@ def _future(ready=True):
     return SimpleNamespace(resolve_confidence_cpu=resolve)
 
 
+def _unexpected_confidence_read(batch):
+    raise AssertionError("This path must not wait for a confidence transfer")
+
+
 def _batch(bs: int = 8, mode: ForwardMode = ForwardMode.DECODE):
     return SimpleNamespace(
         spec_info=SimpleNamespace(verify_token_budget="unset"),
@@ -123,12 +127,9 @@ class TestPreSyncBudget(_CompactDpTest):
 
     def test_noop_without_dp_tier(self):
         planner, batch = _planner(dp_tier=False), _batch()
-        with patch.object(
-            planner, "_budget_from_resolved", wraps=planner._budget_from_resolved
-        ) as resolve:
-            planner.prepare_verify_budget_pre_sync(batch, _future())
+        future = SimpleNamespace(resolve_confidence_cpu=_unexpected_confidence_read)
+        planner.prepare_verify_budget_pre_sync(batch, future)
         self.assertFalse(batch.spec_verify_budget_presync)
-        resolve.assert_not_called()
 
     def test_noop_on_non_decode(self):
         for mode in (ForwardMode.EXTEND, ForwardMode.IDLE):
@@ -195,11 +196,8 @@ class TestRunBatchBudget(_CompactDpTest):
 
     def test_decode_without_pre_sync_is_verify_all(self):
         planner, batch = _planner(budget=10), _batch()
-        with patch.object(
-            planner, "_budget_from_resolved", wraps=planner._budget_from_resolved
-        ) as resolve:
-            planner.prepare_verify_budget(batch, _future())
-        resolve.assert_not_called()
+        future = SimpleNamespace(resolve_confidence_cpu=_unexpected_confidence_read)
+        planner.prepare_verify_budget(batch, future)
         self.assertIsNone(batch.spec_info.verify_token_budget)
         self.assertEqual(batch.spec_verify_tier_num_tokens, -1)
 
@@ -347,27 +345,19 @@ class TestRankAgreementUnderRacyBudgets(_CompactDpTest):
                     )
 
 
-class _VerifyRank:
-    """State consumed by the worker's DP gates, without loading draft weights."""
-
-    def __init__(self, *, dp_synced=True, gather=True, runner=None):
-        self._dp_synced_verify = dp_synced
-        self._compact_attention_dp = False
-        self._verify_planner = SimpleNamespace(
+class TestWorkerDpTierGate(_CompactDpTest):
+    def _worker(self, *, dp_synced=True, gather=True, runner=None):
+        worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
+        worker._dp_synced_verify = dp_synced
+        worker._compact_attention_dp = False
+        worker._verify_planner = SimpleNamespace(
             dp_tier_gather_enabled=gather, is_compact_mode=True
         )
-        self.device = torch.device("cpu")
-        self.verify_num_draft_tokens = _WIDTH
-        self.model_runner = SimpleNamespace(decode_cuda_graph_runner=runner)
+        worker.model_runner = SimpleNamespace(decode_cuda_graph_runner=runner)
+        worker.verify_num_draft_tokens = _WIDTH
+        worker.device = torch.device("cpu")
+        return worker
 
-    def _dp_verify_tier_num_tokens(self, batch):
-        return DSparkWorkerV2._dp_verify_tier_num_tokens(self, batch)
-
-    def _use_uniform_eager_verify(self, batch):
-        return DSparkWorkerV2._use_uniform_eager_verify(self, batch)
-
-
-class TestWorkerDpTierGate(_CompactDpTest):
     def _batch(self, **overrides):
         fields = dict(
             global_num_tokens=[8, 0, 5],
@@ -379,30 +369,30 @@ class TestWorkerDpTierGate(_CompactDpTest):
         return SimpleNamespace(**fields)
 
     def test_shared_tier_is_the_dp_max(self):
-        self.assertEqual(_VerifyRank()._dp_verify_tier_num_tokens(self._batch()), 18)
+        self.assertEqual(self._worker()._dp_verify_tier_num_tokens(self._batch()), 18)
 
     def test_off_cases(self):
         cases = [
-            (_VerifyRank(dp_synced=False), self._batch()),
-            (_VerifyRank(gather=False), self._batch()),
-            (_VerifyRank(), self._batch(is_extend_in_batch=True)),
-            (_VerifyRank(), self._batch(can_run_decode_cuda_graph=False)),
-            (_VerifyRank(), self._batch(global_num_tokens=None)),
-            (_VerifyRank(), self._batch(global_spec_verify_tier_num_tokens=[18, -1])),
+            (self._worker(dp_synced=False), self._batch()),
+            (self._worker(gather=False), self._batch()),
+            (self._worker(), self._batch(is_extend_in_batch=True)),
+            (self._worker(), self._batch(can_run_decode_cuda_graph=False)),
+            (self._worker(), self._batch(global_num_tokens=None)),
+            (self._worker(), self._batch(global_spec_verify_tier_num_tokens=[18, -1])),
         ]
         for worker, batch in cases:
             self.assertIsNone(worker._dp_verify_tier_num_tokens(batch))
 
     def test_eager_fallback_only_needs_uniform_width_for_synced_verify(self):
         batch = self._batch(can_run_decode_cuda_graph=False)
-        self.assertTrue(_VerifyRank()._use_uniform_eager_verify(batch))
-        self.assertFalse(_VerifyRank(dp_synced=False)._use_uniform_eager_verify(batch))
-        self.assertFalse(_VerifyRank()._use_uniform_eager_verify(self._batch()))
+        self.assertTrue(self._worker()._use_uniform_eager_verify(batch))
+        self.assertFalse(self._worker(dp_synced=False)._use_uniform_eager_verify(batch))
+        self.assertFalse(self._worker()._use_uniform_eager_verify(self._batch()))
 
     def test_idle_rank_follows_eager_vote(self):
-        worker = _VerifyRank()
+        worker = self._worker()
         batch = self._batch(can_run_decode_cuda_graph=False)
-        self.assertIsNone(DSparkWorkerV2._idle_verify_ragged_layout(worker, batch))
+        self.assertIsNone(worker._idle_verify_ragged_layout(batch))
 
     def test_full_coverage_replay_bounds_every_query_on_busy_and_idle_ranks(self):
         device = torch.device("cpu")
@@ -417,11 +407,11 @@ class TestWorkerDpTierGate(_CompactDpTest):
                 runner = make_decode_runner(
                     sorted({40, 64, max_bs}), width=_WIDTH, ragged=True, reserve=True
                 )
-                worker = _VerifyRank(runner=runner)
+                worker = self._worker(runner=runner)
                 planner = _planner()
                 planner.model_runner = worker.model_runner
 
-                idle = DSparkWorkerV2._idle_verify_ragged_layout(worker, batch)
+                idle = worker._idle_verify_ragged_layout(batch)
                 rows = [(idle, counts[0], 1)]
                 tier = worker._dp_verify_tier_num_tokens(batch)
                 for bs, length in ((63, 1), (40, _WIDTH)):
@@ -454,7 +444,7 @@ class TestWorkerDpTierGate(_CompactDpTest):
                     self.assertEqual(shape, expected_shape)
 
     def test_uneven_active_and_idle_ranks_share_graph_dimensions(self):
-        worker = _VerifyRank(
+        worker = self._worker(
             runner=SimpleNamespace(
                 ragged_verify_mode=True,
                 capture_num_tokens=[60, 192, 240, 360],
@@ -480,7 +470,7 @@ class TestWorkerDpTierGate(_CompactDpTest):
                     global_num_tokens=counts, global_spec_verify_tier_num_tokens=tiers
                 )
                 shared_tier = worker._dp_verify_tier_num_tokens(batch)
-                layouts = [DSparkWorkerV2._idle_verify_ragged_layout(worker, batch)]
+                layouts = [worker._idle_verify_ragged_layout(batch)]
                 for bs in counts[:2]:
                     layouts.append(
                         planner.schedule_layout(

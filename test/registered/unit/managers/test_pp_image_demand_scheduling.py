@@ -79,7 +79,6 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
     ListKind,
     move,
 )
-from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.mem_cache.base_prefix_cache import (  # noqa: E402
     InsertParams,
     MatchPrefixParams,
@@ -88,11 +87,14 @@ from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey  # noqa: E402
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX  # noqa: E402
 from sglang.srt.multimodal.demand_preprocess import ImageDemandStatus  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
-from sglang.srt.runtime_context import get_disagg  # noqa: E402
+from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.session.session_controller import Session  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
-from sglang.test.tokenizer_fixtures import make_ipc_proxy  # noqa: E402
+from sglang.test.tokenizer_fixtures import (  # noqa: E402
+    make_ipc_proxy,
+    tokenizer_manager_scope,
+)
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -100,24 +102,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-class _DemandEndpoint:
-    """Tokenizer capabilities advertised to the PP demand gate."""
-
-    def __init__(self, epd, disagg_mode):
-        self.disaggregation_mode = disagg_mode
-        self.mm_processor = SimpleNamespace(
-            process_mm_metadata_async=Mock(),
-            build_precomputed_demand_output=Mock(),
-            keep_mm_features_on_device=not epd,
-        )
-        self.mm_receiver = (
-            SimpleNamespace(encode_and_recv_items=Mock()) if epd else None
-        )
-
-    def _epd_demand_enabled(self):
-        return TokenizerManager._epd_demand_enabled(self)
 
 
 def _check_gate(
@@ -129,37 +113,29 @@ def _check_gate(
     disagg_mode: DisaggregationMode = DisaggregationMode.PREFILL,
     mm_feature_transport: str = "cpu",
 ):
-    tm = _DemandEndpoint(epd, disagg_mode)
-    disagg = SimpleNamespace(
-        language_only=epd,
-        encoder_transfer_backend="zmq_to_tokenizer" if epd else "auto",
-    )
-    parallel = SimpleNamespace(
-        attn_dp_enabled=attn_dp_enabled,
-        num_dp_ranks=num_dp_ranks,
-        pp_size=pp_size,
-    )
-    mm = SimpleNamespace(mm_feature_transport=mm_feature_transport)
-    memory = SimpleNamespace(disable_radix_cache=False)
-    exec_cfg = SimpleNamespace(
-        features=SimpleNamespace(enable_encoder_swa_bounded_replay=False),
-        dllm=SimpleNamespace(dllm_algorithm=None),
-    )
-    serving = SimpleNamespace(tokenizer_worker_num=1)
-
     with (
+        tokenizer_manager_scope(pp_size=pp_size) as tm,
+        get_disagg().override(
+            language_only=epd,
+            encoder_transfer_backend="zmq_to_tokenizer" if epd else "auto",
+        ),
+        get_parallel().override(
+            attn_dp_enabled=attn_dp_enabled, num_dp_ranks=num_dp_ranks
+        ),
+        get_mm().override(mm_feature_transport=mm_feature_transport),
         envs.SGLANG_K3_EPD_DEMAND_ENCODE.override(epd),
         envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.override(not epd),
         envs.SGLANG_RUST_SERVER.override(False),
         envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(False),
-        patch("sglang.srt.managers.tokenizer_manager.get_disagg", return_value=disagg),
-        patch("sglang.srt.managers.tokenizer_manager.get_parallel", return_value=parallel),
-        patch("sglang.srt.managers.tokenizer_manager.get_mm", return_value=mm),
-        patch("sglang.srt.managers.tokenizer_manager.get_memory", return_value=memory),
-        patch("sglang.srt.managers.tokenizer_manager.get_exec", return_value=exec_cfg),
-        patch("sglang.srt.managers.tokenizer_manager.get_serving", return_value=serving),
     ):
-        return TokenizerManager._mm_demand_unsupported_reason(tm)
+        tm.disaggregation_mode = disagg_mode
+        tm.mm_processor = SimpleNamespace(
+            process_mm_metadata_async=None,
+            build_precomputed_demand_output=None,
+            keep_mm_features_on_device=not epd,
+        )
+        tm.mm_receiver = SimpleNamespace(encode_and_recv_items=None) if epd else None
+        return tm._mm_demand_unsupported_reason()
 
 
 class _StageReq:

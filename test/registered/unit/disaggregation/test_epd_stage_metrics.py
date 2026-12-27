@@ -143,14 +143,14 @@ def _mock_e_server():
     return app
 
 
-def test_p_attaches_item_stages_and_logs_one_record(caplog):
+def test_p_attaches_item_stages_and_logs_one_record(request, caplog):
     async def run():
         runner = aiohttp.web.AppRunner(_mock_e_server())
         await runner.setup()
         site = aiohttp.web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
-        r = make_receiver([url])
+        r = make_receiver(request, [url])
         spec = EncodeItemSpec(
             item_index=0,
             modality=Modality.IMAGE,

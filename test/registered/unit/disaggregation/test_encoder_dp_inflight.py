@@ -221,11 +221,11 @@ async def _recv_until(
         ("mooncake", "IMAGE"),
     ],
 )
-def test_encode_bin_scheduled_delivery(dp, backend, modality):
+def test_encode_bin_scheduled_delivery(request, dp, backend, modality):
     """Exercise HTTP -> real scheduler -> send, replacing just the GPU forward."""
 
     async def run():
-        enc = make_encoder(backend)
+        enc = make_encoder(request, backend)
         enc.send_timeout = 2
         embedding = torch.ones((2, 4))
 

@@ -16,6 +16,10 @@ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import (
+    make_mooncake_manager,
+    make_prealloc_queue,
+)
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
 
@@ -243,9 +247,8 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         )
 
     def test_hisparse_budget_uses_full_logical_capacity_for_swa_tail(self):
-        from sglang.srt.disaggregation.decode import DecodePreallocQueue
 
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue = make_prealloc_queue()
         logical_allocator = SimpleNamespace(
             available_size=MagicMock(return_value=32),
             full_available_size=MagicMock(return_value=512),
@@ -269,7 +272,6 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         logical_allocator.available_size.assert_not_called()
 
     def test_hisparse_prealloc_uses_swa_tail_for_direct_host_path(self):
-        from sglang.srt.disaggregation.decode import DecodePreallocQueue
 
         fill_len = 512
         sliding_window_size = 200
@@ -325,7 +327,7 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
             req_to_host_pool_allocated_len=object(),
             host_token_len=MagicMock(side_effect=lambda token_len: token_len // 4),
         )
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue = make_prealloc_queue()
         queue.req_to_token_pool = req_to_token_pool
         queue.token_to_kv_pool_allocator = allocator
         queue.tree_cache = SimpleNamespace(
@@ -372,9 +374,8 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         )
 
     def test_mooncake_uses_separate_host_and_device_page_indices(self):
-        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 
-        manager = object.__new__(MooncakeKVManager)
+        manager = make_mooncake_manager()
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.enable_custom_mem_pool = False
@@ -411,9 +412,8 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         )
 
     def test_mooncake_derives_device_buffers_from_local_pp_layout(self):
-        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 
-        manager = object.__new__(MooncakeKVManager)
+        manager = make_mooncake_manager()
         manager.kv_args = SimpleNamespace(
             kv_data_ptrs=[1000, 2000, 3000],
             kv_item_lens=[100, 100, 100],

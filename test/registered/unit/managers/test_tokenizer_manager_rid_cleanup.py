@@ -35,6 +35,7 @@ from starlette.requests import Request
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.tokenizer_fixtures import tokenizer_manager_scope
 
 maybe_stub_sgl_kernel()
 
@@ -99,16 +100,10 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 class TestSamplingParamsTruncation(CustomTestCase):
     def test_batch_truncation_is_independent_of_prompt_order(self):
         """A long prompt must not truncate the completion budget of shorter peers."""
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
-        manager = TokenizerManager.__new__(TokenizerManager)
-        manager.is_single_token_read = False
+        manager = self.enterContext(tokenizer_manager_scope(allow_auto_truncate=True))
         manager.max_req_len = 100
         manager.max_req_input_len = 94
         manager.num_reserved_tokens = 0
-        manager.allow_auto_truncate = True
-        manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
             joint_head_config=None, pointer_head=None
@@ -135,19 +130,12 @@ class TestSamplingParamsTruncation(CustomTestCase):
     def test_truncated_cross_encoder_pair_keeps_one_type_id_per_token(self):
         """Auto-truncating a rerank pair must cut token_type_ids with input_ids;
         the model adds one type embedding per token."""
-        override = get_context().override_server_args(disaggregation_mode="null")
-        override.install()
-        self.addCleanup(override.restore)
-        manager = TokenizerManager.__new__(TokenizerManager)
-        manager.is_single_token_read = False
+        manager = self.enterContext(tokenizer_manager_scope(allow_auto_truncate=True))
         manager.max_req_len = 100
         manager.max_req_input_len = 94
         manager.num_reserved_tokens = 0
         manager._embedding_preserve_last_token_id = 2
-        manager.allow_auto_truncate = True
-        manager.validate_total_tokens = True
         manager.is_generation = False
-        manager.is_single_token_read = False
         manager.tokenizer = object()
         manager.mm_processor = None
         manager.model_config = SimpleNamespace(
@@ -209,17 +197,11 @@ class TestSamplingParamsTruncation(CustomTestCase):
 
     def test_truncated_prompt_keeps_its_reserved_tokens(self):
         """Reserved tokens count in the total after truncation; a multimodal prompt is rejected instead."""
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
-        manager = TokenizerManager.__new__(TokenizerManager)
-        manager.is_single_token_read = False
+        manager = self.enterContext(tokenizer_manager_scope(allow_auto_truncate=True))
         manager.max_req_len = 100
         manager.max_req_input_len = 91
         manager.num_reserved_tokens = 3
         manager._embedding_preserve_last_token_id = None
-        manager.allow_auto_truncate = True
-        manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
             joint_head_config=None, pointer_head=None

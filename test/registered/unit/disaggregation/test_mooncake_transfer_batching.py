@@ -10,7 +10,6 @@ from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import torch
-from disagg_test_utils import make_mooncake_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
@@ -28,6 +27,7 @@ from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
 )
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import make_mooncake_manager
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
 

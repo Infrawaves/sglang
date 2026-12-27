@@ -15,30 +15,19 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
-from sglang.srt.disaggregation.common.conn import CommonKVManager  # noqa: E402
+from sglang.test.disaggregation_fixtures import make_prefill_kv_manager  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-class _StagePolls:
-    """Local stand-in for the PP status store, with no deferred allocation."""
-
-    def __init__(self, stages):
-        self.deferred_bootstrap = None
-        self.request_status = SimpleNamespace(
-            collect=lambda key: [stage.get(key) for stage in stages]
-        )
-
-    def _room_awaits_release(self, room):
-        return CommonKVManager._room_awaits_release(self, room)
-
-
 def _consensus(*stage_polls):
-    """PP0 sees an ordered status vector per room, including absent stages."""
-    manager = _StagePolls(stage_polls)
+    manager = make_prefill_kv_manager()
+    manager.request_status = SimpleNamespace(
+        collect=lambda key: [stage.get(key) for stage in stage_polls]
+    )
     concluded = {}
     for room in set().union(*stage_polls):
-        poll = CommonKVManager.check_status_pp_release(manager, room)
+        poll = manager.check_status_pp_release(room)
         if poll in (KVPoll.Success, KVPoll.Failed):
             concluded[room] = poll == KVPoll.Failed
     return concluded

@@ -284,7 +284,7 @@ def test_probe_video_metadata_zero_decode_and_rotation_and_split_parity():
 # ---------------------------------------------------------------------------
 
 
-def test_video_chunk_origin_identity_parity_across_epd_p_standard_p_and_decode():
+def test_video_chunk_origin_identity_parity_across_epd_p_standard_p_and_decode(request):
     mp4 = _make_synthetic_mp4(num_frames=12, width=56, height=28, fps=4)
     img = _png_bytes(28, 28, 7)
     prompt = [1, _IMAGE_TOKEN_ID, 2, _IMAGE_TOKEN_ID, 3]
@@ -384,7 +384,7 @@ def test_video_chunk_origin_identity_parity_across_epd_p_standard_p_and_decode()
         reset_context()
 
     # Verify D-side _decode_mm_metadata_only_eligible accepts video-only requests.
-    tm = make_tokenizer_manager()
+    tm = make_tokenizer_manager(request)
     tm._drop_decode_mm_features = True
     tm.mm_processor = SimpleNamespace(process_mm_metadata_only_async=AsyncMock())
     vid_req = GenerateReqInput(text="hi", video_data=[mp4], rid="d-vid")
@@ -397,7 +397,7 @@ def test_video_chunk_origin_identity_parity_across_epd_p_standard_p_and_decode()
 # ---------------------------------------------------------------------------
 
 
-def test_encoder_video_preprocess_token_count_and_cfg_hash_check():
+def test_encoder_video_preprocess_token_count_and_cfg_hash_check(request):
     mp4 = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
     decoder = _PyAVDecoderStub(mp4)
     img_proc = SimpleNamespace(media_proc_cfg=dict(_MEDIA_PROC_CFG))
@@ -432,7 +432,7 @@ def test_encoder_video_preprocess_token_count_and_cfg_hash_check():
 
     # EncoderPreprocessor.get_num_tokens must apply temporal pooling for K3 VIDEO:
     # grid [4, 2, 4] with merge_kernel_size=(2, 2) -> (2 * 4) // 4 = 2 tokens (NOT 4*2*4//4 = 8!).
-    preproc = make_preprocessor()
+    preproc = make_preprocessor(request)
     assert preproc.get_num_tokens([4, 2, 4], Modality.VIDEO) == 2
     assert preproc._grid_count_per_leaf(
         [{"video_chunks": [{"chunk_idx": 0}, {"chunk_idx": 1}]}],
@@ -445,9 +445,9 @@ def test_encoder_video_preprocess_token_count_and_cfg_hash_check():
 # ---------------------------------------------------------------------------
 
 
-def _video_manager(proc, receiver=None):
+def _video_manager(resources, proc, receiver=None):
     # Exercise real EPD methods without starting tokenizer sockets or a scheduler.
-    tm = make_tokenizer_manager()
+    tm = make_tokenizer_manager(resources)
     tm.disaggregation_mode = DisaggregationMode.PREFILL
     tm.mm_processor = proc
     tm.mm_receiver = receiver or SimpleNamespace(encode_and_recv_items=AsyncMock())
@@ -455,7 +455,7 @@ def _video_manager(proc, receiver=None):
     return tm
 
 
-def test_end_to_end_video_chunk_prefix_hit_and_auto_slicing():
+def test_end_to_end_video_chunk_prefix_hit_and_auto_slicing(request):
     mp4 = _make_synthetic_mp4(num_frames=12, width=56, height=28, fps=4)
     prompt = [1, _IMAGE_TOKEN_ID, 2]
     req_obj = SimpleNamespace(
@@ -531,9 +531,9 @@ def test_end_to_end_video_chunk_prefix_hit_and_auto_slicing():
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
 
-            receiver = make_receiver([f"http://127.0.0.1:{port}"])
+            receiver = make_receiver(request, [f"http://127.0.0.1:{port}"])
 
-            tm = _video_manager(proc, receiver)
+            tm = _video_manager(request, proc, receiver)
             tm.rid_to_state = {
                 "vid-e2e": ReqState(
                     out_list=[],
@@ -1242,9 +1242,9 @@ def test_encoder_video_chunks_bounds_and_dimension_validation():
     assert out["video_grid_thw"].tolist() == [[4, 2, 4]]
 
 
-def test_encoder_preprocessor_video_decode_follows_gpu_flag_and_defaults():
+def test_encoder_preprocessor_video_decode_follows_gpu_flag_and_defaults(request):
     """BUG-3 & BUG-2: video decode on E honors use_video_decode_gpu and default caps."""
-    preproc = make_preprocessor()
+    preproc = make_preprocessor(request)
     preproc.use_image_processor_gpu = True
     preproc.use_video_decode_gpu = True
 
@@ -1269,13 +1269,15 @@ def test_encoder_preprocessor_video_decode_follows_gpu_flag_and_defaults():
         assert TokenizerManager._resolve_epd_video_group_max_patches() == 90000
 
 
-def _chat_media_request(proc, parts, *, partial=False, model_type="kimi_k31"):
+def _chat_media_request(
+    resources, proc, parts, *, partial=False, model_type="kimi_k31"
+):
     """Render real Chat media slots, including the partial-assistant path."""
     from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
     from sglang.srt.parser.template_manager import TemplateManager
 
-    tm = _video_manager(proc)
+    tm = _video_manager(resources, proc)
     tm.server_args = proc.server_args
     tm.model_path = "dummy"
     tm.model_config = SimpleNamespace(
@@ -1316,7 +1318,7 @@ def _media_part(kind, payload):
 
 
 @pytest.mark.parametrize("partial,model_type", [(False, "kimi_k3"), (True, "kimi_k31")])
-def test_chat_video_epd_dispatch_and_local_fallback(partial, model_type):
+def test_chat_video_epd_dispatch_and_local_fallback(request, partial, model_type):
     """A different Chat video slot used to reject this before remote dispatch."""
     video = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
     parts = [_media_part("video", video)]
@@ -1324,10 +1326,12 @@ def test_chat_video_epd_dispatch_and_local_fallback(partial, model_type):
         parts.append(_media_part("image", _png_bytes()))
     proc = _make_k3_processor(language_only=True, local_fallback=True)
     try:
-        obj = _chat_media_request(proc, parts, partial=partial, model_type=model_type)
+        obj = _chat_media_request(
+            request, proc, parts, partial=partial, model_type=model_type
+        )
         original = list(obj.input_ids)
         assert obj.modalities == (["video", "image"] if partial else ["video"])
-        tm = _video_manager(proc)
+        tm = _video_manager(request, proc)
 
         async def encode(req_key, specs, **kwargs):
             assert kwargs["media_proc_cfg_hash"] == proc.media_proc_cfg_hash()
@@ -1455,7 +1459,7 @@ def test_chat_video_epd_dispatch_and_local_fallback(partial, model_type):
     ],
 )
 def test_chat_preserves_video_order_through_normalization(
-    with_image, null_parts, samples
+    request, with_image, null_parts, samples
 ):
     """Nullable annotations and parallel sampling must preserve video-first order."""
     video = _make_synthetic_mp4(num_frames=8, width=56, height=28, fps=4)
@@ -1466,7 +1470,7 @@ def test_chat_preserves_video_order_through_normalization(
         parts[index]["modalities"] = None
     proc = _make_k3_processor()
     try:
-        req = _chat_media_request(proc, parts)
+        req = _chat_media_request(request, proc, parts)
         req.sampling_params = {"n": samples}
         req.normalize_batch_and_arguments()
         expected_order = ["video", "image"] if with_image else ["video"]
@@ -1501,7 +1505,7 @@ def test_chat_preserves_video_order_through_normalization(
 
 @pytest.mark.parametrize("annotation", ["video", "multi-images"])
 @pytest.mark.parametrize("samples", [1, 2])
-def test_chat_rejects_conflicting_explicit_visual_order(annotation, samples):
+def test_chat_rejects_conflicting_explicit_visual_order(request, annotation, samples):
     """Filling nulls must not turn a mismatched image label into a valid request."""
     parts = [
         _media_part("video", _make_synthetic_mp4(num_frames=4, width=56, height=28)),
@@ -1509,7 +1513,7 @@ def test_chat_rejects_conflicting_explicit_visual_order(annotation, samples):
     ]
     proc = _make_k3_processor()
     try:
-        req = _chat_media_request(proc, parts)
+        req = _chat_media_request(request, proc, parts)
         req.sampling_params = {"n": samples}
         req.normalize_batch_and_arguments()
         obj = req if samples == 1 else req[0]
@@ -1536,7 +1540,7 @@ def test_chat_rejects_conflicting_explicit_visual_order(annotation, samples):
         reset_context()
 
 
-def test_chat_video_retains_frames_and_limits_request_before_decode():
+def test_chat_video_retains_frames_and_limits_request_before_decode(request):
     """Keep 64 frames under patch pressure, reject two such clips before frame reads."""
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -1589,7 +1593,7 @@ def test_chat_video_retains_frames_and_limits_request_before_decode():
             envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.override(64),
         ):
             part = _media_part("video", b"video")
-            obj = _chat_media_request(proc, [part])
+            obj = _chat_media_request(request, proc, [part])
             full = _run_full_mm_data_async(proc, [], obj.input_ids, obj)
             assert reads == [list(range(64))]
             assert [it.image_grid_thw.tolist() for it in full.mm_items] == [
@@ -1603,7 +1607,7 @@ def test_chat_video_retains_frames_and_limits_request_before_decode():
             assert replay.input_ids == [7, 98, *full.input_ids[1:]]
             assert reads == [list(range(64))]
             reads.clear()
-            obj = _chat_media_request(proc, [part, part])
+            obj = _chat_media_request(request, proc, [part, part])
             with pytest.raises(HTTPException) as exc:
                 _run_full_mm_data_async(proc, [], obj.input_ids, obj)
             assert exc.value.status_code == 503
@@ -1627,17 +1631,17 @@ def test_chat_video_retains_frames_and_limits_request_before_decode():
         reset_context()
 
 
-def test_chat_video_bad_media_never_dispatches():
+def test_chat_video_bad_media_never_dispatches(request):
     proc = _make_k3_processor(language_only=True, local_fallback=True)
     try:
-        obj = _chat_media_request(proc, [_media_part("video", b"not a video")])
-        tm = _video_manager(proc)
+        obj = _chat_media_request(request, proc, [_media_part("video", b"not a video")])
+        tm = _video_manager(request, proc)
         with pytest.raises(ValueError, match="video is corrupted or truncated"):
             asyncio.run(tm._encode_epd_sync(obj, obj.input_ids))
         with pytest.raises(ValueError, match="placeholder count"):
             asyncio.run(tm._encode_epd_sync(obj, [7, 8]))
         clip = _media_part("video", _make_synthetic_mp4(num_frames=4))
-        obj = _chat_media_request(proc, [clip, clip])
+        obj = _chat_media_request(request, proc, [clip, clip])
         with envs.SGLANG_K3_VIDEO_MAX_SAMPLED_FRAMES.override(7):
             with pytest.raises(HTTPException) as exc:
                 asyncio.run(tm._encode_epd_sync(obj, obj.input_ids))

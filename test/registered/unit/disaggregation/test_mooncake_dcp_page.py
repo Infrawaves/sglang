@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from disagg_test_utils import CopyTransport, make_mooncake_manager
+from disagg_test_utils import CopyTransport
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.messages import Inbound
@@ -29,6 +29,7 @@ from sglang.srt.disaggregation.mooncake.wire import legacy, v1
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.disaggregation_fixtures import make_mooncake_manager
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
 

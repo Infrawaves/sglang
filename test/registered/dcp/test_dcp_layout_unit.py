@@ -560,16 +560,11 @@ class TestGetDcpLens(CustomTestCase):
         )
 
     def test_dense_q_indptr_matches_the_arange_it_replaces(self):
-        from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
+        from sglang.test.mla_fixtures import make_mla_backend
 
         max_bs = 16
         for num_draft_tokens in (1, 2, 8):
-            offsets = torch.arange(max_bs + 1, dtype=torch.int32)
-            tables = SimpleNamespace(
-                q_indptr_decode=offsets,
-                num_draft_tokens=num_draft_tokens,
-                dense_q_indptr_verify=offsets * num_draft_tokens,
-            )
+            backend = make_mla_backend(max_bs=max_bs, draft_tokens=num_draft_tokens)
             # Equal hits the precomputed buffer, +1 hits the fallback.
             for draft_token_num in (num_draft_tokens, num_draft_tokens + 1):
                 for bs in (1, 3, max_bs):
@@ -578,9 +573,7 @@ class TestGetDcpLens(CustomTestCase):
                         draft_token_num=draft_token_num,
                         bs=bs,
                     ):
-                        got = TRTLLMMLABackend._dense_q_indptr(
-                            tables, bs, draft_token_num
-                        )
+                        got = backend._dense_q_indptr(bs, draft_token_num)
                         expected = torch.arange(
                             0,
                             (bs + 1) * draft_token_num,
