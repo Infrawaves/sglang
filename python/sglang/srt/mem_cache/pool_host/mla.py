@@ -1283,8 +1283,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         assert len(indices) % self.logical_page_size == 0
         ptr_list = []
         kv_buffer_data_ptr = self.kv_buffer.data_ptr()
-        indices = indices.tolist()
         if self.layout == "page_first_kv_split":
+            raw_page_starts = indices[:: self.page_size]
+            if hasattr(raw_page_starts, "tolist"):
+                raw_page_starts = raw_page_starts.tolist()
             k_buffer_data_ptr = self.k_buffer.data_ptr()
             v_buffer_data_ptr = self.v_buffer.data_ptr()
             index_k_buffer = getattr(self, "index_k_buffer", None)
@@ -1313,16 +1315,16 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             # never transferred, so the host v mirror holds no valid data and
             # must not be persisted to storage.
             skip_v = getattr(self, "dsa_kv_cache_store_fp8", False)
-            for index in range(0, len(indices), self.page_size):
+            for start_index in raw_page_starts:
                 k_ptr = (
                     k_buffer_data_ptr
-                    + indices[index] * self.layer_num * k_width * k_item_size
+                    + start_index * self.layer_num * k_width * k_item_size
                 )
                 ptr_list.append(k_ptr)
                 if not skip_v:
                     v_ptr = (
                         v_buffer_data_ptr
-                        + indices[index]
+                        + start_index
                         * self.layer_num
                         * self.qk_rope_head_dim
                         * self.dtype.itemsize
@@ -1333,7 +1335,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     # page_size, 1, index_head_dim).
                     ptr_list.append(
                         index_k_buffer_data_ptr
-                        + indices[index]
+                        + start_index
                         * num_indexer_layers
                         * index_k_width
                         * index_k_item_size
@@ -1343,7 +1345,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     # page_size, 1, 1) FP32: one scale value per token per
                     # indexer layer.
                     ptr_list.append(
-                        scale_buffer_data_ptr + indices[index] * num_indexer_layers * 4
+                        scale_buffer_data_ptr + start_index * num_indexer_layers * 4
                     )
             k_element_size = self.layer_num * k_item_size * self.page_size * k_width
             v_element_size = (
@@ -1357,7 +1359,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
             scale_element_size = num_indexer_layers * 4 * self.page_size
             element_size_list = []
-            for _ in range(0, len(indices), self.page_size):
+            for _ in raw_page_starts:
                 element_size_list.append(k_element_size)
                 if not skip_v:
                     element_size_list.append(v_element_size)
@@ -1367,10 +1369,12 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     element_size_list.append(scale_element_size)
             return ptr_list, element_size_list
         # Each logical page maps to one physical page in this rank's buffer.
-        page_starts = [
-            self._storage_page_index(index)
-            for index in indices[:: self.logical_page_size]
-        ]
+        # Slice logical page starts before .tolist() so large node-aggregated
+        # batches materialize one Python int per page instead of per token.
+        raw_page_starts = indices[:: self.logical_page_size]
+        if hasattr(raw_page_starts, "tolist"):
+            raw_page_starts = raw_page_starts.tolist()
+        page_starts = [self._storage_page_index(index) for index in raw_page_starts]
         if self.layout == "layer_first":
             for index in page_starts:
                 for layer_id in range(self.layer_num):

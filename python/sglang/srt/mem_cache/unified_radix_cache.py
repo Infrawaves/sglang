@@ -3613,6 +3613,7 @@ class UnifiedRadixCache(BasePrefixCache):
         n_release: Optional[int],
         extra_release_counts: Optional[dict[PoolName, int]],
         log_metrics: bool,
+        drain_storage_hits: bool = True,
     ) -> None:
         cc = self.cache_controller
 
@@ -3938,11 +3939,64 @@ class UnifiedRadixCache(BasePrefixCache):
                 drained[pool_name] = (len(host_indices_list), released_tokens)
             return drained
 
-        _drain_and_alloc_storage_hit()
+        if drain_storage_hits:
+            _drain_and_alloc_storage_hit()
         _drain_ack_prefetch()
         _drain_backup()
         _drain_release()
         _drain_extra_release()
+
+    def drain_paused_storage_completions(self) -> None:
+        """Drain already-submitted storage completions in lockstep while paused.
+
+        Skips prefetch-hit admission and parked-hit allocation so no new storage
+        reads are started while the engine is paused, while allowing in-flight
+        prefetch/backup ACKs and host-memory releases to drain so flush_cache
+        can complete once active I/O finishes.
+        """
+        if self.linker is not None or not self.enable_storage:
+            return
+        cc = self.cache_controller
+        if cc is None or cc.ack_prefetch_queue is None:
+            return
+        if getattr(self, "work_list", None):
+            self._drain_async_work()
+
+        extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
+        extra_pool_names = tuple(extra_release_queues)
+        if self.pp_rank > 0 and self.host_memory_mode != "buffer_only":
+            local_counts = [0] * (3 + len(extra_pool_names))
+        else:
+            local_counts = [
+                cc.ack_prefetch_queue.qsize(),
+                cc.ack_backup_queue.qsize(),
+                cc.host_mem_release_queue.qsize(),
+                *(extra_release_queues[name].qsize() for name in extra_pool_names),
+            ]
+
+        ready_counts = torch.tensor(local_counts, dtype=torch.int64, device="cpu")
+        if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
+            self._all_reduce_attn_groups(ready_counts, torch.distributed.ReduceOp.MIN)
+        else:
+            self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
+
+        count_values = list(map(int, ready_counts.tolist()))
+        if not any(count_values):
+            return
+        n_ack_prefetch, n_backup, n_release = count_values[:3]
+        extra_release_counts = {
+            pool_name: count
+            for pool_name, count in zip(extra_pool_names, count_values[3:])
+        }
+        self._drain_storage_control_queues_impl(
+            n_storage_hit=0,
+            n_ack_prefetch=n_ack_prefetch,
+            n_backup=n_backup,
+            n_release=n_release,
+            extra_release_counts=extra_release_counts,
+            log_metrics=True,
+            drain_storage_hits=False,
+        )
 
     def drain_storage_control_queues(self) -> None:
         cc = self.cache_controller

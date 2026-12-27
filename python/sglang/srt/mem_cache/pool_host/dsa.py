@@ -626,15 +626,17 @@ class DSAIndexerPoolHost(HostKVCache):
         assert len(indices) % self.logical_page_size == 0
         if self.layout not in ["page_first", "page_first_direct"]:
             raise ValueError(f"Unsupported layout: {self.layout}")
-        ptr_list = []
-        indices = indices.tolist()
+        raw_page_starts = indices[:: self.logical_page_size]
+        if hasattr(raw_page_starts, "tolist"):
+            raw_page_starts = raw_page_starts.tolist()
         page_stride_bytes = (
             self.layer_num * self.indexer_page_stride_size * self.indexer_dtype.itemsize
         )
         base_ptr = self.index_k_with_scale_buffer.data_ptr()
-        for i in range(0, len(indices), self.logical_page_size):
-            page_index = self._storage_page_number(indices[i])
-            ptr_list.append(base_ptr + page_index * page_stride_bytes)
+        ptr_list = [
+            base_ptr + self._storage_page_number(index) * page_stride_bytes
+            for index in raw_page_starts
+        ]
         return ptr_list, [page_stride_bytes] * len(ptr_list)
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:

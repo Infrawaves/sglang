@@ -2552,6 +2552,8 @@ class Scheduler(
         relay_outcomes = getattr(self, "_pp_images_ready_relay", None)
         if relay_outcomes is not None:
             relay_outcomes.clear()
+        if self._engine_paused:
+            self._drain_paused_hicache_completions()
 
         for recv_req in recv_reqs:
             # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -6501,7 +6503,18 @@ class Scheduler(
             self.maybe_sleep_on_idle()
         self.metrics_reporter.record_scheduler_idle()
 
+    def _drain_paused_hicache_completions(self) -> None:
+        if not getattr(self, "enable_hierarchical_cache", False):
+            return
+        tc = getattr(self, "tree_cache", None)
+        if not getattr(tc, "enable_storage", False):
+            return
+        drain_fn = getattr(tc, "drain_paused_storage_completions", None)
+        if drain_fn is not None:
+            drain_fn()
+
     def _record_scheduler_state_for_paused_engine(self) -> None:
+        self._drain_paused_hicache_completions()
         if self.deferred_responses.has_pending():
             self.deferred_responses.stream_released()
             time.sleep(0)
@@ -6509,6 +6522,10 @@ class Scheduler(
             self.metrics_reporter.record_scheduler_idle()
         else:
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
+            if getattr(self, "enable_hierarchical_cache", False) and getattr(
+                getattr(self, "tree_cache", None), "enable_storage", False
+            ):
+                time.sleep(0)
         # Paused loops skip on_idle; publish here so a pause-time flush_cache
         # (weight update) reaches KV-event routers before resume.
         self.kv_events_publisher.publish_kv_events()
@@ -6727,6 +6744,8 @@ class Scheduler(
 
     def flush_cache(self, empty_cache: bool = True):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
+        if self._engine_paused:
+            self._drain_paused_hicache_completions()
         if self.is_fully_idle(ignore_waiting=self._engine_paused):
             self.cur_batch_for_debug = None
             self.last_batch = None

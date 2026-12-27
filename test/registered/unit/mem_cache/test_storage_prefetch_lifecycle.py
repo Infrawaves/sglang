@@ -3402,9 +3402,13 @@ def _dcp_buffer_only_cancel_deferred_flush_gloo_worker(
         sched = SimpleNamespace(
             waiting_queue=[],
             running_batch=SimpleNamespace(is_empty=lambda: True),
+            dllm_manager=SimpleNamespace(any_staging_reqs=lambda: False),
             cur_batch=None,
             last_batch=None,
+            enable_overlap=False,
+            result_queue=[],
             _pp_microbatches_drained=lambda: True,
+            request_lists=lambda: {},
             disaggregation_mode=None,
             disagg_prefill_bootstrap_queue=[],
             disagg_prefill_inflight_queue=[],
@@ -3553,6 +3557,438 @@ def _dcp_buffer_only_cancel_deferred_flush_gloo_worker(
                     sigquits,
                 )
             )
+    finally:
+        dist.destroy_process_group()
+
+
+def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
+    """Two real Gloo ranks reproducing cancel + pause + flush_cache across
+    (in_place, retract) x (overlap=False, True) x (aggregate=True, False)
+    for both immediate (timeout_s=0) and deferred (timeout_s>0) flushes:
+    1) Queue prefetches A and B in buffer_only mode and cancel both while A is
+       reading, leaving 2 IDs in _inflight_prefetch_io_ops.
+    2) Plant a parked hit and a prefetch_hit_queue entry, then pause before
+       draining the final ACKs.
+    3) While A is still reading, verify immediate flush returns False, deferred
+       flush stays pending, and paused ticks do NOT admit new prefetches.
+    4) Once both completed_req ACKs are queued, verify paused lockstep draining
+       clears _inflight_prefetch_io_ops without admitting new prefetches and
+       lets BOTH immediate and deferred flushes succeed without a resume."""
+    from array import array
+    from collections import deque
+    from queue import Queue
+    import threading
+    import time
+    import torch.distributed as dist
+
+    from sglang.srt.managers.io_struct import (
+        FlushCacheReqInput,
+        FlushCacheReqOutput,
+        PauseGenerationReqInput,
+    )
+    from sglang.srt.managers.scheduler_components.request_list import (
+        IndexedReqList,
+        KeyedReqList,
+        ListKind,
+    )
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.flush_wrapper import (
+        SchedulerFlushWrapper,
+    )
+    from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+        PrefetchOperation,
+    )
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_radix_cache import (
+        UnifiedRadixCache,
+        _OngoingPrefetch,
+    )
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        tp_pg = dist.new_group([0, 1], backend="gloo")
+        dcp_pg = dist.new_group([0, 1], backend="gloo")
+        sync_pg = dist.new_group([0, 1], backend="gloo")
+        gate_pg = dist.new_group([0, 1], backend="gloo")
+
+        scenarios = [
+            # (pause_mode, enable_overlap, aggregate, flush_kind)
+            ("in_place", False, True, "immediate"),
+            ("in_place", True, True, "deferred"),
+            ("retract", False, True, "deferred"),
+            ("retract", True, False, "immediate"),
+            ("retract", True, False, "deferred"),
+        ]
+
+        publish(
+            ServerArgs(model_path="dummy", hicache_host_memory_mode="buffer_only"),
+            role="test",
+        )
+        try:
+            scenario_outcomes = []
+            for pause_mode, enable_overlap, aggregate, flush_kind in scenarios:
+                page_size = 4
+                ctrl = object.__new__(HybridCacheController)
+                ctrl.host_memory_mode = "buffer_only"
+                ctrl.page_size = page_size
+                ctrl.storage_page_group = 1
+                ctrl.storage_stop_event = threading.Event()
+                ctrl.prefetch_buffer = Queue()
+                ctrl.prefetch_sync_queue = Queue()
+                ctrl.ack_prefetch_queue = Queue()
+                ctrl.prefetch_hit_queue = Queue()
+                ctrl.ack_backup_queue = Queue()
+                ctrl.host_mem_release_queue = Queue()
+                ctrl.extra_host_mem_release_queues = {}
+                ctrl.prefetch_tokens_occupied = 0
+                ctrl.pp_prefetch_command_group = None
+                ctrl.prefetch_completion_sync_groups = [sync_pg]
+                ctrl.mla_dcp_node_aggregate = (
+                    SimpleNamespace(is_leader=(rank == 0), prefetch_group=dcp_pg)
+                    if aggregate
+                    else None
+                )
+                ctrl.kda_node_aggregate = None
+                ctrl._register_thread_trace_info = lambda *a, **kw: None
+                ctrl._resolve_sidecar_nonkv_derived_pool_transfers = lambda op: None
+                ctrl.terminate_prefetch = lambda o: (
+                    o.mark_terminate(),
+                    (o.completed_tokens, None),
+                )[1]
+                ctrl.mem_pool_host = SimpleNamespace(
+                    layout_lease=contextlib.nullcontext,
+                    page_size=page_size,
+                    anchor_entry=SimpleNamespace(
+                        host_pool=SimpleNamespace(
+                            shared_allocation_domain=None,
+                            size_per_token=1,
+                            host_buffer_read_only=False,
+                        )
+                    ),
+                    entry_map={},
+                    free=Mock(),
+                )
+                ctrl.storage_backend = Mock()
+                ctrl.storage_backend.batch_get_v2.return_value = {}
+
+                a_in_read = threading.Event()
+                allow_a_exit = threading.Event()
+
+                def page_get(operation, hashes, indices, extra_info=None):
+                    if operation.request_id == "req-A":
+                        a_in_read.set()
+                        assert allow_a_exit.wait(timeout=5)
+                        return 0
+                    return len(hashes)
+
+                ctrl.page_get_func = (
+                    page_get
+                    if (not aggregate or rank == 0)
+                    else ctrl._page_get_shared_by_leader
+                )
+
+                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                cache.tree_core = SimpleNamespace(page_size=page_size)
+                cache.host_memory_mode = "buffer_only"
+                cache.enable_storage = True
+                cache.enable_storage_metrics = False
+                cache.storage_metrics_collector = None
+                cache.cache_controller = ctrl
+                cache.linker = None
+                cache.pp_rank = 0
+                cache.pp_size = 1
+                cache.pp_group = None
+                cache.attn_cp_group = None
+                cache.attn_tp_group = tp_pg
+                cache.tp_group = tp_pg
+                cache.tp_world_size = 2
+                cache.work_list = []
+                cache.ongoing_write_through = {}
+                cache.ongoing_load_back = {}
+                cache.ongoing_backup = {}
+                cache.ongoing_prefetch = {}
+                cache._inflight_prefetch_io_ops = set()
+                cache._storage_prefetch_wait = {}
+                cache.prefetch_loaded_tokens_by_reqid = {}
+                cache.prefetch_loaded_storage_start_by_reqid = {}
+                cache.prefetch_storage_kv_end_by_reqid = {}
+                cache.storage_prefetch_retries = Mock()
+                cache._storage_prefetch_hit_remaining_by_reqid = {}
+                cache._resolve_storage_prefetch_tokens = lambda *a, **kw: None
+                reset_calls = []
+                cache.reset = lambda: reset_calls.append(True)
+
+                pipeline = BufferModePipeline.__new__(BufferModePipeline)
+                pipeline._cache = cache
+                pipeline._swa_component = None
+                pipeline._auxiliary_swa_component = None
+                pipeline.reset()
+                cache.buffer_pipeline = pipeline
+
+                sched = Scheduler.__new__(Scheduler)
+                sched._engine_paused = False
+                sched._pause_started_at = None
+                sched._pause_intervals = deque()
+                sched.enable_overlap = enable_overlap
+                sched.enable_overlap_mlx = False
+                sched.enable_chunked_prefill_round_robin = False
+                sched.waiting_queue = IndexedReqList(ListKind.WAITING)
+                sched.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+                sched.running_reqs = KeyedReqList(ListKind.DECODING)
+                sched.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+                sched.running_batch = SimpleNamespace(reqs=[], is_empty=lambda: True)
+                sched.cur_batch_for_debug = None
+                sched.last_batch = None
+                sched.chunked_req = None
+                sched.result_queue = deque()
+                sched.dllm_config = None
+                sched.dllm_manager = SimpleNamespace(any_staging_reqs=lambda: False)
+                sched.hisparse_coordinator = None
+                sched.disaggregation_mode = None
+                sched.disagg_prefill_bootstrap_queue = None
+                sched.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+                sched.disagg_decode_prealloc_queue = None
+                sched.disagg_decode_transfer_queue = None
+                sched.decode_offload_manager = None
+                sched.request_receiver = SimpleNamespace(has_pending=lambda: False)
+                sched.uocr_runtime = None
+                sched.enable_hierarchical_cache = True
+                sched.enable_lmcache = False
+                sched.tree_cache = cache
+                sched.req_to_token_pool = Mock()
+                sched.token_to_kv_pool_allocator = Mock()
+                sched.grammar_manager = Mock(grammar_queue=[])
+                sched.draft_worker = None
+                sched.deferred_responses = SimpleNamespace(
+                    has_pending=lambda: False,
+                    request_lists=lambda: {},
+                )
+                sched.metrics_reporter = Mock(is_stats_logging_rank=False)
+                sched.scheduler_stage_metrics = None
+                sched.kv_events_publisher = Mock()
+                sched.session_controller = Mock()
+                sched.external_corpus_manager = None
+                sched.rust_server = None
+                sched.ipc_channels = SimpleNamespace(recv_from_rpc=None)
+                sent_outputs = []
+                sched.send_control_output = lambda out, req: sent_outputs.append(
+                    (out, req)
+                )
+                sched.flush_wrapper = SchedulerFlushWrapper(
+                    flush_cache=lambda: sched.flush_cache(empty_cache=False),
+                    is_fully_idle=sched.is_fully_idle,
+                    send_output=sched.send_control_output,
+                )
+                sched._request_dispatcher = (
+                    lambda req: sched.flush_wrapper.handle(req)
+                    if isinstance(req, FlushCacheReqInput)
+                    else None
+                )
+
+                def queue_op(rid: str, base_slot: int) -> PrefetchOperation:
+                    op = PrefetchOperation(
+                        CacheRequestHandle(rid, 1),
+                        list(range(2 * page_size)),
+                        pool_transfers=None,
+                    )
+                    op.hash_value = [f"{rid}-p0", f"{rid}-p1"]
+                    indices = torch.arange(
+                        base_slot, base_slot + 2 * page_size, dtype=torch.int64
+                    )
+                    info = _OngoingPrefetch(
+                        0,
+                        RadixKey(array("q", range(2 * page_size))),
+                        None,
+                        op,
+                        None,
+                        {},
+                    )
+                    cache.ongoing_prefetch[op.handle] = info
+                    pipeline._queue_prefetch(
+                        op,
+                        info,
+                        hit_tokens=2 * page_size,
+                        host_indices=indices,
+                        alloc_len=2 * page_size,
+                    )
+                    return op
+
+                op_a = queue_op("req-A", rank * 1000)
+                op_b = queue_op("req-B", 2000 + rank * 1000)
+
+                # Plant an unconsumed hit-queue item (and verify parked hits
+                # separately after flush) so paused draining is proven never
+                # to admit or allocate new prefetches.
+                queued_hit_op = PrefetchOperation(
+                    CacheRequestHandle("req-hit", 1),
+                    list(range(page_size)),
+                    pool_transfers=None,
+                )
+                ctrl.prefetch_hit_queue.put(queued_hit_op)
+                submitted_ops = []
+                orig_put = ctrl.prefetch_buffer.put
+
+                def tracked_put(item):
+                    if item is not None:
+                        submitted_ops.append(item.request_id)
+                    return orig_put(item)
+
+                ctrl.prefetch_buffer.put = tracked_put
+
+                io_thread = threading.Thread(
+                    target=ctrl.prefetch_io_aux_func, daemon=True
+                )
+                sync_thread = threading.Thread(
+                    target=ctrl.prefetch_sync_thread_func, daemon=True
+                )
+                module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+                with (
+                    patch(f"{module}._init_op_trace"),
+                    patch(f"{module}._finish_op_trace"),
+                    patch(f"{module}.psutil.Process") as process,
+                    patch.object(HybridCacheController, "_node_out_of_step", False),
+                ):
+                    sync_thread.start()
+                    io_thread.start()
+                    try:
+                        if not aggregate or rank == 0:
+                            assert a_in_read.wait(timeout=5)
+                        dist.barrier(group=gate_pg)
+
+                        # Cancel A and B while A is still reading, then pause
+                        # before consuming the final completed_req ACKs.
+                        cache._abandon_attempt(op_a.handle)
+                        cache._abandon_attempt(op_b.handle)
+                        assert len(cache.ongoing_prefetch) == 0
+                        assert len(cache._inflight_prefetch_io_ops) == 2
+
+                        sched.pause_generation(
+                            PauseGenerationReqInput(mode=pause_mode)
+                        )
+                        assert sched._engine_paused
+
+                        # While A's I/O is still in flight, flush must remain
+                        # blocked and paused ticks must not admit new prefetches.
+                        sched._record_scheduler_state_for_paused_engine()
+                        idle_during_io = sched.is_fully_idle()
+
+                        if flush_kind == "immediate":
+                            sched.process_input_requests(
+                                [FlushCacheReqInput(timeout_s=0.0)]
+                            )
+                            blocked_during_io = (
+                                len(sent_outputs) == 1
+                                and isinstance(sent_outputs[0][0], FlushCacheReqOutput)
+                                and not sent_outputs[0][0].success
+                                and len(reset_calls) == 0
+                            )
+                            sent_outputs.clear()
+                        else:
+                            sched.process_input_requests(
+                                [FlushCacheReqInput(timeout_s=5.0)]
+                            )
+                            sched._record_scheduler_state_for_paused_engine()
+                            blocked_during_io = (
+                                len(sent_outputs) == 0
+                                and sched.flush_wrapper._pending is not None
+                                and len(reset_calls) == 0
+                            )
+
+                        no_new_admit_during_io = (
+                            ctrl.prefetch_hit_queue.qsize() == 1
+                            and submitted_ops == []
+                        )
+
+                        # Release A so both A and B finish and push both final
+                        # completed_req ACKs on both ranks before requesting /
+                        # completing the flush while still paused.
+                        allow_a_exit.set()
+                        deadline = time.monotonic() + 5
+                        while ctrl.ack_prefetch_queue.qsize() < 4:
+                            assert time.monotonic() < deadline
+                            time.sleep(0.005)
+                        dist.barrier(group=gate_pg)
+
+                        if flush_kind == "immediate":
+                            # Request immediate flush directly while paused and
+                            # ACKs are already sitting in ack_prefetch_queue.
+                            sched.process_input_requests(
+                                [FlushCacheReqInput(timeout_s=0.0)]
+                            )
+                            flush_succeeded = (
+                                len(sent_outputs) == 1
+                                and isinstance(sent_outputs[0][0], FlushCacheReqOutput)
+                                and sent_outputs[0][0].success
+                                and len(reset_calls) == 1
+                            )
+                        else:
+                            # Deferred flush completes on paused loop tick
+                            # without any resume.
+                            sched.process_input_requests([])
+                            sched._record_scheduler_state_for_paused_engine()
+                            flush_succeeded = (
+                                len(sent_outputs) == 1
+                                and isinstance(sent_outputs[0][0], FlushCacheReqOutput)
+                                and sent_outputs[0][0].success
+                                and sched.flush_wrapper._pending is None
+                                and len(reset_calls) == 1
+                            )
+
+                        # Also verify a parked hit in pending_hit_allocs is
+                        # neither popped nor allocated on paused drain ticks.
+                        parked_op = PrefetchOperation(
+                            CacheRequestHandle("req-parked", 1),
+                            list(range(page_size)),
+                            pool_transfers=None,
+                        )
+                        pipeline.pending_hit_allocs.append(parked_op)
+                        sched._record_scheduler_state_for_paused_engine()
+                        no_new_admit_after_drain = (
+                            len(pipeline.pending_hit_allocs) == 1
+                            and ctrl.prefetch_hit_queue.qsize() == 1
+                            and submitted_ops == []
+                        )
+                        pipeline.pending_hit_allocs.clear()
+                        still_paused = sched._engine_paused
+                        inflight_after = len(cache._inflight_prefetch_io_ops)
+                        dist.barrier(group=gate_pg)
+                    finally:
+                        ctrl.storage_stop_event.set()
+                        ctrl.prefetch_buffer.put(None)
+                        ctrl.prefetch_sync_queue.put(None)
+                        io_thread.join(timeout=5)
+                        sync_thread.join(timeout=5)
+
+                    sigquits = (
+                        process.return_value.parent.return_value.send_signal.call_count
+                    )
+                    scenario_outcomes.append(
+                        (
+                            (pause_mode, enable_overlap, aggregate, flush_kind),
+                            idle_during_io,
+                            blocked_during_io,
+                            no_new_admit_during_io,
+                            flush_succeeded,
+                            no_new_admit_after_drain,
+                            still_paused,
+                            inflight_after,
+                            io_thread.is_alive(),
+                            sync_thread.is_alive(),
+                            sigquits,
+                        )
+                    )
+            results.put((rank, scenario_outcomes))
+        finally:
+            reset_context()
     finally:
         dist.destroy_process_group()
 
@@ -4554,6 +4990,55 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
             self.assertFalse(io_alive)
             self.assertFalse(sync_alive)
             self.assertEqual(sigquits, 0)
+
+    def test_buffer_only_paused_flush_drains_completed_req_acks_in_lockstep(self):
+        """While paused (in_place and retract, with and without overlap, with
+        aggregation on and off), in-flight prefetch I/O must keep immediate and
+        deferred flushes blocked, paused lockstep draining must consume already-
+        submitted completed_req ACKs without admitting new prefetches, and both
+        immediate and deferred flushes must succeed without a resume."""
+        import socket
+        import torch.multiprocessing as mp
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        ctx = mp.get_context("spawn")
+        results = ctx.Queue()
+        mp.spawn(
+            _dcp_buffer_only_paused_flush_gloo_worker,
+            args=(port, results),
+            nprocs=2,
+            join=True,
+        )
+        by_rank = {row[0]: row[1] for row in (results.get(timeout=30) for _ in range(2))}
+        for rank in (0, 1):
+            for outcome in by_rank[rank]:
+                (
+                    scenario,
+                    idle_during_io,
+                    blocked_during_io,
+                    no_new_admit_during_io,
+                    flush_succeeded,
+                    no_new_admit_after_drain,
+                    still_paused,
+                    inflight_after,
+                    io_alive,
+                    sync_alive,
+                    sigquits,
+                ) = outcome
+                with self.subTest(rank=rank, scenario=scenario):
+                    self.assertFalse(idle_during_io)
+                    self.assertTrue(blocked_during_io)
+                    self.assertTrue(no_new_admit_during_io)
+                    self.assertTrue(flush_succeeded)
+                    self.assertTrue(no_new_admit_after_drain)
+                    self.assertTrue(still_paused)
+                    self.assertEqual(inflight_after, 0)
+                    self.assertFalse(io_alive)
+                    self.assertFalse(sync_alive)
+                    self.assertEqual(sigquits, 0)
 
 
 if __name__ == "__main__":
