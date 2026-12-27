@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
+from disagg_test_utils import make_transport_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.dcp_pack import (
@@ -125,7 +126,7 @@ class TestDcpCachedPrefixSend(CustomTestCase):
     def test_cached_prefix_fits_pack_capacity_and_preserves_pages_and_state(self):
         """Bound DCP sends by the allocation without splitting TP sends on the same worker."""
         total, page_size, token_bytes = 2055, 64, 16
-        mgr = object.__new__(NixlKVManager)
+        mgr = make_transport_manager(NixlKVManager)
         mgr.kv_args = SimpleNamespace(
             kv_item_lens=[page_size * token_bytes],
             num_draft_entries=0,
@@ -135,19 +136,9 @@ class TestDcpCachedPrefixSend(CustomTestCase):
             state_sub_pools=[None, None],
             state_types=[StateType.MAMBA, StateType.DSA],
         )
-        mgr._dcp_pack_buffers = None
-        mgr._dcp_pack_max_tokens = None
         mgr.transfer_queues = [queue.Queue()]
-        mgr.disaggregation_mode = DisaggregationMode.PREFILL
-        mgr.enable_staging = False
         mgr.state_item_lens_sums = [8, 16]
         mgr._register_staging_memory = Mock()
-        mgr.request_status = {}
-        mgr._deferred_ack_targets = {}
-        mgr._deferred_ack_poisoned_rooms = set()
-        mgr._staging_outstanding = {}
-        mgr.is_dummy_cp_rank = False
-        mgr.enable_all_cp_ranks_for_transfer = False
 
         def allocate(size, *args, **kwargs):
             return SimpleNamespace(
@@ -486,7 +477,7 @@ class TestTryDcpPack(CustomTestCase):
         )()
         src = np.array([1, 5, 9, 13], dtype=np.int64)
         pack_offset = 4 * item_len
-        mgr = object.__new__(NixlKVManager)
+        mgr = make_transport_manager(NixlKVManager)
         mgr.kv_args = SimpleNamespace(kv_data_ptrs=[kv.data_ptr()], num_draft_entries=0)
         dst = SimpleNamespace(
             dst_dcp_rank=1, dst_dcp_size=2, dcp_token_item_lens=[item_len]

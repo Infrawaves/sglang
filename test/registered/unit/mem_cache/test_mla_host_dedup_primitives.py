@@ -40,14 +40,27 @@ class _FakeStream:
     pass
 
 
+def _broadcaster():
+    pool = _device_pool_stub(
+        layer_num=2,
+        device=torch.device("cpu"),
+        page_size=4,
+        kv_cache_dim=3,
+        kv_buffer=[torch.zeros((4, 3)), torch.zeros((4, 3))],
+    )
+    with (
+        mock.patch(
+            "sglang.srt.mem_cache.mla_host_dedup.mla_dedup_rank_and_size",
+            return_value=(0, 2),
+        ),
+        envs.SGLANG_MLA_DEDUP_CHUNK_TOKENS.override(2),
+    ):
+        return MLAHostDedupBroadcaster(pool, group=object(), src_global_rank=0)
+
+
 class TestMLAHostDedupPrimitives(CustomTestCase):
     def test_zero_row_indexer_skips_only_its_own_broadcast(self):
-        broadcaster = MLAHostDedupBroadcaster.__new__(MLAHostDedupBroadcaster)
-        broadcaster.device_pool = SimpleNamespace(
-            kv_buffer=[torch.zeros((4, 3)), torch.zeros((4, 3))],
-            kv_cache_dim=3,
-        )
-        broadcaster.kv_staging = torch.empty(12)
+        broadcaster = _broadcaster()
         broadcaster.idx_bufs = [torch.empty((0, 8)), torch.zeros((2, 8))]
         broadcaster.idx_staging = torch.empty(16)
         broadcaster.idx_elem = 8
@@ -241,10 +254,7 @@ class TestMLAHostDedupPrimitives(CustomTestCase):
                     )
 
     def test_layer_broadcast_reuses_full_staging_capacity(self):
-        broadcaster = MLAHostDedupBroadcaster.__new__(MLAHostDedupBroadcaster)
-        broadcaster.is_src = True
-        broadcaster.src_global_rank = 0
-        broadcaster.group = object()
+        broadcaster = _broadcaster()
 
         layer_buffers = [
             torch.arange(24, dtype=torch.float32).reshape(6, 1, 4),
@@ -352,9 +362,7 @@ class TestMLAHostDedupPrimitives(CustomTestCase):
         self.assertIs(broadcaster.group, dedicated_group)
 
     def test_indexer_pages_preserve_logical_order(self):
-        broadcaster = MLAHostDedupBroadcaster.__new__(MLAHostDedupBroadcaster)
-        broadcaster.device = torch.device("cpu")
-        broadcaster.device_pool = SimpleNamespace(page_size=4)
+        broadcaster = _broadcaster()
         broadcaster.idx_bufs = [object()]
 
         device_indices = torch.tensor([8, 9, 10, 11, 0, 1, 2, 3])
@@ -366,9 +374,7 @@ class TestMLAHostDedupPrimitives(CustomTestCase):
         torch.testing.assert_close(page_indices, torch.tensor([2, 0]))
 
     def test_indexer_rejects_partial_pages(self):
-        broadcaster = MLAHostDedupBroadcaster.__new__(MLAHostDedupBroadcaster)
-        broadcaster.device = torch.device("cpu")
-        broadcaster.device_pool = SimpleNamespace(page_size=4)
+        broadcaster = _broadcaster()
         broadcaster.idx_bufs = [object()]
 
         with self.assertRaisesRegex(ValueError, "page-aligned device indices"):

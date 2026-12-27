@@ -11,9 +11,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative import draft_worker_common
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -21,14 +25,33 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _earlier_stage_worker():
-    worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
-    worker._target_worker = Mock()
-    worker.model_runner = worker._target_worker.model_runner
-    worker._hosts_draft = False
-    worker._draft_worker = None
-    worker.draft_model_runner = None
-    worker.draft_model = None
-    return worker
+    runner = SimpleNamespace(
+        spec_aux_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config={})
+        ),
+        spec_algorithm=SpeculativeAlgorithm.DFLASH,
+        attn_backend=object(),
+        prewarm_sampling=Mock(),
+    )
+    target = SimpleNamespace(
+        device="cpu",
+        model_runner=runner,
+        forward_batch_generation=Mock(),
+        random_seed=0,
+    )
+    with (
+        get_context().override_server_args(pp_size=2) as server_args,
+        get_parallel().override(
+            tp_rank=0,
+            tp_group=SimpleNamespace(world_size=1),
+            pp_group=SimpleNamespace(is_last_rank=False),
+        ),
+        patch(
+            "sglang.srt.model_loader.utils.get_model_architecture",
+            return_value=(torch.nn.Module, "Draft"),
+        ),
+    ):
+        return DFlashWorkerV2(server_args, gpu_id=0, nccl_port=0, target_worker=target)
 
 
 class TestDFlashEarlierPipelineStage(CustomTestCase):

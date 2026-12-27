@@ -11,7 +11,6 @@ import base64
 import hashlib
 import io
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -19,6 +18,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+
 from sglang.srt.multimodal.demand_preprocess import (
     ImageDemandState,
     ImageDemandStatus,
@@ -394,7 +394,9 @@ def test_failure_blocks_only_admissions_that_need_the_image():
 
 @pytest.mark.parametrize("source_kind", ["_source_bytes", "raw_video_source"])
 @pytest.mark.parametrize("payload_type", [bytes, bytearray])
-def test_compute_video_content_digest_runs_on_io_executor(source_kind, payload_type):
+def test_compute_video_content_digest_runs_on_io_executor(
+    source_kind, payload_type, processor
+):
     payload = payload_type(b"kimi-k3-video-payload-bytes" * 32)
     expected_digest = "sha256:" + hashlib.sha256(payload).hexdigest()
     real_sha256 = hashlib.sha256
@@ -404,32 +406,26 @@ def test_compute_video_content_digest_runs_on_io_executor(source_kind, payload_t
         observed.append((threading.get_ident(), data))
         return real_sha256(data)
 
-    executor = ThreadPoolExecutor(max_workers=1)
-    try:
-        worker_tid = executor.submit(threading.get_ident).result()
-        proc = object.__new__(KimiK3ImageProcessor)
-        proc.io_executor = executor
-        if source_kind == "_source_bytes":
-            video = SimpleNamespace(_source_bytes=payload)
-            raw_source = "https://example.invalid/clip.mp4"
-        else:
-            video = SimpleNamespace(_source_bytes=None)
-            raw_source = payload
+    worker_tid = processor.io_executor.submit(threading.get_ident).result()
+    if source_kind == "_source_bytes":
+        video = SimpleNamespace(_source_bytes=payload)
+        raw_source = "https://example.invalid/clip.mp4"
+    else:
+        video = SimpleNamespace(_source_bytes=None)
+        raw_source = payload
 
-        async def run():
-            loop_tid = threading.get_ident()
-            with patch(
-                "sglang.srt.multimodal.processors.kimi_k3.hashlib.sha256",
-                side_effect=spy_sha256,
-            ):
-                digest = await proc._compute_video_content_digest_async(
-                    video, raw_source
-                )
-            return loop_tid, digest
+    async def run():
+        loop_tid = threading.get_ident()
+        with patch(
+            "sglang.srt.multimodal.processors.kimi_k3.hashlib.sha256",
+            side_effect=spy_sha256,
+        ):
+            digest = await processor._compute_video_content_digest_async(
+                video, raw_source
+            )
+        return loop_tid, digest
 
-        loop_tid, digest = asyncio.run(run())
-    finally:
-        executor.shutdown(wait=True)
+    loop_tid, digest = asyncio.run(run())
 
     assert digest == expected_digest
     assert len(observed) == 1

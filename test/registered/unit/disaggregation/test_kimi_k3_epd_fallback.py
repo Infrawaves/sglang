@@ -81,12 +81,13 @@ from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     TokenizerManager,
 )
 from sglang.srt.models.kimi_k3 import (  # noqa: E402
-    KimiK31ForConditionalGeneration,
     KimiK3ForConditionalGeneration,
+    KimiK31ForConditionalGeneration,
 )
 from sglang.srt.multimodal.cache.identity import (  # noqa: E402
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.kimi_k3 import (  # noqa: E402
     DEFERRED_PREPROCESSING_KEY,
@@ -94,7 +95,7 @@ from sglang.srt.multimodal.processors.kimi_k3 import (  # noqa: E402
 )
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
+from sglang.test.encoder_fixtures import make_tokenizer_manager  # noqa: E402
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -522,16 +523,16 @@ def test_multimodal_encoder_runs_here_tracks_local_fallback(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _build_tm(proc: KimiK3ImageProcessor, *, local_fallback: bool) -> tuple[TokenizerManager, list[ImagesReadyReq]]:
-    tm = object.__new__(TokenizerManager)
+def _build_tm(
+    proc: KimiK3ImageProcessor, *, local_fallback: bool
+) -> tuple[TokenizerManager, list[ImagesReadyReq]]:
+    tm = make_tokenizer_manager()
     tm.disaggregation_mode = DisaggregationMode.PREFILL
     tm.mm_processor = proc
     tm.mm_receiver = Mock()
     tm.mm_receiver.encode_and_recv_items = AsyncMock()
-    tm.enable_trace = False
     tm.enable_metrics = True
     tm._epd_local_fallback_counter = None
-    tm.rid_to_state = {}
     tm.cuda_vmm_feature_transport = SimpleNamespace(
         prepare_for_dispatch_async=AsyncMock(return_value=[]),
         cancel_for_dispatch=Mock(),
@@ -657,6 +658,7 @@ def test_partial_image_local_fallback_and_mixed_embed_mm_inputs(monkeypatch):
                 im_token_id=_IMAGE_TOKEN_ID,
             )
             from array import array
+
             from sglang.srt.managers.mm_utils import (
                 MultiModalityDataPaddingPatternMultimodalTokens,
             )

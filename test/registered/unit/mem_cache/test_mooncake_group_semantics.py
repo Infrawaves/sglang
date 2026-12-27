@@ -15,6 +15,8 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import make_mla_host
+from sglang.test.mooncake_fixtures import mooncake_bindings
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -40,48 +42,6 @@ class ReplicateConfigWithClassGroupIdsAndRequiredInit:
 
     def __init__(self, required):
         self.group_ids = required
-
-
-def _fake_mooncake_modules(fake_store_cls, replicate_config_cls):
-    mooncake = types.ModuleType("mooncake")
-    mooncake_store = types.ModuleType("mooncake.store")
-    mooncake_store.MooncakeDistributedStore = fake_store_cls
-    mooncake_store.ReplicateConfig = replicate_config_cls
-    return {
-        "mooncake": mooncake,
-        "mooncake.store": mooncake_store,
-    }
-
-
-def _fake_pool_host_mla_module():
-    pool_host_mla = types.ModuleType("sglang.srt.mem_cache.pool_host.mla")
-
-    class MLATokenToKVPoolHost:
-        pass
-
-    pool_host_mla.MLATokenToKVPoolHost = MLATokenToKVPoolHost
-    return pool_host_mla
-
-
-def _fake_pool_host_module():
-    pool_host = types.ModuleType("sglang.srt.mem_cache.pool_host")
-
-    class HostKVCache:
-        pass
-
-    class HostTensorAllocator:
-        pass
-
-    pool_host.HostKVCache = HostKVCache
-    pool_host.HostTensorAllocator = HostTensorAllocator
-    return pool_host
-
-
-def _fake_host_pool_modules():
-    return {
-        "sglang.srt.mem_cache.pool_host": _fake_pool_host_module(),
-        "sglang.srt.mem_cache.pool_host.mla": _fake_pool_host_mla_module(),
-    }
 
 
 def _fake_store_class():
@@ -275,24 +235,14 @@ def _make_store(
         tp_lcm_size=tp_lcm_size,
     )
 
-    with patch.dict(
-        "sys.modules",
-        {
-            **_fake_mooncake_modules(fake_store_cls, replicate_config_cls),
-            **_fake_host_pool_modules(),
-        },
-    ):
+    with mooncake_bindings(fake_store_cls, replicate_config_cls):
         from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-            MLATokenToKVPoolHost,
             MooncakeStore,
         )
 
         store = MooncakeStore(cfg)
         if mla_host_read_only is not None:
-            # Use the class bound by this store's module before its mock imports expire.
-            host = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
-            host.host_buffer_read_only = mla_host_read_only
-            store.mem_pool_host = host
+            store.mem_pool_host = make_mla_host(read_only=mla_host_read_only)
 
     return store, fake_store_cls.instances[-1]
 
@@ -758,15 +708,9 @@ class TestMooncakeGroupSemantics(CustomTestCase):
 
     def test_group_id_detection_uses_class_attribute_without_instantiating(self):
         fake_store_cls = _fake_store_class()
-        with patch.dict(
-            "sys.modules",
-            {
-                **_fake_mooncake_modules(
-                    fake_store_cls,
-                    ReplicateConfigWithClassGroupIdsAndRequiredInit,
-                ),
-                **_fake_host_pool_modules(),
-            },
+        with mooncake_bindings(
+            fake_store_cls,
+            ReplicateConfigWithClassGroupIdsAndRequiredInit,
         ):
             from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
                 MooncakeBaseStore,

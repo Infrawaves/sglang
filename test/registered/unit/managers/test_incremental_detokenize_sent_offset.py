@@ -29,11 +29,11 @@ from unittest import mock
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.tokenizer_fixtures import make_detokenizer
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import incremental_detokenize
-from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.incremental_detokenize import (
     DetokenizeHeader,
     DetokenizeStateTable,
@@ -81,14 +81,8 @@ def _ids(data):
 
 
 def _detokenizer(disable_tokenizer_batch_decode):
-    detok = DetokenizerManager.__new__(DetokenizerManager)
-    detok.output_updates = None
-    detok.tokenizer = _ByteTokenizer()
-    detok.vocab_size = None
+    detok = make_detokenizer(_ByteTokenizer(), disable_tokenizer_batch_decode)
     detok.detokenize_state_table = DetokenizeStateTable(capacity=4)
-    detok.disable_tokenizer_batch_decode = disable_tokenizer_batch_decode
-    detok.is_tool_call_parser_gpt_oss = False
-    detok.tool_close_token_ids = frozenset()
     return detok
 
 

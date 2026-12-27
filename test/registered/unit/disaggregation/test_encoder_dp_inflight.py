@@ -31,6 +31,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.encoder_fixtures import make_encoder
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -224,23 +225,8 @@ def test_encode_bin_scheduled_delivery(dp, backend, modality):
     """Exercise HTTP -> real scheduler -> send, replacing just the GPU forward."""
 
     async def run():
-        enc = encoder_server.MMEncoder.__new__(encoder_server.MMEncoder)
-        enc.rank = 0
-        enc.model_type = "kimi_k3"
-        enc.transfer_backend = backend
-        enc.encode_dispatch_lock = asyncio.Lock()
-        enc.req_states = {}
-        enc.abandoned_req_ids = set()
+        enc = make_encoder(backend)
         enc.send_timeout = 2
-        enc.scheduler_send_locks = {}
-        enc.scheduler_send_sockets = {}
-        enc.delivery = (
-            encoder_server.MooncakeDelivery(enc)
-            if backend == "mooncake"
-            else encoder_server.ZmqDelivery(
-                enc, cleanup_receive_state=backend == "zmq_to_scheduler"
-            )
-        )
         embedding = torch.ones((2, 4))
 
         async def stage(req_id, num_parts, part_idx, modality, **kwargs):
@@ -262,7 +248,6 @@ def test_encode_bin_scheduled_delivery(dp, backend, modality):
         enc.send = AsyncMock(wraps=enc.send)
         sched = encoder_runtime.EncoderScheduler(enc, [], max_batch_size=2)
         async with contextlib.AsyncExitStack() as stack:
-            enc.context = zmq.asyncio.Context()
             stack.callback(enc.context.destroy, linger=0)
             stack.callback(enc._get_zmq_wait_executor().shutdown)
             stack.push_async_callback(sched.stop)

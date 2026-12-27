@@ -88,13 +88,11 @@ from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey  # noqa: E402
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX  # noqa: E402
 from sglang.srt.multimodal.demand_preprocess import ImageDemandStatus  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
-from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
-    CudaIpcTensorTransportProxy,
-)
 from sglang.srt.runtime_context import get_disagg  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.session.session_controller import Session  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
+from sglang.test.tokenizer_fixtures import make_ipc_proxy  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -104,16 +102,22 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 # ---------------------------------------------------------------------------
 
 
-def _make_tm(*, epd: bool, disagg_mode: DisaggregationMode = DisaggregationMode.PREFILL):
-    tm = object.__new__(TokenizerManager)
-    tm.disaggregation_mode = disagg_mode
-    tm.mm_processor = SimpleNamespace(
-        process_mm_metadata_async=Mock(),
-        build_precomputed_demand_output=Mock(),
-        keep_mm_features_on_device=not epd,
-    )
-    tm.mm_receiver = SimpleNamespace(encode_and_recv_items=Mock()) if epd else None
-    return tm
+class _DemandEndpoint:
+    """Tokenizer capabilities advertised to the PP demand gate."""
+
+    def __init__(self, epd, disagg_mode):
+        self.disaggregation_mode = disagg_mode
+        self.mm_processor = SimpleNamespace(
+            process_mm_metadata_async=Mock(),
+            build_precomputed_demand_output=Mock(),
+            keep_mm_features_on_device=not epd,
+        )
+        self.mm_receiver = (
+            SimpleNamespace(encode_and_recv_items=Mock()) if epd else None
+        )
+
+    def _epd_demand_enabled(self):
+        return TokenizerManager._epd_demand_enabled(self)
 
 
 def _check_gate(
@@ -125,7 +129,7 @@ def _check_gate(
     disagg_mode: DisaggregationMode = DisaggregationMode.PREFILL,
     mm_feature_transport: str = "cpu",
 ):
-    tm = _make_tm(epd=epd, disagg_mode=disagg_mode)
+    tm = _DemandEndpoint(epd, disagg_mode)
     disagg = SimpleNamespace(
         language_only=epd,
         encoder_transfer_backend="zmq_to_tokenizer" if epd else "auto",
@@ -155,7 +159,7 @@ def _check_gate(
         patch("sglang.srt.managers.tokenizer_manager.get_exec", return_value=exec_cfg),
         patch("sglang.srt.managers.tokenizer_manager.get_serving", return_value=serving),
     ):
-        return tm._mm_demand_unsupported_reason()
+        return TokenizerManager._mm_demand_unsupported_reason(tm)
 
 
 class _StageReq:
@@ -808,7 +812,7 @@ def test_pp_relay_strips_tokenized_mm_tensors_without_mutating_pp0():
     assert len(pickle.dumps(relayed_tok)) * 4 < len(pickle.dumps(tok_req))
 
     # Transport proxies are left untouched (not plain CPU/GPU tensors).
-    proxy = object.__new__(CudaIpcTensorTransportProxy)
+    proxy = make_ipc_proxy()
     proxy_item = MultimodalDataItem(modality=Modality.IMAGE, hash=1, feature=proxy)
     proxy_mm = MultimodalProcessorOutput(mm_items=[proxy_item])
     assert strip_mm_features_for_pp_relay(proxy_mm) is proxy_mm
@@ -926,15 +930,19 @@ def test_pp_buffer_mode_prefetch_ticket_gates_early_demand_hint():
     )
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-    controller = object.__new__(HybridCacheController)
-    controller.pp_prefetch_state_lock = threading.Lock()
-    controller.pp_prefetch_decisions = {}
-    controller.pp_prefetch_states = {}
+    class TicketStore:
+        def __init__(self):
+            self.pp_prefetch_state_lock = threading.Lock()
+            self.pp_prefetch_decisions = {}
+            self.pp_prefetch_states = {}
 
-    cache = object.__new__(UnifiedRadixCache)
-    cache.cache_controller = controller
-    cache.ongoing_prefetch = {}
-    cache.buffer_pipeline = None
+        def get_pp_prefetch_prefix_hint(self, rid):
+            return HybridCacheController.get_pp_prefetch_prefix_hint(self, rid)
+
+    controller = TicketStore()
+    cache = SimpleNamespace(
+        cache_controller=controller, ongoing_prefetch={}, buffer_pipeline=None
+    )
 
     handle = CacheRequestHandle("rid-pp-ticket", 0)
     op = PrefetchOperation(handle, list(range(32)))
@@ -947,19 +955,19 @@ def test_pp_buffer_mode_prefetch_ticket_gates_early_demand_hint():
     controller.pp_prefetch_states[handle.rid] = state
 
     # In-flight ticket: hint must be None so PP0 waits instead of sending all images.
-    assert cache.get_prefetch_prefix_hint(handle) is None
+    assert UnifiedRadixCache.get_prefetch_prefix_hint(cache, handle) is None
 
     # Ticket completes with 16 tokens starting at 8 -> prefix end is 24.
     state.ready_event.set()
-    assert cache.get_prefetch_prefix_hint(handle) == 24
+    assert UnifiedRadixCache.get_prefetch_prefix_hint(cache, handle) == 24
 
     # Ticket completed as an L3 miss (completed_tokens == 0) -> hint is 0.
     op.completed_tokens = 0
-    assert cache.get_prefetch_prefix_hint(handle) == 0
+    assert UnifiedRadixCache.get_prefetch_prefix_hint(cache, handle) == 0
 
     # Non-ticketed / skipped request falls through to 0.
     controller.pp_prefetch_decisions[handle.rid] = PPPrefetchDecision.SKIPPED
-    assert cache.get_prefetch_prefix_hint(handle) == 0
+    assert UnifiedRadixCache.get_prefetch_prefix_hint(cache, handle) == 0
 
 
 def test_pp0_tp_ranks_sync_staggered_storage_hint_via_broadcast():

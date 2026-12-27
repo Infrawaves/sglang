@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPo
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import make_controller, make_mla_host
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=120, suite="base-a-test-cpu")
@@ -228,8 +229,18 @@ class TestNodeLeaderBroadcast(CustomTestCase):
                     ctx = _context(
                         [(3, 0), (7, 1)], is_src=is_src, draft_pools=(draft,)
                     )
-                    ctx.broadcaster.device_pool = DSATokenToKVPool.__new__(
-                        DSATokenToKVPool
+                    ctx.broadcaster.device_pool = DSATokenToKVPool(
+                        size=64,
+                        page_size=64,
+                        kv_lora_rank=2,
+                        qk_rope_head_dim=2,
+                        dtype=torch.float16,
+                        layer_num=2,
+                        device="cpu",
+                        index_head_dim=128,
+                        enable_memory_saver=False,
+                        kv_cache_dim=4,
+                        index_buf_size=64,
                     )
                     self.assertFalse(
                         hasattr(ctx.broadcaster.device_pool, "host_transfer_translate")
@@ -243,18 +254,19 @@ class TestNodeLeaderBroadcast(CustomTestCase):
                         name=PoolName.KV,
                         host_pool=SimpleNamespace(host_buffer_read_only=not is_src),
                         device_pool=ctx.broadcaster.device_pool,
+                        layer_mapper={3: 0, 7: 1}.get,
                         device_translate=mapper,
                         is_primary_index_anchor=True,
                     )
                     group = SimpleNamespace(
                         anchor_entry=anchor, entry_map={PoolName.KV: anchor}
                     )
-                    with mock.patch.object(
-                        HiCacheController, "__init__", return_value=None
-                    ):
-                        HybridCacheController(
-                            None, group, 2, None, mock.Mock(), node_leader_broadcast=ctx
-                        )
+                    make_controller(
+                        HybridCacheController,
+                        host=group,
+                        page_size=2,
+                        node_leader_broadcast=ctx,
+                    )
                     self.assertIs(ctx.device_translate, mapper)
                     indices = torch.tensor([2, 3, 0, 1])
                     finish = mock.Mock()
@@ -975,8 +987,7 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
     def _controller(
         self, *, mla_host_read_only: bool, node_leader_broadcast=None
     ) -> HybridCacheController:
-        host_pool = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
-        host_pool.host_buffer_read_only = mla_host_read_only
+        host_pool = make_mla_host(read_only=mla_host_read_only)
         kv = PoolEntry(
             name=PoolName.KV,
             host_pool=host_pool,
@@ -993,12 +1004,13 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
         host_group = SimpleNamespace(
             anchor_entry=kv, entry_map={kv.name: kv, mamba.name: mamba}
         )
-        with mock.patch.object(HiCacheController, "__init__", return_value=None):
-            controller = HybridCacheController(None, host_group, 1, None, mock.Mock())
-        controller.node_leader_broadcast = node_leader_broadcast
-        controller.transfer_layer_id_max = 2
-        controller.mem_pool_host = host_group
-        return controller
+        return make_controller(
+            HybridCacheController,
+            page_size=1,
+            host=host_group,
+            node_leader_broadcast=node_leader_broadcast,
+            transfer_layer_id_max=2,
+        )
 
     def test_indexer_transfers_and_backup_follow_node_roles(self):
         indices = torch.arange(4)
@@ -1086,10 +1098,9 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
 
     def test_logical_anchor_has_no_mla_role(self):
         """A non-MLA (logical) anchor must default to writable, not probe an MLA-only field."""
-        host = LogicalHostPool.__new__(LogicalHostPool)
+        host = LogicalHostPool(size=16, page_size=1)
         group = SimpleNamespace(anchor_entry=SimpleNamespace(host_pool=host))
-        with mock.patch.object(HiCacheController, "__init__", return_value=None):
-            controller = HybridCacheController(None, group, 1, None, mock.Mock())
+        controller = make_controller(HybridCacheController, host=group, page_size=1)
         self.assertFalse(controller.mla_host_read_only)
 
     def test_transfer_plans_preserve_mamba_and_respect_mla_ownership(self):

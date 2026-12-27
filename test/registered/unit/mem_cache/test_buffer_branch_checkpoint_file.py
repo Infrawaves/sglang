@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import make_cache, make_controller
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -73,13 +74,10 @@ class TestBufferBranchCheckpointFile(CustomTestCase):
         handle = CacheRequestHandle("branch", 0)
 
         def query(backend):
-            controller = HybridCacheController.__new__(HybridCacheController)
+            controller = make_controller(HybridCacheController, page_size=512)
             controller.storage_backend = backend
-            controller.page_size = 512
-            controller.storage_page_group = 1
             controller.enable_diagnostic_metrics = False
             controller._kda_l3_stats_enabled = False
-            controller.prefetch_hits_sync_groups = []
             controller._all_reduce = lambda *args: None  # one simulated rank
             transfer = PoolTransfer(
                 name=PoolName.MAMBA, hit_policy=PoolHitPolicy.TRAILING_PAGES
@@ -128,11 +126,7 @@ class TestBufferBranchCheckpointFile(CustomTestCase):
             operation.storage_start = 1024
             operation.host_indices = torch.arange(hit)
             operation.buffer_host_occupied_units = hit
-            cache = Mock()
-            cache.page_size = 512
-            cache.prefetch_storage_kv_end_by_reqid = {}
-            cache.prefetch_loaded_tokens_by_reqid = {}
-            cache.prefetch_loaded_storage_start_by_reqid = {}
+            cache = make_cache(512)
             cache.ongoing_prefetch = {
                 handle: _OngoingPrefetch(
                     0,
@@ -143,9 +137,9 @@ class TestBufferBranchCheckpointFile(CustomTestCase):
                     {ComponentType.MAMBA: [mamba]},
                 )
             }
-            pipeline = BufferModePipeline.__new__(BufferModePipeline)
-            pipeline._cache = cache
-            pipeline.reset()
+            pipeline = BufferModePipeline(
+                cache, swa_component=None, write_backlog_cap=128
+            )
             pipeline.set_prefix_ctx(handle, tokens[:1024])
             pipeline.stage_completed_prefetch(handle, hit, operation.hash_value)
             held = pipeline.staged_prefetches[handle]

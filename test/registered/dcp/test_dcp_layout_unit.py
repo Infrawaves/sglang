@@ -18,6 +18,7 @@ Usage:
 import itertools
 import math
 import unittest
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +26,7 @@ import torch
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
 from sglang.srt.layers.attention.dsa.dcp_row_plan import (
     build_dcp_row_plan,
     dcp_gather_index_k_planned,
@@ -42,6 +44,8 @@ from sglang.srt.layers.linear import QKVParallelLinear, ReplicatedParallelGroup
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, KVWriteLoc
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -437,19 +441,16 @@ class TestGetDcpLens(CustomTestCase):
                 return torch.cat((tensor, tensor + 10), dim=dim)
 
         group = FakeDcpGroup()
-        backend = TritonAttnBackend.__new__(TritonAttnBackend)
+        layer_kv = SimpleNamespace(
+            key=lambda: torch.empty(0), value=lambda: torch.empty(0)
+        )
+        backend = self._triton_backend(group.world_size, layer_kv)
         backend.forward_metadata = SimpleNamespace(
             custom_mask=None,
             kv_indptr=torch.zeros(2, dtype=torch.int32),
             kv_indices=torch.empty(0, dtype=torch.int64),
             max_extend_len=1,
             qo_indptr=torch.tensor([0, 1], dtype=torch.int64),
-        )
-        layer_kv = SimpleNamespace(
-            key=lambda: torch.empty(0), value=lambda: torch.empty(0)
-        )
-        backend.token_to_kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(read=lambda _layer_id: layer_kv)
         )
 
         kernel_q_shapes = []
@@ -495,18 +496,44 @@ class TestGetDcpLens(CustomTestCase):
         self.assertTrue(torch.equal(kernel_k[0], k[:, 0:1]))
         self.assertTrue(torch.equal(out, q))
 
+    def _triton_backend(self, dcp_size, layer_kv):
+        """Rank one shares the replicated KV heads with rank zero."""
+        router = SimpleNamespace(read=lambda _: layer_kv, layer=lambda _: layer_kv)
+        runner = SimpleNamespace(
+            device="cpu",
+            gpu_id=0,
+            sliding_window_size=None,
+            model_config=self._kv_head_config(is_draft_model=False, kv_heads=2),
+            req_to_token_pool=SimpleNamespace(
+                size=1,
+                row_width=16,
+                req_to_token=torch.zeros((1, 16), dtype=torch.int32),
+            ),
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=router, get_v_head_dim=lambda: 2
+            ),
+            token_to_kv_pool_allocator=None,
+            runner_ids=SimpleNamespace(window_sub_pools=(), is_translating=True),
+            is_draft_worker=False,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            decode_num_tokens_per_req=lambda: 1,
+        )
+        with (
+            rc.get_context().override_server_args(
+                tp_size=dcp_size, dcp_size=dcp_size, cuda_graph_config=CudaGraphConfig()
+            ),
+            rc.get_parallel().override(attn_dcp_rank=1),
+        ):
+            return TritonAttnBackend(runner)
+
     def test_triton_dcp_write_marks_the_rank_local_loc(self):
         """Each rank writes at `out_cache_loc // dcp_size` with the batch's
         physical mark, masked by position to the tokens it owns."""
         writes = []
-        backend = TritonAttnBackend.__new__(TritonAttnBackend)
-        backend.dcp_size, backend.dcp_rank = 2, 1
         layer_kv = SimpleNamespace(
             store=lambda *args, **kwargs: writes.append((args, kwargs))
         )
-        backend.token_to_kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(layer=lambda _layer_id: layer_kv)
-        )
+        backend = self._triton_backend(2, layer_kv)
         out_cache_loc = torch.tensor([8, 9, 10, 11, 12])
         forward_batch = SimpleNamespace(
             out_cache_loc=out_cache_loc,
@@ -537,10 +564,12 @@ class TestGetDcpLens(CustomTestCase):
 
         max_bs = 16
         for num_draft_tokens in (1, 2, 8):
-            backend = object.__new__(TRTLLMMLABackend)
-            backend.q_indptr_decode = torch.arange(0, max_bs + 1, dtype=torch.int32)
-            backend.num_draft_tokens = num_draft_tokens
-            backend.dense_q_indptr_verify = backend.q_indptr_decode * num_draft_tokens
+            offsets = torch.arange(max_bs + 1, dtype=torch.int32)
+            tables = SimpleNamespace(
+                q_indptr_decode=offsets,
+                num_draft_tokens=num_draft_tokens,
+                dense_q_indptr_verify=offsets * num_draft_tokens,
+            )
             # Equal hits the precomputed buffer, +1 hits the fallback.
             for draft_token_num in (num_draft_tokens, num_draft_tokens + 1):
                 for bs in (1, 3, max_bs):
@@ -549,7 +578,9 @@ class TestGetDcpLens(CustomTestCase):
                         draft_token_num=draft_token_num,
                         bs=bs,
                     ):
-                        got = backend._dense_q_indptr(bs, draft_token_num)
+                        got = TRTLLMMLABackend._dense_q_indptr(
+                            tables, bs, draft_token_num
+                        )
                         expected = torch.arange(
                             0,
                             (bs + 1) * draft_token_num,
@@ -592,12 +623,16 @@ class TestGetDcpLens(CustomTestCase):
         )
 
     @staticmethod
-    def _kv_head_config(*, is_draft_model: bool):
-        model_config = ModelConfig.__new__(ModelConfig)
-        model_config.hf_config = SimpleNamespace(model_type="qwen3_5_text")
-        model_config.hf_text_config = SimpleNamespace(num_key_value_heads=8)
-        model_config.is_draft_model = is_draft_model
-        return model_config
+    def _kv_head_config(*, is_draft_model: bool, kv_heads=8):
+        with TemporaryDirectory() as checkpoint:
+            Qwen3_5TextConfig(
+                architectures=["Qwen3_5ForCausalLM"],
+                num_key_value_heads=kv_heads,
+                num_attention_heads=8,
+                hidden_size=16,
+                head_dim=2,
+            ).save_pretrained(checkpoint)
+            return ModelConfig(model_path=checkpoint, is_draft_model=is_draft_model)
 
     def test_model_config_uses_non_dcp_tp_size_for_kv_heads(self):
         model_config = self._kv_head_config(is_draft_model=False)
@@ -788,13 +823,22 @@ class TestGetDcpLens(CustomTestCase):
             self.assertEqual(local_pages * dcp_size, full_replica_pages)
 
     def test_hybrid_pool_reports_the_backing_attention_shape(self):
-        pool = object.__new__(HybridLinearKVPool)
-        pool.start_layer = 0
-        pool.layer_transfer_counter = None
-        pool.full_attention_layer_id_mapping = {3: 0, 7: 1}
-        pool.full_kv_pool = MagicMock()
         expected = (torch.Size([1024, 1, 576]), torch.Size([1024, 1, 576]))
-        pool.full_kv_pool.get_kv_buffer_shape.return_value = expected
+        backing = SimpleNamespace(
+            get_kv_buffer_shape=MagicMock(return_value=expected),
+            get_kv_size_bytes=lambda: (1024 * 576 * 2, 1024 * 576 * 2),
+        )
+        pool = HybridLinearKVPool(
+            size=1024,
+            dtype=torch.bfloat16,
+            page_size=64,
+            head_num=1,
+            head_dim=576,
+            full_attention_layer_ids=[3, 7],
+            device="cpu",
+            mamba_pool=None,
+            full_kv_pool=backing,
+        )
 
         self.assertEqual(pool.get_kv_buffer_shape(), expected)
         pool.full_kv_pool.get_kv_buffer_shape.assert_called_once_with()

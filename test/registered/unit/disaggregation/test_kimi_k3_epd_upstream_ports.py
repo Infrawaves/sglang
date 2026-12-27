@@ -3,40 +3,28 @@
 import asyncio
 import base64
 import io
+import json
 import sys
 import threading
-import unittest
 from array import array
-from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
 import torch
-import zmq
-import zmq.asyncio
 from PIL import Image
 
 from sglang.srt.disaggregation.encoder import http_server
 from sglang.srt.disaggregation.encoder import server as encoder_server
-from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
-from sglang.srt.disaggregation.encoder.receiver import (
-    MMReceiverHTTP,
-    WaitingMMRequestStatus,
-)
+from sglang.srt.disaggregation.encoder.receiver import WaitingMMRequestStatus
 from sglang.srt.disaggregation.encoder.runtime import EncoderScheduler, PendingRequest
-from sglang.srt.disaggregation.encoder.server import MMEncoder
-from sglang.srt.disaggregation.encoder.wire import pack_encode_bin
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     AbortReq,
     GenerateReqInput,
-    ImagesReadyReq,
-    MaterializeImagesReq,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.mm_utils import ShmPointerMMData, wrap_shm_features
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
@@ -45,7 +33,7 @@ from sglang.srt.managers.req_types import (
     padded_prompt_binds_media,
 )
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+from sglang.srt.managers.tokenizer_manager import ReqState
 from sglang.srt.models import kimi_k3
 from sglang.srt.multimodal import media_io
 from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
@@ -62,22 +50,24 @@ from sglang.srt.multimodal.media_budget import (
 )
 from sglang.srt.multimodal.mm_utils import (
     iter_frame_bounded_image_batches,
-    run_dp_sharded_mrope_vision_model,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.kimi_k25 import _resize_bicubic_if_needed
-from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
-from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
-from sglang.srt.runtime_context import get_context, get_disagg, get_parallel, publish, reset_context
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import video_decoder
 from sglang.srt.utils.network import await_zmq_send
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.encoder_fixtures import (
+    make_encoder,
+    make_k3_processor,
+    make_receiver,
+    make_tokenizer_manager,
+)
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -100,12 +90,9 @@ def _jpeg_bytes(mode="RGB", width=8, height=8):
 # #54156: Propagate need_wait_for_mm_inputs to cached batch sub-requests
 # ---------------------------------------------------------------------------
 def test_54156_epd_decision_propagates_to_cached_sub_requests():
-    tm = object.__new__(TokenizerManager)
+    tm = make_tokenizer_manager()
     tm.mm_processor = object()
     tm.mm_receiver = Mock()
-    tm.enable_trace = False
-    tm.rid_to_state = {}
-    tm.encoder_dispatch_ready = {}
 
     img = "data:image/png;base64," + base64.b64encode(_png_bytes()).decode()
     obj = GenerateReqInput(
@@ -203,24 +190,45 @@ def test_54198_video_decoder_runtime_cuda_fallback_and_guarded_pin():
             assert "device" not in dec._tc_kwargs
 
     # pyav path also goes through _maybe_pin_cpu_frames (uninitialized CUDA -> no pin).
-    dec = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
-    dec._backend = "pyav"
-    dec._requested_device = "cpu"
-    dec._num_decode_threads = 1
-    dec._tc_kwargs = {}
-    dec._decoder = SimpleNamespace(
-        height=2,
-        width=3,
-        get_frames_at=lambda idxs: frames[idxs],
-        close=lambda: None,
-    )
+    from sglang.srt.utils import video_metadata_fallback
+
+    bad_fps = '{"averageFps":inf}'
+
+    class _Decoder:
+        height = 2
+        width = 3
+        avg_fps = 4
+
+        def __len__(self):
+            return len(frames)
+
+        def get_frames_at(self, idxs):
+            return frames[idxs]
+
+        def close(self):
+            pass
+
     with (
+        envs.SGLANG_VIDEO_METADATA_FALLBACK.override(True),
+        patch.object(video_decoder, "_BACKEND", "torchcodec"),
+        patch.object(
+            video_decoder,
+            "VideoDecoder",
+            create=True,
+            side_effect=json.JSONDecodeError(
+                "invalid FPS", bad_fps, bad_fps.index("inf")
+            ),
+        ),
+        patch.object(
+            video_metadata_fallback, "SequentialVideoDecoder", return_value=_Decoder()
+        ),
         patch.object(video_decoder, "_is_cpu_engine", return_value=False),
         patch.object(torch.Tensor, "pin_memory", fake_pin),
         patch.object(torch.version, "cuda", "12.4"),
         patch.object(torch.version, "hip", None),
         patch.object(torch.cuda, "is_initialized", return_value=False),
     ):
+        dec = VideoDecoderWrapper(b"video", device="cpu", num_decode_threads=1)
         pin_mock.reset_mock()
         out = dec.get_frames_as_tensor([0, 2], num_threads=1)
         assert torch.equal(out, torch.from_numpy(frames[[0, 2]]))
@@ -248,11 +256,8 @@ def test_53064_await_zmq_send_and_cleanup_on_cancelled_dispatch():
         assert sent_called == []
 
         # 3. _send_one_request unlinks pending_handles & cancels CUDA IPC on send cancel.
-        tm = object.__new__(TokenizerManager)
+        tm = make_tokenizer_manager()
         tm.rid_to_state = {"r1": ReqState([], False, asyncio.Event(), Mock(), None)}
-        tm.encoder_dispatch_ready = {}
-        tm.canary_info_hook = None
-        tm.unsent_to_ranks = None
         tm.cuda_vmm_feature_transport = SimpleNamespace(
             prepare_for_dispatch_async=AsyncMock(return_value=["vmm-item"]),
             cancel_for_dispatch=Mock(),
@@ -345,8 +350,7 @@ def test_51776_mooncake_transfer_drains_on_all_tasks_cancel():
             transfer_finished.set()
             return 0
 
-        encoder = MMEncoder.__new__(MMEncoder)
-        encoder._element_size = 2
+        encoder = make_encoder("mooncake")
         encoder.engine = SimpleNamespace(
             register=lambda _addr, _nbytes: None,
             transfer_sync=transfer_sync,
@@ -465,13 +469,17 @@ def test_54188_frame_bounded_vision_batching():
                 offset += t * h * w
             return out
 
-    model = kimi_k3.KimiK3ForConditionalGeneration.__new__(
-        kimi_k3.KimiK3ForConditionalGeneration
+    config = kimi_k3.KimiK3Config(
+        encoder_only=True, vision_config={"vt_hidden_size": 2}
     )
-    torch.nn.Module.__init__(model)
+    with (
+        patch.object(kimi_k3, "KimiK3VisionTower", return_value=_CPUTower()),
+        patch.object(
+            kimi_k3, "KimiK3MultiModalProjector", return_value=torch.nn.Identity()
+        ),
+    ):
+        model = kimi_k3.KimiK3ForConditionalGeneration(config)
     model.use_data_parallel = False
-    model.vision_tower = _CPUTower()
-    model.mm_projector = torch.nn.Identity()
 
     def _item(grid, val):
         return MultimodalDataItem(
@@ -630,11 +638,6 @@ def test_54011_pop_if_and_nonfatal_drift_replacement(caplog):
 # #53380: KimiK3ImageProcessor.prepare_artifact_batch clones CPU split views
 # ---------------------------------------------------------------------------
 def test_53380_prepare_artifact_batch_clones_cpu_split_views():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor._feature_transport = MultimodalFeatureTransport(
-        "cpu", base_gpu_id=0, skip_mm_pool=True
-    )
-
     patch_counts = [4, 8]
     batch = torch.arange(sum(patch_counts) * 2, dtype=torch.float32).view(-1, 2)
     resize_cfg = {
@@ -653,7 +656,6 @@ def test_53380_prepare_artifact_batch_clones_cpu_split_views():
             [(1, 1, 4), (1, 2, 4)],
         ),
     )
-    processor._processor = hf_proc
     entries = [
         MediaArtifactInput(
             content_digest=f"sha256:{i:064d}",
@@ -663,7 +665,14 @@ def test_53380_prepare_artifact_batch_clones_cpu_split_views():
         )
         for i in range(2)
     ]
-    artifacts = processor.prepare_artifact_batch(entries, use_gpu=False)
+    processor = make_k3_processor()
+    try:
+        artifacts = processor.prepare_artifact_batch(
+            entries, processor=hf_proc, use_gpu=False
+        )
+    finally:
+        processor.shutdown()
+        reset_context()
 
     assert len(artifacts) == len(patch_counts)
     for art, count in zip(artifacts, patch_counts):
@@ -724,7 +733,7 @@ def test_54385_padded_prompt_binds_media_and_env_compat():
 # #47243, #51519, #51822, #52502: Safe P2 quick wins
 # ---------------------------------------------------------------------------
 def test_47243_receiver_create_req_handles_none_input_ids():
-    receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
+    receiver = make_receiver(backend="zmq_to_scheduler")
     receiver.scheduler = SimpleNamespace(
         model_config=SimpleNamespace(hf_eos_token_id=set(), token_id_vocab_size=32000),
         disaggregation_mode=None,
@@ -753,17 +762,13 @@ def test_47243_receiver_create_req_handles_none_input_ids():
 
 
 def test_51519_abort_in_waiting_requests_order_only():
-    receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
+    receiver = make_receiver(backend="zmq_to_scheduler")
     receiver.wait_timeout = 10.0
-    receiver.recv_timeout = 10.0
     receiver.tp_size = 1
     receiver.tp_group = SimpleNamespace(cpu_group=None)
     receiver._drain_scheduler_embeddings = Mock()
     receiver.create_req = lambda recv_req: recv_req
-    receiver.waiting_list = []
-    receiver.waiting_by_rid = {}
     receiver.mm_processor = None
-    receiver.model_type = None
     receiver.hostname = "localhost"
     receiver.scheduler_recv_socket = None
     receiver.scheduler_context = None

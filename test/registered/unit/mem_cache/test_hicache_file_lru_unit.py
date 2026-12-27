@@ -45,14 +45,17 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PrefetchOperation,
 )
-from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
-from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
-from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.storage.file.lru_file_evictor import (
     LRUFileEvictor,
     _parse_size_to_bytes,
 )
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.test.hicache_fixtures import (
+    make_controller,
+    make_indexer_host,
+    make_mamba_host,
+    make_mla_host,
+)
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -604,7 +607,7 @@ class TestDcpStorage(unittest.TestCase):
                 for rank in range(tp):
                     cfg = _dcp_config(rank, tp, dcp, is_mla_model=mla)
                     backend = HiCacheFile(cfg)
-                    controller = HiCacheController.__new__(HiCacheController)
+                    controller = make_controller(HiCacheController)
                     controller.storage_backend = backend
                     controller.storage_config = cfg
                     owner = not mla or rank < dcp
@@ -718,7 +721,7 @@ class TestDcpStorage(unittest.TestCase):
                     hit_policy=PoolHitPolicy.TRAILING_PAGES,
                 )
                 for rank, backend in enumerate(backends):
-                    cc = HybridCacheController.__new__(HybridCacheController)
+                    cc = make_controller(HybridCacheController)
                     cc.storage_backend = backend
                     cc.storage_config = _dcp_config(rank, dcp=dcp)
                     self.assertTrue(cc.should_backup(transfer))
@@ -774,12 +777,8 @@ class TestDcpStorage(unittest.TestCase):
                 self.assertTrue(backend.set(key, _t(2)))
             result = backend.batch_exists_v2(keys, [transfer])
             self.assertEqual(result.restorable_prefix_pages, checkpoints)
-            cc = HybridCacheController.__new__(HybridCacheController)
+            cc = make_controller(HybridCacheController, page_size=128)
             cc.storage_backend = backend
-            cc.page_size = 128
-            cc.prefetch_hits_sync_groups = []
-            cc.mem_pool_host = SimpleNamespace(entry_map={})
-            cc._host_pool_schemas = []
             op = PrefetchOperation(
                 CacheRequestHandle("test", 0), tokens, pool_transfers=[transfer]
             )
@@ -877,20 +876,15 @@ class TestDcpStorage(unittest.TestCase):
             "replicated_indexer",
             "draft_indexer",
         ):
-            host = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
-            host.kv_buffer = None if case == "dummy" else object()
-            host.layout = "page_first"
-            host.size = 1024
-            host.dcp_size = 2
-            host.page_size = 64
+            host = make_mla_host(page_size=64, pages=16, dcp_size=2)
+            if case == "dummy":
+                host.kv_buffer = None
             if case == "split":
                 host.layout = "page_first_kv_split"
-            cc = HiCacheController.__new__(HiCacheController)
-            cc.enable_storage = False
-            cc.host_memory_mode = "cache"
-            cc.storage_host_pool = (
+            storage_host = (
                 SimpleNamespace(layout=host.layout) if case == "non_mla" else host
             )
+            cc = make_controller(HiCacheController, page_size=128, host=storage_host)
             entries = [SimpleNamespace(name=PoolName.KV, host_pool=host)]
             if case in ("extra_pool", "wrong_pool", "file_kda", "mooncake_kda"):
                 entries.append(
@@ -898,12 +892,16 @@ class TestDcpStorage(unittest.TestCase):
                         name=PoolName.SWA if case == "extra_pool" else PoolName.MAMBA,
                         host_pool=object()
                         if case == "wrong_pool"
-                        else MambaPoolHost.__new__(MambaPoolHost),
+                        else make_mamba_host(),
                     )
                 )
             if case.endswith("indexer"):
-                indexer = DSAIndexerPoolHost.__new__(DSAIndexerPoolHost)
-                indexer.dcp_size, indexer.size = host.dcp_size, host.size
+                indexer = make_indexer_host(
+                    pages=host.page_num,
+                    page_size=host.page_size,
+                    dcp_size=host.dcp_size,
+                    dcp_rank=host.dcp_rank,
+                )
                 entries.append(
                     SimpleNamespace(
                         name=PoolName.DRAFT_INDEXER

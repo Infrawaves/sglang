@@ -11,25 +11,24 @@ from unittest import mock
 
 import numpy as np
 import torch
-from disagg_test_utils import make_decode_kv_manager
+from disagg_test_utils import (
+    make_decode_kv_manager,
+    make_mooncake_manager,
+    make_transfer_queue,
+)
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
-from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
-from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.decode import DecodeRequest
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVSender
 from sglang.srt.disaggregation.prefill import _send_done, _send_peer
 from sglang.srt.disaggregation.utils import (
     end_network_transfer,
     record_network_transfer,
 )
 from sglang.srt.managers.req import ReqKvInfo
-from sglang.srt.managers.scheduler_components.request_list import (
-    IndexedReqList,
-    ListKind,
-)
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase
@@ -98,12 +97,8 @@ class TestNetworkTransfers(CustomTestCase):
         manager.update_status(7, KVPoll.Failed)
         req = FakeReq(rid="r0", bootstrap_room=7)
         request = DecodeRequest(req=req, kv_receiver=receiver)
-        queue = object.__new__(DecodeTransferQueue)
-        queue.enable_staging = queue.enable_host_receive = False
+        queue = make_transfer_queue()
         queue.deferred_kv_release_timeout = 1.0
-        queue._deferred_releases = IndexedReqList(
-            ListKind.PD_RELEASING, req_of=lambda entry: entry[0].req
-        )
         with (
             mock.patch.object(receiver, "_try_send_cached_abort", return_value=True),
             mock.patch(
@@ -122,12 +117,10 @@ class TestNetworkTransfers(CustomTestCase):
 
     def test_reopens_when_middle_sent_request_is_retired_without_final_chunk(self):
         """A cancelled middle send keeps its source row until its lease drains."""
-        manager = object.__new__(MooncakeKVManager)
-        manager.request_status = {42: KVPoll.Transferring}
-        manager._transfer_lifetime = TransferLifetimeTracker()
-        manager._transfer_lifetime.open(42)
-        sender = object.__new__(MooncakeKVSender)
-        sender.kv_mgr, sender.bootstrap_room = manager, 42
+        manager = make_mooncake_manager()
+        with get_context().override_server_args():
+            sender = MooncakeKVSender(manager, "unused", 42)
+        manager.update_status(42, KVPoll.Transferring)
         peer = _send_peer(sender)
         self.assertTrue(manager._transfer_lifetime.try_acquire(42))
         manager.note_send_enqueued(42)
@@ -324,12 +317,11 @@ class TestUnifiedAllocatorsPublishTheTransferContract(CustomTestCase):
 
     def test_transfer_translate_is_not_inherited_identity(self):
         virtual = torch.tensor([1, 3], dtype=torch.int32)
+        alloc = self._chain("swa")
+        alloc.full_attn_allocator.ids.virtual_to_physical[virtual.long()] = (
+            virtual.long() + 16
+        )
         with get_parallel().override(attn_dcp_size=1):
-            alloc = object.__new__(ChainAllocator)
-            alloc.full_attn_allocator = SimpleNamespace(
-                ids=SimpleNamespace(translate=lambda ids: ids + 16),
-                shards_under_dcp=True,
-            )
             physical = alloc.translate_kv_indices_for_transfer(virtual)
         self.assertEqual(physical.dtype, torch.int64)
         self.assertEqual(physical.tolist(), [17, 19])
@@ -409,14 +401,14 @@ class TestUnifiedAllocatorsPublishTheTransferContract(CustomTestCase):
         does not name the SWA page holding the same virtual token: the transfer
         translate must go through the SWA sub-pool's own table."""
         virtual = torch.tensor([1, 3], dtype=torch.int32)
+        alloc = self._chain("swa")
+        alloc.full_attn_allocator.ids.virtual_to_physical[virtual.long()] = (
+            virtual.long() + 16
+        )
+        alloc.swa_attn_allocator.ids.virtual_to_physical[virtual.long()] = (
+            virtual.long() + 32
+        )
         with get_parallel().override(attn_dcp_size=1):
-            alloc = object.__new__(ChainAllocator)
-            alloc.full_attn_allocator = SimpleNamespace(
-                ids=SimpleNamespace(translate=lambda ids: ids + 16)
-            )
-            alloc.swa_attn_allocator = SimpleNamespace(
-                ids=SimpleNamespace(translate=lambda ids: ids + 32),
-            )
             physical = alloc.translate_swa_indices_for_transfer(virtual)
         self.assertEqual(physical.dtype, torch.int64)
         self.assertEqual(physical.tolist(), [33, 35])

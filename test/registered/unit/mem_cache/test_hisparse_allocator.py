@@ -22,10 +22,38 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+def _minimax_allocator(page_size):
+    from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
+
+    pool = MiniMaxSparseKVPool(
+        size=max(8, page_size),
+        page_size=page_size,
+        dtype=torch.float32,
+        head_num=1,
+        head_dim=8,
+        idx_head_dim=16,
+        dense_layer_ids=[0],
+        sparse_layer_ids=[1],
+        disable_value_sparse_layer_ids=[1],
+        device="cpu",
+        start_layer=0,
+        end_layer=2,
+        enable_hisparse=True,
+    )
+    allocator = HiSparseTokenToKVPoolAllocator(
+        size=pool.size,
+        page_size=page_size,
+        dtype=pool.dtype,
+        device="cpu",
+        kvcache=pool,
+        need_sort=False,
+    )
+    return pool, allocator
+
+
 class TestHiSparseDecodeRemap(CustomTestCase):
     def test_spec_scratch_is_charged_only_before_request_slot_allocation(self):
-        allocator = object.__new__(HiSparseTokenToKVPoolAllocator)
-        allocator.page_size = 64
+        _, allocator = _minimax_allocator(page_size=64)
 
         allocator.configure_spec_scratch(1024)
 
@@ -35,31 +63,8 @@ class TestHiSparseDecodeRemap(CustomTestCase):
     def test_page_size_one_reclaims_temporary_device_slot(self):
         """Decode remapping must reclaim its temporary slot without freeing the live slot."""
         from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
-        from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 
-        pool = MiniMaxSparseKVPool(
-            size=8,
-            page_size=1,
-            dtype=torch.float32,
-            head_num=1,
-            head_dim=8,
-            idx_head_dim=16,
-            dense_layer_ids=[0],
-            sparse_layer_ids=[1],
-            disable_value_sparse_layer_ids=[1],
-            device="cpu",
-            start_layer=0,
-            end_layer=2,
-            enable_hisparse=True,
-        )
-        allocator = HiSparseTokenToKVPoolAllocator(
-            size=pool.size,
-            page_size=1,
-            dtype=pool.dtype,
-            device="cpu",
-            kvcache=pool,
-            need_sort=False,
-        )
+        pool, allocator = _minimax_allocator(page_size=1)
         coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
         coordinator.is_dsv4_hisparse = False
         coordinator.mem_pool_device = pool.main_pool
@@ -100,7 +105,7 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def _one_page_request(self):
+    def _allocator(self):
         from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DeepSeekV4TokenToKVPool,
@@ -135,11 +140,15 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         logical = PagedTokenToKVPoolAllocator(
             full_size, page_size, pool.dtype, "cpu", pool, need_sort=False
         )
-        allocator = DeepSeekV4HiSparseTokenToKVPoolAllocator(logical)
+        return DeepSeekV4HiSparseTokenToKVPoolAllocator(logical)
+
+    def _one_page_request(self):
+        allocator = self._allocator()
+        logical = allocator.logical_attn_allocator
         c4_free = allocator.hisparse_attn_allocator.available_size()
 
         # What alloc_extend leaves behind for a one-page request.
-        locs = logical.alloc(page_size)
+        locs = logical.alloc(allocator.page_size)
         compressed = allocator.hisparse_kvcache.translate_loc_from_full_to_compressed(
             locs
         )
@@ -179,7 +188,7 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         self._assert_c4_slots_returned(allocator, compressed, c4_free)
 
     def test_forwards_swa_tail_allocation_to_logical_allocator(self):
-        allocator = object.__new__(DeepSeekV4HiSparseTokenToKVPoolAllocator)
+        allocator = self._allocator()
         logical_allocator = MagicMock(spec=["alloc_extend_swa_tail"])
         allocator.logical_attn_allocator = logical_allocator
 
@@ -215,7 +224,7 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
 
     def test_forwards_prealloc_reclaim_to_logical_allocator(self):
         """PD decode preallocation must not crash on the HiSparse composite."""
-        allocator = object.__new__(DeepSeekV4HiSparseTokenToKVPoolAllocator)
+        allocator = self._allocator()
         logical_allocator = MagicMock(spec=["reclaim_for_prealloc"])
         allocator.logical_attn_allocator = logical_allocator
         logical_allocator.reclaim_for_prealloc.return_value = None
@@ -466,7 +475,7 @@ class TestHiSparseRetraction(CustomTestCase):
     def test_retraction_rebootstraps_instead_of_host_backup(self):
         from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
 
-        allocator = object.__new__(HiSparseTokenToKVPoolAllocator)
+        _, allocator = _minimax_allocator(page_size=1)
         self.assertTrue(retraction_needs_rebootstrap(allocator))
 
 

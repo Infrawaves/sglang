@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import torch
+from disagg_test_utils import make_mooncake_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
@@ -25,6 +26,7 @@ from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -135,7 +137,7 @@ class TestMooncakeTransferBatching(unittest.TestCase):
             engine.batch_transfer_sync.return_value = 0
         else:
             engine.batch_transfer_sync.side_effect = side_effect
-        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager = make_mooncake_manager()
         manager.__dict__.update(
             engine=engine,
             is_mla_backend=True,
@@ -374,7 +376,7 @@ class TestMiniMaxStateTransfer(CustomTestCase):
                 with self.subTest(state=state, src=src_pages, dst=dst_pages):
                     src = np.arange(3, dtype=np.int32)
                     dst = np.full(3, -1, dtype=np.int32)
-                    manager = MooncakeKVManager.__new__(MooncakeKVManager)
+                    manager = make_mooncake_manager()
                     manager.kv_args = SimpleNamespace(
                         state_types=[state],
                         state_data_ptrs=[[src.ctypes.data]],
@@ -429,7 +431,7 @@ class TestMiniMaxStateTransfer(CustomTestCase):
     def _pp_stage_manager(self, state, src_layers, src_layer_ids, dst_layers):
         src_ptrs = [layer.ctypes.data for layer in src_layers]
         dst_ptrs = [layer.ctypes.data for layer in dst_layers]
-        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager = make_mooncake_manager()
         manager.kv_args = SimpleNamespace(
             state_types=[state],
             state_data_ptrs=[src_ptrs],
@@ -601,7 +603,7 @@ class TestDcpDraftHeadTransfer(unittest.TestCase):
                         ]
                     return 0
 
-                manager = MooncakeKVManager.__new__(MooncakeKVManager)
+                manager = make_mooncake_manager()
                 manager.__dict__.update(
                     is_mla_backend=pure_mla,
                     kv_args=SimpleNamespace(
@@ -716,7 +718,7 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
                 view(dst, size)[:] = view(src, size)
             return 0
 
-        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager = make_mooncake_manager()
         manager.__dict__.update(
             is_mla_backend=True,
             kv_args=SimpleNamespace(
@@ -820,7 +822,7 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                         ]
                     return 0
 
-                manager = MooncakeKVManager.__new__(MooncakeKVManager)
+                manager = make_mooncake_manager()
                 manager.__dict__.update(
                     is_mla_backend=False,
                     kv_args=SimpleNamespace(
@@ -976,51 +978,35 @@ class TestMooncakeEarlySend(CustomTestCase):
         for last in (False, True):
             with self.subTest(last=last):
                 ready = MagicMock()
-                manager = MagicMock()
-                sender = object.__new__(MooncakeKVSender)
-                vars(sender).update(
-                    kv_mgr=manager,
-                    bootstrap_room=1,
-                    aux_index=0,
-                    trace_ctx=MagicMock(),
-                    conclude_state=None,
-                    _transfer_start_time=None,
-                    _next_send_wait_event=ready,
-                    _prepare_send_indices=lambda ids, state: (
-                        ids,
-                        slice(0, 1),
-                        last,
-                        False,
-                    ),
-                    _record_transfer_indices=MagicMock(),
-                )
+                manager = make_mooncake_manager()
+                with get_context().override_server_args():
+                    sender = MooncakeKVSender(manager, "unused", 1)
+                sender.init(1 if last else 2, aux_index=0)
+                sender._next_send_wait_event = ready
+                chunks = SimpleQueue()
+                manager.transfer_queues = [chunks]
+                manager.transfer_infos[1] = {"127.0.0.1:80": object()}
+                manager.update_status(1, KVPoll.WaitingForInput)
                 indices_ready = MagicMock()
                 sender.send([0], indices_event=indices_ready)
-                kwargs = manager.add_transfer_request.call_args.kwargs
-                self.assertIs(kwargs["wait_event"], ready)
-                self.assertIs(kwargs["indices_event"], indices_ready)
+                chunk = chunks.get_nowait()
+                self.assertIs(chunk.wait_event, ready)
+                self.assertIs(chunk.indices_event, indices_ready)
                 ready.synchronize.assert_not_called()
                 indices_ready.synchronize.assert_not_called()
                 sender.send([1])
-                kwargs = manager.add_transfer_request.call_args.kwargs
-                self.assertIsNone(kwargs["wait_event"])
-                self.assertIsNone(kwargs["indices_event"])
+                chunk = chunks.get_nowait()
+                self.assertIsNone(chunk.wait_event)
+                self.assertIsNone(chunk.indices_event)
 
     def test_manager_preserves_event_in_queued_chunk(self):
         queue = SimpleQueue()
         ready = MagicMock()
-        lifetime = TransferLifetimeTracker()
-        lifetime.open(1)  # the room's sender exists
-        manager = MooncakeKVManager.__new__(MooncakeKVManager)
-        vars(manager).update(
-            disaggregation_mode=DisaggregationMode.PREFILL,
-            request_status={1: KVPoll.WaitingForInput},
-            check_status=lambda room: KVPoll.WaitingForInput,
-            transfer_infos={1: {"127.0.0.1:80": object()}},
-            transfer_queues=[queue],
-            _transfer_lifetime=lifetime,
-            _draft_peer_gather=None,
-        )
+        manager = make_mooncake_manager()
+        manager._transfer_lifetime.open(1)
+        manager.update_status(1, KVPoll.WaitingForInput)
+        manager.transfer_infos[1] = {"127.0.0.1:80": object()}
+        manager.transfer_queues = [queue]
         indices_ready = MagicMock()
         MooncakeKVManager.add_transfer_request(
             manager,

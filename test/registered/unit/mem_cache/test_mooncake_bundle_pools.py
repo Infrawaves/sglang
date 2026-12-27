@@ -6,7 +6,6 @@ back, using the real MLA and DSA indexer host page addressing.
 """
 
 import ctypes
-import types
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +18,8 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import make_indexer_host, make_mla_host
+from sglang.test.mooncake_fixtures import mooncake_bindings
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
@@ -102,44 +103,28 @@ class TestMooncakeBundlePools(CustomTestCase):
     NUM_PAGES = 16
 
     def _mla_host(self, layout, dcp, rank):
-        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-
-        host = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
-        host.dcp_size, host.dcp_rank = dcp, rank
-        host.layout = layout
-        host.page_size = self.PHYS_PAGE
-        host.size = self.NUM_PAGES * self.PHYS_PAGE
-        host.layer_num = self.LAYERS
-        host.kv_cache_dim = self.KV_DIM
-        host.dtype = torch.uint8
-        host.host_buffer_read_only = False
-        host._size_per_token = self.LAYERS * self.KV_DIM
-        host.allocator = None
-        host.kv_buffer = torch.randint(
-            0, 256, (host.size * self.LAYERS * self.KV_DIM,), dtype=torch.uint8
+        host = make_mla_host(
+            page_size=self.PHYS_PAGE,
+            pages=self.NUM_PAGES,
+            width=self.KV_DIM,
+            layout=layout,
+            dcp_size=dcp,
+            dcp_rank=rank,
         )
+        host.kv_buffer = host.kv_buffer.flatten()
+        host.kv_buffer.random_(0, 256)
         return host
 
     def _indexer_host(self, dcp, rank):
-        from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
-
-        host = DSAIndexerPoolHost.__new__(DSAIndexerPoolHost)
-        host.dcp_size, host.dcp_rank = dcp, rank
-        host.layout = "page_first"
-        host.page_size = self.PHYS_PAGE
-        host.size = self.NUM_PAGES * self.PHYS_PAGE
-        host.layer_num = self.LAYERS
-        host.storage_pages_per_key = 1
-        host.indexer_page_stride_size = self.INDEX_STRIDE
-        host.indexer_dtype = torch.uint8
-        host.host_buffer_read_only = False
-        host.allocator = None
-        host.index_k_with_scale_buffer = torch.randint(
-            0,
-            256,
-            (self.NUM_PAGES * self.LAYERS * self.INDEX_STRIDE,),
-            dtype=torch.uint8,
+        host = make_indexer_host(
+            pages=self.NUM_PAGES,
+            page_size=self.PHYS_PAGE,
+            dcp_size=dcp,
+            dcp_rank=rank,
+            row_bytes=self.INDEX_STRIDE // self.PHYS_PAGE,
         )
+        host.index_k_with_scale_buffer = host.index_k_with_scale_buffer.flatten()
+        host.index_k_with_scale_buffer.random_(0, 256)
         return host
 
     class _MHADraftHost:
@@ -187,19 +172,12 @@ class TestMooncakeBundlePools(CustomTestCase):
             storage_page_group=group,
             storage_bundle_pools=bundle,
         )
-        backend = _ByteStore(objects)
 
         class Store(_ByteStore):
-            def __new__(cls):
-                return backend
+            def __init__(self):
+                super().__init__(objects)
 
-        mooncake = types.ModuleType("mooncake")
-        mooncake_store = types.ModuleType("mooncake.store")
-        mooncake_store.MooncakeDistributedStore = Store
-        mooncake_store.ReplicateConfig = _ReplicateConfig
-        with patch.dict(
-            "sys.modules", {"mooncake": mooncake, "mooncake.store": mooncake_store}
-        ):
+        with mooncake_bindings(Store, _ReplicateConfig):
             from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
                 MooncakeStore,
             )
@@ -406,8 +384,8 @@ class TestMooncakeBundlePools(CustomTestCase):
             if hasattr(host, "index_k_with_scale_buffer"):
                 host.index_k_with_scale_buffer = None
         else:
-            host.allocator = NodeSharedHostTensorAllocator.__new__(
-                NodeSharedHostTensorAllocator
+            host.allocator = NodeSharedHostTensorAllocator(
+                node_ranks=[0, 1], tp_cache_group=None
             )
         return host
 

@@ -10,7 +10,6 @@ pool sizing, and that the transfer entry points hand *physical* rows to the
 kernels.
 """
 
-import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -32,9 +31,9 @@ from sglang.srt.mem_cache.kv.layout.mla import MLAView
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
-from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import make_controller, make_mamba_host
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
@@ -94,6 +93,16 @@ def _make_host_pool(
         ),
         layer_shard_enabled=device_pool.layer_shard_enabled,
     )
+
+
+def _capacity_pipeline(group):
+    from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+
+    cache = SimpleNamespace(
+        token_to_kv_pool_allocator=SimpleNamespace(size_full=group.logical_size),
+        cache_controller=SimpleNamespace(mem_pool_host=group),
+    )
+    return BufferModePipeline(cache, swa_component=None, write_backlog_cap=128)
 
 
 class TestDcpKernelIndices(CustomTestCase):
@@ -161,26 +170,33 @@ class TestDcpKernelIndices(CustomTestCase):
 class TestHostPoolSizingUnderDcp(CustomTestCase):
     def test_storage_shard_identity_follows_mla_layout(self):
         """Unified and static MLA keep one storage writer per DCP shard."""
-        for view_type, is_mla in (
-            (MLATokenToKVPool, True),
-            (MLAView, True),
-            (MHAView, False),
+        from sglang.srt.runtime_context import get_context
+        from sglang.test.unified_allocator_fixtures import build_mamba_pool
+
+        with get_context().override_server_args(
+            device="cpu", _mamba_cache_chunk_size=64
         ):
+            mla, _ = build_mamba_pool(page_size=PHYSICAL_PAGE, mla=True)
+            mha, _ = build_mamba_pool(page_size=PHYSICAL_PAGE, mla=False)
+        for view, view_type, is_mla in (
+            (_fake_mla_device_pool(), MLATokenToKVPool, True),
+            (mla.storage.view("full"), MLAView, True),
+            (mha.storage.view("full"), MHAView, False),
+        ):
+            self.assertIsInstance(view, view_type)
             for dcp_size in (1, 2):
                 for tp_rank in range(4):
                     with self.subTest(
                         view=view_type.__name__, dcp_size=dcp_size, tp_rank=tp_rank
                     ):
-                        controller = HiCacheController.__new__(HiCacheController)
-                        controller.mem_pool_device = view_type.__new__(view_type)
-                        controller.mem_pool_device.dtype = torch.float16
-                        controller.mem_pool_host = SimpleNamespace(
-                            layout="page_first", storage_format_tag=None
+                        controller = make_controller(
+                            HiCacheController,
+                            page_size=PHYSICAL_PAGE * dcp_size,
+                            host=SimpleNamespace(
+                                layout="page_first", storage_format_tag=None
+                            ),
                         )
-                        controller.storage_host_pool = controller.mem_pool_host
-                        controller.enable_storage_metrics = False
-                        controller.page_size = PHYSICAL_PAGE * dcp_size
-                        controller.get_attn_cp_rank_and_size = lambda: (0, 1)
+                        controller.mem_pool_device = view
                         with (
                             mock.patch(
                                 "sglang.srt.managers.cache_controller.get_memory",
@@ -220,13 +236,12 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
 
     @staticmethod
     def _attach_storage(pool, mode="cache", backend="file"):
-        cc = HiCacheController.__new__(HiCacheController)
-        cc.mem_pool_host = cc.storage_host_pool = pool
-        cc.page_size = pool.logical_page_size
-        cc.enable_storage = False
-        cc.host_memory_mode = mode
-        cc.host_write_staged_tokens_fn = None
-        cc.storage_stop_event = threading.Event()
+        cc = make_controller(
+            HiCacheController,
+            page_size=pool.logical_page_size,
+            host=pool,
+            host_memory_mode=mode,
+        )
         cc._stop_storage_threads = mock.Mock()
         cc._start_storage_threads = mock.Mock()
         cc._create_sync_groups = mock.Mock(return_value=[])
@@ -308,17 +323,11 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                         host = entries[0].host_pool
                         for backend in ("file", "mooncake"):
                             with self.subTest(backend=backend):
-                                cc = HybridCacheController.__new__(
-                                    HybridCacheController
+                                cc = make_controller(
+                                    HybridCacheController,
+                                    host=group,
+                                    page_size=allocator.page_size,
                                 )
-                                cc.mem_pool_host = group
-                                cc.storage_host_pool = host
-                                cc.page_size = allocator.page_size
-                                cc.enable_storage = False
-                                cc.host_memory_mode = "cache"
-                                cc.mla_host_read_only = False
-                                cc.pp_group = cc.pp_prefetch_command_group = None
-                                cc.storage_stop_event = threading.Event()
                                 cc._stop_storage_threads = mock.Mock()
                                 cc._start_storage_threads = mock.Mock()
                                 cc._create_sync_groups = mock.Mock(return_value=[])
@@ -416,7 +425,6 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
     def test_buffer_only_backup_oversize_uses_logical_capacity(self):
         """A write bounce up to the logical pool must stage under DCP; sizing it
         against physical rows dropped every backup wider than one rank's share."""
-        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
 
         for dcp_size in (1, 2, 8):
             with self.subTest(dcp_size=dcp_size):
@@ -427,10 +435,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                     size=pool.size,
                     logical_size=pool.logical_size,
                 )
-                pipeline = BufferModePipeline.__new__(BufferModePipeline)
-                pipeline._cache = SimpleNamespace(
-                    cache_controller=SimpleNamespace(mem_pool_host=group)
-                )
+                pipeline = _capacity_pipeline(group)
                 self.assertFalse(pipeline._backup_oversize(pool.logical_size, []))
                 self.assertTrue(
                     pipeline._backup_oversize(
@@ -476,7 +481,6 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
         """Independently allocated DCP aux pools must check oversize and
         staging budget in logical tokens; KV-derived sidecars share KV slots
         and must not add a second host allocation."""
-        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
         from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 
         dcp_size = 4
@@ -495,12 +499,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
             size=anchor.size,
             logical_size=anchor.logical_size,
         )
-        pipeline = BufferModePipeline.__new__(BufferModePipeline)
-        pipeline._swa_component = None
-        pipeline._further_window_components = ()
-        pipeline._cache = SimpleNamespace(
-            cache_controller=SimpleNamespace(mem_pool_host=group)
-        )
+        pipeline = _capacity_pipeline(group)
 
         # Fits within logical_size - 10% logical margin, exceeds physical size.
         fits = [
@@ -858,7 +857,7 @@ class TestDcpL3PoolCheck(CustomTestCase):
         anchor = _make_host_pool(1, dcp_size=2, layout="page_first")
         for name, pool in (
             (PoolName.KV, anchor),
-            (PoolName.MAMBA, MambaPoolHost.__new__(MambaPoolHost)),
+            (PoolName.MAMBA, make_mamba_host()),
             (PoolName.INDEXER, _make_indexer_host(anchor)),
             (PoolName.DRAFT, _make_host_pool(1, dcp_size=2, layout="page_first")),
         ):

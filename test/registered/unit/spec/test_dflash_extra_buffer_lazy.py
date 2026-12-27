@@ -160,32 +160,68 @@ class TestDflashVerifyRunsMambaTrackHook(CustomTestCase):
             TargetVerifyExecutor,
         )
 
-        executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
-        executor.model_runner = SimpleNamespace(device="cpu")
-        executor.target_worker = mock.Mock()
-        executor.verify_epilogue = None
-        executor.verify_num_draft_tokens = 4
-        runner = executor.target_worker.model_runner.decode_cuda_graph_runner
-        runner.can_run_graph.return_value = True
+        runner = SimpleNamespace(
+            can_run_graph=lambda batch: True, load_batch=mock.Mock()
+        )
+        model_runner = SimpleNamespace(
+            device="cpu",
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
+            decode_cuda_graph_runner=runner,
+        )
+        executor = TargetVerifyExecutor(
+            target_worker=SimpleNamespace(
+                model_runner=model_runner,
+                forward_batch_generation=lambda **kwargs: None,
+            ),
+            gamma=3,
+            verify_num_draft_tokens=4,
+            model_runner=model_runner,
+            tp_sync=None,
+        )
         batch = SimpleNamespace(forward_mode=ForwardMode.IDLE, reqs=[])
         layout = SimpleNamespace(verify_lens=torch.tensor([2, 4]), graph_num_tokens=8)
+        buffers = SimpleNamespace(
+            input_ids=torch.zeros(8, dtype=torch.long),
+            positions=torch.zeros(8, dtype=torch.long),
+            req_pool_indices=torch.zeros(4, dtype=torch.long),
+            seq_lens=torch.ones(4, dtype=torch.long),
+            seq_lens_cpu=torch.ones(4, dtype=torch.long),
+            mamba_track_indices=None,
+        )
 
+        # Build the CPU view of the idle rows before graph padding.
+        def snapshot(batch, model_runner, **kwargs):
+            forward_batch = dflash_info.ForwardBatch(
+                forward_mode=batch.forward_mode,
+                batch_size=batch.seq_lens.numel(),
+                input_ids=batch.input_ids,
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=batch.seq_lens,
+                seq_lens_cpu=batch.seq_lens_cpu,
+                out_cache_loc=batch.out_cache_loc,
+                seq_lens_sum=batch.seq_lens_sum,
+                spec_info=batch.spec_info,
+                ragged_verify_layout=kwargs["ragged_verify_layout"],
+            )
+            snapshots.append(forward_batch)
+            return forward_batch
+
+        snapshots = []
         with (
             mock.patch.object(dflash_info, "_is_npu", False),
             mock.patch(
                 "sglang.srt.speculative.spec_utils.prepare_mamba_track_for_verify"
             ) as prepare_track,
-            mock.patch.object(dflash_info.ForwardBatch, "init_new") as init_new,
+            mock.patch.object(dflash_info.ForwardBatch, "init_new", snapshot),
         ):
             executor.run_idle_participation(batch=batch, idle_layout=layout)
 
         prepare_track.assert_not_called()
-        runner.load_batch.assert_called_once_with(init_new.return_value)
+        (forward_batch,) = snapshots
+        runner.load_batch.assert_called_once_with(forward_batch)
         self.assertEqual(batch.forward_mode, ForwardMode.TARGET_VERIFY)
         self.assertEqual(batch.input_ids.numel(), layout.graph_num_tokens)
 
-        forward_batch = init_new.return_value
-        forward_batch.lora_ids = None
         # The same captured tier has four padded slots on the idle rank and
         # only two on a peer that owns two real requests.
         for spec_info, expected_padding in (
@@ -195,7 +231,7 @@ class TestDflashVerifyRunsMambaTrackHook(CustomTestCase):
             forward_batch.spec_info = spec_info
             replay_view = build_replay_fb_view(
                 forward_batch=forward_batch,
-                buffers=mock.MagicMock(),
+                buffers=buffers,
                 bs=4,
                 raw_bs=batch.seq_lens.numel(),
                 num_tokens=layout.graph_num_tokens,

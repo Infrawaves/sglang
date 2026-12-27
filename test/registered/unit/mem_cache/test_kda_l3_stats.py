@@ -7,6 +7,8 @@ from unittest import mock
 from sglang.srt.mem_cache import kda_l3_stats
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import make_cache
+from sglang.test.mooncake_fixtures import make_mooncake_store
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -164,16 +166,14 @@ class TestWriteGate(_RankCase):
 
     def _cache(self, log_rank):
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         if not log_rank:
             patcher = _logging_rank(False)
             patcher.start()
             self.addCleanup(patcher.stop)
         tracker = kda_l3_stats.KdaL3StatsTracker()
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache = make_cache(512)
         cache.kda_l3_stats = tracker
-        cache.tree_core = SimpleNamespace(page_size=512)
         cache.get_prefix_hash_values = mock.Mock(return_value=["p"] * 31)
         spec = SimpleNamespace(
             hash_value=["h"],
@@ -397,29 +397,27 @@ class TestNodeAggregate(unittest.TestCase):
         self.assertIn("cls=tail pos=512 prompt_len=1024 stored=exists node=1/2", cm.output[0])
 
     def test_aggregated_put_records_outcomes(self):
-        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-            MooncakeStore,
-        )
+        from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+
+        class Client:
+            def setup(self, *args, **kwargs):
+                return 0
+
+            def batch_is_exist(self, keys):
+                return [1, 0, 0]
+
+            def batch_put_from_multi_buffers(self, keys, ptrs, sizes, config):
+                return [0, -704]
 
         kda_l3_stats.configure_node_aggregate(self._node(1, 0))
-        store = MooncakeStore.__new__(MooncakeStore)
+        store = make_mooncake_store(Client)
         store.kda_node_aggregate = self._node(1, 0)
-        store.registered_pools = {PoolName.MAMBA: mock.Mock()}
-        store.registered_pools[PoolName.MAMBA].get_node_page_buffer_meta.return_value = (
-            [1],
-            [8],
-        )
-        store._object_layout = mock.Mock(
-            return_value=SimpleNamespace(keys=["t_p1", "t_p2", "t_p3"], objects_per_page=1)
-        )
-        store.request_context = mock.MagicMock()
-        store._request_context_from_extra_info = mock.Mock(return_value={})
-        store._can_use_group_semantics = mock.Mock(return_value=False)
-        store._supports_session_ids = False
-        store._record_io = mock.Mock()
-        store._batch_exist = mock.Mock(return_value=[1, 0, 0])
-        store._put_batch_zero_copy_impl = mock.Mock(return_value=[0, -704])
-        transfer = SimpleNamespace(name=PoolName.MAMBA, keys=["p1", "p2", "p3"])
+        store.registered_pools = {
+            PoolName.MAMBA: SimpleNamespace(
+                get_node_page_buffer_meta=lambda slots: ([1], [8]),
+            )
+        }
+        transfer = PoolTransfer(name=PoolName.MAMBA, keys=["p1", "p2", "p3"])
         with mock.patch.object(kda_l3_stats, "enabled", return_value=True):
             ok = store.batch_io_node_aggregated_mamba(
                 transfer, [[0, 1], [2, 3], [4, 5]], is_set=True

@@ -17,7 +17,6 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
-from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -29,15 +28,19 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
-from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     AsymmetricMHATokenToKVPoolHost,
     HiSparseMHATokenToKVPoolHost,
     MHATokenToKVPoolHost,
 )
-from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import (
+    cpu_host_memory,
+    make_controller,
+    make_mamba_host,
+    make_mla_host,
+)
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -70,10 +73,37 @@ def _ptr_key_from_tensor(ptrs: torch.Tensor) -> tuple[int, ...]:
     return tuple(int(ptr) for ptr in ptrs.cpu().tolist())
 
 
+@host_memory_budget_scope(1 << 20)
+def _mha_host(pool_type=MHATokenToKVPoolHost, *, layout="page_first"):
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    pool = MHATokenToKVPool(
+        size=7,
+        page_size=1,
+        dtype=torch.uint8,
+        head_num=1,
+        head_dim=4,
+        layer_num=3,
+        device="cpu",
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+    )
+    with cpu_host_memory():
+        return pool_type(
+            pool.get_device_pool_infos()[0].buffer_info,
+            host_to_device_ratio=1,
+            host_size=0,
+            page_size=1,
+            layout=layout,
+            pin_memory=False,
+            device_capacity_tokens=pool.size,
+            start_layer=0,
+            end_layer=pool.layer_num,
+        )
+
+
 def _host_group_stub(captured, *, can_use_write_back_jit: bool) -> SimpleNamespace:
     class FakeHostPool(MHATokenToKVPoolHost):
-        size_per_token = 2
-
         def backup_from_device_all_layer(
             self, device_pool, host_indices, device_indices, io_backend
         ):
@@ -82,7 +112,7 @@ def _host_group_stub(captured, *, can_use_write_back_jit: bool) -> SimpleNamespa
     entries = [
         PoolEntry(
             name=name,
-            host_pool=FakeHostPool.__new__(FakeHostPool),
+            host_pool=_mha_host(FakeHostPool),
             device_pool=None,
             layer_mapper=lambda layer_id: layer_id,
             is_primary_index_anchor=name == PoolName.KV,
@@ -246,7 +276,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
     def _hybrid_load_controller(self):
         entries = {}
         for name in (PoolName.KV, PoolName.SWA, PoolName.DRAFT):
-            host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
+            host_pool = _mha_host()
             host_pool.load_to_device_per_layer = mock.Mock()
             entries[name] = PoolEntry(
                 name=name,
@@ -254,14 +284,8 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 device_pool=object(),
                 layer_mapper=lambda layer_id: layer_id,
             )
-        controller = HybridCacheController.__new__(HybridCacheController)
-        controller.mem_pool_host = SimpleNamespace(
-            anchor_entry=entries[PoolName.KV], entry_map=entries
-        )
-        controller.mem_pool_device_allocator = object()
-        controller.kv_storage = None
-        controller.load_queue = []
-        return controller
+        group = SimpleNamespace(anchor_entry=entries[PoolName.KV], entry_map=entries)
+        return make_controller(HybridCacheController, host=group, page_size=1)
 
     def test_swa_restore_skips_only_empty_draft(self):
         for full_tokens in (0, 64):
@@ -337,15 +361,15 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         """Pipeline holding one staged span [2, 8) whose 4-slot trailing SWA
         window outruns the splice left by a device prefix of 6."""
         handle = CacheRequestHandle("r", 0)
-        pipeline = BufferModePipeline.__new__(BufferModePipeline)
-        pipeline._cache = mock.Mock(page_size=swa_page_size)
-        pipeline._cache.components = {}
-        pipeline._swa_component = SimpleNamespace(
+        cache = mock.Mock(page_size=swa_page_size)
+        cache.token_to_kv_pool_allocator = SimpleNamespace(size_full=128)
+        cache.components = {}
+        swa = SimpleNamespace(
             pool_name=PoolName.SWA,
             component_type=ComponentType.SWA,
             full_window_pages=1,
         )
-        pipeline._further_window_components = ()
+        pipeline = BufferModePipeline(cache, swa_component=swa, write_backlog_cap=128)
         pipeline._cache.cache_controller.mem_pool_host.entry_map = {
             PoolName.SWA: SimpleNamespace(
                 host_pool=SimpleNamespace(page_size=swa_page_size)
@@ -406,7 +430,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                     pipeline.release_staged_hold.assert_not_called()
 
     def test_l2_transfer_maps_global_layers(self):
-        host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
+        host_pool = _mha_host()
         host_pool.load_to_device_per_layer = mock.Mock()
         transfer = L2Transfer(
             host_pool=host_pool,
@@ -429,11 +453,8 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         )
 
     def test_packed_draft_load_is_flattened_into_l2_transfers(self):
-        host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
+        host_pool = _mha_host()
         host_pool.load_to_device_per_layer = mock.Mock()
-        controller = HybridCacheController.__new__(HybridCacheController)
-        controller.mla_host_read_only = False
-        controller.node_leader_broadcast = None
         entry = PoolEntry(
             name=PoolName.KV,
             host_pool=host_pool,
@@ -442,11 +463,10 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             is_primary_index_anchor=True,
             packed_draft_device_pools=(mock.sentinel.draft_device_pool,),
         )
-        controller.mem_pool_host = SimpleNamespace(
-            anchor_entry=entry,
-            entry_map={entry.name: entry},
+        group = SimpleNamespace(anchor_entry=entry, entry_map={entry.name: entry})
+        controller = make_controller(
+            HybridCacheController, host=group, page_size=1, transfer_layer_id_max=2
         )
-        controller.transfer_layer_id_max = 2
 
         self.assertEqual(
             len(controller._l2_transfers(_indices(0, 2), _indices(2, 4))), 1
@@ -509,9 +529,9 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             node_id=1,
             pool_transfers=[transfer],
         )
-        controller = HybridCacheController.__new__(HybridCacheController)
-        controller.io_backend = "kernel"
-        controller.mem_pool_host = host_group
+        controller = make_controller(
+            HybridCacheController, host=host_group, io_backend="kernel"
+        )
         controller.move_indices = mock.Mock(
             return_value=(mock.sentinel.host_indices, mock.sentinel.device_indices)
         )
@@ -565,9 +585,14 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             builds=True,
             pool_cls=MHATokenToKVPoolHost,
         ):
-            host = pool_cls.__new__(pool_cls)
-            host.layout, host.can_use_jit = layout, jit
-            host.page_size, host.element_dim, host.dtype = 64, 512, torch.bfloat16
+            # Quota selection uses only the load layout and kernel geometry.
+            geometry = SimpleNamespace(
+                layout=layout,
+                can_use_jit=jit,
+                page_size=64,
+                element_dim=512,
+                dtype=torch.bfloat16,
+            )
             with (
                 quota_env.override(quota),
                 mock.patch(f"{MHA_POOL_HOST_MODULE}._is_cuda", True),
@@ -580,7 +605,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                     return_value=True,
                 ),
             ):
-                return host._resolve_load_block_quota(), can_use
+                return pool_cls._resolve_load_block_quota(geometry), can_use
 
         quota, can_use = resolve(quota=8)
         self.assertEqual(quota, 8)
@@ -600,17 +625,9 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             resolve(quota=0)
 
     def test_mha_load_passes_its_block_quota_to_the_jit_load(self):
-        device_k = torch.zeros(8, 4, dtype=torch.uint8)
-        device_v = torch.zeros(8, 4, dtype=torch.uint8)
         for layout in ("layer_first", "page_first"):
-            host = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
-            host.target_layer_num = 1
-            host.device_k_buffers, host.device_v_buffers = (device_k,), (device_v,)
-            host.layout, host.can_use_jit, host.page_size = layout, True, 1
-            host.element_dim = 4
-            host.kv_buffer = torch.zeros(2, 8, 1, 1, 4, dtype=torch.uint8)
-            host.k_data_refs = [host.k_buffer.transpose(0, 1)[0]]
-            host.v_data_refs = [host.v_buffer.transpose(0, 1)[0]]
+            host = _mha_host(layout=layout)
+            host.can_use_jit = True
             host.load_block_quota = 6
             with mock.patch(
                 f"{MHA_POOL_HOST_MODULE}.jit_transfer_hicache_one_layer"
@@ -728,16 +745,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         """Read-only MLA pools must not reserve GPU memory for unused D2H staging."""
         for read_only in (False, True):
             with self.subTest(read_only=read_only):
-                host = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
-                host.host_buffer_read_only = read_only
-                host.layout = "page_first"
-                host.page_num = 4
-                host.page_size = 2
-                host.layer_num = 2
-                host.kv_cache_dim = 8
-                host.dtype = torch.uint8
-                host._layer_shard_enabled = False
-                host._transfer_device = torch.device("cpu")
+                host = make_mla_host(read_only=read_only)
                 with (
                     mock.patch(f"{MLA_POOL_HOST_MODULE}._is_cuda", True),
                     mock.patch(f"{MLA_POOL_HOST_MODULE}._is_npu", False),
@@ -767,41 +775,18 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         kv_cache_dim = 5
         host_indices = _indices(0, 4)
         device_indices = _indices(4, 8)
-        device_layers = [
-            (torch.arange(8 * kv_cache_dim, dtype=torch.uint8) + layer_id * 50)
-            .reshape(8, 1, kv_cache_dim)
-            .clone()
-            for layer_id in range(layer_num)
-        ]
+        host = make_mla_host(page_size=1, pages=8, width=kv_cache_dim)
+        device_layers = host.device_kv_buffers
+        for layer_id, layer in enumerate(device_layers):
+            layer[:8].copy_(
+                (
+                    torch.arange(8 * kv_cache_dim, dtype=torch.uint8) + layer_id * 50
+                ).reshape(8, 1, kv_cache_dim)
+            )
         expected = [layer[device_indices].clone() for layer in device_layers]
-        device_pool = SimpleNamespace(
-            layer_num=layer_num,
-            kv_buffer=device_layers,
-            data_ptrs=torch.tensor(
-                [layer.data_ptr() for layer in device_layers], dtype=torch.uint64
-            ),
-        )
-
-        host = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
-        host._is_dummy = False
-        host._layer_shard_enabled = False
-        host._target_layer_indices = tuple(range(layer_num))
-        host._host_layer_by_controller = {i: i for i in range(layer_num)}
-        host._buffer_index_by_layer = {i: i for i in range(layer_num)}
-        host.device_pool = device_pool
-        host.device_kv_buffers = tuple(device_layers)
-        host.device_data_ptrs = device_pool.data_ptrs
-        host.layout = "page_first"
-        host.page_size = 1
-        host.layer_num = layer_num
-        host.kv_cache_dim = kv_cache_dim
-        host.token_stride_size = kv_cache_dim
-        host.layout_dim = host.token_stride_size * layer_num
-        host.dtype = torch.uint8
+        device_pool = SimpleNamespace(layer_num=layer_num, kv_buffer=device_layers)
         host.can_use_jit = True
         host.can_use_write_back_jit = True
-        host.kv_buffer = torch.zeros(8, layer_num, 1, kv_cache_dim, dtype=torch.uint8)
-        host.data_refs = [host.kv_buffer.transpose(0, 1)[i] for i in range(layer_num)]
         host.staging_buffer = torch.empty(
             4, layer_num, 1, kv_cache_dim, dtype=torch.uint8
         )
@@ -866,19 +851,9 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         expected_temporal = device_pool.mamba_cache.temporal[:, device_indices].clone()
         expected_conv = device_pool.mamba_cache.conv[0][:, device_indices].clone()
 
-        host = MambaPoolHost.__new__(MambaPoolHost)
-        host.buffer_info = MambaStateBufferInfo(
-            temporal=device_pool.mamba_cache.temporal,
-            conv=tuple(device_pool.mamba_cache.conv),
+        host = make_mamba_host(
+            temporal=device_pool.mamba_cache.temporal, conv=device_pool.mamba_cache.conv
         )
-        host.layout = "page_first"
-        host.num_mamba_layers = num_layers
-        host.device_pool = SimpleNamespace(device="cpu")
-        host.temporal_buffer = torch.zeros(8, num_layers, 1, 3, dtype=torch.uint8)
-        host.conv_buffer = [
-            torch.zeros(8, num_layers, 1, 2, dtype=torch.uint8),
-        ]
-        host.conv_state_shapes = [(2,)]
         host.temporal_staging_buffer = torch.empty(
             4, num_layers, 1, 3, dtype=torch.uint8
         )
@@ -957,23 +932,11 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         expected_temporal = device_pool.mamba_cache.temporal[:, device_indices].clone()
         expected_conv = device_pool.mamba_cache.conv[0][:, device_indices].clone()
 
-        host = MambaPoolHost.__new__(MambaPoolHost)
-        host.buffer_info = MambaStateBufferInfo(
+        host = make_mamba_host(
             temporal=device_pool.mamba_cache.temporal,
-            conv=tuple(device_pool.mamba_cache.conv),
+            conv=device_pool.mamba_cache.conv,
+            layout="page_first_direct",
         )
-        host.layout = "page_first_direct"
-        host.num_mamba_layers = num_layers
-        host.temporal_state_elem_size = 3
-        host.temporal_buffer = torch.zeros(8, num_layers, 1, 3, dtype=torch.float32)
-        host.conv_state_shapes = [(2,)]
-        host.conv_buffer = [torch.zeros(8, num_layers, 1, 2, dtype=torch.bfloat16)]
-        host.temporal_staging_buffer = None
-        host.conv_staging_buffers = [None]
-        host._temporal_can_use_jit = False
-        host._conv_can_use_jit = [False]
-        host.temporal_device_ptrs = torch.empty(0, dtype=torch.uint64)
-        host.conv_device_ptrs = [torch.empty(0, dtype=torch.uint64)]
 
         def copy_to_host(
             *, device_states, host_states, device_indices, host_indices, impl
@@ -1048,8 +1011,11 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
     def test_write_back_jit_hybrid_write_keeps_extra_host_indices_on_cpu(self):
         captured = []
 
-        controller = HybridCacheController.__new__(HybridCacheController)
-        controller.mla_host_read_only = False
+        controller = make_controller(
+            HybridCacheController,
+            host=_host_group_stub(captured, can_use_write_back_jit=True),
+            io_backend="kernel",
+        )
         controller.write_queue = [
             CacheOperation(
                 host_indices=_indices(0, 4),
@@ -1064,15 +1030,6 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 ],
             )
         ]
-        controller.io_backend = "kernel"
-        controller.mem_pool_host = _host_group_stub(
-            captured, can_use_write_back_jit=True
-        )
-        controller.mem_pool_device = None
-        controller.mem_pool_device_allocator = mock.Mock()
-        controller.kv_storage = None
-        controller.ack_write_queue = []
-        controller.write_fence_stream = None
         controller.move_hybrid_indices = mock.Mock(
             side_effect=AssertionError(
                 "write-back JIT kernel write should not move indices"
@@ -1099,18 +1056,12 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 )
             ],
         )
-        controller = HybridCacheController.__new__(HybridCacheController)
-        controller.mla_host_read_only = False
-        controller.kv_storage = None
-        controller.write_queue = [op]
-        controller.io_backend = "kernel"
-        controller.mem_pool_host = _host_group_stub(
-            captured, can_use_write_back_jit=False
+        controller = make_controller(
+            HybridCacheController,
+            host=_host_group_stub(captured, can_use_write_back_jit=False),
+            io_backend="kernel",
         )
-        controller.mem_pool_device = None
-        controller.mem_pool_device_allocator = mock.Mock()
-        controller.ack_write_queue = []
-        controller.write_fence_stream = None
+        controller.write_queue = [op]
         controller.move_hybrid_indices = mock.Mock(
             return_value=(op.host_indices, op.device_indices, op.pool_transfers)
         )
@@ -1152,11 +1103,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             ):
                 captured.append((host_indices, device_indices))
 
-        controller = HybridCacheController.__new__(HybridCacheController)
-        controller.mla_host_read_only = False
-        controller.write_queue = []
-        controller.io_backend = "kernel"
-        controller.mem_pool_host = HostPoolGroup(
+        group = HostPoolGroup(
             [
                 PoolEntry(
                     name=PoolName.KV,
@@ -1167,11 +1114,9 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 )
             ]
         )
-        controller.mem_pool_device = None
-        controller.mem_pool_device_allocator = mock.Mock()
-        controller.kv_storage = None
-        controller.ack_write_queue = []
-        controller.write_fence_stream = None
+        controller = make_controller(
+            HybridCacheController, host=group, page_size=4, io_backend="kernel"
+        )
         with mock.patch.object(transfer_module, "device_module", _FakeDeviceModule):
             controller.l2_transfer_engine = L2TransferEngine("kernel")
         return controller
@@ -1231,16 +1176,16 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         captured = {}
 
         class FakeHostPool(MHATokenToKVPoolHost):
-            layout = "page_first"
-            can_use_write_back_jit = True
-            size_per_token = 2
-
             def backup_from_device_all_layer(
                 self, device_pool, host_indices, device_indices, io_backend
             ):
                 captured["host_indices"] = host_indices
 
-        controller = HiCacheController.__new__(HiCacheController)
+        host = _mha_host(FakeHostPool)
+        host.can_use_write_back_jit = True
+        controller = make_controller(
+            HiCacheController, host=host, page_size=1, io_backend="kernel"
+        )
         controller.write_queue = [
             CacheOperation(
                 host_indices=_indices(0, 4),
@@ -1248,14 +1193,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 node_id=1,
             )
         ]
-        controller.io_backend = "kernel"
-        controller.mem_pool_host = FakeHostPool.__new__(FakeHostPool)
-        controller.mem_pool_device = None
-        controller.mem_pool_device_allocator = mock.Mock()
-        controller.kv_storage = None
         controller.device = "cuda"
-        controller.ack_write_queue = []
-        controller.write_fence_stream = None
         controller.move_indices = mock.Mock(
             side_effect=AssertionError(
                 "write-back JIT kernel write should not move indices"

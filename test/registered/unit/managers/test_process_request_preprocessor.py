@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -117,7 +118,11 @@ class K3ToolServingChat(OpenAIServingChat):
         self.tool_call_parser = "kimi_k3"
 
 
-class FailingTokenizerManager(TokenizerManager):
+class FailingTokenizerManager:
+    def __init__(self, parent):
+        self.server_args = parent.server_args
+        self.tokenizer = parent.tokenizer
+
     @classmethod
     def create_for_request_preprocessing(cls, server_args):
         raise RuntimeError("tokenizer unavailable in this test")
@@ -258,17 +263,21 @@ class TestHelpers(CustomTestCase):
 
     def test_convert_before_ready_warns_once_and_declines(self):
         class Opted:
-            pass
+            supports_process_preprocessing = True
 
         class NotOpted:
             pass
 
-        pre = prp.ProcessRequestPreprocessor.__new__(prp.ProcessRequestPreprocessor)
-        pre._pool = object()  # started, warmup not finished
-        pre._ready = False
-        pre._disabled_reason = None
-        pre._handler_classes = (Opted,)
-        pre._warned = set()
+        # Hold the worker's warmup future pending throughout all three calls.
+        with mock.patch.object(prp, "ProcessPoolExecutor", autospec=True) as pool:
+            pool.return_value.submit.return_value = Future()
+            pre = prp.ProcessRequestPreprocessor(
+                tokenizer_manager=SimpleNamespace(server_args=None, tokenizer=None),
+                template_manager=None,
+                handler_classes=(Opted,),
+                num_processes=1,
+            )
+        self.addCleanup(pre.shutdown)
 
         async def convert_all():
             return [
@@ -1138,9 +1147,7 @@ class TestProcessRequestPreprocessorEndToEnd(CustomTestCase):
                 self.fail("preprocessor did not exit after child initialization failed")
 
     def _check_child_init_failure(self):
-        manager = FailingTokenizerManager.__new__(FailingTokenizerManager)
-        manager.server_args = self.tokenizer_manager.server_args
-        manager.tokenizer = self.tokenizer_manager.tokenizer
+        manager = FailingTokenizerManager(self.tokenizer_manager)
         preprocessor = self._start(manager, self.template_manager)
         try:
             self.assertTrue(_wait(lambda: preprocessor._disabled_reason is not None))

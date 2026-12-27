@@ -1,4 +1,5 @@
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -9,6 +10,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.spec_info import SpecInputType, SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -131,9 +133,23 @@ class TestMlpSyncHybridTargetVerify(CustomTestCase):
         self.assertEqual(batch.batch_size, 0)
         self.assertEqual(batch.input_ids.numel(), 0)
         self.assertEqual(batch.global_dp_buffer_len, 8)
-        runner = EagerRunner.__new__(EagerRunner)
-        runner.model_runner = MagicMock(device_timer=None)
-        runner.model_runner._pp_kwargs.return_value = {}
+        model_runner = SimpleNamespace(
+            device="cpu",
+            device_timer=None,
+            model_context=nullcontext,
+            server_args=SimpleNamespace(),
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            is_draft_worker=False,
+            decode_num_tokens_per_req=lambda **kwargs: 8,
+            max_running_requests=4,
+            max_total_num_tokens=32,
+            model_config=SimpleNamespace(is_encoder_decoder=False),
+            attn_backend=SimpleNamespace(init_forward_metadata=MagicMock()),
+            model=SimpleNamespace(forward=MagicMock()),
+            _pp_kwargs=lambda *args: {},
+        )
+        with get_context().override_server_args(speculative_num_draft_tokens=8):
+            runner = EagerRunner(model_runner, run_warmup=False)
         with forward_context(
             ForwardContext(attn_backend=runner.model_runner.attn_backend)
         ):

@@ -15,6 +15,7 @@ import test_register_to_bootstrap as bootstrap_tests
 from disagg_test_utils import (
     complete_receiver_setup,
     make_decode_kv_manager,
+    make_mooncake_manager,
     prefill_info_stub,
 )
 
@@ -25,13 +26,10 @@ from sglang.srt.disaggregation.common.conn import (
     ParallelInfoState,
 )
 from sglang.srt.disaggregation.common.header import TransportId, WireCodec
-from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVReceiver,
 )
-from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -301,19 +299,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             ("page", 2),
         ):
             with self.subTest(layout=layout, transport_ver=version):
-                manager = object.__new__(MooncakeKVManager)
-                manager.connection_lock = threading.Lock()
-                manager.connection_pool = {}
-                manager._init_decode_handshake_state()
-                self.addCleanup(manager._bootstrap_executor.shutdown, wait=True)
-                self.addCleanup(manager._parallel_info_executor.shutdown, wait=True)
-                manager.request_status = {}
-                manager.required_prefill_response_num_table = {}
-                manager.prefill_response_tracker = {}
-                manager.addr_to_rooms_tracker = {bootstrap_addr: set()}
-                manager._deferred_ack_targets = {}
-                manager._deferred_ack_poisoned_rooms = set()
-                manager._staging_outstanding = {}
+                manager = make_mooncake_manager(decode_for=self)
                 manager.kv_args = SimpleNamespace(
                     kv_data_ptrs=[4096],
                     aux_data_ptrs=[],
@@ -406,12 +392,7 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
                     self.assertIsNone(old.num_draft_entries)
 
     def test_prefill_registers_decode_layout_and_validates_geometry(self):
-        manager = object.__new__(MooncakeKVManager)
-        manager.dcp_kv_layout = "token"
-        manager.disaggregation_mode = DisaggregationMode.PREFILL
-        manager.server_args = SimpleNamespace(enable_pd_role_switch=False)
-        manager._worker_threads = []
-        manager._stopped = False
+        manager = make_mooncake_manager()
         manager.kv_args = SimpleNamespace(
             page_size=4,
             num_draft_entries=0,
@@ -422,24 +403,10 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         )
         manager.dcp_size = 1
         manager.is_mla_backend = True
-        manager.is_hybrid_mla_backend = False
-        manager.decode_kv_args_table = {}
-        manager._peers = {}
-        manager.transport = MooncakeTransport(engine=MagicMock())
-        manager.failed_session_probes = {}
-        manager.enable_deferred_decode_kv_release = True
-        manager._deferred_ack_targets = {}
-        manager._deferred_ack_poisoned_rooms = set()
-        manager._staging_outstanding = {}
-        manager.transfer_infos = {}
-        manager.local_ip = "127.0.0.1"
         manager.rank_port = 30000
         manager._send_multipart_locked = MagicMock()
-        manager.session_lock = threading.Lock()
         manager.failed_sessions = {"session"}
         manager.session_failures = {"session": 1}
-        manager.state_layout_rejections = {}
-        manager.state_strides_validated = set()
         manager._init_dcp_pack_buffers_once = MagicMock()
         # Legacy K31 page registration without the trailing U draft fields.
         message = [
@@ -468,12 +435,6 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             b"page",
         ]
 
-        manager.request_status = {}
-        manager.req_to_decode_prefix_len = {}
-        manager.failure_records = {}
-        manager.failure_lock = threading.Lock()
-        manager._transfer_lifetime = TransferLifetimeTracker()
-        manager._abort_drain_lock = threading.RLock()
         manager._prefill_unique_rank = lambda: 0
         manager._kv_replica_factor = 1
 

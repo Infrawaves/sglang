@@ -6,8 +6,6 @@ import asyncio
 import base64
 import errno
 import io
-import itertools
-import threading
 from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -24,14 +22,10 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.encoder.preprocessor import (  # noqa: E402
-    EncoderPreprocessor,
-)
+from sglang.srt.configs.kimi_k3 import KimiK31Config  # noqa: E402
 from sglang.srt.disaggregation.encoder.receiver import (  # noqa: E402
     EncodeItemSpec,
-    EncoderBootstrapServer,
     EncoderItemError,
-    MMReceiverHTTP,
     extract_original_req_id,
 )
 from sglang.srt.disaggregation.encoder.runtime import (  # noqa: E402
@@ -45,7 +39,6 @@ from sglang.srt.disaggregation.encoder.server import (  # noqa: E402
     BadRequestError,
     EncoderCancelledError,
     InternalError,
-    MMEncoder,
     MMError,
     _build_mm_aux_data,
 )
@@ -60,28 +53,29 @@ from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalDataItem,
     MultimodalInputs,
 )
-from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
-    ReqState,
-    TokenizerManager,
-)
-from sglang.srt.multimodal.encoder_preprocessing import (  # noqa: E402
-    EncoderMediaProcessorConfig,
-)
+from sglang.srt.managers.tokenizer_manager import ReqState  # noqa: E402
 from sglang.srt.multimodal.kimi_k3_image_processing import (  # noqa: E402
     kimi_k3_media_proc_cfg_hash,
     prepare_kimi_k3_encoder_inputs,
 )
+from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     CudaIpcTensorTransportProxy,
 )
-from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
-from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_vmm import (  # noqa: E402
     CudaVmmFeatureTransport,
+)
+from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
+from sglang.srt.server_args import ServerArgs  # noqa: E402
+from sglang.test.encoder_fixtures import (  # noqa: E402
+    make_bootstrap,
+    make_encoder,
+    make_preprocessor,
+    make_receiver,
+    make_tokenizer_manager,
 )
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
@@ -357,13 +351,8 @@ def test_kimi_k31_model_type_parity_across_encoder():
         "original_image_sizes": [[28, 28]],
     }
 
-    preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
-    preproc.model_type = "kimi_k31"
-    preproc.model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(
-            vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
-        )
-    )
+    enc = make_encoder(config_cls=KimiK31Config)
+    preproc = enc.preprocessor
     assert preproc.get_num_tokens([4, 2, 4], Modality.VIDEO) == 2
     assert preproc._grid_count_per_leaf(
         [{"video_chunks": [{"chunk_idx": 0}, {"chunk_idx": 1}]}], Modality.VIDEO
@@ -373,10 +362,6 @@ def test_kimi_k31_model_type_parity_across_encoder():
         Modality.IMAGE,
     ).tolist() == [[1, 4, 4]]
 
-    enc = MMEncoder.__new__(MMEncoder)
-    enc.model_type = "kimi_k31"
-    enc.cache_namespace = "ns"
-    enc.preprocessor = preproc
     feats = torch.zeros(8, 3, 14, 14)
     grids = torch.tensor([[1, 2, 2], [1, 2, 2]], dtype=torch.int64)
     prep_res = SimpleNamespace(
@@ -481,16 +466,13 @@ def test_materialize_images_epd_reraises_cancelled_error_with_local_fallback():
                 req_input,
                 ticket=1,
             )
-            tm = object.__new__(TokenizerManager)
+            tm = make_tokenizer_manager()
             tm.disaggregation_mode = DisaggregationMode.PREFILL
             tm.mm_processor = proc
             tm.mm_receiver = Mock()
             tm.mm_receiver.encode_and_recv_items = AsyncMock(
                 return_value=[asyncio.CancelledError()]
             )
-            tm.enable_trace = False
-            tm.enable_metrics = False
-            tm.rid_to_state = {}
             proc.materialize_images_async = AsyncMock()
 
             with pytest.raises(asyncio.CancelledError):
@@ -547,18 +529,13 @@ def test_epd_sync_path_for_non_demand_request_and_adaptive_local_bypass():
     async def run():
         proc = _make_k3_processor(language_only=True)
         try:
-            tm = object.__new__(TokenizerManager)
+            tm = make_tokenizer_manager()
             tm.disaggregation_mode = DisaggregationMode.NULL
             tm.mm_processor = proc
             tm.mm_receiver = Mock()
             tm.mm_receiver.encode_and_recv_items = AsyncMock()
             tm.mm_receiver.recv_mm_data = AsyncMock(return_value=None)
-            tm.enable_trace = False
-            tm.enable_metrics = False
             tm.max_req_input_len = 4096
-            tm.rid_to_state = {}
-            tm._mm_demand_supported = None
-            tm._mm_demand_tickets = itertools.count(1)
             tm.model_config = SimpleNamespace(
                 hf_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
             )
@@ -665,7 +642,6 @@ def test_vmm_and_mixed_precomputed_fixes():
     assert item.precomputed_embeddings is None
 
     # 3. CudaVmmFeatureTransport.wrap_items packs feature and precomputed separately.
-    transport = object.__new__(CudaVmmFeatureTransport)
     packed_groups: list[list[torch.Tensor]] = []
 
     class _FakePool:
@@ -676,7 +652,9 @@ def test_vmm_and_mixed_precomputed_fixes():
         def wrap_tensor(self, tensor):
             return SimpleNamespace(single=tensor.shape)
 
-    transport.pool = _FakePool()
+        def shutdown(self):
+            pass
+
     f0, f1 = torch.ones(2, 2), torch.ones(2, 2)
     p0, p1 = torch.ones(3, 4), torch.ones(3, 4)
     items = [
@@ -685,7 +663,17 @@ def test_vmm_and_mixed_precomputed_fixes():
         MultimodalDataItem(modality=Modality.IMAGE, feature=f1),
         MultimodalDataItem(modality=Modality.IMAGE, precomputed_embeddings=p1),
     ]
-    transport.wrap_items(items)
+    from sglang.srt.runtime_context import get_context
+
+    with (
+        get_context().override_server_args(mm_feature_transport="cuda_vmm") as args,
+        patch.object(CudaVmmFeatureTransport, "pool_class", return_value=_FakePool()),
+    ):
+        transport = CudaVmmFeatureTransport(args, mm_processor=object())
+        try:
+            transport.wrap_items(items)
+        finally:
+            transport.shutdown()
     assert len(packed_groups) == 2
     assert len(packed_groups[0]) == 2 and all(t.shape == (2, 2) for t in packed_groups[0])
     assert len(packed_groups[1]) == 2 and all(t.shape == (3, 4) for t in packed_groups[1])
@@ -775,27 +763,13 @@ def test_k3_video_env_overrides_applied_on_e_and_reflected_in_cfg_hash():
     changed_cfg = dict(_MEDIA_PROC_CFG, sample_fps=2.0)
     assert kimi_k3_media_proc_cfg_hash(changed_cfg) != base_hash
 
-    preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
-    preproc.model_type = "kimi_k31"
     fake_img_proc = SimpleNamespace(media_proc_cfg=dict(_MEDIA_PROC_CFG))
     with (
         envs.SGLANG_K3_VIDEO_SAMPLE_FPS.override(2.0),
         envs.SGLANG_K3_VIDEO_MAX_NUM_FRAMES.override(128),
         envs.SGLANG_K3_VIDEO_IN_PATCH_LIMIT.override(2048),
-        patch("transformers.AutoImageProcessor.from_pretrained", return_value=fake_img_proc),
-        patch("transformers.AutoVideoProcessor.from_pretrained", return_value=None),
-        patch(
-            "sglang.srt.disaggregation.encoder.preprocessor.AutoProcessor.from_pretrained",
-            side_effect=RuntimeError("no audio"),
-        ),
-        patch(
-            "sglang.srt.disaggregation.encoder.preprocessor.get_mm",
-            return_value=SimpleNamespace(image_processor_backend="auto"),
-        ),
-        patch("sglang.srt.disaggregation.encoder.preprocessor.get_serving"),
-        patch("sglang.srt.disaggregation.encoder.preprocessor.get_model"),
     ):
-        preproc._load_mm_processor(server_args=SimpleNamespace())
+        preproc = make_preprocessor(KimiK31Config, image_processor=fake_img_proc)
 
     assert preproc.image_processor.media_proc_cfg["sample_fps"] == 2.0
     assert preproc.image_processor.media_proc_cfg["max_num_frames_each_video"] == 128
@@ -810,9 +784,7 @@ def test_k3_video_env_overrides_applied_on_e_and_reflected_in_cfg_hash():
 
 def test_tokenizer_recv_loop_recovers_on_fatal_zmq_error_and_bootstrap_safety():
     async def run():
-        receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
-        receiver._active_parts = {}
-        receiver._dropped_stale_embeddings = 0
+        receiver = make_receiver()
         fut = asyncio.get_running_loop().create_future()
         receiver._active_parts["p1"] = fut
         fake_sock = SimpleNamespace(
@@ -839,13 +811,7 @@ def test_tokenizer_recv_loop_recovers_on_fatal_zmq_error_and_bootstrap_safety():
     asyncio.run(run())
 
     # Bootstrap URL normalization and no eviction when health_check_interval <= 0.
-    bs = object.__new__(EncoderBootstrapServer)
-    bs._urls = []
-    bs._lock = threading.Lock()
-    bs._health_fail_counts = {}
-    bs._evicted_urls = {}
-    bs._req_fail_timestamps = {}
-    bs._health_check_interval = 0.0
+    bs = make_bootstrap([], health_check_interval=0.0)
     assert bs.register("http://e1:8000/") is True
     assert bs.list_urls() == ["http://e1:8000"]
     with envs.SGLANG_ENCODER_FAIL_EVICT_THRESHOLD.override(1):
@@ -855,7 +821,7 @@ def test_tokenizer_recv_loop_recovers_on_fatal_zmq_error_and_bootstrap_safety():
 
 def test_abort_request_cancels_active_mm_demand_tasks():
     async def run():
-        tm = object.__new__(TokenizerManager)
+        tm = make_tokenizer_manager()
         tm.rid_to_state = {
             "rid-1": ReqState(
                 out_list=[],
@@ -865,10 +831,7 @@ def test_abort_request_cancels_active_mm_demand_tasks():
                 time_stats=None,
             )
         }
-        tm._mm_demand_tasks = set()
-        tm._mm_demand_tasks_by_rid = {}
         tm._dispatch_to_scheduler = Mock()
-        tm.enable_metrics = False
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
@@ -972,9 +935,7 @@ def test_image_cfg_hash_mismatch_is_500_and_malformed_content_hash_is_400():
         )
 
     # Malformed content_hash in EncoderPreprocessor._load_single_item -> BadRequestError (400).
-    preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
-    preproc.use_image_processor_gpu = False
-    preproc.encoder_media_processor_config = EncoderMediaProcessorConfig()
+    preproc = make_preprocessor()
     with pytest.raises(BadRequestError):
         preproc._load_single_item(
             {"bytes": _png_bytes(), "content_hash": "not-a-valid-sha256"},
@@ -988,9 +949,7 @@ def test_two_p_instances_same_rid_generate_distinct_epd_req_keys():
     async def run():
         seen_keys: list[str] = []
         for idx in range(2):
-            tm = object.__new__(TokenizerManager)
-            tm.enable_trace = False
-            tm.rid_to_state = {}
+            tm = make_tokenizer_manager()
             tm.mm_processor = SimpleNamespace(
                 mm_tokens=SimpleNamespace(image_token_id=1),
                 media_proc_cfg_hash=lambda: "sha256:cfg",
@@ -1036,6 +995,21 @@ def test_two_p_instances_same_rid_generate_distinct_epd_req_keys():
     asyncio.run(run())
 
 
+def _ipc_proxy(generation=1, *, pool_handle=(b"pool", 0), ready=64, ack=128):
+    data = torch.zeros(1)
+    return CudaIpcTensorTransportProxy(
+        data=data,
+        info_data=data,
+        pool_ipc_handle=pool_handle,
+        pool_byte_offset=0,
+        ready_byte_offset=ready,
+        ack_byte_offset=ack,
+        generation=generation,
+        total_consumer_count=1,
+        use_pool_handle_cache=False,
+    )
+
+
 @pytest.mark.parametrize("cancel_during_cleanup", [False, True])
 def test_partial_early_fallback_error_releases_completed_cuda_ipc_proxies(
     cancel_during_cleanup,
@@ -1043,25 +1017,12 @@ def test_partial_early_fallback_error_releases_completed_cuda_ipc_proxies(
     """#08: Completed early fallback items are released when a sibling raises 400."""
 
     async def run():
-        from sglang.srt.multimodal.transport.cuda_ipc import (
-            CudaIpcTensorTransportProxy,
-        )
-
-        proxy = object.__new__(CudaIpcTensorTransportProxy)
-        proxy.proxy_state = {
-            "ipc_extra": {"pool_handle": (b"pool", 0)},
-        }
-        proxy.ready_byte_offset = 64
-        proxy.ack_byte_offset = 128
-        proxy.generation = 1
+        proxy = _ipc_proxy()
 
         cancelled_proxies: list[object] = []
         pool = SimpleNamespace(cancel_proxy=cancelled_proxies.append)
 
-        tm = object.__new__(TokenizerManager)
-        tm.enable_trace = False
-        tm.enable_metrics = False
-        tm.rid_to_state = {}
+        tm = make_tokenizer_manager()
         tm._epd_local_fallback_enabled = lambda: True
 
         draining = asyncio.Event()
@@ -1146,25 +1107,12 @@ def test_mixed_media_local_fallback_video_error_cancels_image_cuda_ipc_proxy():
     """R05: When image succeeds and video fails during mixed local fallback, image proxy is cancelled."""
 
     async def run():
-        from sglang.srt.multimodal.transport.cuda_ipc import (
-            CudaIpcTensorTransportProxy,
-        )
-
-        proxy = object.__new__(CudaIpcTensorTransportProxy)
-        proxy.proxy_state = {
-            "ipc_extra": {"pool_handle": (b"pool", 0)},
-        }
-        proxy.ready_byte_offset = 64
-        proxy.ack_byte_offset = 128
-        proxy.generation = 1
+        proxy = _ipc_proxy()
 
         cancelled_proxies: list[object] = []
         pool = SimpleNamespace(cancel_proxy=cancelled_proxies.append)
 
-        tm = object.__new__(TokenizerManager)
-        tm.enable_trace = False
-        tm.enable_metrics = False
-        tm.rid_to_state = {}
+        tm = make_tokenizer_manager()
         tm._epd_local_fallback_enabled = lambda: True
 
         async def _materialize_images(demand, indices):
@@ -1227,8 +1175,7 @@ def test_decode_metadata_only_skips_remote_encoder_dispatch():
     """#09: Eligible PD decode request uses process_mm_metadata_only_async before E."""
 
     async def run():
-        tm = object.__new__(TokenizerManager)
-        tm.init_running_status()
+        tm = make_tokenizer_manager()
         tm._drop_decode_mm_features = True
         tm._mm_demand_enabled = True
         tm._mm_demand_supported = True
@@ -1290,27 +1237,20 @@ def test_cuda_ipc_proxies_released_on_demand_gone_cancel_and_sync_validation():
     1) the request finishes while _materialize_images is running (_MMDemandGone),
     2) the parent _materialize_images task is cancelled, or
     3) synchronous validation fails in _materialize_images or _tokenize_one_request."""
-    from sglang.srt.managers.mm_utils import CudaIpcTensorTransportProxy
     from sglang.srt.multimodal.processors.base_processor import (
         MultimodalDataItem,
         MultimodalProcessorOutput,
     )
 
     def _make_proxy(tag: int) -> CudaIpcTensorTransportProxy:
-        proxy = object.__new__(CudaIpcTensorTransportProxy)
-        proxy.proxy_state = {"ipc_extra": {"pool_handle": ("pool", tag)}}
-        proxy.ready_byte_offset = 0
-        proxy.ack_byte_offset = 8
-        proxy.generation = tag
-        return proxy
+        return _ipc_proxy(tag, pool_handle=("pool", tag), ready=0, ack=8)
 
     async def run():
         cancelled: list[CudaIpcTensorTransportProxy] = []
         pool = SimpleNamespace(cancel_proxy=lambda p: cancelled.append(p))
 
         # --- Case 1: _MMDemandGone after _materialize_images_epd returns ---
-        tm = object.__new__(TokenizerManager)
-        tm.init_running_status()
+        tm = make_tokenizer_manager()
         tm._epd_demand_enabled = lambda: True
         tm.send_to_scheduler = SimpleNamespace(send_pyobj=Mock())
         tm._dispatch_to_scheduler = Mock(return_value=None)
@@ -1408,6 +1348,21 @@ def test_cuda_ipc_proxies_released_on_demand_gone_cancel_and_sync_validation():
     asyncio.run(run())
 
 
+class _OnePromptBatch(GenerateReqInput):
+    def __getitem__(self, idx):
+        assert idx == 0
+        return super().__getitem__(idx)
+
+
+def _parallel_request(tm):
+    req = _OnePromptBatch(
+        input_ids=[1, 2, 3], rid=["init-rid"], sampling_params={"n": 2}
+    )
+    req.normalize_batch_and_arguments()
+    tm._init_req_state(req)
+    return req
+
+
 def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases():
     """R4-R01: Parallel sampling (n=2) under cuda_ipc must give warmup and each
     sample an independent active lease/generation so recycling warmup's slice
@@ -1416,7 +1371,6 @@ def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases():
         MultimodalDataItem,
         MultimodalProcessorOutput,
     )
-    from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.multimodal.modality import Modality
     from sglang.srt.multimodal.processors.base_processor import _DEFER_CUDA_IPC_WRAP
     from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
@@ -1459,36 +1413,10 @@ def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases():
             self.active_gens.discard(proxy.generation)
             self.cancelled_gens.append(proxy.generation)
 
-    class _FakeReqObj:
-        def __init__(self, rid: str, n: int = 2):
-            self.rid = rid
-            self.batch_size = 1
-            self.parallel_sample_num = n
-            self.is_single = False
-            self.stream = False
-            self.lora_path = None
-            self.lora_id = None
-            self.cache_ttl_seconds = None
-            self.cache_user_id = None
-            self.cache_required = False
-            self.return_prompt_token_ids = False
-            self._counter = 0
-
-        def __getitem__(self, idx: int):
-            assert idx == 0
-            return self
-
-        def regenerate_rid(self) -> str:
-            self._counter += 1
-            self.rid = f"sub-{self._counter}"
-            return self.rid
-
     async def _run_case(pre_wrapped: bool):
         pool = _FakePool()
         dispatched_gens: list[int] = []
-        tm = object.__new__(TokenizerManager)
-        tm.rid_to_state = {}
-        tm.encoder_dispatch_ready = {}
+        tm = make_tokenizer_manager()
         tm.mm_processor = SimpleNamespace(
             cudaipc_mmfeature_pool=pool,
             use_cuda_ipc=True,
@@ -1497,16 +1425,6 @@ def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases():
                 for it in items
             ],
         )
-
-        def _init_req_state(req_obj):
-            tm.rid_to_state[req_obj.rid] = SimpleNamespace(
-                lora_released=False,
-                cache_physical_ttl_seconds=None,
-                time_stats=SimpleNamespace(set_finished_time=lambda: None),
-                dispatched=False,
-            )
-
-        tm._init_req_state = _init_req_state
 
         seen_defer_flag = []
 
@@ -1556,8 +1474,7 @@ def test_r01_parallel_sampling_acquires_independent_cuda_ipc_leases():
         tm._send_with_disconnect_monitor = _fake_send_monitor
         tm._wait_one_response = _fake_wait_one
 
-        req_obj = _FakeReqObj("init-rid", n=2)
-        tm._init_req_state(req_obj)
+        req_obj = _parallel_request(tm)
         request_states = {"init-rid": tm.rid_to_state["init-rid"]}
 
         outputs = []
@@ -1584,18 +1501,23 @@ def test_r03_vmm_cancel_preserves_slices_for_background_rollback():
         MultimodalDataItem,
         MultimodalProcessorOutput,
     )
-    from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.multimodal.modality import Modality
     from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmTensorTransportProxy
 
-    vmm_proxy = object.__new__(CudaVmmTensorTransportProxy)
-    vmm_proxy.ready_byte_offset = 0
-    vmm_proxy.ack_byte_offset = 4
-    vmm_proxy.generation = 1
-    vmm_proxy.proxy_state = {"ipc_extra": {"pool_handle": (0, 99)}}
+    vmm_proxy = CudaVmmTensorTransportProxy(
+        fabric_handle=b"pool",
+        posix_socket_path=None,
+        allocation_size=4096,
+        data_offset=256,
+        data_nbytes=4,
+        control_offset=0,
+        consumer_count=1,
+        shape=(1,),
+        dtype=torch.float32,
+    )
 
     cancelled_ipc = []
-    tm = object.__new__(TokenizerManager)
+    tm = make_tokenizer_manager()
     tm.mm_processor = SimpleNamespace(
         cudaipc_mmfeature_pool=SimpleNamespace(
             cancel_proxy=lambda p: cancelled_ipc.append(p)
@@ -1622,24 +1544,15 @@ def test_r04_early_fallback_cancel_between_completion_and_await_cancels_proxy():
         MultimodalDataItem,
         MultimodalProcessorOutput,
     )
-    from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.multimodal.modality import Modality
-    from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
-
-    class _FakeProxy(CudaIpcTensorTransportProxy):
-        def __init__(self, gen: int):
-            self.ready_byte_offset = 0
-            self.ack_byte_offset = 4
-            self.generation = gen
-            self.proxy_state = {"ipc_extra": {"pool_handle": (0, gen)}}
 
     async def run():
         cancelled = []
-        proxy = _FakeProxy(7)
+        proxy = _ipc_proxy(7, pool_handle=(0, 7), ready=0, ack=4)
         early_done = asyncio.Event()
         release_remote = asyncio.Event()
 
-        tm = object.__new__(TokenizerManager)
+        tm = make_tokenizer_manager()
         tm._epd_local_fallback_enabled = lambda: True
         tm._inc_epd_local_fallback_metric = lambda *_a, **_kw: None
 
@@ -1725,21 +1638,12 @@ def test_r05_batch_parallel_sampling_partial_tokenize_failure_cancels_proxies():
         MultimodalDataItem,
         MultimodalProcessorOutput,
     )
-    from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.multimodal.modality import Modality
-    from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
-
-    class _FakeProxy(CudaIpcTensorTransportProxy):
-        def __init__(self, gen: int):
-            self.ready_byte_offset = 0
-            self.ack_byte_offset = 4
-            self.generation = gen
-            self.proxy_state = {"ipc_extra": {"pool_handle": (0, gen)}}
 
     async def run():
         cancelled = []
-        proxy0 = _FakeProxy(11)
-        tm = object.__new__(TokenizerManager)
+        proxy0 = _ipc_proxy(11, pool_handle=(0, 11), ready=0, ack=4)
+        tm = make_tokenizer_manager()
         tm.mm_processor = SimpleNamespace(
             cudaipc_mmfeature_pool=SimpleNamespace(
                 cancel_proxy=lambda p: cancelled.append(p)
@@ -1785,16 +1689,7 @@ def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_leas
         MultimodalDataItem,
         MultimodalProcessorOutput,
     )
-    from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.multimodal.modality import Modality
-    from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
-
-    class _FakeIpcProxy(CudaIpcTensorTransportProxy):
-        def __init__(self, generation: int):
-            self.ready_byte_offset = 0
-            self.ack_byte_offset = 4
-            self.generation = generation
-            self.proxy_state = {"ipc_extra": {"pool_handle": (0, generation)}}
 
     class _FakePool:
         def __init__(self):
@@ -1802,50 +1697,25 @@ def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_leas
             self.active_gens: set[int] = set()
             self.cancelled_gens: list[int] = []
 
-        def allocate(self) -> _FakeIpcProxy:
+        def allocate(self) -> CudaIpcTensorTransportProxy:
             gen = self.next_gen
             self.next_gen += 1
             self.active_gens.add(gen)
-            return _FakeIpcProxy(gen)
+            return _ipc_proxy(gen, pool_handle=(0, gen), ready=0, ack=4)
 
-        def clone_proxy(self, proxy: _FakeIpcProxy) -> _FakeIpcProxy:
+        def clone_proxy(
+            self, proxy: CudaIpcTensorTransportProxy
+        ) -> CudaIpcTensorTransportProxy:
             assert proxy.generation in self.active_gens
             return self.allocate()
 
-        def cancel_proxy(self, proxy: _FakeIpcProxy) -> None:
+        def cancel_proxy(self, proxy: CudaIpcTensorTransportProxy) -> None:
             self.active_gens.discard(proxy.generation)
             self.cancelled_gens.append(proxy.generation)
 
-    class _FakeReqObj:
-        def __init__(self, rid: str, n: int = 2):
-            self.rid = rid
-            self.batch_size = 1
-            self.parallel_sample_num = n
-            self.is_single = False
-            self.stream = False
-            self.lora_path = None
-            self.lora_id = None
-            self.cache_ttl_seconds = None
-            self.cache_user_id = None
-            self.cache_required = False
-            self.return_prompt_token_ids = False
-            self._counter = 0
-
-        def __getitem__(self, idx: int):
-            assert idx == 0
-            return self
-
-        def regenerate_rid(self) -> str:
-            self._counter += 1
-            self.rid = f"sub-{self._counter}"
-            return self.rid
-
     async def _run_cancel_at_send_index(cancel_at_idx: int):
         pool = _FakePool()
-        tm = object.__new__(TokenizerManager)
-        tm.rid_to_state = {}
-        tm.encoder_dispatch_ready = {}
-        tm._dispatch_ownership_callbacks = {}
+        tm = make_tokenizer_manager()
         tm.cuda_vmm_feature_transport = SimpleNamespace(
             prepare_for_dispatch_async=AsyncMock(return_value=[]),
             cancel_for_dispatch=Mock(),
@@ -1854,7 +1724,6 @@ def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_leas
             prepare_for_dispatch=Mock(return_value=[]),
             cancel_for_dispatch=Mock(),
         )
-        tm.canary_info_hook = None
         tm._dispatch_to_scheduler = lambda obj: obj
         tm.mm_processor = SimpleNamespace(
             cudaipc_mmfeature_pool=pool,
@@ -1862,21 +1731,6 @@ def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_leas
         )
         tm.send_to_scheduler = SimpleNamespace()
 
-        def _init_req_state(req_obj):
-            tm.rid_to_state[req_obj.rid] = SimpleNamespace(
-                lora_released=False,
-                cache_physical_ttl_seconds=None,
-                time_stats=SimpleNamespace(
-                    set_finished_time=lambda: None,
-                    set_api_server_dispatch_time=lambda: None,
-                    set_api_server_dispatch_finish_time=lambda: None,
-                ),
-                dispatched=False,
-                abort_sent=False,
-                created_time=0.0,
-            )
-
-        tm._init_req_state = _init_req_state
         template_gen = None
 
         class _FakeTokenizedObj:
@@ -1945,8 +1799,7 @@ def test_r5_01_parallel_sampling_cancel_after_zmq_send_preserves_dispatched_leas
         tm._send_with_disconnect_monitor = _fake_send_monitor
         tm._wait_one_response = _fake_wait_one
 
-        req_obj = _FakeReqObj("init-rid", n=2)
-        tm._init_req_state(req_obj)
+        req_obj = _parallel_request(tm)
         request_states = {"init-rid": tm.rid_to_state["init-rid"]}
 
         async def _drive():
@@ -1998,46 +1851,13 @@ def test_r5_08_parallel_sampling_releases_template_gpu_features_before_generatio
         MultimodalDataItem,
         MultimodalProcessorOutput,
     )
-    from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.multimodal.modality import Modality
     from sglang.srt.multimodal.processors.base_processor import _DEFER_CUDA_IPC_WRAP
-    from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 
     class _FakeRawGpuFeature(torch.Tensor):
         @property
         def is_cuda(self) -> bool:
             return True
-
-    class _FakeIpcProxy(CudaIpcTensorTransportProxy):
-        def __init__(self, generation: int):
-            self.ready_byte_offset = 0
-            self.ack_byte_offset = 4
-            self.generation = generation
-            self.proxy_state = {"ipc_extra": {"pool_handle": (0, generation)}}
-
-    class _FakeReqObj:
-        def __init__(self, rid: str, n: int = 2):
-            self.rid = rid
-            self.batch_size = 1
-            self.parallel_sample_num = n
-            self.is_single = False
-            self.stream = False
-            self.lora_path = None
-            self.lora_id = None
-            self.cache_ttl_seconds = None
-            self.cache_user_id = None
-            self.cache_required = False
-            self.return_prompt_token_ids = False
-            self._counter = 0
-
-        def __getitem__(self, idx: int):
-            assert idx == 0
-            return self
-
-        def regenerate_rid(self) -> str:
-            self._counter += 1
-            self.rid = f"sub-{self._counter}"
-            return self.rid
 
     async def run():
         gen_counter = 0
@@ -2048,28 +1868,17 @@ def test_r5_08_parallel_sampling_releases_template_gpu_features_before_generatio
             nonlocal gen_counter
             for it in items:
                 gen_counter += 1
-                it.precomputed_embeddings = _FakeIpcProxy(gen_counter)
+                it.precomputed_embeddings = _ipc_proxy(
+                    gen_counter, pool_handle=(0, gen_counter), ready=0, ack=4
+                )
             return items
 
-        tm = object.__new__(TokenizerManager)
-        tm.rid_to_state = {}
-        tm.encoder_dispatch_ready = {}
-        tm._dispatch_ownership_callbacks = {}
+        tm = make_tokenizer_manager()
         tm.mm_processor = SimpleNamespace(
             cudaipc_mmfeature_pool=SimpleNamespace(cancel_proxy=lambda _p: None),
             use_cuda_ipc=True,
             _prepare_mm_items_for_transport=_prepare,
         )
-
-        def _init_req_state(req_obj):
-            tm.rid_to_state[req_obj.rid] = SimpleNamespace(
-                lora_released=False,
-                cache_physical_ttl_seconds=None,
-                time_stats=SimpleNamespace(set_finished_time=lambda: None),
-                dispatched=False,
-            )
-
-        tm._init_req_state = _init_req_state
 
         async def _fake_tokenize(req_obj):
             nonlocal raw_feature_ref
@@ -2116,8 +1925,7 @@ def test_r5_08_parallel_sampling_releases_template_gpu_features_before_generatio
         tm._send_with_disconnect_monitor = _fake_send_monitor
         tm._wait_one_response = _fake_wait_one
 
-        req_obj = _FakeReqObj("init-rid", n=2)
-        tm._init_req_state(req_obj)
+        req_obj = _parallel_request(tm)
         request_states = {"init-rid": tm.rid_to_state["init-rid"]}
 
         outputs = []

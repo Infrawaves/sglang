@@ -3,7 +3,6 @@
 import asyncio
 import threading
 import unittest
-from types import SimpleNamespace
 
 import httpx
 
@@ -11,26 +10,18 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.entrypoints import http_server  # noqa: E402
 from sglang.srt.entrypoints.http_server import app  # noqa: E402
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase  # noqa: E402
-from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.tokenizer_fixtures import tokenizer_manager_scope  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class _BlockingChatServing(OpenAIServingBase):
-    def __init__(self, conversion_started, release_conversion):
-        tokenizer_manager = TokenizerManager.__new__(TokenizerManager)
-        if hasattr(tokenizer_manager, "init_request_preprocessor"):
-            tokenizer_manager.init_request_preprocessor()
-        tokenizer_manager.request_logger = SimpleNamespace(
-            log_requests=False, log_requests_level=0
-        )
-        tokenizer_manager.server_args = SimpleNamespace(
-            tokenizer_metrics_allowed_custom_labels=None,
-        )
-        super().__init__(tokenizer_manager)
+    def __init__(self, manager, conversion_started, release_conversion):
+        super().__init__(manager)
         self.conversion_started = conversion_started
         self.release_conversion = release_conversion
 
@@ -51,12 +42,18 @@ class _BlockingChatServing(OpenAIServingBase):
 
 class TestHTTPServerLiveness(CustomTestCase):
     def test_ping_responds_while_chat_preprocessing_is_blocked(self):
+        manager = self.enterContext(tokenizer_manager_scope())
         conversion_started = threading.Event()
         ping_completed = threading.Event()
         release_conversion = threading.Event()
         ping_was_starved = threading.Event()
         conversion_did_not_start = threading.Event()
-        serving = _BlockingChatServing(conversion_started, release_conversion)
+        serving = _BlockingChatServing(manager, conversion_started, release_conversion)
+
+        manager.server_status = http_server.ServerStatus.Up
+        manager.gracefully_exit = False
+        self.addCleanup(http_server.set_global_state, http_server.get_global_state())
+        http_server.set_global_state(http_server._GlobalState(manager, None, {}))
 
         def release_after_ping():
             if not conversion_started.wait(timeout=2):
@@ -100,11 +97,6 @@ class TestHTTPServerLiveness(CustomTestCase):
         finally:
             release_conversion.set()
             watchdog.join(timeout=2)
-            executor = getattr(
-                serving.tokenizer_manager, "_request_preprocessor_executor", None
-            )
-            if executor is not None:
-                executor.shutdown(wait=True)
             if had_previous_serving:
                 app.state.openai_serving_chat = previous_serving
             else:

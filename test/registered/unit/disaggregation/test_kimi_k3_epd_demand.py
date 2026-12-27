@@ -41,15 +41,9 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.encoder import http_server  # noqa: E402
-from sglang.srt.disaggregation.encoder.preprocessor import (  # noqa: E402
-    EncoderPreprocessor,
-)
 from sglang.srt.disaggregation.encoder.receiver import (  # noqa: E402
     EmbeddingData,
-    EncodeItemSpec,
     EncoderItemError,
-    MMReceiverHTTP,
 )
 from sglang.srt.disaggregation.encoder.runtime import (  # noqa: E402
     _push_embedding_to_prefill,
@@ -57,7 +51,6 @@ from sglang.srt.disaggregation.encoder.runtime import (  # noqa: E402
 )
 from sglang.srt.disaggregation.encoder.server import MMError  # noqa: E402
 from sglang.srt.disaggregation.encoder.wire import (  # noqa: E402
-    ENCODE_BIN_CONTENT_TYPE,
     pack_encode_bin,
     unpack_encode_bin,
 )
@@ -78,50 +71,23 @@ from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalInputs,
 )
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
-from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
-    ReqState,
-    TokenizerManager,
-)
+from sglang.srt.managers.tokenizer_manager import ReqState  # noqa: E402
 from sglang.srt.models.kimi_k3 import KimiK3ForConditionalGeneration  # noqa: E402
 from sglang.srt.multimodal.encoder_preprocessing import (  # noqa: E402
     EncoderMediaProcessorConfig,
 )
-from sglang.srt.multimodal.modality import Modality  # noqa: E402
-from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor  # noqa: E402
-from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
-from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
+from sglang.srt.multimodal.modality import Modality  # noqa: E402
+from sglang.srt.runtime_context import reset_context  # noqa: E402
+from sglang.test.encoder_fixtures import (  # noqa: E402
+    IMAGE_TOKEN_ID,
+    make_k3_processor,
+    make_preprocessor,
+    make_receiver,
+    make_tokenizer_manager,
+)
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
-
-_IMAGE_TOKEN_ID = 42
-
-
-class _Tokenizer:
-    def encode(self, text, allowed_special=None):
-        if text.startswith("<|media_begin|>image "):
-            return [10, 11]
-        if text == "<|media_end|>":
-            return [14]
-        return []
-
-
-class _HFProcessor:
-    def __init__(self):
-        self.tokenizer = _Tokenizer()
-        self.image_processor = SimpleNamespace()
-        self.media_processor = SimpleNamespace(
-            media_proc_cfg={
-                "patch_size": 14,
-                "merge_kernel_size": 2,
-                "in_patch_limit": 16384,
-                "patch_limit_on_one_side": 256,
-                "fixed_output_tokens": None,
-                "image_mean": [0.5, 0.5, 0.5],
-                "image_std": [0.5, 0.5, 0.5],
-                "transparent_bg_config": None,
-            }
-        )
 
 
 def _png_bytes(width: int, height: int, seed: int, *, rgba: bool = False) -> bytes:
@@ -143,43 +109,6 @@ def _request():
     )
 
 
-def _make_k3_processor(
-    *,
-    language_only: bool = False,
-    mm_feature_transport: str = "cpu",
-    mm_preprocess_cache_size_mb: int = 16,
-    skip_vision_modules: bool = False,
-) -> KimiK3ImageProcessor:
-    hf_dict = {
-        "model_type": "kimi_k3",
-        "architectures": ["KimiK3ForConditionalGeneration"],
-        "language_only": language_only,
-        "skip_vision_modules": skip_vision_modules,
-    }
-    hf_config = SimpleNamespace(
-        media_placeholder_token_id=_IMAGE_TOKEN_ID,
-        to_dict=lambda: dict(hf_dict),
-    )
-    server_args = ServerArgs(
-        model_path="dummy",
-        language_only=language_only,
-        encoder_transfer_backend="zmq_to_tokenizer" if language_only else "auto",
-        mm_feature_transport=mm_feature_transport,
-        mm_process_config={},
-        mm_io_worker_num=1,
-        mm_processor_worker_num=0,
-        tokenizer_worker_num=1,
-        mm_preprocess_cache_size_mb=mm_preprocess_cache_size_mb,
-    )
-    publish(server_args, role="tokenizer")
-    return KimiK3ImageProcessor(
-        hf_config=hf_config,
-        server_args=server_args,
-        _processor=_HFProcessor(),
-        transport_mode=None,
-    )
-
-
 # ---------------------------------------------------------------------------
 # 1. Cross-role identity parity (EPD P vs non-EPD P vs D)
 # ---------------------------------------------------------------------------
@@ -189,10 +118,10 @@ def test_cross_role_identity_parity_epd_p_vs_standard_p_vs_decode():
     """EPD P (language_only, cuda_vmm, cache=0), standard P (cuda_vmm), and
     PD D (cpu, metadata-only) must produce identical identities and pad values."""
     payloads = [_png_bytes(28, 28, 1), _png_bytes(84, 56, 2)]
-    prompt = [1, _IMAGE_TOKEN_ID, 2, _IMAGE_TOKEN_ID, 3]
+    prompt = [1, IMAGE_TOKEN_ID, 2, IMAGE_TOKEN_ID, 3]
 
     def _run_role(role_kwargs, mode: str):
-        proc = _make_k3_processor(**role_kwargs)
+        proc = make_k3_processor(**role_kwargs)
         try:
             with patch(
                 "sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True
@@ -376,10 +305,8 @@ def test_encoder_preprocessor_preserves_rgba_for_kimi_k3_raw_bytes():
     rgba_bytes = _png_bytes(28, 28, 12, rgba=True)
     assert KimiK3ForConditionalGeneration.encoder_media_processor_config.discard_alpha_channel is False
 
-    preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
-    preproc.use_image_processor_gpu = False
-    preproc.encoder_media_processor_config = (
-        KimiK3ForConditionalGeneration.encoder_media_processor_config
+    preproc = make_preprocessor(
+        media_config=KimiK3ForConditionalGeneration.encoder_media_processor_config
     )
     loaded = preproc._load_single_item(
         {"bytes": rgba_bytes, "content_hash": "sha256:" + "aa" * 32},
@@ -547,15 +474,40 @@ def _make_fake_encoder_app(
     return app
 
 
+class _ImageDemandRound:
+    """Single-stage scheduler state for the tokenizer materialization protocol."""
+
+    def __init__(self):
+        self._image_demand_reqs = weakref.WeakValueDictionary()
+        self.ipc_channels = SimpleNamespace(
+            send_to_tokenizer=Mock(spec=["send_output"])
+        )
+
+    def _request_demand_images(self, req, prefix_len):
+        Scheduler._request_demand_images(self, req, prefix_len)
+
+    def _record_pp_images_ready_relay(self, recv_req, relay_req):
+        Scheduler._record_pp_images_ready_relay(self, recv_req, relay_req)
+
+    def _pp_topology_safe(self):
+        return Scheduler._pp_topology_safe()
+
+    def _attach_demand_features(self, req, indices, items):
+        return Scheduler._attach_demand_features(req, indices, items)
+
+    def _release_demand_items(self, items):
+        Scheduler._release_demand_items(items)
+
+
 def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
     """Full pipeline: Stage 1 metadata -> Scheduler prefix match ->
     MaterializeImagesReq only for uncovered images -> /encode_bin + real ZMQ
     PUSH/PULL -> build_precomputed_demand_output -> Scheduler.handle_images_ready."""
     payloads = [_png_bytes(28, 28, 20), _png_bytes(56, 28, 21), _png_bytes(28, 56, 22)]
-    prompt = [1, _IMAGE_TOKEN_ID, 2, _IMAGE_TOKEN_ID, 3, _IMAGE_TOKEN_ID, 4]
+    prompt = [1, IMAGE_TOKEN_ID, 2, IMAGE_TOKEN_ID, 3, IMAGE_TOKEN_ID, 4]
 
     async def run():
-        proc = _make_k3_processor(
+        proc = make_k3_processor(
             language_only=True,
             mm_feature_transport="cpu",
             mm_preprocess_cache_size_mb=0,
@@ -592,24 +544,13 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
 
-            receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
-            receiver.host = "127.0.0.1"
-            receiver.encode_urls = [f"http://127.0.0.1:{port}"]
-            receiver.bootstrap_server = None
-            receiver.recv_timeout = 10.0
-            receiver._active_parts = {}
-            receiver._tokenizer_recv_socket = None
-            receiver._tokenizer_recv_port = None
-            receiver._tokenizer_recv_task = None
-            receiver._http_session = None
-            receiver._dropped_stale_embeddings = 0
+            receiver = make_receiver([f"http://127.0.0.1:{port}"])
 
             # Build a minimal TokenizerManager wired to our processor + receiver.
-            tm = object.__new__(TokenizerManager)
+            tm = make_tokenizer_manager()
             tm.disaggregation_mode = DisaggregationMode.PREFILL
             tm.mm_processor = proc
             tm.mm_receiver = receiver
-            tm.enable_trace = False
             tm.rid_to_state = {
                 "req-epd": ReqState(
                     out_list=[],
@@ -628,9 +569,8 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
             tm._dispatch_to_scheduler = dispatched.append
 
             # Build Scheduler holding the Stage-1 request metadata.
-            scheduler = object.__new__(Scheduler)
-            scheduler._image_demand_reqs = weakref.WeakValueDictionary()
-            scheduler.ipc_channels = SimpleNamespace(send_to_tokenizer=Mock())
+            scheduler = _ImageDemandRound()
+
             class _Req:
                 def __init__(self, rid, origin_input_ids, multimodal_inputs):
                     self.rid = rid
@@ -646,7 +586,7 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
                 origin_input_ids=list(meta.input_ids),
                 multimodal_inputs=MultimodalInputs.from_processor_output(meta),
             )
-            scheduler._register_image_demand(req, demand.ticket)
+            Scheduler._register_image_demand(scheduler, req, demand.ticket)
 
             # Case A: Full prefix hit (prefix covers all 3 images) -> 0 E calls.
             full_prefix = meta.mm_items[2].offsets[0][1] + 1
@@ -659,7 +599,7 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
             partial_prefix = img1_start + 1
             assert req.mm_demand.blocks(partial_prefix)
             failures = []
-            scheduler._await_demand_images(req, failures)
+            Scheduler._await_demand_images(scheduler, req, failures)
             assert failures == []
             mat_req = scheduler.ipc_channels.send_to_tokenizer.send_output.call_args.args[0]
             assert isinstance(mat_req, MaterializeImagesReq)
@@ -682,7 +622,7 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
 
             # Attach reply in Scheduler and verify identities + tensors.
             reply.mm_inputs = MultimodalInputs.from_processor_output(reply.mm_inputs)
-            scheduler.handle_images_ready(reply)
+            Scheduler.handle_images_ready(scheduler, reply)
             assert not req.mm_demand.blocks(partial_prefix)
             targets = req.multimodal_inputs.mm_items
             assert targets[0].precomputed_embeddings is None
@@ -720,10 +660,10 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
     scenario, expected_status
 ):
     payload = _png_bytes(28, 28, 30)
-    prompt = [1, _IMAGE_TOKEN_ID, 2]
+    prompt = [1, IMAGE_TOKEN_ID, 2]
 
     async def run():
-        proc = _make_k3_processor(
+        proc = make_k3_processor(
             language_only=True,
             mm_feature_transport="cpu",
             mm_preprocess_cache_size_mb=0,
@@ -764,23 +704,12 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
 
-            receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
-            receiver.host = "127.0.0.1"
-            receiver.encode_urls = [f"http://127.0.0.1:{port}"]
-            receiver.bootstrap_server = None
-            receiver.recv_timeout = 5.0
-            receiver._active_parts = {}
-            receiver._tokenizer_recv_socket = None
-            receiver._tokenizer_recv_port = None
-            receiver._tokenizer_recv_task = None
-            receiver._http_session = None
-            receiver._dropped_stale_embeddings = 0
+            receiver = make_receiver([f"http://127.0.0.1:{port}"], timeout=5.0)
 
-            tm = object.__new__(TokenizerManager)
+            tm = make_tokenizer_manager()
             tm.disaggregation_mode = DisaggregationMode.PREFILL
             tm.mm_processor = proc
             tm.mm_receiver = receiver
-            tm.enable_trace = False
             tm.rid_to_state = {
                 "req-err": ReqState(
                     out_list=[],
@@ -833,16 +762,16 @@ def test_encode_epd_sync_never_exposes_http_429_externally():
     import fastapi
 
     payload = _png_bytes(28, 28, 35)
-    prompt = [1, _IMAGE_TOKEN_ID, 2]
+    prompt = [1, IMAGE_TOKEN_ID, 2]
 
     async def run():
-        proc = _make_k3_processor(
+        proc = make_k3_processor(
             language_only=True,
             mm_feature_transport="cpu",
             mm_preprocess_cache_size_mb=0,
         )
         try:
-            tm = object.__new__(TokenizerManager)
+            tm = make_tokenizer_manager()
             tm.disaggregation_mode = DisaggregationMode.NULL
             tm.mm_processor = proc
             tm.mm_receiver = SimpleNamespace(
@@ -852,9 +781,7 @@ def test_encode_epd_sync_never_exposes_http_429_externally():
                     )
                 )
             )
-            tm.enable_trace = False
             tm.max_req_input_len = 4096
-            tm.rid_to_state = {}
 
             obj = GenerateReqInput(
                 input_ids=prompt,
@@ -893,9 +820,7 @@ def test_encode_epd_sync_never_exposes_http_429_externally():
 
 
 def test_stale_reply_releases_precomputed_embeddings_proxies():
-    scheduler = object.__new__(Scheduler)
-    scheduler._image_demand_reqs = weakref.WeakValueDictionary()
-    scheduler.ipc_channels = SimpleNamespace(send_to_tokenizer=Mock())
+    scheduler = _ImageDemandRound()
 
     stale_item = SimpleNamespace(
         offsets=[(1, 4)],
@@ -913,7 +838,7 @@ def test_stale_reply_releases_precomputed_embeddings_proxies():
         image_indices=[0],
         mm_inputs=SimpleNamespace(mm_items=[stale_item]),
     )
-    scheduler.handle_images_ready(reply)
+    Scheduler.handle_images_ready(scheduler, reply)
     stale_item.release_transport_proxies.assert_called_once_with()
     assert stale_item.precomputed_embeddings is None
 

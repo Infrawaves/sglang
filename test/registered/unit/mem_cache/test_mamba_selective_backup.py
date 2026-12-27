@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import make_cache
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import slot_of, tree_slots_of
 
@@ -237,12 +238,9 @@ class TestMambaSelectiveBackup(CustomTestCase):
             (True, "null", 4, True),
         ):
             with self.subTest(finished=finished, mode=mode, length=length):
-                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-                cache.disable = False
-                cache.tree_core = SimpleNamespace(is_eagle=False, page_size=2)
+                cache = make_cache(2)
                 cache._components_tuple = ()
                 cache.components = {}
-                cache.linker = None
                 cache.req_to_token_pool = SimpleNamespace(
                     req_to_token=torch.arange(4).reshape(1, 4)
                 )

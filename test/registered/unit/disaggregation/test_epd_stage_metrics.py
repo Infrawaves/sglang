@@ -16,12 +16,12 @@ import torch
 import zmq
 import zmq.asyncio
 
-from sglang.srt.disaggregation.encoder import http_server, stage_metrics
+from sglang.srt.disaggregation.encoder import http_server
 from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
+from sglang.srt.disaggregation.encoder import stage_metrics
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
     EncodeItemSpec,
-    MMReceiverHTTP,
 )
 from sglang.srt.disaggregation.encoder.runtime import EncoderScheduler
 from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin
@@ -29,6 +29,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import unwrap_from_pickle
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.encoder_fixtures import make_receiver
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -149,17 +150,7 @@ def test_p_attaches_item_stages_and_logs_one_record(caplog):
         site = aiohttp.web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
-        r = MMReceiverHTTP.__new__(MMReceiverHTTP)
-        r.host = "127.0.0.1"
-        r.encode_urls = [url]
-        r.bootstrap_server = None
-        r.recv_timeout = 10.0
-        r._active_parts = {}
-        r._tokenizer_recv_socket = None
-        r._tokenizer_recv_port = None
-        r._tokenizer_recv_task = None
-        r._http_session = None
-        r._dropped_stale_embeddings = 0
+        r = make_receiver([url])
         spec = EncodeItemSpec(
             item_index=0,
             modality=Modality.IMAGE,

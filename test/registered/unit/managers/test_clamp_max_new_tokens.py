@@ -1,11 +1,9 @@
 import unittest
-from types import SimpleNamespace
 
-from sglang.srt import runtime_context as rc
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope
+from sglang.test.tokenizer_fixtures import tokenizer_manager_scope
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -13,23 +11,15 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 class TestClampMaxNewTokens(CustomTestCase):
     """`--clamp-max-new-tokens` clamps an over-budget output but never the input."""
 
-    def setUp(self):
-        super().setUp()
-        override = rc.get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
-
     def _manager(self, *, clamp, auto_truncate=False):
-        manager = TokenizerManager.__new__(TokenizerManager)
-        manager.context_len = 10
-        manager.num_reserved_tokens = 0
-        manager.allow_auto_truncate = auto_truncate
-        manager.clamp_max_new_tokens = clamp
-        manager.validate_total_tokens = True
-        manager.is_generation = True
-        manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+        manager = enter_scope(
+            self,
+            tokenizer_manager_scope(
+                clamp_max_new_tokens=clamp, allow_auto_truncate=auto_truncate
+            ),
         )
+        manager.max_req_len = 10
+        manager.max_req_input_len = 9
         return manager
 
     @staticmethod
@@ -51,7 +41,10 @@ class TestClampMaxNewTokens(CustomTestCase):
 
     def test_still_rejects_over_long_input(self):
         req = self._req(10, 5)
-        with self.assertRaisesRegex(ValueError, "longer than the model's context"):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Input length \(10 tokens\) exceeds the maximum allowed length \(9 tokens\)",
+        ):
             self._manager(clamp=True)._validate_one_request(req, req.input_ids)
         self.assertEqual(len(req.input_ids), 10, "input must not be truncated")
 

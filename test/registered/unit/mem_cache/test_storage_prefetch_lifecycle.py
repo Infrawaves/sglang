@@ -2,10 +2,9 @@
 
 import signal
 import tempfile
-import threading
 import unittest
 from array import array
-from collections import defaultdict, deque
+from collections import deque
 from datetime import timedelta
 from queue import Queue
 from types import SimpleNamespace
@@ -56,7 +55,9 @@ from sglang.srt.observability.metrics_collector import (
     hicache_diagnostic_metrics_enabled,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.hicache_fixtures import make_cache, make_controller
 from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import index_slots
 
@@ -75,7 +76,7 @@ _REQ = CacheRequestHandle("r", 0)
 
 
 def _staged_fixture(full_match=2):
-    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache = make_cache(2)
     cache.tree_core = SimpleNamespace(
         page_size=2,
         is_eagle=False,
@@ -92,23 +93,10 @@ def _staged_fixture(full_match=2):
         empty_match_result=SimpleNamespace(last_device_node=0),
     )
     cache.host_memory_mode = "buffer_only"
-    cache.linker = None
     # The one window slot, by the sub-pool name its hits go by.
     cache.__dict__["_window_slot_sub_pools"] = {ComponentType.SWA: "swa"}
-    cache.storage_prefetch_retries = StoragePrefetchRetries()
-    cache._storage_prefetch_wait = {}
     cache.prefetch_loaded_tokens_by_reqid = {_REQ: 6}
     cache.prefetch_loaded_storage_start_by_reqid = {_REQ: 2}
-    cache.prefetch_storage_kv_end_by_reqid = {}
-    cache._storage_prefetch_hit_remaining_by_reqid = {}
-    cache.enable_storage_metrics = False
-    cache.enable_diagnostic_metrics = False
-    cache.storage_metrics_collector = None
-    cache.ongoing_prefetch = {}
-    cache._prefetch_outcome_stats = defaultdict(int)
-    # Backup-retry state reset() sets; read by the tick of #47626 (inert here).
-    cache._host_capacity_backup_retries = {}
-    cache._backup_write_specs = {}
     cache.tree_components = []
     cache.components = {}
     index_slots(cache, cache.components)
@@ -117,16 +105,13 @@ def _staged_fixture(full_match=2):
     cache.supports_swa = lambda: True
     cache.evict_for_alloc = Mock()
     cache.token_to_kv_pool_allocator = SimpleNamespace(
-        full_available_size=Mock(return_value=100), pools_share_memory=False
+        size_full=128,
+        full_available_size=Mock(return_value=100),
+        pools_share_memory=False,
     )
-    cc = HybridCacheController.__new__(HybridCacheController)
-    # Worker-thread state __init__ sets; read by the tick of #47617 (inert here, no workers started).
-    cc.storage_stop_event = threading.Event()
-    cc._storage_worker_failures = {}
-    cc.prefetch_thread = cc.prefetch_io_aux_thread = None
-    cc.prefetch_sync_thread = cc.backup_thread = None
-    cc.pp_prefetch_command_group = None
-    cc.page_size = 2
+    cc = make_controller(
+        HybridCacheController, page_size=2, host_memory_mode="buffer_only"
+    )
     cc.get_hash_str = get_hash_str
     cc.prefetch_queue = Queue()
     cc.prefetch_tokens_occupied = 6
@@ -144,15 +129,15 @@ def _staged_fixture(full_match=2):
         },
     )
     cache.cache_controller = cc
-    pipeline = BufferModePipeline.__new__(BufferModePipeline)
-    pipeline._cache = cache
-    pipeline._swa_component = SimpleNamespace(
-        pool_name=PoolName.SWA,
-        component_type=ComponentType.SWA,
-        full_window_pages=2,
+    pipeline = BufferModePipeline(
+        cache,
+        swa_component=SimpleNamespace(
+            pool_name=PoolName.SWA,
+            component_type=ComponentType.SWA,
+            full_window_pages=2,
+        ),
+        write_backlog_cap=128,
     )
-    pipeline._further_window_components = ()
-    pipeline.reset()
     cache.buffer_pipeline = pipeline
     pipeline.staged_prefetches[_REQ] = _StagedPrefetch(
         request=_REQ,
@@ -188,20 +173,9 @@ def _staged_fixture(full_match=2):
 
 def _hit_drain_fixture():
     """A buffer-mode cache whose hit drain and outcome accounting are real."""
-    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache = make_cache(2)
     cache.host_memory_mode = "buffer_only"
     cache.prefetch_threshold = 2
-    cache.prefetch_storage_kv_end_by_reqid = {}
-    cache.enable_storage_metrics = False
-    cache.enable_diagnostic_metrics = False
-    cache.storage_metrics_collector = None
-    cache.storage_prefetch_retries = StoragePrefetchRetries()
-    cache._storage_prefetch_wait = {}
-    cache._prefetch_outcome_stats = defaultdict(int)
-    # Backup-retry state reset() sets; read by the tick of #47626 (inert here).
-    cache._host_capacity_backup_retries = {}
-    cache._backup_write_specs = {}
-    cache._storage_prefetch_hit_remaining_by_reqid = {}
     cache._record_storage_prefetch_hit = Mock()
     cache.revoke_pending_prefetch = Mock()
     cache.buffer_pipeline = SimpleNamespace(pending_hit_allocs=deque())
@@ -1295,12 +1269,9 @@ class TestPrefetchRankSpread(CustomTestCase):
     def test_ack_reduction_keeps_scalar_shape(self):
         """The completion-sync collectives carry no spread: completed_tokens is
         a scalar and pool hits one int per pool, as before."""
-        ctrl = object.__new__(HybridCacheController)
-        ctrl.storage_stop_event = threading.Event()
-        ctrl.prefetch_completion_sync_groups = []
+        ctrl = make_controller(HybridCacheController)
         pools = [PoolName.KV, PoolName.MAMBA]
         ctrl.mem_pool_host = SimpleNamespace(entry_map=dict.fromkeys(pools))
-        ctrl._host_pool_schemas = []
         peer_hits = [0] * len(pools)
         peer_hits[pools.index(PoolName.MAMBA)] = 3
         ctrl._all_reduce = _peer_min(
@@ -1320,11 +1291,8 @@ class TestPrefetchRankSpread(CustomTestCase):
         self.assertEqual(ack.pool_hits[PoolName.MAMBA.value], 3)
 
     def _query(self, ctrl, peer_tensor):
-        ctrl.storage_stop_event = threading.Event()
         ctrl.prefetch_queue = Queue()
         ctrl.prefetch_hit_queue = Queue()
-        ctrl.prefetch_hits_sync_groups = []
-        ctrl.page_size = 64
         ctrl._storage_hit_query = lambda op: (["h"] * 4, 256)
         reduce = _peer_min([peer_tensor])
 
@@ -1341,14 +1309,14 @@ class TestPrefetchRankSpread(CustomTestCase):
         """The hit-sync groups are also reduced as a scalar by the PP prefetch
         ticket path; a rank that packs a different shape deadlocks the group.
         Packing is therefore enabled only when the PP ticket group is absent."""
-        ctrl = object.__new__(HiCacheController)
+        ctrl = make_controller(HiCacheController)
         ctrl.enable_diagnostic_metrics = True
         ctrl.pp_prefetch_command_group = None
         op = self._query(ctrl, torch.tensor([128, -128], dtype=torch.int))
         self.assertEqual((op.storage_hit_count, op.query_rank_spread), (128, 128))
         self.assertEqual(op.hash_value, ["h"] * 2)
 
-        ctrl = object.__new__(HiCacheController)
+        ctrl = make_controller(HiCacheController)
         ctrl.enable_diagnostic_metrics = True
         ctrl.pp_prefetch_command_group = object()
         op = self._query(ctrl, torch.tensor(128, dtype=torch.int))
@@ -1358,7 +1326,7 @@ class TestPrefetchRankSpread(CustomTestCase):
     def test_flag_off_keeps_the_original_scalar_collective(self):
         """With the flag off the hit-count all-reduce has the pre-change shape,
         so a mixed rollout of this code with the flag off cannot mismatch."""
-        ctrl = object.__new__(HiCacheController)
+        ctrl = make_controller(HiCacheController)
         ctrl.enable_diagnostic_metrics = False
         ctrl.pp_prefetch_command_group = None
         op = self._query(ctrl, torch.tensor(128, dtype=torch.int))
@@ -1405,8 +1373,7 @@ class _FakeNodeCollectives:
 
 class TestKDANodeAggregatedRead(CustomTestCase):
     def _setup(self, *, is_leader=True):
-        ctrl = object.__new__(HybridCacheController)
-        ctrl.storage_stop_event = threading.Event()
+        ctrl = make_controller(HybridCacheController)
         ctrl.kda_node_aggregate = SimpleNamespace(
             is_leader=is_leader, prefetch_group="pg"
         )
@@ -1551,8 +1518,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
 class TestKDANodeAggregatedBackup(CustomTestCase):
     def _setup(self):
         """Node rank 0 = TP0: a KDA follower that also writes the MLA KV."""
-        ctrl = object.__new__(HybridCacheController)
-        ctrl.storage_stop_event = threading.Event()
+        ctrl = make_controller(HybridCacheController)
         ctrl.kda_node_aggregate = SimpleNamespace(is_leader=False, backup_group="bg")
         ctrl.storage_config = SimpleNamespace(is_storage_writer=True)
         ctrl.storage_page_group = 1
@@ -1632,15 +1598,11 @@ class TestKDANodeAggregatedFailureInjector(CustomTestCase):
 
 class TestBufferOnlyKDANodeAggregation(CustomTestCase):
     def _make_backup_ctrl(self, *, is_leader: bool):
-        ctrl = object.__new__(HybridCacheController)
-        ctrl.storage_stop_event = threading.Event()
-        ctrl.host_memory_mode = "buffer_only"
+        ctrl = make_controller(HybridCacheController, host_memory_mode="buffer_only")
         ctrl.kda_node_aggregate = SimpleNamespace(
             is_leader=is_leader, backup_group="bg"
         )
         ctrl.storage_config = SimpleNamespace(is_storage_writer=not is_leader)
-        ctrl.page_size = 64
-        ctrl.storage_page_group = 1
         ctrl.storage_backend = Mock()
         ctrl.storage_backend.batch_set_v2.return_value = {}
         ctrl.storage_backend.batch_io_node_aggregated_mamba.return_value = [True]
@@ -1733,7 +1695,6 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
         from sglang.srt.mem_cache.radix_cache import RadixKey
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
         from sglang.srt.mem_cache.unified_radix_cache import (
-            UnifiedRadixCache,
             _OngoingPrefetch,
         )
 
@@ -1766,22 +1727,16 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
             host_mem_release_queue=Queue(),
             extra_host_mem_release_queues={},
         )
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache = make_cache(64)
         cache.host_memory_mode = "buffer_only"
         cache.cache_controller = cc
-        cache.linker = None
         cache.buffer_pipeline = SimpleNamespace(
             release_staged_hold=lambda req: False,
             pop_prefix_ctx=lambda req: None,
             release_anchor_lock=lambda req: None,
             pending_hit_allocs=[],
         )
-        cache._storage_prefetch_wait = {}
-        cache.prefetch_loaded_tokens_by_reqid = {}
-        cache.prefetch_loaded_storage_start_by_reqid = {}
-        cache.prefetch_storage_kv_end_by_reqid = {}
         cache.storage_prefetch_retries = Mock()
-        cache._storage_prefetch_hit_remaining_by_reqid = {}
         cache.ongoing_prefetch = {
             op.handle: _OngoingPrefetch(
                 0,
@@ -1884,24 +1839,19 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
     ):
         from sglang.srt.managers.req import Req
 
-        req = Req.__new__(Req)
-        req.rid = "r-branch"
-        req.is_dllm = lambda: False
-        req.refresh_fill_ids = lambda: None
-        req.full_untruncated_fill_ids = array("q", range(prompt_len))
-        req._compute_max_prefix_len = lambda input_len: input_len - 1
-        req.session = None
-        req.return_logprob = False
-        req.logprob_start_len = -1
-        req.positional_embed_overrides = positional_embed_overrides
+        req = Req(
+            "r-branch",
+            "",
+            array("q", range(prompt_len)),
+            SamplingParams(),
+            positional_embed_overrides=positional_embed_overrides,
+        )
+        req.refresh_fill_ids()
         req.prefix_len = prefix_len
         req.host_hit_length = host_hit_length
         req.mamba_branching_seqlen = None
         req.load_back_refusals = 0
         req.storage_kv_end_hint = storage_kv_end_hint
-        req.is_retracted = False
-        req.multimodal_inputs = None
-        req.kv = Mock()
 
         tree_cache = SimpleNamespace(
             page_size=512,
@@ -2160,11 +2110,7 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
 
         from sglang.srt.managers.req import Req
 
-        req = Req.__new__(Req)
-        req.external_cache_store_start = None
-        req.retraction_count = 0
-        req.input_embeds = None
-        req.kv = Mock()
+        req = Req("r", "", array("q", [1]), SamplingParams())
         req.storage_kv_end_hint = 2560
         req.mamba_branching_seqlen = 2560
         req.reset_for_retract()
@@ -2172,16 +2118,12 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         self.assertIsNone(req.mamba_branching_seqlen)
 
     def _sync_query(self, *, kv_pages=30, peer_pages=25, ticketed=False, assumed=False):
-        ctrl = HybridCacheController.__new__(HybridCacheController)
+        ctrl = make_controller(HybridCacheController)
         ctrl.mem_pool_host = SimpleNamespace(
             entry_map={PoolName.KV: object(), PoolName.MAMBA: object()}
         )
-        ctrl._host_pool_schemas = []
-        ctrl.page_size = 64
-        ctrl.storage_page_group = 1
         ctrl.enable_diagnostic_metrics = False
         ctrl._kda_l3_stats_enabled = False
-        ctrl.prefetch_hits_sync_groups = []
         mamba = PoolTransfer(
             name=PoolName.MAMBA, hit_policy=PoolHitPolicy.TRAILING_PAGES
         )
@@ -2239,11 +2181,8 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
                 {ComponentType.MAMBA: [mamba]},
             )
         }
-        pipeline = BufferModePipeline.__new__(BufferModePipeline)
-        pipeline._cache = cache
-        pipeline._swa_component = None
-        pipeline._further_window_components = ()
-        pipeline.reset()
+        cache.token_to_kv_pool_allocator = SimpleNamespace(size_full=4096)
+        pipeline = BufferModePipeline(cache, swa_component=None, write_backlog_cap=128)
         pipeline._free_staging_now = Mock()
         cache.buffer_pipeline = pipeline
         if not drop:
@@ -2276,16 +2215,12 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
                 self.assertIsNone(op.query_storage_kv_end)
 
     def test_assumed_query_skips_backend_and_has_no_checkpoint_endpoint(self):
-        ctrl = HybridCacheController.__new__(HybridCacheController)
+        ctrl = make_controller(HybridCacheController)
         ctrl.mem_pool_host = SimpleNamespace(
             entry_map={PoolName.KV: object(), PoolName.MAMBA: object()}
         )
-        ctrl._host_pool_schemas = []
-        ctrl.page_size = 64
-        ctrl.storage_page_group = 1
         ctrl.enable_diagnostic_metrics = False
         ctrl._kda_l3_stats_enabled = False
-        ctrl.prefetch_hits_sync_groups = []
         ctrl._all_reduce = Mock()
         ctrl.storage_backend = Mock()
         op = PrefetchOperation(

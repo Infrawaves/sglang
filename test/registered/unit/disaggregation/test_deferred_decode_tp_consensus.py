@@ -6,47 +6,30 @@ import tempfile
 import time
 import traceback
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
+from disagg_test_utils import decode_kv_manager, make_transfer_queue
 
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.common.conn import CommonKVManager
-from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
 from sglang.srt.managers.scheduler_components.request_list import (
-    IndexedReqList,
-    ListKind,
     move,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
+from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 def _queue():
-    q = DecodeTransferQueue.__new__(DecodeTransferQueue)
-    q.queue = decode_queue(ListKind.PD_RECEIVING)
-    q.gloo_group = dist.group.WORLD
-    q.request_retirer = leaving_retirer()
-    q._deferred_releases = IndexedReqList(
-        ListKind.PD_RELEASING, req_of=lambda entry: entry[0].req
-    )
-    q._failed_deferred_releases = []
-    q.deferred_kv_release_timeout = 30.0
-    q.enable_host_receive = False
-    q.enable_staging = False
-    q.staging_handler = None
-    q.scheduler = SimpleNamespace(
-        enable_hisparse=False,
-        enable_decode_hicache=False,
-        metrics_reporter=SimpleNamespace(enable_metrics=False),
-    )
-    q.tree_cache = SimpleNamespace(is_load_back_event_done=lambda index: True)
+    q = make_transfer_queue(cpu_group=dist.group.WORLD)
+    q.tree_cache.is_load_back_event_done = lambda index: True
     q.released = []
 
     def release(req, metadata_idx):
@@ -60,11 +43,8 @@ def _queue():
     return q
 
 
-def _hold(q, room, metadata_idx, *, acked=True):
-    mgr = CommonKVManager.__new__(CommonKVManager)
-    mgr.requires_transfer_drain = True
-    mgr._deferred_abort_ack_tracker = {}
-    mgr._deferred_abort_generation = 0
+def _hold(stack, q, room, metadata_idx, *, acked=True):
+    mgr = stack.enter_context(decode_kv_manager(requires_transfer_drain=True))
     generation = mgr.register_deferred_abort_room(room)
     if acked:
         mgr.note_abort_ack(room, 0, generation)
@@ -106,6 +86,7 @@ def _consensus_worker(rank, rendezvous, out):
         world_size=2,
         timeout=datetime.timedelta(seconds=20),
     )
+    stack = ExitStack()
     try:
         result = {}
         q = _queue()
@@ -114,7 +95,7 @@ def _consensus_worker(rank, rendezvous, out):
         result["empty"] = list(q.released)
 
         q = _queue()
-        _req, mgr = _hold(q, 101, 7, acked=rank == 0)
+        _req, mgr = _hold(stack, q, 101, 7, acked=rank == 0)
         q.resolve_deferred_releases()
         result["one_rank_acked"] = list(q.released)
         mgr.note_abort_ack(101, 0, mgr.test_generation)
@@ -122,7 +103,7 @@ def _consensus_worker(rank, rendezvous, out):
         result["all_ranks_acked"] = list(q.released)
 
         q = _queue()
-        req, _mgr = _hold(q, 102, 8)
+        req, _mgr = _hold(stack, q, 102, 8)
         req.hicache_restore_lock = object()
         req.hicache_load_consumer_index = 3
         q.tree_cache.is_load_back_event_done = lambda index: rank == 0
@@ -135,7 +116,7 @@ def _consensus_worker(rank, rendezvous, out):
         q = _queue()
         q.enable_staging = True
         q.staging_handler = SimpleNamespace(is_staging_room=lambda room: True)
-        req, _mgr = _hold(q, 109, 14)
+        req, _mgr = _hold(stack, q, 109, 14)
         event = SimpleNamespace(query=lambda: rank == 0)
         req._chunk_events = [(event, 0)]
         q.resolve_deferred_releases()
@@ -145,7 +126,7 @@ def _consensus_worker(rank, rendezvous, out):
         result["all_scatters_done"] = list(q.released)
 
         q = _queue()
-        _hold(q, 107, 13)
+        _hold(stack, q, 107, 13)
         if rank == 1:
 
             def fail_cleanup(req, metadata_idx):
@@ -201,6 +182,7 @@ def _consensus_worker(rank, rendezvous, out):
         out.put((rank, None, traceback.format_exc()))
         raise
     finally:
+        stack.close()
         dist.destroy_process_group()
 
 

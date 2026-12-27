@@ -27,7 +27,6 @@ from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
     EncodeItemSpec,
     EncoderOverloadedError,
-    MMReceiverHTTP,
 )
 from sglang.srt.disaggregation.encoder.router import EncoderRouter, _normalize_selector
 from sglang.srt.disaggregation.encoder.runtime import DPDispatcher
@@ -37,6 +36,10 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.encoder_fixtures import (
+    make_bootstrap,
+    make_receiver,
+)
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -55,36 +58,17 @@ def _make_stateless_router(
     local_delta_tau_s: float = 0.35,
 ) -> EncoderRouter:
     """EncoderRouter state without its uvicorn thread."""
-    router = object.__new__(EncoderRouter)
-    router._urls = list(urls)
-    router._static_urls = set(urls)
-    router._lock = threading.Lock()
-    router._health_check_interval = interval
-    router._health_check_timeout = 2.0
-    router._evicted_ttl = 600.0
-    router._health_fail_threshold = 3
-    router._health_fail_counts = {}
-    router._evicted_urls = {}
-    router._req_fail_timestamps = {}
-    router._reported_load = {}
-    router._local_dispatches = {}
-    router._load_pub_info = {}
-    router._load_endpoint_unsupported = set()
-    router._zmq_last_cursor = {}
-    router._manual_urls = set()
-    router._k8s_per_slice = {}
-    router._k8s_urls = {}
-    router._service_discovery = False
-    router._service_discovery_synced = True
-    router._encoder_default_port = 30000
-    router._max_inflight_patches = None
-    router._policy_override = policy
-    router._policy_choices_override = policy_choices
-    router._load_poll_interval_override = 0.25
-    router._local_delta_tau_override = local_delta_tau_s
-    router._report_stale_s = max(3.0 * interval, 5.0)
-    router._load_sub_wake = None
-    return router
+    return make_bootstrap(
+        list(urls),
+        server_cls=EncoderRouter,
+        health_check_interval=interval,
+        health_check_timeout=2.0,
+        evicted_ttl=600.0,
+        policy=policy,
+        policy_choices=policy_choices,
+        load_poll_interval=0.25,
+        local_delta_tau_s=local_delta_tau_s,
+    )
 
 
 def _start_router(urls: list[str], **kwargs) -> tuple[EncoderRouter, str]:
@@ -103,26 +87,6 @@ def _start_router(urls: list[str], **kwargs) -> tuple[EncoderRouter, str]:
             time.sleep(0.05)
     router.close()
     raise RuntimeError("encoder router did not start")
-
-
-def _make_bare_receiver(urls: list[str], router_url: str | None) -> MMReceiverHTTP:
-    r = MMReceiverHTTP.__new__(MMReceiverHTTP)
-    r.host = "127.0.0.1"
-    r.encode_urls = urls
-    r.bootstrap_server = None
-    r.recv_timeout = 10.0
-    r._active_parts = {}
-    r._tokenizer_recv_socket = None
-    r._tokenizer_recv_port = None
-    r._tokenizer_recv_task = None
-    r._http_session = None
-    r._dropped_stale_embeddings = 0
-    r.router_url = router_url
-    r._router_failures = 0
-    r._router_open_until = 0.0
-    r._router_breaker_open = False
-    r._router_probe_inflight = False
-    return r
 
 
 def _make_mock_e_server(behavior, *, load_state: dict | None = None):
@@ -401,7 +365,7 @@ def test_three_stateless_router_replicas_balance_burst_via_p2c():
             routers.append(r)
             router_urls.append(ru)
 
-        receivers = [_make_bare_receiver([], router_urls[i % 3]) for i in range(6)]
+        receivers = [make_receiver([], router_urls[i % 3]) for i in range(6)]
         # Make each receiver hit a random router replica for every single call,
         # directly proving allocate on R_i and /report_outcome on R_j requires zero affinity.
         for rec in receivers:
@@ -724,7 +688,7 @@ def test_p_allocates_via_router_and_excludes_failed_encoder_on_retry():
         r1, url1 = await _serve(app1)
         r2, url2 = await _serve(app2)
         router, router_url = _start_router([url1, url2])
-        receiver = _make_bare_receiver([], router_url)
+        receiver = make_receiver([], router_url)
         try:
             recorded: list[tuple[str, str]] = []
             orig_report = router.report_outcome
@@ -790,7 +754,7 @@ def test_p_falls_back_to_static_urls_when_router_fails():
 
         e_app, e_ids = _make_mock_e_server(e_behavior)
         e_runner, e_url = await _serve(e_app)
-        receiver = _make_bare_receiver([e_url], router_url)
+        receiver = make_receiver([e_url], router_url)
         try:
             with (
                 envs.SGLANG_ENCODER_ROUTER_TIMEOUT_S.override(0.1),
@@ -985,7 +949,7 @@ def test_p_router_overflow_sheds_without_static_fallback_or_breaker():
         e_app, e_ids = _make_mock_e_server(e_behavior)
         e_runner, e_url = await _serve(e_app)
         router, router_url = _start_router([e_url])
-        receiver = _make_bare_receiver([e_url], router_url)
+        receiver = make_receiver([e_url], router_url)
         try:
             with envs.SGLANG_ENCODER_ROUTER_MAX_INFLIGHT_PATCHES.override(1000):
                 # Mark E at the watermark via engine-reported load.
@@ -1078,7 +1042,7 @@ def test_p_static_fallback_evicts_dead_encoder_and_revives_via_health():
         e2_app, e2_ids = _make_mock_e_server(e2_behavior)
         r1, url1 = await _serve(e1_app)
         r2, url2 = await _serve(e2_app)
-        receiver = _make_bare_receiver([url1, url2], "http://127.0.0.1:1")
+        receiver = make_receiver([url1, url2], "http://127.0.0.1:1")
         receiver._router_breaker_open = True
         receiver._router_open_until = time.monotonic() + 60.0
         try:
@@ -1334,7 +1298,7 @@ def test_t1_fb_01_no_encoder_available_does_not_reset_or_reopen_breaker():
 
         e_app, e_ids = _make_mock_e_server(e_behavior)
         e_runner, e_url = await _serve(e_app)
-        receiver = _make_bare_receiver([e_url], router_url)
+        receiver = make_receiver([e_url], router_url)
         try:
             with (
                 envs.SGLANG_ENCODER_ROUTER_TIMEOUT_S.override(0.5),

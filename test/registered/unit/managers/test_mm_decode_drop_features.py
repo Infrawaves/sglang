@@ -34,15 +34,19 @@ from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalProcessorOutput,
 )
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
-from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
-from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
-    CudaIpcTensorTransportProxy,
-)
 from sglang.srt.utils.msgpack_utils import dec_hook, enc_hook, ext_hook  # noqa: E402
+from sglang.test.tokenizer_fixtures import make_ipc_proxy  # noqa: E402
+from sglang.test.tokenizer_fixtures import tokenizer_manager_scope  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 IMAGE_TOKEN = 7
+
+
+@pytest.fixture
+def tm():
+    with tokenizer_manager_scope() as manager:
+        yield manager
 
 
 def _image_item(offset, *, hash_value=None):
@@ -89,7 +93,7 @@ def test_drop_derives_pad_value_from_feature_first():
 
 
 def test_drop_leaves_transport_proxies_alone():
-    proxy = object.__new__(CudaIpcTensorTransportProxy)
+    proxy = make_ipc_proxy()
     item = MultimodalDataItem(modality=Modality.IMAGE, hash=1, feature=proxy)
 
     drop_mm_features_for_decode([item])
@@ -141,8 +145,8 @@ def test_decode_scheduler_builds_inputs_from_metadata_only():
 )
 def test_switch_applies_to_decode_only(mode, enabled, expected):
     disagg = SimpleNamespace(disaggregation_mode=mode, language_only=False)
-    tm = object.__new__(TokenizerManager)
     with (
+        tokenizer_manager_scope() as tm,
         envs.SGLANG_DISAGG_DECODE_DROP_MM_FEATURES.override(enabled),
         patch("sglang.srt.managers.tokenizer_manager.get_disagg", return_value=disagg),
     ):
@@ -166,9 +170,8 @@ def test_switch_applies_to_decode_only(mode, enabled, expected):
     ],
 )
 def test_decode_metadata_only_eligibility(
-    drop_enabled, skip_hash, has_method, overrides, expected
+    tm, drop_enabled, skip_hash, has_method, overrides, expected
 ):
-    tm = object.__new__(TokenizerManager)
     tm._drop_decode_mm_features = drop_enabled
     tm.mm_processor = (
         SimpleNamespace(process_mm_metadata_only_async=AsyncMock())
@@ -205,78 +208,69 @@ def test_decode_tokenize_uses_metadata_only_and_falls_back_when_declined():
         ),
         (None, True),
     ]:
-        full_output = MultimodalProcessorOutput(
-            input_ids=[1, IMAGE_TOKEN, IMAGE_TOKEN],
-            mm_items=[_image_item((1, 2), hash_value=0x5678)],
-            im_token_id=IMAGE_TOKEN,
-        )
-        tm = object.__new__(TokenizerManager)
-        tm.disaggregation_mode = DisaggregationMode.DECODE
-        tm._drop_decode_mm_features = True
-        tm._mm_demand_supported = False
-        tm.max_req_input_len = 1024
-        tm.context_len = 1024
-        tm.num_reserved_tokens = 0
-        tm.allow_auto_truncate = False
-        tm.validate_total_tokens = False
-        tm.clamp_max_new_tokens = False
-        tm.is_generation = True
-        tm.served_model_name = "kimi-k3"
-        tm.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"]),
-            vocab_size=1024,
-            joint_head_config=None,
-            pointer_head=None,
-        )
-        tm.tokenizer = SimpleNamespace(encode=Mock(return_value=[1, IMAGE_TOKEN]))
-        tm.mm_processor = SimpleNamespace(
-            prefer_tokenized_input=True,
-            mm_tokens=SimpleNamespace(audio_token=None),
-            process_mm_metadata_only_async=AsyncMock(return_value=metadata_result),
-            process_mm_data_async=AsyncMock(return_value=full_output),
-            finalize_cache_identities=Mock(),
-            hash_executor=SimpleNamespace(set_pad_values=AsyncMock()),
-        )
-        tm.rid_to_state = {
-            "r": SimpleNamespace(
-                mm_demand=None,
-                cache_plan_context=None,
-                time_stats=SimpleNamespace(set_tokenize_finish_time=Mock()),
-            )
-        }
-        tm._validate_mm_limits = Mock()
-        tm._prepare_cache_media_digests = AsyncMock()
-        tm._validate_one_request = Mock()
-        tm._prepare_cache_plan = AsyncMock()
-        tm._create_tokenized_object = Mock(
-            return_value=SimpleNamespace(rid="r", mm_demand_ticket=None)
-        )
-        tm._register_mm_demand = Mock()
+        with tokenizer_manager_scope() as tm:
+            _check_metadata_fallback(tm, metadata_result, expect_full)
 
-        req = GenerateReqInput(
-            input_ids=[1, IMAGE_TOKEN], image_data=["image.png"], rid="r"
-        )
-        disagg = SimpleNamespace(
-            language_only=False,
-            language_model_only=False,
-            encoder_transfer_backend="zmq_to_scheduler",
-        )
-        with (
-            envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(False),
-            envs.SGLANG_MM_PRECOMPUTE_HASH.override(False),
-            patch(
-                "sglang.srt.managers.tokenizer_manager.get_disagg", return_value=disagg
-            ),
-        ):
-            asyncio.run(tm._tokenize_one_request(req))
 
-        tm.mm_processor.process_mm_metadata_only_async.assert_awaited_once()
-        if expect_full:
-            tm.mm_processor.process_mm_data_async.assert_awaited_once()
-        else:
-            tm.mm_processor.process_mm_data_async.assert_not_awaited()
-        tm._register_mm_demand.assert_not_called()
-        assert tm.rid_to_state["r"].mm_demand is None
+def _check_metadata_fallback(tm, metadata_result, expect_full):
+    full_output = MultimodalProcessorOutput(
+        input_ids=[1, IMAGE_TOKEN, IMAGE_TOKEN],
+        mm_items=[_image_item((1, 2), hash_value=0x5678)],
+        im_token_id=IMAGE_TOKEN,
+    )
+    tm.disaggregation_mode = DisaggregationMode.DECODE
+    tm._drop_decode_mm_features = True
+    tm.skip_tokenizer_init = False
+    tm._mm_demand_supported = False
+    tm.max_req_input_len = 1024
+    tm.max_req_len = 1024
+    tm.served_model_name = "kimi-k3"
+    tm.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"]),
+        vocab_size=1024,
+        token_id_vocab_size=1024,
+        joint_head_config=None,
+        pointer_head=None,
+    )
+    tm.tokenizer = SimpleNamespace(encode=Mock(return_value=[1, IMAGE_TOKEN]))
+    tm.mm_processor = SimpleNamespace(
+        prefer_tokenized_input=True,
+        mm_tokens=SimpleNamespace(audio_token=None),
+        process_mm_metadata_only_async=AsyncMock(return_value=metadata_result),
+        process_mm_data_async=AsyncMock(return_value=full_output),
+        finalize_cache_identities=Mock(),
+        hash_executor=SimpleNamespace(set_pad_values=AsyncMock()),
+    )
+    tm.rid_to_state = {
+        "r": SimpleNamespace(
+            mm_demand=None,
+            cache_plan_context=None,
+            time_stats=SimpleNamespace(set_tokenize_finish_time=Mock()),
+        )
+    }
+    tm._register_mm_demand = Mock(wraps=tm._register_mm_demand)
+
+    req = GenerateReqInput(
+        input_ids=[1, IMAGE_TOKEN],
+        image_data=["image.png"],
+        rid="r",
+        sampling_params={},
+    )
+    with (
+        envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(False),
+        envs.SGLANG_MM_PRECOMPUTE_HASH.override(False),
+    ):
+        result = asyncio.run(tm._tokenize_one_request(req))
+
+    assert result.mm_inputs.mm_items[0].hash == (0x5678 if expect_full else 0x1234)
+    assert result.mm_inputs.mm_items[0].feature is None
+    tm.mm_processor.process_mm_metadata_only_async.assert_awaited_once()
+    if expect_full:
+        tm.mm_processor.process_mm_data_async.assert_awaited_once()
+    else:
+        tm.mm_processor.process_mm_data_async.assert_not_awaited()
+    tm._register_mm_demand.assert_not_called()
+    assert tm.rid_to_state["r"].mm_demand is None
 
 
 if __name__ == "__main__":

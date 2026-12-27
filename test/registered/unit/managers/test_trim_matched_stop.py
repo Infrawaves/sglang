@@ -25,6 +25,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
+from sglang.test.tokenizer_fixtures import make_detokenizer
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -251,14 +252,9 @@ class TestReasoningStop(CustomTestCase):
                 req.stream = stream
                 req.sampling_params.no_stop_trim = no_stop_trim
                 req.tokenizer.is_fast = decoder != "slow"
-                detokenizer = DetokenizerManager.__new__(DetokenizerManager)
-                detokenizer.tokenizer = req.tokenizer
+                detokenizer = make_detokenizer(req.tokenizer, decoder == "single")
                 detokenizer.vocab_size = req.vocab_size
                 detokenizer.detokenize_state_table = DetokenizeStateTable(capacity=1)
-                detokenizer.output_updates = None
-                detokenizer.tool_close_token_ids = frozenset()
-                detokenizer.disable_tokenizer_batch_decode = decoder == "single"
-                detokenizer.is_tool_call_parser_gpt_oss = False
                 emitted = []
                 for token in (9, 1, 2, 3, 4, 6, *answer_tokens):
                     self.assertFalse(req.finished())

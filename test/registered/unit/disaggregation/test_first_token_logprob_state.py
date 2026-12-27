@@ -12,8 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from disagg_test_utils import make_handoff_queue
 
-from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.utils import (
     FAKE_BOOTSTRAP_HOST,
     FIRST_TOKEN_LOGPROB_ABSENT,
@@ -24,16 +25,12 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
 )
 from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.scheduler_components.batch_result_processor import (
-    SchedulerBatchResultProcessor,
-)
 from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
 )
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -180,24 +177,11 @@ class TestDecodeCommitsFirstTokenLogprob(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
     def _queue(self, metadata_buffers):
-        processor = SchedulerBatchResultProcessor.__new__(
-            SchedulerBatchResultProcessor
+        return make_handoff_queue(
+            metadata_buffers,
+            logprob_processor=SchedulerLogprobResultProcessor,
+            think_start_ids=[],
         )
-        object.__setattr__(
-            processor,
-            "model_config",
-            SimpleNamespace(self_opened_think_start_ids=[]),
-        )
-        object.__setattr__(
-            processor, "logprob_result_processor", SchedulerLogprobResultProcessor
-        )
-        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        queue.scheduler = SimpleNamespace(
-            kv_checksum_computer=None, batch_result_processor=processor
-        )
-        queue.spec_algorithm = SpeculativeAlgorithm.NONE
-        queue.metadata_buffers = metadata_buffers
-        return queue
 
     def _req(self, *, top_logprobs_num=0, bootstrap_host="prefill"):
         params = SamplingParams()

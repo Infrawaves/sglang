@@ -3,26 +3,21 @@
 import concurrent.futures
 import queue
 import struct
-import threading
 import unittest
-from collections import defaultdict
 from itertools import product
 from multiprocessing import shared_memory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from disagg_test_utils import CopyTransport
+from disagg_test_utils import CopyTransport, make_mooncake_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.messages import Inbound
 from sglang.srt.disaggregation.common.negotiation import WireVersion
-from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
 from sglang.srt.disaggregation.common.utils import pack_int_lists
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake import draft_peer_gather
 from sglang.srt.disaggregation.mooncake.conn import (
-    MooncakeKVManager,
     TransferInfo,
 )
 from sglang.srt.disaggregation.mooncake.draft_peer_gather import (
@@ -68,7 +63,7 @@ class TestMooncakeDcpPage(CustomTestCase):
                 np.full((15 * self.page_size * 3, self.draft_width), 0xEE, np.uint8)
             )
             layer_ids.append(self.draft_layer_id)
-        manager = object.__new__(MooncakeKVManager)
+        manager = make_mooncake_manager()
         manager.kv_args = SimpleNamespace(
             page_size=self.page_size,
             kv_data_ptrs=[buffer.ctypes.data for buffer in sources],
@@ -396,8 +391,7 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         )
 
     def _manager(self, rank, prefill_tp, buffers, gather, sources, destinations):
-        manager = object.__new__(MooncakeKVManager)
-        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager = make_mooncake_manager()
         manager.kv_args = SimpleNamespace(
             engine_rank=rank,
             gpu_id=0,
@@ -424,35 +418,10 @@ class TestMooncakeDcpPageDraftPeerGather(CustomTestCase):
         manager.enable_staging = False
         manager.enable_trace = False
         manager.enable_custom_mem_pool = False
-        manager.custom_mem_pool_type = None
         manager.max_transfer_batch_indices = 0
-        manager.enable_deferred_decode_kv_release = True
-        manager._stopped = False
-        manager._worker_threads = []
-        manager._transfer_lifetime = TransferLifetimeTracker()
-        manager._abort_drain_lock = threading.RLock()
-        manager._deferred_ack_targets = {}
-        manager._deferred_ack_poisoned_rooms = set()
-        manager._staging_outstanding = {}
-        manager.state_layout_rejections = {}
-        manager.state_strides_validated = set()
-        manager.failed_session_probes = {}
         manager.exchange_aux_item_lens = False
-        manager._dcp_pack_buffers = None
-        manager._dcp_pack_max_tokens = None
         manager._draft_peer_gather = gather
-        manager._draft_pack_buffers = None
-        manager.decode_kv_args_table = {}
-        manager.transfer_infos = {}
-        manager.request_status = {}
-        manager.req_to_decode_prefix_len = {}
-        manager.session_lock = threading.Lock()
-        manager.session_failures = defaultdict(int)
-        manager.failed_sessions = set()
-        manager.failure_lock = threading.Lock()
-        manager.failure_records = {}
         manager.transfer_queues = [queue.Queue()]
-        manager._registered_pack_buffers = {}
         manager.copy_transport = CopyTransport(sources, destinations)
         manager.engine = engine_writes(manager.copy_transport)
         attach_mooncake_transport(

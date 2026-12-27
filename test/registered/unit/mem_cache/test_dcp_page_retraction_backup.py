@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -15,28 +16,52 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _pool(rows: int = 32) -> MLATokenToKVPool:
-    pool = object.__new__(MLATokenToKVPool)
-    pool.page_size = 2
-    pool.layer_num = 2
+    pool = MLATokenToKVPool(
+        size=rows - 2,
+        page_size=2,
+        dtype=torch.float32,
+        kv_lora_rank=2,
+        qk_rope_head_dim=1,
+        layer_num=2,
+        device="cpu",
+        enable_memory_saver=False,
+    )
     pool.cpu_offloading_chunk_size = 2
-    pool.kv_buffer = [
-        torch.arange(rows * 3, dtype=torch.float32).reshape(rows, 1, 3) + layer * 1000
-        for layer in range(pool.layer_num)
-    ]
+    for layer, buffer in enumerate(pool.kv_buffer):
+        buffer.copy_(
+            torch.arange(rows * 3, dtype=torch.float32).reshape(rows, 1, 3)
+            + layer * 1000
+        )
     return pool
 
 
 def _hybrid_pool() -> HybridLinearKVPool:
-    pool = object.__new__(HybridLinearKVPool)
-    pool.full_kv_pool = _pool()
-    mamba = object.__new__(MambaPool)
-    mamba.mamba_cache = MambaPool.State(
-        conv=[torch.arange(10, dtype=torch.float32).reshape(1, 5, 2)],
-        temporal=torch.arange(10, dtype=torch.float32).reshape(1, 5, 2) + 100,
+    mla = _pool()
+    mamba = MambaPool(
+        size=4,
+        spec_state_size=0,
+        mamba_layer_ids=[1],
+        device="cpu",
+        cache_params=SimpleNamespace(
+            shape=SimpleNamespace(conv=[(2,)], temporal=(2,)),
+            dtype=SimpleNamespace(conv=torch.float32, temporal=torch.float32),
+        ),
     )
-    pool.mamba_pool = mamba
-    pool._mamba_translate = lambda ids: ids
-    return pool
+    values = torch.arange(10, dtype=torch.float32).reshape(1, 5, 2)
+    mamba.mamba_cache.conv[0].copy_(values)
+    mamba.mamba_cache.temporal.copy_(values + 100)
+    return HybridLinearKVPool(
+        size=mla.size,
+        dtype=mla.dtype,
+        page_size=mla.page_size,
+        head_num=1,
+        head_dim=3,
+        full_attention_layer_ids=[0, 2],
+        device="cpu",
+        full_kv_pool=mla,
+        mamba_pool=mamba,
+        use_mla=True,
+    )
 
 
 class TestDCPPageRetractionBackup(CustomTestCase):

@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.srt.environ import envs
+from sglang.srt.parser.template_manager import TemplateManager
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import (
     REQUEST_CONDITIONAL_TOKEN_BAN_KEY,
     get_request_conditional_token_ban,
@@ -26,6 +28,7 @@ THINKING_OFF = {"thinking": False}
 class _FakeTokenizer:
     """Encodes K3 markers as a special token, one name token and <|sep|>."""
 
+    chat_template = None
     special = {"<|open|>": OPEN, "<|close|>": CLOSE, "<|sep|>": SEP}
     names = {"think": [THINK], "response": [RESPONSE]}
 
@@ -33,6 +36,8 @@ class _FakeTokenizer:
         self.encode_calls = 0
 
     def encode(self, text, add_special_tokens=False):
+        if not text:
+            return []
         self.encode_calls += 1
         head, rest = text[: text.index("|>") + 2], text[text.index("|>") + 2 :]
         name, tail = rest[: rest.index("<|")], rest[rest.index("<|") :]
@@ -58,9 +63,23 @@ class _PlainTextTokenizer(_FakeTokenizer):
 
 
 def _serving(tokenizer):
-    serving = object.__new__(OpenAIServingChat)
-    serving.tokenizer_manager = SimpleNamespace(tokenizer=tokenizer)
-    serving._kimi_k3_marker_ids = {}
+    with get_context().override_server_args() as args:
+        manager = SimpleNamespace(
+            server_args=args,
+            model_path=args.model_path,
+            tokenizer=tokenizer,
+            config_value=lambda name: getattr(args, name),
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    model_type="kimi_k3",
+                    architectures=["KimiK3ForConditionalGeneration"],
+                ),
+                get_default_sampling_params=lambda: {},
+            ),
+        )
+        serving = OpenAIServingChat(manager, TemplateManager())
+    # Count only marker encoding for requests, excluding startup probes.
+    tokenizer.encode_calls = 0
     return serving
 
 

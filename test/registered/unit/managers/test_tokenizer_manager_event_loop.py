@@ -2,16 +2,16 @@
 
 import asyncio
 import threading
-from types import SimpleNamespace
 import unittest
 from contextvars import ContextVar
 
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import CustomTestCase, enter_scope, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.tokenizer_fixtures import tokenizer_manager_scope
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -38,15 +38,10 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
         loop_was_starved = threading.Event()
         tokenization_did_not_start = threading.Event()
 
-        manager = TokenizerManager.__new__(TokenizerManager)
+        manager = enter_scope(self, tokenizer_manager_scope())
         manager.tokenizer = _BlockingFastTokenizer(
             tokenization_started, release_tokenization
         )
-        manager.async_dynamic_batch_tokenizer = None
-        # The post-tokenization EOS fix-up reads this (upstream).
-        manager.model_config = SimpleNamespace(is_embedding_gemma=False)
-        if hasattr(manager, "init_request_preprocessor"):
-            manager.init_request_preprocessor()
 
         def release_after_loop_progress():
             if not tokenization_started.wait(timeout=2):
@@ -73,9 +68,6 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
         finally:
             release_tokenization.set()
             watchdog.join(timeout=2)
-            executor = getattr(manager, "_request_preprocessor_executor", None)
-            if executor is not None:
-                executor.shutdown(wait=True)
 
         self.assertEqual(input_ids, [1])
         self.assertIsNone(token_type_ids)
@@ -95,8 +87,7 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
         first_started = threading.Event()
         release_first = threading.Event()
         second_started = threading.Event()
-        manager = TokenizerManager.__new__(TokenizerManager)
-        manager.init_request_preprocessor()
+        manager = enter_scope(self, tokenizer_manager_scope())
 
         def first_call():
             first_started.set()
@@ -126,7 +117,6 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
             asyncio.run(run_concurrent_calls())
         finally:
             release_first.set()
-            manager._request_preprocessor_executor.shutdown(wait=True)
 
         self.assertTrue(second_started.is_set())
 
@@ -136,17 +126,13 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
     )
     def test_request_preprocessing_preserves_context(self):
         request_context = ContextVar("request_context")
-        manager = TokenizerManager.__new__(TokenizerManager)
-        manager.init_request_preprocessor()
+        manager = enter_scope(self, tokenizer_manager_scope())
 
         async def read_context_from_preprocessor():
             request_context.set("request-value")
             return await manager.run_in_request_preprocessor(request_context.get)
 
-        try:
-            result = asyncio.run(read_context_from_preprocessor())
-        finally:
-            manager._request_preprocessor_executor.shutdown(wait=True)
+        result = asyncio.run(read_context_from_preprocessor())
 
         self.assertEqual(result, "request-value")
 

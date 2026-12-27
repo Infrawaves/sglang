@@ -20,10 +20,10 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
-    CudaIpcTensorTransportProxy,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.tokenizer_fixtures import make_ipc_proxy
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -116,9 +116,9 @@ def test_pp_strip_keeps_pp0_originals_and_clears_downstream_features():
 
 
 def test_pp_strip_clears_cuda_ipc_proxies_and_model_data_when_identity_ready():
-    feature_proxy = object.__new__(CudaIpcTensorTransportProxy)
-    retained_proxy = object.__new__(CudaIpcTensorTransportProxy)
-    extra_proxy = object.__new__(CudaIpcTensorTransportProxy)
+    feature_proxy = make_ipc_proxy()
+    retained_proxy = make_ipc_proxy()
+    extra_proxy = make_ipc_proxy()
     identity = b"x" * 32
     item = MultimodalDataItem(
         feature=feature_proxy,
@@ -159,7 +159,7 @@ def test_pp_strip_clears_cuda_ipc_proxies_and_model_data_when_identity_ready():
 
 
 def test_pp_strip_skips_non_droppable_item_when_identity_missing():
-    proxy = object.__new__(CudaIpcTensorTransportProxy)
+    proxy = make_ipc_proxy()
     # identity is None (even if pad_value were unset or set): must not strip
     # because downstream recomputation with feature=None would diverge from PP0.
     item_no_id = MultimodalDataItem(

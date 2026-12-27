@@ -15,16 +15,16 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (  # noqa:
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey  # noqa: E402
 from sglang.srt.mem_cache.unified_radix_cache import (  # noqa: E402
-    UnifiedRadixCache,
     _OngoingPrefetch,
 )
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.hicache_fixtures import make_cache  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _cache():
-    cache = object.__new__(UnifiedRadixCache)
+    cache = make_cache(4)
     handle = CacheRequestHandle("r", 0)
     op = PrefetchOperation(handle, list(range(24)))
     op.storage_start = 8
@@ -33,13 +33,7 @@ def _cache():
     cache.ongoing_prefetch = {
         handle: _OngoingPrefetch(0, RadixKey(array("q", range(24))), None, op, None, {})
     }
-    cache.tree_core = SimpleNamespace(page_size=4)
-    cache.host_memory_mode = "cache"
-    cache.buffer_pipeline = None
     cache.prefetch_threshold = 4
-    cache.enable_storage_metrics = False
-    cache.enable_diagnostic_metrics = False
-    cache.kda_l3_stats = None
     cache._invalidate_absent_from_hit_query = Mock()
     cache._record_storage_prefetch_hit = Mock()
     cache._account_prefetch_outcome = Mock()
@@ -110,8 +104,7 @@ def test_buffer_queue_prefetch_shortens_the_preparation_hint():
     op.scheduler_prefix_hint = 24
     op.pool_transfers = None
     cache.cache_controller.prefetch_tokens_occupied = 0
-    pipeline = object.__new__(BufferModePipeline)
-    pipeline._cache = cache
+    pipeline = BufferModePipeline(cache, swa_component=None, write_backlog_cap=128)
     pipeline.host_allocation_units = lambda host_indices, pool_transfers: len(
         host_indices
     )

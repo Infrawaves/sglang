@@ -34,14 +34,10 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.encoder.preprocessor import (  # noqa: E402
-    EncoderPreprocessor,
-)
 from sglang.srt.disaggregation.encoder.receiver import (  # noqa: E402
     EmbeddingData,
     EncodedItemResult,
     EncoderItemError,
-    MMReceiverHTTP,
 )
 from sglang.srt.disaggregation.encoder.wire import unpack_encode_bin  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
@@ -60,6 +56,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (  # noqa: E402
     prepare_kimi_k3_encoder_inputs,
     prepare_kimi_k3_encoder_video_inputs,
 )
+from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.kimi_k3 import (  # noqa: E402
     KimiK3ImageProcessor,
@@ -71,7 +68,11 @@ from sglang.srt.multimodal.processors.kimi_k3 import (  # noqa: E402
 )
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
+from sglang.test.encoder_fixtures import (  # noqa: E402
+    make_preprocessor,
+    make_receiver,
+    make_tokenizer_manager,
+)
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -383,7 +384,7 @@ def test_video_chunk_origin_identity_parity_across_epd_p_standard_p_and_decode()
         reset_context()
 
     # Verify D-side _decode_mm_metadata_only_eligible accepts video-only requests.
-    tm = object.__new__(TokenizerManager)
+    tm = make_tokenizer_manager()
     tm._drop_decode_mm_features = True
     tm.mm_processor = SimpleNamespace(process_mm_metadata_only_async=AsyncMock())
     vid_req = GenerateReqInput(text="hi", video_data=[mp4], rid="d-vid")
@@ -431,13 +432,7 @@ def test_encoder_video_preprocess_token_count_and_cfg_hash_check():
 
     # EncoderPreprocessor.get_num_tokens must apply temporal pooling for K3 VIDEO:
     # grid [4, 2, 4] with merge_kernel_size=(2, 2) -> (2 * 4) // 4 = 2 tokens (NOT 4*2*4//4 = 8!).
-    preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
-    preproc.model_type = "kimi_k3"
-    preproc.model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(
-            vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
-        )
-    )
+    preproc = make_preprocessor()
     assert preproc.get_num_tokens([4, 2, 4], Modality.VIDEO) == 2
     assert preproc._grid_count_per_leaf(
         [{"video_chunks": [{"chunk_idx": 0}, {"chunk_idx": 1}]}],
@@ -452,11 +447,10 @@ def test_encoder_video_preprocess_token_count_and_cfg_hash_check():
 
 def _video_manager(proc, receiver=None):
     # Exercise real EPD methods without starting tokenizer sockets or a scheduler.
-    tm = object.__new__(TokenizerManager)
+    tm = make_tokenizer_manager()
     tm.disaggregation_mode = DisaggregationMode.PREFILL
     tm.mm_processor = proc
     tm.mm_receiver = receiver or SimpleNamespace(encode_and_recv_items=AsyncMock())
-    tm.enable_trace = False
     tm.max_req_input_len = 8192
     return tm
 
@@ -537,17 +531,7 @@ def test_end_to_end_video_chunk_prefix_hit_and_auto_slicing():
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
 
-            receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
-            receiver.host = "127.0.0.1"
-            receiver.encode_urls = [f"http://127.0.0.1:{port}"]
-            receiver.bootstrap_server = None
-            receiver.recv_timeout = 10.0
-            receiver._active_parts = {}
-            receiver._tokenizer_recv_socket = None
-            receiver._tokenizer_recv_port = None
-            receiver._tokenizer_recv_task = None
-            receiver._http_session = None
-            receiver._dropped_stale_embeddings = 0
+            receiver = make_receiver([f"http://127.0.0.1:{port}"])
 
             tm = _video_manager(proc, receiver)
             tm.rid_to_state = {
@@ -1260,14 +1244,9 @@ def test_encoder_video_chunks_bounds_and_dimension_validation():
 
 def test_encoder_preprocessor_video_decode_follows_gpu_flag_and_defaults():
     """BUG-3 & BUG-2: video decode on E honors use_video_decode_gpu and default caps."""
-    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
-    from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
-
-    preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
+    preproc = make_preprocessor()
     preproc.use_image_processor_gpu = True
     preproc.use_video_decode_gpu = True
-    preproc.gpu_id = None
-    preproc.encoder_media_processor_config = EncoderMediaProcessorConfig()
 
     captured = {}
 

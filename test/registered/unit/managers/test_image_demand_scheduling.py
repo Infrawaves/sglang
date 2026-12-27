@@ -45,16 +45,14 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
     IndexedReqList,
     ListKind,
 )
-from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
-    ReqState,
-    TokenizerManager,
-)
+from sglang.srt.managers.tokenizer_manager import ReqState  # noqa: E402
 from sglang.srt.multimodal.demand_preprocess import (  # noqa: E402
     DemandImageSources,
     ImageDemandStatus,
 )
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.utils.network import await_zmq_send  # noqa: E402
+from sglang.test.tokenizer_fixtures import tokenizer_manager_scope  # noqa: E402
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -383,9 +381,13 @@ def _demand(ticket=3):
     )
 
 
-def _tokenizer(materialize):
-    manager = object.__new__(TokenizerManager)
-    manager.rid_to_state = {}
+@pytest.fixture
+def manager():
+    with tokenizer_manager_scope() as manager:
+        yield manager
+
+
+def _configure_materialization(manager, materialize):
     manager.mm_processor = SimpleNamespace(
         materialize_images_async=materialize,
         finalize_cache_identities=Mock(),
@@ -395,7 +397,6 @@ def _tokenizer(materialize):
         cancel_for_dispatch=Mock(),
     )
     manager._dispatch_to_scheduler = Mock()
-    return manager
 
 
 def _state(demand):
@@ -426,9 +427,9 @@ def _run(manager, recv_req, wrap_shm=None):
     return reply
 
 
-def test_tokenizer_replies_with_features():
+def test_tokenizer_replies_with_features(manager):
     output = MultimodalProcessorOutput(mm_items=[])
-    manager = _tokenizer(AsyncMock(return_value=output))
+    _configure_materialization(manager, AsyncMock(return_value=output))
     manager.rid_to_state["r"] = _state(_demand())
 
     reply = _run(manager, _materialize_req())
@@ -439,9 +440,9 @@ def test_tokenizer_replies_with_features():
 
 
 @pytest.mark.parametrize("gone", ["missing", "finished", "aborted", "new_ticket"])
-def test_tokenizer_replies_400_for_a_request_that_is_gone(gone):
+def test_tokenizer_replies_400_for_a_request_that_is_gone(manager, gone):
     materialize = AsyncMock()
-    manager = _tokenizer(materialize)
+    _configure_materialization(manager, materialize)
     recv_req = _materialize_req()
     if gone != "missing":
         state = _state(_demand(ticket=4 if gone == "new_ticket" else 3))
@@ -455,8 +456,8 @@ def test_tokenizer_replies_400_for_a_request_that_is_gone(gone):
     assert (reply.mm_inputs, reply.status_code) == (None, 400)
 
 
-def test_tokenizer_cancels_leases_when_the_request_ends_during_preprocessing():
-    manager = _tokenizer(None)
+def test_tokenizer_cancels_leases_when_the_request_ends_during_preprocessing(manager):
+    _configure_materialization(manager, None)
     state = _state(_demand())
     manager.rid_to_state["r"] = state
 
@@ -485,8 +486,8 @@ def test_tokenizer_cancels_leases_when_the_request_ends_during_preprocessing():
         (RuntimeError("boom"), 500, "Image preprocessing failed: RuntimeError: boom"),
     ],
 )
-def test_tokenizer_maps_preprocessing_errors(error, status, message):
-    manager = _tokenizer(AsyncMock(side_effect=error))
+def test_tokenizer_maps_preprocessing_errors(manager, error, status, message):
+    _configure_materialization(manager, AsyncMock(side_effect=error))
     manager.rid_to_state["r"] = _state(_demand())
 
     reply = _run(manager, _materialize_req())
@@ -498,8 +499,10 @@ def test_tokenizer_maps_preprocessing_errors(error, status, message):
     )
 
 
-def test_tokenizer_wraps_reply_features_in_shm():
-    manager = _tokenizer(AsyncMock(return_value=MultimodalProcessorOutput(mm_items=[])))
+def test_tokenizer_wraps_reply_features_in_shm(manager):
+    _configure_materialization(
+        manager, AsyncMock(return_value=MultimodalProcessorOutput(mm_items=[]))
+    )
     manager.rid_to_state["r"] = _state(_demand())
     wrap_shm = Mock(side_effect=lambda reply: reply)
 
@@ -509,8 +512,10 @@ def test_tokenizer_wraps_reply_features_in_shm():
     assert reply.error_msg is None
 
 
-def test_tokenizer_replies_500_when_shm_wrapping_fails():
-    manager = _tokenizer(AsyncMock(return_value=MultimodalProcessorOutput(mm_items=[])))
+def test_tokenizer_replies_500_when_shm_wrapping_fails(manager):
+    _configure_materialization(
+        manager, AsyncMock(return_value=MultimodalProcessorOutput(mm_items=[]))
+    )
     manager.rid_to_state["r"] = _state(_demand())
 
     with patch("sglang.srt.managers.tokenizer_manager.discard_shm_features") as discard:
@@ -523,8 +528,10 @@ def test_tokenizer_replies_500_when_shm_wrapping_fails():
     )
 
 
-def test_tokenizer_sends_an_error_reply_when_the_reply_send_fails():
-    manager = _tokenizer(AsyncMock(return_value=MultimodalProcessorOutput(mm_items=[])))
+def test_tokenizer_sends_an_error_reply_when_the_reply_send_fails(manager):
+    _configure_materialization(
+        manager, AsyncMock(return_value=MultimodalProcessorOutput(mm_items=[]))
+    )
     manager._mm_demand_tasks = set()
     manager.rid_to_state["r"] = _state(_demand())
     manager._dispatch_to_scheduler.side_effect = [RuntimeError("socket closed"), None]
@@ -553,8 +560,10 @@ def test_tokenizer_sends_an_error_reply_when_the_reply_send_fails():
     assert not manager._mm_demand_tasks
 
 
-def test_tokenizer_cancels_leases_when_dispatch_fails():
-    manager = _tokenizer(AsyncMock(return_value=MultimodalProcessorOutput(mm_items=[])))
+def test_tokenizer_cancels_leases_when_dispatch_fails(manager):
+    _configure_materialization(
+        manager, AsyncMock(return_value=MultimodalProcessorOutput(mm_items=[]))
+    )
     manager.rid_to_state["r"] = _state(_demand())
     manager._dispatch_to_scheduler.side_effect = RuntimeError("socket closed")
 
@@ -575,8 +584,8 @@ def test_tokenizer_cancels_leases_when_dispatch_fails():
     )
 
 
-def test_register_attaches_the_sources_to_the_request_state():
-    manager = _tokenizer(None)
+def test_register_attaches_the_sources_to_the_request_state(manager):
+    _configure_materialization(manager, None)
     manager.rid_to_state["r"] = _state(None)
     tokenized = SimpleNamespace(rid="r", mm_demand_ticket=None)
     demand = _demand()
@@ -587,8 +596,8 @@ def test_register_attaches_the_sources_to_the_request_state():
     assert manager.rid_to_state["r"].mm_demand is demand
 
 
-def test_switch_off_keeps_every_request_on_the_full_path():
-    manager = _tokenizer(None)
+def test_switch_off_keeps_every_request_on_the_full_path(manager):
+    _configure_materialization(manager, None)
     manager._mm_demand_supported = None
     request = GenerateReqInput(text="hi", image_data=["image.png"], rid="r")
     manager.rid_to_state["r"] = _state(None)
@@ -618,8 +627,8 @@ def test_switch_off_keeps_every_request_on_the_full_path():
         {"video_data": ["clip.mp4"]},
     ],
 )
-def test_requests_that_need_features_up_front_are_not_eligible(overrides):
-    manager = _tokenizer(None)
+def test_requests_that_need_features_up_front_are_not_eligible(manager, overrides):
+    _configure_materialization(manager, None)
     manager._mm_demand_supported = True
     manager.rid_to_state["r"] = _state(None)
     request = GenerateReqInput(
@@ -629,8 +638,7 @@ def test_requests_that_need_features_up_front_are_not_eligible(overrides):
     assert not manager._mm_demand_eligible(request)
 
 
-def test_switch_on_without_pd_fails_startup():
-    manager = object.__new__(TokenizerManager)
+def test_switch_on_without_pd_fails_startup(manager):
     start_service = Mock()
 
     with (
@@ -661,8 +669,7 @@ def test_switch_on_without_pd_fails_startup():
         (DisaggregationMode.NULL, False),
     ],
 )
-def test_startup_check_accepts_pd_or_switch_off(mode, enabled):
-    manager = object.__new__(TokenizerManager)
+def test_startup_check_accepts_pd_or_switch_off(manager, mode, enabled):
     manager.disaggregation_mode = mode
 
     with envs.SGLANG_K3_IMAGE_DEMAND_PREPROCESS.override(enabled):
@@ -778,8 +785,7 @@ def test_preparation_handles_missing_bootstrap_queue():
     assert req.mm_demand.pending == {0: (0, 1, 2)}
 
 
-def test_pd_role_switch_refreshes_mm_demand_and_drop_decode_flags():
-    manager = object.__new__(TokenizerManager)
+def test_pd_role_switch_refreshes_mm_demand_and_drop_decode_flags(manager):
     manager._mm_demand_supported = True
     manager._drop_decode_mm_features = False
     manager.disaggregation_mode = DisaggregationMode.PREFILL
@@ -844,6 +850,7 @@ def test_batch_capacity_does_not_delay_image_preparation():
 
 @pytest.mark.parametrize("use_pickle_ipc", [False, True])
 def test_sock_send_and_dispatch_return_enqueue_future_on_async_zmq_socket(
+    manager,
     use_pickle_ipc,
 ):
     async def main():
@@ -889,7 +896,6 @@ def test_sock_send_and_dispatch_return_enqueue_future_on_async_zmq_socket(
                     received.status_code,
                 ) == ("r", 3, 0, [0], "ok", 200)
 
-                manager = object.__new__(TokenizerManager)
                 manager.tokenizer_ipc_name = None
                 manager.send_to_scheduler = sender
                 dispatched = False
@@ -930,8 +936,9 @@ def test_sock_send_and_dispatch_return_enqueue_future_on_async_zmq_socket(
         ({"image_data": ["image.png"], "audio_data": ["clip.wav"]}, False),
     ],
 )
-def test_decode_metadata_only_eligible_allows_image_and_video(req_kwargs, expected):
-    manager = object.__new__(TokenizerManager)
+def test_decode_metadata_only_eligible_allows_image_and_video(
+    manager, req_kwargs, expected
+):
     manager._drop_decode_mm_features = True
     manager.mm_processor = SimpleNamespace(process_mm_metadata_only_async=AsyncMock())
     request = GenerateReqInput(text="hi", rid="r", **req_kwargs)

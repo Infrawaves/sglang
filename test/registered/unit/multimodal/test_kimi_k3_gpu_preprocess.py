@@ -18,13 +18,16 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     composite_transparent_bg,
-    to_chw_uint8,
 )
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     fill_transparent_bg as _fill_transparent_bg,
+)
+from sglang.srt.multimodal.kimi_k3_image_processing import (
+    to_chw_uint8,
 )
 from sglang.srt.multimodal.media_artifacts import MediaArtifactInput
 from sglang.srt.multimodal.modality import Modality
@@ -48,6 +51,7 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
     normalization_lut,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=14, suite="base-a-test-cpu")
 
@@ -490,22 +494,56 @@ def test_cpu_choice_never_defers_to_the_model_process_gpu():
 
     def prepare_image_features(images, use_gpu=None):
         seen["images"], seen["use_gpu"] = images, use_gpu
-        return [torch.zeros(1)], [(8, 8)], [{}], [(1, 1, 1)]
+        resize = dict(
+            num_tokens=1, new_width=28, new_height=28, pad_width=0, pad_height=0
+        )
+        return [torch.zeros(4, 3)], [(8, 8)], [resize], [(1, 2, 2)]
 
-    stub = object.__new__(KimiK3ImageProcessor)
-    stub._processor = SimpleNamespace(
-        preprocess_config=_PREPROCESS_CONFIG,
-        prepare_image_features=prepare_image_features,
+    hf = SimpleNamespace(
+        tokenizer=SimpleNamespace(encode=lambda text, **kwargs: []),
+        image_processor=SimpleNamespace(),
+        media_processor=SimpleNamespace(
+            media_proc_cfg={
+                **vars(_PREPROCESS_CONFIG),
+                "image_mean": [0.5] * 3,
+                "image_std": [0.5] * 3,
+                "transparent_bg_config": None,
+            }
+        ),
     )
-    stub._should_defer_gpu_preprocessing = lambda images: True
-    stub._make_artifact = lambda **kwargs: kwargs
-    batch = KimiK3ImageProcessor.prepare_artifact_batch.__get__(stub)
-
+    config = SimpleNamespace(
+        media_placeholder_token_id=42, to_dict=lambda: {"model_type": "kimi_k3"}
+    )
     image = Image.new("RGB", (8, 8))
-    entry = MediaArtifactInput("sha256:x", "key", Modality.IMAGE, image)
-    [artifact] = batch([entry], use_gpu=False)
+    entry = MediaArtifactInput(
+        "sha256:" + "ab" * 32, "sha256:" + "cd" * 32, Modality.IMAGE, image
+    )
+    with (
+        published_topology(
+            role="tokenizer",
+            mm_feature_transport="cpu",
+            mm_process_config={},
+            mm_processor_worker_num=0,
+            mm_io_worker_num=1,
+        ) as args,
+        envs.SGLANG_K3_IMAGE_PREPROCESS_MODE.override("auto"),
+    ):
+        processor = KimiK3ImageProcessor(config, args, hf, transport_mode=None)
+        try:
+            with patch.object(kimi_k3, "is_cuda", return_value=True):
+                [automatic] = processor.prepare_artifact_batch([entry])
+                assert automatic.deferred is not None
+                [artifact] = processor.prepare_artifact_batch(
+                    [entry],
+                    use_gpu=False,
+                    processor=SimpleNamespace(
+                        prepare_image_features=prepare_image_features
+                    ),
+                )
+        finally:
+            processor.shutdown()
     assert seen == {"images": [image], "use_gpu": False}
-    assert artifact.get("deferred") is None
+    assert artifact.deferred is None
 
 
 def _oom_wrapper(oom_fallback: bool):

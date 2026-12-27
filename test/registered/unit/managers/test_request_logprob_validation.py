@@ -62,37 +62,19 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
     ListKind,
     move,
 )
-from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
+from sglang.srt.parser.template_manager import TemplateManager  # noqa: E402
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.scheduler_test_utils import release_only_retirer  # noqa: E402
+from sglang.test.tokenizer_fixtures import tokenizer_manager_scope  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def make_manager(mode=DisaggregationMode.PREFILL, vocab_size=256):
-    manager = TokenizerManager.__new__(TokenizerManager)
-    manager.model_config = SimpleNamespace(vocab_size=vocab_size)
-    manager.disaggregation_mode = mode
-    manager.server_args = SimpleNamespace(stream_response_default_include_usage=False)
-    manager.preferred_sampling_params = {}
-    manager.sampling_params_class = SamplingParams
-    manager.auto_create_handle_loop = Mock()
-    manager._init_req_state = Mock()
-    manager._send_one_request = Mock()
-    return manager
-
-
 def make_serving(cls, manager):
-    serving = cls.__new__(cls)
-    serving.tokenizer_manager = manager
-    if isinstance(serving, OpenAIServingChat):
-        serving._encoding_adapter = None
-        serving.chat_encoding_spec = None
-        serving.tool_call_parser = None
-    return serving
+    return cls(manager, TemplateManager())
 
 
 def make_openai_request(cls, stream):
@@ -112,14 +94,17 @@ def make_mask_rows(ids):
 class TestRequestValidation(CustomTestCase):
     def setUp(self):
         super().setUp()
-        override = get_context().override_server_args(
-            max_parallel_samples=128,
-            max_batch_outputs=1024,
-            speculative_algorithm=None,
-            sampling_backend="pytorch",
+        self.args = enter_scope(
+            self,
+            published_topology(
+                role="tokenizer",
+                skip_tokenizer_init=True,
+                max_parallel_samples=128,
+                max_batch_outputs=1024,
+                speculative_algorithm=None,
+                sampling_backend="pytorch",
+            ),
         )
-        override.install()
-        self.addCleanup(override.restore)
         env_patch = patch.dict(
             os.environ,
             {
@@ -130,9 +115,22 @@ class TestRequestValidation(CustomTestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
 
+    def make_manager(self, mode=DisaggregationMode.PREFILL, vocab_size=256):
+        manager = enter_scope(self, tokenizer_manager_scope(published_args=self.args))
+        manager.model_config.vocab_size = vocab_size
+        manager.model_config.hf_config.model_type = "llama"
+        manager.model_config.get_default_sampling_params = dict
+        manager.disaggregation_mode = mode
+        manager.preferred_sampling_params = {}
+        manager.sampling_params_class = SamplingParams
+        manager.auto_create_handle_loop = Mock()
+        manager._init_req_state = Mock()
+        manager._send_one_request = Mock()
+        return manager
+
     def test_pd_boundaries_and_batch_values(self):
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
-            manager = make_manager(mode)
+            manager = self.make_manager(mode)
             for value in (None, 0, 1, 128, [0, 128]):
                 with self.subTest(mode=mode, value=value):
                     manager.validate_logprob_params(
@@ -152,7 +150,7 @@ class TestRequestValidation(CustomTestCase):
                         )
 
     def test_non_pd_uses_vocab_limit(self):
-        manager = make_manager(DisaggregationMode.NULL)
+        manager = self.make_manager(DisaggregationMode.NULL)
         for value in (130, 256, [0, 256]):
             manager.validate_logprob_params(
                 GenerateReqInput(
@@ -166,13 +164,13 @@ class TestRequestValidation(CustomTestCase):
             )
 
     def test_pd_also_respects_small_vocab(self):
-        manager = make_manager(vocab_size=64)
+        manager = self.make_manager(vocab_size=64)
         manager.validate_logprob_params(GenerateReqInput(top_logprobs_num=64))
         with self.assertRaisesRegex(ValueError, "at most 64"):
             manager.validate_logprob_params(GenerateReqInput(top_logprobs_num=65))
 
     def test_invalid_types_and_negative_values(self):
-        manager = make_manager()
+        manager = self.make_manager()
         for value in (-1, True, 1.5, "130", [0, -1], [None]):
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, "non-negative integer"):
@@ -181,7 +179,7 @@ class TestRequestValidation(CustomTestCase):
                     )
 
     def test_rejects_logprob_list_shape_mismatches(self):
-        manager = make_manager()
+        manager = self.make_manager()
         for text, values in (("hello", [1]), (["a", "b"], [1]), (["a"], [])):
             with self.subTest(text=text, values=values):
                 with self.assertRaisesRegex(ValueError, "top_logprobs_num must"):
@@ -193,10 +191,10 @@ class TestRequestValidation(CustomTestCase):
         )
 
     def test_embedding_requests_are_unaffected(self):
-        make_manager().validate_logprob_params(EmbeddingReqInput(text="hello"))
+        self.make_manager().validate_logprob_params(EmbeddingReqInput(text="hello"))
 
     def test_rejects_before_normalization_or_any_batch_dispatch(self):
-        manager = make_manager()
+        manager = self.make_manager()
         for value in (130, [1, 130]):
             obj = GenerateReqInput(
                 text=["valid", "invalid"],
@@ -234,7 +232,7 @@ class TestRequestValidation(CustomTestCase):
         )
 
     def test_native_http_400_including_stream_and_valid_followup(self):
-        manager = make_manager()
+        manager = self.make_manager()
 
         async def mock_inference(obj, request):
             manager.validate_request_params(obj)
@@ -275,7 +273,7 @@ class TestRequestValidation(CustomTestCase):
         for cls in (OpenAIServingChat, OpenAIServingCompletion):
             for stream in (False, True):
                 with self.subTest(handler=cls.__name__, stream=stream):
-                    manager = make_manager()
+                    manager = self.make_manager()
                     serving = make_serving(cls, manager)
                     obj = GenerateReqInput(
                         text="hello", return_logprob=True, top_logprobs_num=130
@@ -300,7 +298,7 @@ class TestRequestValidation(CustomTestCase):
         )
         for background in (False, True):
             for top_logprobs, params, ids, error in cases:
-                manager = make_manager()
+                manager = self.make_manager()
                 manager.tokenizer = None
                 manager.num_reserved_tokens = 0
                 serving = make_serving(OpenAIServingResponses, manager)
@@ -343,7 +341,7 @@ class TestRequestValidation(CustomTestCase):
                 serving._run_background_request.assert_not_called()
 
     def test_n_and_total_output_boundaries(self):
-        manager = make_manager()
+        manager = self.make_manager()
         for n in (1, 128):
             manager.validate_request_params(
                 GenerateReqInput(text="hello", sampling_params={"n": n})
@@ -368,7 +366,7 @@ class TestRequestValidation(CustomTestCase):
             )
 
     def test_mask_list_respects_beam_search_without_parallel_expansion(self):
-        manager = make_manager()
+        manager = self.make_manager()
         # n counts returned beam sequences, but normalization keeps one request
         # per input. A disabled mask list must remain valid in this case.
         manager.validate_request_params(
@@ -404,11 +402,11 @@ class TestRequestValidation(CustomTestCase):
             ]
         )
         validate_request_limits(args.max_parallel_samples, args.max_batch_outputs)
+        manager = self.make_manager()
         with get_context().override_server_args(
             max_parallel_samples=args.max_parallel_samples,
             max_batch_outputs=args.max_batch_outputs,
         ):
-            manager = make_manager()
             with self.assertRaisesRegex(ValueError, r"\[1, 2\]"):
                 manager.validate_request_params(
                     GenerateReqInput(text="hello", sampling_params={"n": 3})
@@ -422,7 +420,7 @@ class TestRequestValidation(CustomTestCase):
                 validate_request_limits(n, total)
 
     def test_raw_input_ids_range_types_and_batch(self):
-        manager = make_manager()
+        manager = self.make_manager()
         for ids in ([0, 255], [[0], [255]]):
             manager.validate_request_params(GenerateReqInput(input_ids=ids))
             manager.validate_request_params(EmbeddingReqInput(input_ids=ids))
@@ -437,7 +435,7 @@ class TestRequestValidation(CustomTestCase):
         self.assertEqual(obj.input_ids, [1])
 
     def test_bad_batch_member_rejected_before_any_allocation(self):
-        manager = make_manager()
+        manager = self.make_manager()
         requests = (
             GenerateReqInput(text="hello", sampling_params={"n": 5_000_000}),
             GenerateReqInput(input_ids=[[1], [-1]]),
@@ -453,7 +451,7 @@ class TestRequestValidation(CustomTestCase):
 
     def test_empty_input_ids_preserve_session_continuations(self):
         """Existing session history can supply the prompt when no new IDs arrive."""
-        manager = make_manager(DisaggregationMode.NULL)
+        manager = self.make_manager(DisaggregationMode.NULL)
         request = GenerateReqInput(
             input_ids=[],
             session_params={"id": "existing-session"},
@@ -473,7 +471,7 @@ class TestRequestValidation(CustomTestCase):
                     )
 
     def test_sampling_mask_uses_release_enable_flag_and_capacity(self):
-        manager = make_manager()
+        manager = self.make_manager()
         obj = GenerateReqInput(
             text="hello", return_sampling_mask=True, sampling_params={"top_k": 3}
         )
@@ -496,7 +494,7 @@ class TestRequestValidation(CustomTestCase):
                 manager.validate_request_params(obj)
 
     def test_sampling_mask_respects_preferred_params_modes_and_batch(self):
-        manager = make_manager()
+        manager = self.make_manager()
         manager.preferred_sampling_params = {"top_k": 3}
         with (
             patch.dict(os.environ, {"SGLANG_ENABLE_DISAGG_SAMPLING_MASK": "1"}),
@@ -521,7 +519,7 @@ class TestRequestValidation(CustomTestCase):
                         manager.validate_request_params(
                             GenerateReqInput(text="hello", return_sampling_mask=True)
                         )
-        unified = make_manager(DisaggregationMode.NULL)
+        unified = self.make_manager(DisaggregationMode.NULL)
         unified.validate_request_params(
             GenerateReqInput(
                 text="hello", return_sampling_mask=True, sampling_params={"top_k": 5}
@@ -569,7 +567,7 @@ class TestRequestValidation(CustomTestCase):
         self.assertEqual(buffers.output_ids[0, 0].item(), 0)
 
     def test_native_http_400_for_all_new_guards_and_streams(self):
-        manager = make_manager()
+        manager = self.make_manager()
         app = FastAPI()
 
         @app.post("/generate")
@@ -606,7 +604,7 @@ class TestRequestValidation(CustomTestCase):
                     GenerateReqInput(input_ids=[-1]),
                     GenerateReqInput(text="hello", return_sampling_mask=True),
                 ):
-                    serving = make_serving(cls, make_manager())
+                    serving = make_serving(cls, self.make_manager())
                     handler = (
                         serving._handle_streaming_request
                         if stream

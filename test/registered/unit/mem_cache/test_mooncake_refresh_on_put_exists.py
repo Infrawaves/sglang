@@ -1,22 +1,19 @@
 """Write-side SSD refresh routing with fake Mooncake bindings and CPU metadata."""
 
-import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.mem_cache.hicache_storage import (
-    HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
     PoolName,
     PoolTransfer,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-    MooncakeStore,
-    MooncakeStoreConfig,
     _ObjectLayout,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_fixtures import make_mooncake_store
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -56,23 +53,8 @@ class FakeStore:
 
 
 def make_store(enabled=True, states=None):
-    store = MooncakeStore.__new__(MooncakeStore)
-    store.store = FakeStore(states)
-    store.refresh_disk_on_put_exists = enabled
-    store._refresh_disk_unsupported_warned = False
-    store._refresh_disk_warning_lock = threading.Lock()
-    store.config_prefix = None
-    store._use_group_semantics = False
-    store._supports_session_ids = False
-    store._replicate_config_cls = SimpleNamespace
-    store.enable_storage_metrics = False
-    store.enable_diagnostic_metrics = False
-    store.is_mla_backend = True
-    store.mla_suffix = ""
-    store.should_split_heads = False
-    store.unified_suffixes = None
-    store.draft_node_merge = None
-    store.kda_node_aggregate = None
+    store = make_mooncake_store(FakeStore, {"refresh_disk_on_put_exists": enabled})
+    store.store.states = states or {}
     store.mem_pool_host = SimpleNamespace(kv_buffer=object(), page_size=1)
     store.registered_pools = {PoolName.KV: store.mem_pool_host}
 
@@ -151,18 +133,6 @@ class TestMooncakeRefreshOnPutExists(CustomTestCase):
     WRITE_PATHS = ("v2", "grouped", "v1", "set", "batch_set")
 
     def test_config_defaults_off_and_accepts_opt_in(self):
-        config = MooncakeStoreConfig(
-            local_hostname="localhost",
-            metadata_server="P2PHANDSHAKE",
-            global_segment_size=0,
-            protocol="tcp",
-            device_name="",
-            master_server_address="localhost:50051",
-            master_metrics_port=9003,
-            check_server=False,
-            standalone_storage=False,
-            client_server_address="",
-        )
         for extra, enabled in (
             (None, False),
             ({}, False),
@@ -170,32 +140,7 @@ class TestMooncakeRefreshOnPutExists(CustomTestCase):
             ({"refresh_disk_on_put_exists": True}, True),
         ):
             with self.subTest(extra=extra):
-                storage_config = HiCacheStorageConfig(
-                    tp_rank=0,
-                    tp_size=1,
-                    pp_rank=0,
-                    pp_size=1,
-                    attn_cp_rank=0,
-                    attn_cp_size=1,
-                    is_mla_model=True,
-                    enable_storage_metrics=False,
-                    is_page_first_layout=True,
-                    model_name=None,
-                    extra_config=extra,
-                )
-                with (
-                    patch.object(
-                        MooncakeStore, "_import_mooncake_store", return_value=FakeStore
-                    ),
-                    patch.object(
-                        MooncakeStore,
-                        "_import_mooncake_group_semantics",
-                        return_value=(None, False),
-                    ),
-                    patch.object(MooncakeStore, "_load_config", return_value=config),
-                    patch.object(MooncakeStore, "warmup"),
-                ):
-                    store = MooncakeStore(storage_config)
+                store = make_mooncake_store(FakeStore, extra)
                 self.assertEqual(store.refresh_disk_on_put_exists, enabled)
                 self.assertFalse(store._refresh_disk_unsupported_warned)
 

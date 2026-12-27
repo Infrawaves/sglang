@@ -1,22 +1,18 @@
 """CPU handoff and retraction contracts for page-layout DCP MLA KV."""
 
 import concurrent.futures
-import threading
 import unittest
 from array import array
-from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 import torch
-from disagg_test_utils import CopyTransport
+from disagg_test_utils import CopyTransport, make_mooncake_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
-from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import (
-    MooncakeKVManager,
     MooncakeKVSender,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import (
@@ -42,14 +38,20 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 def _pool(rows: int = 64) -> MLATokenToKVPool:
-    pool = object.__new__(MLATokenToKVPool)
-    pool.page_size = 2
-    pool.layer_num = 2
+    # The pool reserves one extra page for padding.
+    pool = MLATokenToKVPool(
+        size=rows - 2,
+        page_size=2,
+        dtype=torch.float32,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        layer_num=2,
+        device="cpu",
+        enable_memory_saver=False,
+    )
     pool.cpu_offloading_chunk_size = 2
-    pool.kv_buffer = [
-        torch.full((rows, 1, 576), -1.0, dtype=torch.float32)
-        for _ in range(pool.layer_num)
-    ]
+    for buffer in pool.kv_buffer:
+        buffer.fill_(-1)
     return pool
 
 
@@ -226,7 +228,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
             for layer in range(2)
         ]
         destination = [buffer.numpy() for buffer in pool.kv_buffer]
-        manager = object.__new__(MooncakeKVManager)
+        manager = make_mooncake_manager()
         manager.kv_args = SimpleNamespace(
             page_size=2,
             num_draft_entries=0,
@@ -273,7 +275,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 aux_source = (np.arange(24, dtype=np.uint8) + 100).reshape(3, 8)
                 mamba_destination = np.full_like(mamba_source, 0xEE)
                 aux_destination = np.full_like(aux_source, 0xEE)
-                manager = object.__new__(MooncakeKVManager)
+                manager = make_mooncake_manager()
                 manager.dcp_kv_layout = "token"
                 manager.enable_trace = False
                 manager.enable_staging = False
@@ -289,21 +291,7 @@ class TestDcpPageHandoffCpu(CustomTestCase):
                 manager.attn_tp_rank = 0
                 manager.attn_cp_size = 1
                 manager.attn_cp_rank = 0
-                manager._transfer_lifetime = TransferLifetimeTracker()
-                manager._abort_drain_lock = threading.RLock()
-                manager._deferred_ack_targets = {}
-                manager._deferred_ack_poisoned_rooms = set()
-                manager._staging_outstanding = defaultdict(int)
-                manager.state_layout_rejections = {}
-                manager.state_strides_validated = set()
-                manager.failed_session_probes = {}
-                manager.session_failures = defaultdict(int)
-                manager.is_dummy_cp_rank = False
                 manager.request_status = {room: KVPoll.WaitingForInput}
-                manager.failed_sessions = set()
-                manager.session_lock = threading.Lock()
-                manager.failure_lock = threading.Lock()
-                manager.failure_records = {}
                 manager.req_to_decode_prefix_len = {room: 0}
                 manager.bootstrap_port = 30000
                 manager.kv_args = SimpleNamespace(

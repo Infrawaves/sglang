@@ -11,19 +11,17 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 import zmq
+from disagg_test_utils import make_mooncake_manager
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common import conn as common_mod
 from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
-from sglang.srt.disaggregation.common.staging_handler import PrefillStagingStrategy
-from sglang.srt.disaggregation.common.transfer_lifetime import TransferLifetimeTracker
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
-    MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.test_utils import CustomTestCase
@@ -32,38 +30,12 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _manager():
-    mgr = MooncakeKVManager.__new__(MooncakeKVManager)
-    mgr.disaggregation_mode = DisaggregationMode.PREFILL
-    mgr._transfer_lifetime = TransferLifetimeTracker()
-    mgr._abort_drain_lock = threading.RLock()
-    mgr._deferred_ack_targets = {}
-    mgr._deferred_ack_poisoned_rooms = set()
-    mgr._deferred_abort_ack_tracker = {}
-    mgr._deferred_abort_generation = 0
-    mgr._staging_outstanding = defaultdict(int)
-    mgr.deferred_bootstrap = None
-    mgr.defer_decode_allocation = False
-    mgr.connection_lock = threading.Lock()
-    mgr.request_status = {}
+    mgr = make_mooncake_manager()
     mgr.exchange_aux_item_lens = False
     mgr.customized_info_enabled = False
-    mgr.state_layout_rejections = {}
     mgr.bootstrap_port = 7000
-    mgr.failure_lock = threading.Lock()
-    mgr.failure_records = {}
-    mgr.transfer_infos = {}
-    mgr.req_to_decode_prefix_len = {}
     mgr.transfer_queues = [queue.Queue()]
-    mgr.enable_deferred_decode_kv_release = True
-    mgr.enable_trace = False
-    mgr.enable_staging = False
     mgr._staging_ctx = SimpleNamespace(prefetch_requested=set(), prefetched_rooms=set())
-    mgr.is_dummy_cp_rank = False
-    mgr.attn_tp_rank = 0
-    mgr.pp_size = 1
-    mgr.pp_rank = 0
-    mgr.attn_cp_size = 1
-    mgr.attn_cp_rank = 0
     # Only network I/O is mocked; admission, state transitions and ACK framing
     # below are the actual production implementations.
     mgr._send_multipart_locked = Mock()
@@ -71,20 +43,7 @@ def _manager():
 
 
 def _sender(mgr, room=7):
-    # The sender is now CommonKVSender's; it builds its trace context from the
-    # observability bag (enable_trace) instead of the manager's cached flag.
-    with (
-        patch.object(
-            common_mod,
-            "get_parallel",
-            return_value=SimpleNamespace(dp_size=1, num_dp_ranks=1),
-        ),
-        patch.object(
-            common_mod,
-            "get_observability",
-            return_value=SimpleNamespace(enable_trace=False),
-        ),
-    ):
+    with get_context().override_server_args(dp_size=1, enable_trace=False):
         sender = MooncakeKVSender(mgr, "127.0.0.1:7000", room)
     mgr.transfer_infos[room] = {"127.0.0.1:7101": object()}
     mgr.update_status(room, KVPoll.WaitingForInput)
@@ -133,9 +92,6 @@ def _staging_worker_case(*, local_fit=True, dst_size=1024, oversized=False):
         "v_buffers": [torch.zeros((2, 2, 4), dtype=torch.bfloat16)],
         "page_size": 1,
     }
-    mgr.session_lock = threading.Lock()
-    mgr.session_failures = defaultdict(int)
-    mgr.failed_sessions = set()
     mgr.engine = SimpleNamespace(
         batch_register=Mock(return_value=None), batch_transfer_sync=Mock(return_value=0)
     )
@@ -144,11 +100,6 @@ def _staging_worker_case(*, local_fit=True, dst_size=1024, oversized=False):
     staging_buffer = SimpleNamespace(
         fits=Mock(return_value=local_fit), get_ptr=Mock(return_value=400)
     )
-    strategy = PrefillStagingStrategy.__new__(PrefillStagingStrategy)
-    strategy.kv_manager = mgr
-    strategy.staging_buffer = staging_buffer
-    strategy.full_chunk_pages = 2
-    mgr._try_create_staging_strategy = Mock(return_value=strategy)
     session = "127.0.0.1:7101"
     attach_mooncake_transport(
         mgr, mgr.engine, staging=[400], peer_staging=800, sessions=[session]
@@ -318,9 +269,12 @@ class TestMooncakeTransferLifetime(CustomTestCase):
         for case in cases:
             with self.subTest(**case):
                 mgr, sender, work_queue, staging_buffer = _staging_worker_case(**case)
-                with patch(
-                    "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
-                ) as gather:
+                with (
+                    get_context().override_server_args(chunked_prefill_size=2),
+                    patch(
+                        "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
+                    ) as gather,
+                ):
                     with self.assertRaises(SystemExit):
                         mgr.transfer_worker(
                             work_queue, executor=None, staging_buffer=staging_buffer
@@ -340,9 +294,12 @@ class TestMooncakeTransferLifetime(CustomTestCase):
     def test_staging_native_minus_one_keeps_source_lease_and_withholds_ack(self):
         mgr, sender, work_queue, staging_buffer = _staging_worker_case()
         mgr.engine.batch_transfer_sync.return_value = -1
-        with patch(
-            "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
-        ) as gather:
+        with (
+            get_context().override_server_args(chunked_prefill_size=2),
+            patch(
+                "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
+            ) as gather,
+        ):
             with self.assertRaisesRegex(RuntimeError, "Bulk RDMA transfer failed"):
                 mgr.transfer_worker(
                     work_queue, executor=None, staging_buffer=staging_buffer
@@ -456,17 +413,9 @@ class TestMooncakeTransferLifetime(CustomTestCase):
         self.assertNotIn(7, mgr.transfer_infos)
 
     def test_receiver_arms_before_send_and_duplicate_abort_preserves_ack(self):
-        mgr = _manager()
-        mgr.disaggregation_mode = DisaggregationMode.DECODE
+        mgr = make_mooncake_manager(decode_for=self)
         mgr.transport = SimpleNamespace(session_id="decode-session")
-        mgr.addr_to_rooms_tracker = defaultdict(set)
-        mgr.required_prefill_response_num_table = {}
-        mgr.prefill_response_tracker = {}
-        mgr.local_ip = "127.0.0.1"
         mgr.rank_port = 7101
-        mgr._init_decode_handshake_state()
-        self.addCleanup(mgr._bootstrap_executor.shutdown, wait=True)
-        self.addCleanup(mgr._parallel_info_executor.shutdown, wait=True)
         receiver = MooncakeKVReceiver(mgr, "127.0.0.1:7000", 7)
         receiver.bootstrap_infos = [
             {"rank_ip": "127.0.0.1", "rank_port": 8000 + rank} for rank in (0, 1)

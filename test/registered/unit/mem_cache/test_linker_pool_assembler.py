@@ -36,6 +36,93 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
+def _mha_pool(width=3, layers=1):
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    return MHATokenToKVPool(
+        size=6,
+        page_size=2,
+        dtype=torch.uint8,
+        head_num=1,
+        head_dim=width,
+        layer_num=layers,
+        device="cpu",
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+    )
+
+
+def _mla_pool(layers=2, *, page_size=2, dsa=False, width=5):
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
+
+    geometry = dict(
+        dtype=torch.uint8,
+        kv_lora_rank=width - 1,
+        qk_rope_head_dim=1,
+        layer_num=layers,
+        device="cpu",
+        enable_memory_saver=False,
+    )
+    if not dsa:
+        return MLATokenToKVPool(size=8 - page_size, page_size=page_size, **geometry)
+    # DSA kernels require 64-token pages. Linker tests use compact pages and
+    # provide the corresponding index rows, without launching the kernels.
+    pool = DSATokenToKVPool(
+        size=64,
+        page_size=64,
+        index_head_dim=128,
+        index_buf_size=64,
+        kv_cache_dim=width,
+        **geometry,
+    )
+    pool.page_size = pool.index_page_size = page_size
+    return pool
+
+
+def _hybrid_pool(full_pool, mamba_pool):
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
+
+    return HybridLinearKVPool(
+        size=full_pool.size,
+        dtype=full_pool.dtype,
+        page_size=full_pool.page_size,
+        head_num=1,
+        head_dim=full_pool.kv_cache_dim,
+        full_attention_layer_ids=[1, 3],
+        device="cpu",
+        mamba_pool=mamba_pool,
+        full_kv_pool=full_pool,
+        use_mla=True,
+        use_dsa=isinstance(full_pool, DSATokenToKVPool),
+    )
+
+
+def _minimax_pool(layers, *, start=0, kv_bytes=4, index_bytes=4):
+    from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+
+    layer_ids = list(range(start, start + layers))
+    pool = MiniMaxM3Nvfp4KVPool(
+        size=128,
+        page_size=128,
+        dtype=torch.bfloat16,
+        head_num=1,
+        head_dim=128,
+        idx_head_dim=128,
+        dense_layer_ids=[],
+        sparse_layer_ids=layer_ids,
+        disable_value_sparse_layer_ids=layer_ids,
+        device="cpu",
+        start_layer=start,
+        end_layer=start + layers,
+    )
+    # Keep the four tiny page rows used to check byte offsets and read sizes.
+    pool.page_size = 2
+    for child, width in ((pool.main_pool, kv_bytes), (pool.index_k_pool, index_bytes)):
+        child.page_size = 2
+        child.rows = [torch.zeros((4, width), dtype=torch.uint8) for _ in layer_ids]
+    return pool
+
+
 class TestDevicePoolEntry(CustomTestCase):
     def test_sparse_multi_component_layer_ranges(self):
         k0 = torch.zeros((8, 3), dtype=torch.uint8)
@@ -220,12 +307,21 @@ class TestDevicePoolEntry(CustomTestCase):
                     pool.prepare_locations(indices)
 
     def test_mxfp8_pages_carry_their_scale_blocks(self):
-        from sglang.srt.mem_cache.memory_pool import (
-            MHATokenToKVPool,
-            MHATokenToKVPoolMXFP8,
-        )
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
 
-        pool = MHATokenToKVPoolMXFP8.__new__(MHATokenToKVPoolMXFP8)
+        pool = MHATokenToKVPoolMXFP8(
+            size=4,
+            page_size=4,
+            dtype=torch.float8_e4m3fn,
+            head_num=1,
+            head_dim=64,
+            v_head_dim=96,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            enable_alt_stream=False,
+        )
+        # Exercise the interleaved scale layout with distinct, small byte strides.
         pool.k_buffer = [
             torch.zeros((8, 1, 3), dtype=torch.float8_e4m3fn) for _ in range(2)
         ]
@@ -255,7 +351,7 @@ class TestDevicePoolEntry(CustomTestCase):
         )
         self.assertEqual(sizes, [12, 12, 20, 20, 8, 8, 12, 12])
 
-        fp4 = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        fp4 = _mha_pool(layers=2)
         fp4.k_buffer, fp4.v_buffer = pool.k_buffer, pool.v_buffer
         fp4.k_scale_buffer, fp4.native_k_scale_buffer = pool.k_scale_buffer, None
         with self.assertRaisesRegex(ValueError, "FP4 scaled KV"):
@@ -351,8 +447,15 @@ class TestDevicePoolGroup(CustomTestCase):
                         self.subTest(n=shard_size, start=start_owner, rank=rank),
                         envs.SGLANG_DEBUG_MEMORY_POOL.override(True),
                     ):
-                        entry = DevicePoolEntry.__new__(DevicePoolEntry)
-                        entry.name, entry.page_size = PoolName.KV, page_size
+                        entry = DevicePoolEntry(
+                            name=PoolName.KV,
+                            indices_from_pool=PoolName.KV,
+                            device_pool=None,
+                            components=[[torch.zeros((num_pages * page_size, 1))]],
+                            layer_mapping={0: 0},
+                            page_size=page_size,
+                            rows_are_pages=False,
+                        )
                         entry.placement, entry.shard_rank = placement, rank
                         owned_keys, owned = entry.owned_pages(keys, locs, start_owner)
                         mask = placement.owner_of(locs[::page_size]) == rank
@@ -918,19 +1021,23 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import HiSparseC4DevicePool
 
         kvcache = SimpleNamespace(
-            c4_kv_pool=HiSparseC4DevicePool.__new__(HiSparseC4DevicePool)
+            c4_kv_pool=HiSparseC4DevicePool(
+                size=64,
+                page_size=64,
+                dtype=torch.float8_e4m3fn,
+                qk_nope_head_dim=448,
+                qk_rope_head_dim=64,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            )
         )
         with self.assertRaisesRegex(ValueError, "does not support HiSparse"):
             _build_deepseek_v4_device_pool_group(kvcache, 2)
 
     def test_dsa_uses_hybrid_assembler_strategy(self):
-        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
-
         def dsa_pool(kv_width, index_width):
-            pool = DSATokenToKVPool.__new__(DSATokenToKVPool)
-            pool.page_size = 2
-            pool.layer_num = 1
-            pool.start_layer = 0
+            pool = _mla_pool(1, dsa=True, width=kv_width)
             pool.kv_buffer = [torch.zeros((8, kv_width), dtype=torch.uint8)]
             pool.index_key_cache = SimpleNamespace(
                 buffer=[torch.zeros((4, index_width), dtype=torch.uint8)]
@@ -1041,29 +1148,13 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
 
     def test_mla_mamba_maps_kv_pages_and_state_slots(self):
         from sglang.srt.mem_cache.hybrid_cache import linker_pool_assembler
-        from sglang.srt.mem_cache.memory_pool import (
-            DSATokenToKVPool,
-            HybridLinearKVPool,
-            MHATokenToKVPool,
-            MLATokenToKVPool,
-        )
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 
-        kvcache = HybridLinearKVPool.__new__(HybridLinearKVPool)
-        kvcache.start_layer = 0
-        kvcache.full_attention_layer_id_mapping = {1: 0, 3: 1}
-        kvcache.full_kv_pool = MLATokenToKVPool.__new__(MLATokenToKVPool)
-        kvcache.full_kv_pool.kv_buffer = [
-            torch.zeros((8, 1, 5), dtype=torch.uint8) for _ in range(2)
-        ]
         mamba_cache = SimpleNamespace(
             temporal=torch.zeros((2, 4, 3), dtype=torch.uint8),
             conv=[torch.zeros((2, 4, 2), dtype=torch.uint8)],
         )
-        draft = MHATokenToKVPool.__new__(MHATokenToKVPool)
-        draft.page_size, draft.layer_num = 2, 1
-        draft.k_scale_buffer = draft.native_k_scale_buffer = None
-        draft.k_buffer = [torch.zeros((8, 3), dtype=torch.uint8)]
-        draft.v_buffer = [torch.zeros((8, 3), dtype=torch.uint8)]
+        draft = _mha_pool()
         params = SimpleNamespace(
             mtp_draft_device_pools=(),
             sidecar_draft_device_pools=(draft,),
@@ -1077,6 +1168,9 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
                     ngram_pool=SimpleNamespace(enabled=False),
                 )
             ),
+        )
+        kvcache = _hybrid_pool(
+            _mla_pool(), params.token_to_kv_pool_allocator.state.pool
         )
 
         def resolve(dcp_size=1):
@@ -1118,7 +1212,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         self.assertNotIn(PoolName.INDEXER, group.entry_map)
 
         mla = kvcache.full_kv_pool
-        dsa = DSATokenToKVPool.__new__(DSATokenToKVPool)
+        dsa = _mla_pool(dsa=True)
         dsa.kv_buffer = mla.kv_buffer
         dsa.index_key_cache = SimpleNamespace(
             buffer=[
@@ -1152,11 +1246,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             self.assertEqual(locations, [2], name)
         kvcache.full_kv_pool = mla
 
-        mla_draft = MLATokenToKVPool.__new__(MLATokenToKVPool)
-        mla_draft.page_size, mla_draft.layer_num = 2, 2
-        mla_draft.kv_buffer = [
-            torch.zeros((8, 1, 5), dtype=torch.uint8) for _ in range(2)
-        ]
+        mla_draft = _mla_pool()
         params.sidecar_draft_device_pools = (mla_draft,)
         draft_entry = resolve().entry_map[PoolName.DRAFT]
         self.assertEqual(draft_entry.layer_mapping, {2: 0, 3: 1})
@@ -1167,34 +1257,13 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "Packed draft KV"):
             resolve()
         params.mtp_draft_device_pools = ()
-        kvcache.full_kv_pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        kvcache.full_kv_pool = _mha_pool(layers=2)
         with self.assertRaisesRegex(ValueError, "plain MLA"):
             resolve()
 
     def test_minimax_m31_nvfp4_maps_page_rows_and_draft(self):
-        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-        from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import (
-            MiniMaxM3Nvfp4IndexKPool,
-            MiniMaxM3Nvfp4KVPool,
-            MiniMaxM3Nvfp4MainKVPool,
-        )
-
-        def page_rows(pool_cls, row_bytes):
-            pool = pool_cls.__new__(pool_cls)
-            pool.page_size, pool.layer_num = 2, 2
-            pool.rows = [torch.zeros((4, row_bytes), dtype=torch.uint8)] * 2
-            return pool
-
-        kvcache = MiniMaxM3Nvfp4KVPool.__new__(MiniMaxM3Nvfp4KVPool)
-        kvcache.start_layer, kvcache.layer_num = 4, 2
-        kvcache.main_pool = page_rows(MiniMaxM3Nvfp4MainKVPool, 5)
-        kvcache.index_k_pool = page_rows(MiniMaxM3Nvfp4IndexKPool, 3)
-        kvcache.index_k_layer_id_mapping = {4: 0, 5: 1}
-        draft = MHATokenToKVPool.__new__(MHATokenToKVPool)
-        draft.page_size, draft.layer_num = 2, 1
-        draft.k_scale_buffer = draft.native_k_scale_buffer = None
-        draft.k_buffer = [torch.zeros((8, 7), dtype=torch.uint8)]
-        draft.v_buffer = [torch.zeros((8, 7), dtype=torch.uint8)]
+        kvcache = _minimax_pool(2, start=4, kv_bytes=5, index_bytes=3)
+        draft = _mha_pool(width=7)
         params = SimpleNamespace(
             mtp_draft_device_pools=(), sidecar_draft_device_pools=(draft,)
         )
@@ -1235,16 +1304,24 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "M3.1 NVFP4"):
             resolve()
         params.mtp_draft_device_pools = ()
-        kvcache.main_pool = page_rows(MHATokenToKVPool, 5)
+        kvcache.main_pool = _mha_pool(width=5, layers=2)
         with self.assertRaisesRegex(ValueError, "M3.1 NVFP4"):
             resolve()
 
     def test_unsupported_strategy_fails_with_context(self):
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
-        kvcache = SWAKVPool.__new__(SWAKVPool)
-        kvcache.full_kv_pool, kvcache.swa_kv_pool = object(), object()
-        kvcache.layers_mapping = {}
+        kvcache = SWAKVPool(
+            size=8,
+            size_swa=8,
+            page_size=2,
+            dtype=torch.float16,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[0],
+            full_attention_layer_ids=[1],
+            device="cpu",
+        )
         with self.assertRaisesRegex(
             ValueError,
             "does not support the direct external linker: _SwaStrategy",
@@ -1259,14 +1336,12 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
     def test_mla_dedup_broadcasts_packed_draft_buffers_with_their_layer(self):
         """Dedup peers receive a packed MTP draft only through the broadcast of
         the transfer layer carrying it; that layer maps several buffers."""
-        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
         from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
             LinkerMLADedupBroadcaster,
         )
 
         def dsa_pool(layers):
-            pool = DSATokenToKVPool.__new__(DSATokenToKVPool)
-            pool.page_size, pool.layer_num, pool.start_layer = 2, layers, 0
+            pool = _mla_pool(layers, dsa=True, width=3)
             pool.kv_buffer = [torch.zeros((8, 3), dtype=torch.uint8)] * layers
             pool.index_key_cache = SimpleNamespace(
                 buffer=[torch.zeros((4, 7), dtype=torch.uint8)] * layers
@@ -1279,13 +1354,16 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             params=SimpleNamespace(mtp_draft_device_pools=(dsa_pool(1),)),
             components={ComponentType.FULL},
         )
-        broadcaster = LinkerMLADedupBroadcaster.__new__(LinkerMLADedupBroadcaster)
-        broadcaster.pools = group.entry_map
-        broadcaster.buffers = {
-            name: [list(component) for component in entry.components]
-            for name, entry in group.entry_map.items()
-        }
-        broadcaster.kv_staging = None
+        with (
+            patch(
+                "sglang.srt.mem_cache.mla_host_dedup.mla_dedup_rank_and_size",
+                return_value=(0, 2),
+            ),
+            patch.object(torch.distributed, "get_rank", return_value=0),
+        ):
+            broadcaster = LinkerMLADedupBroadcaster(
+                group, group=object(), src_global_rank=0
+            )
         sent = []
         broadcaster._bcast_layer = lambda buffers, staging, indices, elem, index: (
             sent.append((buffers is broadcaster.buffers[PoolName.KV][0], index))
@@ -1296,35 +1374,8 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         self.assertEqual(sorted(index for is_kv, index in sent if is_kv), [0, 1, 2])
 
     def _dspark_m31_nvfp4_group(self, *, target_layers, draft_layers):
-        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-        from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import (
-            MiniMaxM3Nvfp4IndexKPool,
-            MiniMaxM3Nvfp4KVPool,
-            MiniMaxM3Nvfp4MainKVPool,
-        )
-
-        def page_rows(pool_cls):
-            pool = pool_cls.__new__(pool_cls)
-            pool.page_size, pool.layer_num = 2, target_layers
-            pool.rows = [
-                torch.zeros((4, 4), dtype=torch.uint8) for _ in range(target_layers)
-            ]
-            return pool
-
-        kvcache = MiniMaxM3Nvfp4KVPool.__new__(MiniMaxM3Nvfp4KVPool)
-        kvcache.start_layer, kvcache.layer_num = 0, target_layers
-        kvcache.main_pool = page_rows(MiniMaxM3Nvfp4MainKVPool)
-        kvcache.index_k_pool = page_rows(MiniMaxM3Nvfp4IndexKPool)
-        kvcache.index_k_layer_id_mapping = {i: i for i in range(target_layers)}
-        draft = MHATokenToKVPool.__new__(MHATokenToKVPool)
-        draft.page_size, draft.layer_num = 2, draft_layers
-        draft.k_scale_buffer = draft.native_k_scale_buffer = None
-        draft.k_buffer = [
-            torch.zeros((8, 3), dtype=torch.uint8) for _ in range(draft_layers)
-        ]
-        draft.v_buffer = [
-            torch.zeros((8, 3), dtype=torch.uint8) for _ in range(draft_layers)
-        ]
+        kvcache = _minimax_pool(target_layers)
+        draft = _mha_pool(layers=draft_layers)
         return resolve_hybrid_device_pool_group(
             kvcache=kvcache,
             page_size=2,
@@ -1427,22 +1478,10 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
     def _mamba_hybrid_fixture(
         self, *, dsa: bool, draft_dsa: bool, draft_page_size: int = 2
     ):
-        from sglang.srt.mem_cache.memory_pool import (
-            DSATokenToKVPool,
-            HybridLinearKVPool,
-            MLATokenToKVPool,
-        )
-
         def kv_pool(
             is_dsa: bool, layers: int, page_size: int = 2, *, active_indexer=()
         ):
-            cls = DSATokenToKVPool if is_dsa else MLATokenToKVPool
-            pool = cls.__new__(cls)
-            pool.page_size, pool.layer_num, pool.start_layer = page_size, layers, 0
-            pool.kv_buffer = [
-                torch.zeros((8, 3), dtype=torch.uint8) for _ in range(layers)
-            ]
-            pool.layer_router = SimpleNamespace(wrapped_view=lambda: None)
+            pool = _mla_pool(layers, page_size=page_size, dsa=is_dsa, width=3)
             if is_dsa:
                 pool.index_key_cache = SimpleNamespace(
                     buffer=[
@@ -1466,10 +1505,6 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             )
 
         target_full = kv_pool(dsa, layers=2, active_indexer=(0,) if dsa else ())
-        kvcache = HybridLinearKVPool.__new__(HybridLinearKVPool)
-        kvcache.full_kv_pool = target_full
-        kvcache.full_attention_layer_id_mapping = {1: 0, 3: 1}
-        kvcache.start_layer = 0
 
         draft_kv = kv_pool(
             draft_dsa,
@@ -1485,6 +1520,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             layer_map={0: 0, 2: 1},
             pool=mamba_pool(2),
         )
+        kvcache = _hybrid_pool(target_full, state.pool)
         params = SimpleNamespace(
             token_to_kv_pool_allocator=SimpleNamespace(state=state),
             mtp_draft_device_pools=(draft_kv,),
