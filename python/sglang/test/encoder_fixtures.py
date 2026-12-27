@@ -151,6 +151,13 @@ def make_encoder(request, backend="zmq_to_tokenizer", *, config_cls=KimiK3Config
     request.addfinalizer(encoder.executor.shutdown)
     request.addfinalizer(encoder.preprocessor.io_executor.shutdown)
     request.addfinalizer(encoder.preprocessor.preproc_executor.shutdown)
+
+    def shutdown_lazy_executors():
+        for executor in (encoder._zmq_wait_executor, encoder._gpu_forward_executor):
+            if executor is not None:
+                executor.shutdown()
+
+    request.addfinalizer(shutdown_lazy_executors)
     return encoder
 
 

@@ -559,7 +559,6 @@ def test_epd_encoder_socket_lru_eviction_and_deferred_close_on_timeout(
             assert len(encoder.scheduler_send_sockets) <= 2
             assert len(encoder.scheduler_send_locks) <= 2
             assert created_sockets[1].closed is True
-            encoder._zmq_wait_executor.shutdown(wait=True)
 
     asyncio.run(run())
 
@@ -616,7 +615,6 @@ def test_non_dp_direct_embedding_offloads_blocking_forward_from_event_loop(reque
             release.set()
             emb = await task
             assert emb.shape == (4, 8)
-            encoder._gpu_forward_executor.shutdown(wait=True)
 
     asyncio.run(run())
 
@@ -756,8 +754,6 @@ def test_peer_lock_handoff_blocks_eviction(request):
         finally:
             await waiter
             lock.release()
-            if getattr(enc, "_zmq_wait_executor", None):
-                enc._zmq_wait_executor.shutdown()
 
     with get_context().override_server_args(
         encoder_transfer_backend="zmq_to_tokenizer"
