@@ -3947,11 +3947,11 @@ class UnifiedRadixCache(BasePrefixCache):
         _drain_extra_release()
 
     def drain_paused_storage_completions(self) -> None:
-        """Drain already-submitted storage completions in lockstep while paused.
+        """Drain already-submitted D2H/H2D and L3 completions in lockstep while paused.
 
         Reuses ``_sync_hicache_ready_counts(paused=True)`` so paused ticks share
         the exact same PP/TP count-sync wire format as ``check_hicache_events``,
-        while reporting zero write/load/storage-hit counts and skipping
+        drains ready write/load ACKs before any L3 early return, and skips
         ``_drain_and_alloc_storage_hit()`` so no new storage reads are started
         while paused.
         """
@@ -3963,9 +3963,14 @@ class UnifiedRadixCache(BasePrefixCache):
         if getattr(self, "work_list", None):
             self._drain_async_work()
 
-        _, _, storage_queue_sizes, extra_pool_names = (
-            self._sync_hicache_ready_counts(paused=True)
-        )
+        (
+            write_finish_count,
+            load_finish_count,
+            storage_queue_sizes,
+            extra_pool_names,
+        ) = self._sync_hicache_ready_counts(paused=True)
+        self.writing_check(finish_count=write_finish_count)
+        self.loading_check(finish_count=load_finish_count)
         if not storage_queue_sizes:
             return
         _, n_ack_prefetch, n_backup, n_release = storage_queue_sizes[:4]
@@ -4118,8 +4123,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 (0,) * (4 + len(extra_pool_names)) if self.enable_storage else ()
             )
         else:
-            write_acks = 0 if paused else self._count_ready_acks(cc.ack_write_queue)
-            load_acks = 0 if paused else self._count_ready_acks(cc.ack_load_queue)
+            write_acks = self._count_ready_acks(getattr(cc, "ack_write_queue", ()))
+            load_acks = self._count_ready_acks(getattr(cc, "ack_load_queue", ()))
             storage_queue_sizes = (
                 (
                     0 if paused else cc.prefetch_hit_queue.qsize(),

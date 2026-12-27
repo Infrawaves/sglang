@@ -3644,6 +3644,8 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                 ctrl.storage_stop_event = threading.Event()
                 ctrl.prefetch_buffer = Queue()
                 ctrl.prefetch_sync_queue = Queue()
+                ctrl.ack_write_queue = []
+                ctrl.ack_load_queue = []
                 ctrl.ack_prefetch_queue = Queue()
                 ctrl.prefetch_hit_queue = Queue()
                 ctrl.ack_backup_queue = Queue()
@@ -4009,7 +4011,12 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
        a deferred flush while paused, verify flush stays blocked during I/O,
        no new prefetch_hit_queue item is admitted, and once both ranks enqueue
        the final ACK, the fixed PP polling path drains it in lockstep and the
-       deferred flush completes on both ranks without a resume."""
+       deferred flush completes on both ranks without a resume.
+    4) Cycle 3 (D2H) & Cycle 4 (H2D): with all L3 queues empty, verify a
+       completed write-through ACK and a load-back ACK (initially unready then
+       ready) drain through the fixed PP polling path before the L3 early
+       return so deferred /flush_cache completes in both directions while
+       keeping new prefetches paused."""
     from collections import deque
     from queue import Queue
     import torch.distributed as dist
@@ -4056,6 +4063,8 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
             ctrl = object.__new__(HybridCacheController)
             ctrl.host_memory_mode = "cache"
             ctrl.page_size = 4
+            ctrl.ack_write_queue = []
+            ctrl.ack_load_queue = []
             ctrl.prefetch_hit_queue = Queue()
             ctrl.ack_prefetch_queue = Queue()
             ctrl.ack_backup_queue = Queue()
@@ -4066,11 +4075,18 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
             ctrl.mem_pool_host = SimpleNamespace(page_size=4, free=Mock())
 
             cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-            cache.tree_core = SimpleNamespace(page_size=4)
+            cache.tree_core = SimpleNamespace(
+                page_size=4,
+                write_back_duplicate_reclaim_digest=0,
+                finish_write_through=Mock(),
+                finish_load_back=Mock(),
+            )
             cache.host_memory_mode = "cache"
             cache.enable_storage = True
             cache.enable_storage_metrics = False
             cache.storage_metrics_collector = None
+            cache.metrics_collector = None
+            cache.components = {}
             cache.cache_controller = ctrl
             cache.linker = None
             cache.pp_rank = rank
@@ -4087,6 +4103,9 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
             cache.ongoing_prefetch = {}
             cache._inflight_prefetch_io_ops = set()
             cache.buffer_pipeline = None
+            cache.dec_lock_ref = Mock()
+            cache.dec_host_lock_ref = Mock()
+            cache.write_backup_storage = Mock()
             reset_calls = []
             cache.reset = lambda: reset_calls.append(True)
 
@@ -4231,18 +4250,85 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
 
             # Tick 5: deferred flush completes cleanly on both PP ranks.
             run_pp_tick([])
-            if rank == 0:
-                for p2p in send_req_work:
-                    p2p.work.wait()
-                send_req_work = []
-            cache._drain_async_work()
-
             deferred_flush_ok = (
                 len(sent_outputs) == 1
                 and isinstance(sent_outputs[0][0], FlushCacheReqOutput)
                 and sent_outputs[0][0].success
                 and sched.flush_wrapper._pending is None
                 and len(reset_calls) == 2
+            )
+            sent_outputs.clear()
+
+            # Cycle 3 (D2H): with all L3 queues empty and one completed D2H
+            # write-through ACK already queued while paused, deferred
+            # /flush_cache must drain the write ACK before the L3 early return
+            # and complete on both PP ranks.
+            d2h_event = SimpleNamespace(
+                query=lambda: True,
+                synchronize=lambda: None,
+            )
+            cache.ongoing_write_through[101] = (101, "d2h-lock", [101])
+            ctrl.ack_write_queue.append(
+                SimpleNamespace(finish_event=d2h_event, node_ids=[101])
+            )
+            dist.barrier(group=gate_pg)
+            run_pp_tick([FlushCacheReqInput(timeout_s=5.0)])
+            d2h_drained_on_paused_tick = (
+                len(cache.ongoing_write_through) == 0
+                and len(ctrl.ack_write_queue) == 0
+                and sched.flush_wrapper._pending is not None
+            )
+            run_pp_tick([])
+            d2h_deferred_flush_ok = (
+                len(sent_outputs) == 1
+                and isinstance(sent_outputs[0][0], FlushCacheReqOutput)
+                and sent_outputs[0][0].success
+                and sched.flush_wrapper._pending is None
+                and len(reset_calls) == 3
+            )
+            sent_outputs.clear()
+
+            # Cycle 4 (H2D): with all L3 queues empty, an unready H2D load-back
+            # ACK keeps deferred /flush_cache pending; once the copy event
+            # completes, the fixed PP polling path drains it before the L3
+            # early return and deferred /flush_cache succeeds on both ranks.
+            h2d_ready = False
+            h2d_event = SimpleNamespace(
+                query=lambda: h2d_ready,
+                synchronize=lambda: None,
+            )
+            cache.ongoing_load_back[202] = (202, "dev-lock", "host-lock")
+            ctrl.ack_load_queue.append(
+                SimpleNamespace(finish_event=h2d_event, node_ids=[202])
+            )
+            dist.barrier(group=gate_pg)
+            run_pp_tick([FlushCacheReqInput(timeout_s=5.0)])
+            h2d_blocked_while_unready = (
+                len(sent_outputs) == 0
+                and sched.flush_wrapper._pending is not None
+                and len(cache.ongoing_load_back) == 1
+                and len(reset_calls) == 3
+            )
+            h2d_ready = True
+            dist.barrier(group=gate_pg)
+            run_pp_tick([])
+            h2d_drained_on_paused_tick = (
+                len(cache.ongoing_load_back) == 0
+                and len(ctrl.ack_load_queue) == 0
+            )
+            run_pp_tick([])
+            if rank == 0:
+                for p2p in send_req_work:
+                    p2p.work.wait()
+                send_req_work = []
+            cache._drain_async_work()
+
+            h2d_deferred_flush_ok = (
+                len(sent_outputs) == 1
+                and isinstance(sent_outputs[0][0], FlushCacheReqOutput)
+                and sent_outputs[0][0].success
+                and sched.flush_wrapper._pending is None
+                and len(reset_calls) == 4
             )
             hit_untouched = ctrl.prefetch_hit_queue.qsize() == 1
             retries_skipped = sched._process_storage_prefetch_retries.call_count == 0
@@ -4255,6 +4341,11 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
                     deferred_blocked_during_io,
                     inflight_after_drain,
                     deferred_flush_ok,
+                    d2h_drained_on_paused_tick,
+                    d2h_deferred_flush_ok,
+                    h2d_blocked_while_unready,
+                    h2d_drained_on_paused_tick,
+                    h2d_deferred_flush_ok,
                     hit_untouched,
                     retries_skipped,
                 )
@@ -5315,8 +5406,9 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
     def test_pp2_cache_paused_flush_does_not_hang(self):
         """With PP=2 in cache mode (aggregation flags off), pausing in_place
         and sending /flush_cache on the next tick must not deadlock PP0 before
-        PP1 receives the forwarded request, and deferred flushes must wait for
-        in-flight prefetch ACKs to drain through the fixed PP polling path."""
+        PP1 receives the forwarded request, and deferred flushes must drain
+        in-flight L3 prefetch ACKs as well as ready D2H/H2D ACKs through the
+        fixed PP polling path without admitting new prefetches."""
         import socket
         import torch.multiprocessing as mp
 
@@ -5340,6 +5432,11 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
                 deferred_blocked_during_io,
                 inflight_after_drain,
                 deferred_flush_ok,
+                d2h_drained_on_paused_tick,
+                d2h_deferred_flush_ok,
+                h2d_blocked_while_unready,
+                h2d_drained_on_paused_tick,
+                h2d_deferred_flush_ok,
                 hit_untouched,
                 retries_skipped,
             ) = by_rank[rank]
@@ -5348,6 +5445,11 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
                 self.assertTrue(deferred_blocked_during_io)
                 self.assertEqual(inflight_after_drain, 0)
                 self.assertTrue(deferred_flush_ok)
+                self.assertTrue(d2h_drained_on_paused_tick)
+                self.assertTrue(d2h_deferred_flush_ok)
+                self.assertTrue(h2d_blocked_while_unready)
+                self.assertTrue(h2d_drained_on_paused_tick)
+                self.assertTrue(h2d_deferred_flush_ok)
                 self.assertTrue(hit_untouched)
                 self.assertTrue(retries_skipped)
 
