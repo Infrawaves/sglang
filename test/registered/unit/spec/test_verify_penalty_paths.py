@@ -1,10 +1,16 @@
 import unittest
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.jit.utils import cache_once
+from sglang.kernels.ops.sampling import penalty_counts, verify_penalties
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling import penalties
 from sglang.srt.sampling.custom_logit_processor import (
     UNCOMMITTED_OUTPUT_IDS_KEY,
     CustomLogitProcessor,
@@ -19,6 +25,7 @@ from sglang.srt.sampling.sampling_batch_info import (
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import (
     build_penalty_rows,
@@ -81,7 +88,79 @@ def _adjust(batch, verify_input, logits_output, host_tree=None):
     )
 
 
+@contextmanager
+def _cold_penalty_jit():
+    events = []
+
+    def load(*key, cuda_wrappers, **kwargs):
+        events.append(("load", key))
+
+        def run(*args):
+            events.append(("run", key))
+
+        return SimpleNamespace(**{name: run for name, _ in cuda_wrappers})
+
+    # Isolate each simulated worker's cache and leave no fake modules behind.
+    with ExitStack() as stack:
+        for module, factory in (
+            (penalty_counts, penalty_counts._jit_penalty_counts_module),
+            (verify_penalties, verify_penalties._jit_verify_penalties_module),
+        ):
+            stack.enter_context(patch.object(module, "load_jit", load))
+            fresh = cache_once(factory.__wrapped__)
+            stack.enter_context(patch.object(module, factory.__name__, fresh))
+        yield events
+
+
 class TestVerifyPenaltyPaths(CustomTestCase):
+    def test_pd_first_penalized_request_reuses_startup_kernels(self):
+        """The first frequency penalty must not block P or D on JIT compilation."""
+        counts = ("sampling_penalty_counts",)
+        verify = ("sampling_verify_penalties", "fp32_t")
+        dflash = SpeculativeAlgorithm.DFLASH
+        for mode, algorithm, cuda, has_verify, expected in (
+            ("prefill", dflash, True, True, [counts]),
+            ("decode", dflash, True, True, [counts, verify]),
+            ("decode", SpeculativeAlgorithm.NONE, True, True, [counts]),
+            ("decode", dflash, True, False, [counts]),
+            ("decode", dflash, False, False, []),
+            ("null", dflash, True, True, []),
+        ):
+            runner = SimpleNamespace(
+                sampler=None,
+                watermark=None,
+                device="cuda",
+                is_generation=True,
+                is_draft_worker=False,
+                pp_group=SimpleNamespace(is_last_rank=True),
+                spec_algorithm=algorithm,
+            )
+            with (
+                self.subTest(
+                    mode=mode, algorithm=algorithm, cuda=cuda, verify=has_verify
+                ),
+                get_context().override_server_args(disaggregation_mode=mode),
+                patch.object(penalties, "_is_cuda", cuda),
+                patch.object(penalties, "_has_verify_kernel", has_verify),
+                _cold_penalty_jit() as events,
+            ):
+                ModelRunner.init_sampling_pipeline(runner)
+                self.assertCountEqual(events, [("load", key) for key in expected])
+                if not expected:
+                    continue
+                events.clear()
+                step = _step(1)
+                with patch.object(torch.Tensor, "is_cuda", True):
+                    if verify in expected:
+                        tokens = torch.tensor([[1, 2]])
+                        step.apply_verify(
+                            torch.zeros(2, VOCAB_SIZE), VerifyRows.block(tokens)
+                        )
+                        step.commit(tokens, accept_mask=torch.tensor([[True, False]]))
+                    else:
+                        step.commit(torch.tensor([1]))
+                self.assertCountEqual(events, [("run", key) for key in expected])
+
     def test_adjust_feeds_the_draft_tree(self):
         # Root 0 has children 1 and 2; node 3 is a child of 1.
         verify_input = _tree_input(

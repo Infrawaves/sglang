@@ -57,6 +57,21 @@ def apply_scaling_penalties(logits, scaling_penalties):
     )
 
 
+def prewarm_penalty_kernels(*, verify: bool) -> None:
+    if not _is_cuda:
+        return
+    from sglang.kernels.ops.sampling.penalty_counts import _jit_penalty_counts_module
+
+    _jit_penalty_counts_module()
+    if verify and _has_verify_kernel:
+        from sglang.kernels.ops.sampling.verify_penalties import (
+            _jit_verify_penalties_module,
+        )
+
+        # VerifyStep gathers full FP32 logits before applying penalties.
+        _jit_verify_penalties_module(torch.float32)
+
+
 def _penalty_kinds(sampling_params) -> int:
     kinds = 0
     if sampling_params.frequency_penalty != 0.0:

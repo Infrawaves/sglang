@@ -262,6 +262,7 @@ from sglang.srt.runtime_context import (
     assert_published,
     get_context,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_global_dwdp_manager,
@@ -275,6 +276,7 @@ from sglang.srt.runtime_context import (
     remote_instance_transfer_engine_enabled,
     set_global_dwdp_manager,
 )
+from sglang.srt.sampling.penalties import prewarm_penalty_kernels
 from sglang.srt.sampling.sampling_observer import SamplingObserver
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
@@ -791,6 +793,18 @@ class ModelRunner:
         self.sampling_pipeline = SamplingPipeline(
             sampler=self.sampler, watermark=self.watermark
         )
+        mode = get_disagg().disaggregation_mode
+        if (
+            mode in ("prefill", "decode")
+            and self.device == "cuda"
+            and self.is_generation
+            and not self.is_draft_worker
+            and self.pp_group.is_last_rank
+            and not self.spec_algorithm.is_uno()
+        ):
+            prewarm_penalty_kernels(
+                verify=mode == "decode" and self.spec_algorithm.is_some()
+            )
 
     def init_kv_cache_configurator(
         self, draft_parallel_layout: DraftParallelLayout | None = None
