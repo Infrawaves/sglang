@@ -62,7 +62,7 @@ def make_detokenizer(tokenizer, disable_batch_decode):
         return detokenizer_manager.DetokenizerManager(args, ports)
 
 
-def make_ipc_proxy():
+def make_ipc_proxy(*, total_consumer_count=1):
     import torch
 
     from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
@@ -77,6 +77,6 @@ def make_ipc_proxy():
         ready_byte_offset=8,
         ack_byte_offset=12,
         generation=1,
-        total_consumer_count=1,
+        total_consumer_count=total_consumer_count,
         use_pool_handle_cache=False,
     )

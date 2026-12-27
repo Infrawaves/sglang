@@ -78,10 +78,9 @@ from sglang.srt.multimodal.encoder_preprocessing import (  # noqa: E402
 )
 from sglang.srt.multimodal.media_io import ImageData  # noqa: E402
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
-from sglang.srt.runtime_context import reset_context  # noqa: E402
 from sglang.test.encoder_fixtures import (  # noqa: E402
     IMAGE_TOKEN_ID,
-    make_k3_processor,
+    k3_processor,
     make_preprocessor,
     make_receiver,
     make_tokenizer_manager,
@@ -121,8 +120,7 @@ def test_cross_role_identity_parity_epd_p_vs_standard_p_vs_decode():
     prompt = [1, IMAGE_TOKEN_ID, 2, IMAGE_TOKEN_ID, 3]
 
     def _run_role(role_kwargs, mode: str):
-        proc = make_k3_processor(**role_kwargs)
-        try:
+        with k3_processor(**role_kwargs) as proc:
             with patch(
                 "sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True
             ):
@@ -169,9 +167,6 @@ def test_cross_role_identity_parity_epd_p_vs_standard_p_vs_decode():
                     )
                     proc.finalize_cache_identities(out)
                     return proc.processor_fingerprint, out, None
-        finally:
-            proc.shutdown()
-            reset_context()
 
     fp_epd, out_epd, stage2_epd = _run_role(
         dict(
@@ -507,12 +502,11 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
     prompt = [1, IMAGE_TOKEN_ID, 2, IMAGE_TOKEN_ID, 3, IMAGE_TOKEN_ID, 4]
 
     async def run():
-        proc = make_k3_processor(
+        with k3_processor(
             language_only=True,
             mm_feature_transport="cpu",
             mm_preprocess_cache_size_mb=0,
-        )
-        try:
+        ) as proc:
             with patch(
                 "sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True
             ):
@@ -640,9 +634,6 @@ def test_end_to_end_epd_demand_prefix_partial_hit_and_full_hit():
 
             await receiver.close_tokenizer_receiver()
             await runner.cleanup()
-        finally:
-            proc.shutdown()
-            reset_context()
 
     asyncio.run(run())
 
@@ -663,12 +654,11 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
     prompt = [1, IMAGE_TOKEN_ID, 2]
 
     async def run():
-        proc = make_k3_processor(
+        with k3_processor(
             language_only=True,
             mm_feature_transport="cpu",
             mm_preprocess_cache_size_mb=0,
-        )
-        try:
+        ) as proc:
             with patch(
                 "sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True
             ):
@@ -749,9 +739,6 @@ def test_epd_materialize_maps_error_status_and_rejects_grid_mismatch(
 
             await receiver.close_tokenizer_receiver()
             await runner.cleanup()
-        finally:
-            proc.shutdown()
-            reset_context()
 
     asyncio.run(run())
 
@@ -765,12 +752,11 @@ def test_encode_epd_sync_never_exposes_http_429_externally():
     prompt = [1, IMAGE_TOKEN_ID, 2]
 
     async def run():
-        proc = make_k3_processor(
+        with k3_processor(
             language_only=True,
             mm_feature_transport="cpu",
             mm_preprocess_cache_size_mb=0,
-        )
-        try:
+        ) as proc:
             tm = make_tokenizer_manager()
             tm.disaggregation_mode = DisaggregationMode.NULL
             tm.mm_processor = proc
@@ -812,9 +798,6 @@ def test_encode_epd_sync_never_exposes_http_429_externally():
                 ):
                     await tm._encode_epd_sync(obj, prompt)
                 assert exc_keep.value.status_code == preserved
-        finally:
-            proc.shutdown()
-            reset_context()
 
     asyncio.run(run())
 

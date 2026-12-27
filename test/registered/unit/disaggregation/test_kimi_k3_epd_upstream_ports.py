@@ -63,8 +63,8 @@ from sglang.srt.utils.network import await_zmq_send
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.encoder_fixtures import (
+    k3_processor,
     make_encoder,
-    make_k3_processor,
     make_receiver,
     make_tokenizer_manager,
 )
@@ -665,14 +665,10 @@ def test_53380_prepare_artifact_batch_clones_cpu_split_views():
         )
         for i in range(2)
     ]
-    processor = make_k3_processor()
-    try:
+    with k3_processor() as processor:
         artifacts = processor.prepare_artifact_batch(
             entries, processor=hf_proc, use_gpu=False
         )
-    finally:
-        processor.shutdown()
-        reset_context()
 
     assert len(artifacts) == len(patch_counts)
     for art, count in zip(artifacts, patch_counts):

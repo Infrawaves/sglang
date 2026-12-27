@@ -18,10 +18,6 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
-from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (  # noqa: E402
-    DecodeCudaGraphRunner,
-    ragged_verify_slot_buckets,
-)
 from sglang.srt.runtime_context import get_context, get_flags  # noqa: E402
 from sglang.srt.speculative.dspark_components import dspark_planner  # noqa: E402
 from sglang.srt.speculative.dspark_components.dspark_planner import (  # noqa: E402
@@ -34,6 +30,7 @@ from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (  # noqa:
     DSparkWorkerV2,
 )
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.decode_graph_fixtures import make_decode_runner  # noqa: E402
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -370,25 +367,6 @@ class _VerifyRank:
         return DSparkWorkerV2._use_uniform_eager_verify(self, batch)
 
 
-class _CaptureGrid:
-    """The token tiers and slot counts available to the rank during replay."""
-
-    ragged_verify_mode = True
-    reserve_ragged_padding_slot = True
-    captured_req_width = _WIDTH
-
-    def __init__(self, max_bs):
-        self.max_bs = max_bs
-        self.capture_num_tokens = sorted({240, 384, max_bs * _WIDTH})
-        self._ragged_slots_by_tokens = {
-            g: ragged_verify_slot_buckets(g, _WIDTH, max_bs)
-            for g in self.capture_num_tokens
-        }
-
-    def _ragged_graph_slots(self, num_tokens, max_bs):
-        return DecodeCudaGraphRunner._ragged_graph_slots(self, num_tokens, max_bs)
-
-
 class TestWorkerDpTierGate(_CompactDpTest):
     def _batch(self, **overrides):
         fields = dict(
@@ -436,7 +414,9 @@ class TestWorkerDpTierGate(_CompactDpTest):
         )
         for max_bs, expected_shape in ((256, (128, 240)), (64, (64, 384))):
             with self.subTest(max_bs=max_bs):
-                runner = _CaptureGrid(max_bs)
+                runner = make_decode_runner(
+                    sorted({40, 64, max_bs}), width=_WIDTH, ragged=True, reserve=True
+                )
                 worker = _VerifyRank(runner=runner)
                 planner = _planner()
                 planner.model_runner = worker.model_runner
@@ -456,11 +436,9 @@ class TestWorkerDpTierGate(_CompactDpTest):
                     )
                     rows.append((active, bs, length))
 
-                self.assertIn(
-                    expected_shape, DecodeCudaGraphRunner._capture_sizes(runner)
-                )
+                self.assertIn(expected_shape, runner._capture_sizes())
                 for layout, bs, length in rows:
-                    shape = DecodeCudaGraphRunner._ragged_replay_shape(runner, layout)
+                    shape = runner._ragged_replay_shape(layout)
                     self.assertIsNotNone(shape)
                     slots, tokens = shape
                     padded = layout.padded_to_bucket(padded_bs=slots)

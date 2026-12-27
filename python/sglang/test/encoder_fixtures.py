@@ -15,10 +15,11 @@ from sglang.srt.disaggregation.encoder.receiver import (
 )
 from sglang.srt.disaggregation.encoder.server import MMEncoder
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
-from sglang.srt.runtime_context import create_context, publish, use_context
+from sglang.srt.runtime_context import create_context, use_context
 from sglang.srt.server_args import ServerArgs
 
 
+@patch.dict("os.environ", SGLANG_HOST_IP="127.0.0.1")
 def make_receiver(
     urls=None,
     router_url=None,
@@ -113,6 +114,7 @@ def make_preprocessor(
         )
 
 
+@patch.dict("os.environ", SGLANG_HOST_IP="127.0.0.1")
 def make_encoder(backend="zmq_to_tokenizer", *, config_cls=KimiK3Config):
     # Restrict model loading and distributed setup to CPU-local resources.
     model = torch.nn.Embedding.from_pretrained(torch.zeros(1, 8, dtype=torch.bfloat16))
@@ -167,7 +169,25 @@ class _HFProcessor:
         )
 
 
-def make_k3_processor(
+@contextmanager
+def auto_image_preprocessing():
+    from sglang.srt.environ import envs
+    from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
+
+    # Processor initialization also sets the decode policy on the class.
+    with (
+        envs.SGLANG_K3_IMAGE_PREPROCESS_MODE.override("auto"),
+        patch.object(
+            KimiK3ImageProcessor,
+            "gpu_image_decode",
+            KimiK3ImageProcessor.gpu_image_decode,
+        ),
+    ):
+        yield
+
+
+@contextmanager
+def k3_processor(
     *,
     language_only: bool = False,
     mm_feature_transport: str = "cpu",
@@ -197,10 +217,17 @@ def make_k3_processor(
         tokenizer_worker_num=1,
         mm_preprocess_cache_size_mb=mm_preprocess_cache_size_mb,
     )
-    publish(server_args, role="tokenizer")
-    return KimiK3ImageProcessor(
-        hf_config=hf_config,
-        server_args=server_args,
-        _processor=_HFProcessor(),
-        transport_mode=None,
-    )
+    with (
+        use_context(create_context(server_args, role="tokenizer")),
+        auto_image_preprocessing(),
+    ):
+        processor = KimiK3ImageProcessor(
+            hf_config=hf_config,
+            server_args=server_args,
+            _processor=_HFProcessor(),
+            transport_mode=None,
+        )
+        try:
+            yield processor
+        finally:
+            processor.shutdown()

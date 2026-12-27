@@ -111,7 +111,6 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
-    CudaIpcTensorTransportProxy,
 )
 from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmTensorTransportProxy
 from sglang.srt.multimodal.transport.feature_transport import (
@@ -123,6 +122,8 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.encoder_fixtures import auto_image_preprocessing
+from sglang.test.tokenizer_fixtures import make_ipc_proxy
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -899,24 +900,8 @@ def test_kimi_non_dp_keeps_grid_thws_on_the_host():
     assert model.vision_tower.grid_thws.device.type == "cpu"
 
 
-def _ipc_proxy():
-    # Only the transport metadata crosses this boundary. No CUDA mapping is opened.
-    data = torch.empty(1, 2)
-    return CudaIpcTensorTransportProxy(
-        data,
-        data,
-        pool_ipc_handle=None,
-        pool_byte_offset=0,
-        ready_byte_offset=8,
-        ack_byte_offset=12,
-        generation=1,
-        total_consumer_count=8,
-        use_pool_handle_cache=False,
-    )
-
-
 def test_kimi_lazy_ipc_feature_skips_scheduler_reconstruction():
-    proxy = _ipc_proxy()
+    proxy = make_ipc_proxy()
     proxy.reconstruct_on_target_device = Mock()
     item = MultimodalDataItem(
         modality=Modality.IMAGE,
@@ -942,12 +927,15 @@ def test_kimi_lazy_ipc_feature_skips_scheduler_reconstruction():
 
 
 def test_kimi_lazy_ipc_feature_acknowledges_all_tp_consumers():
-    proxy = _ipc_proxy()
-    proxy.reconstruct_on_target_device = Mock(return_value=torch.randn(1, 2))
+    # Leave room for a doubled acknowledgement to be observable before clamping.
+    proxy = make_ipc_proxy(total_consumer_count=16)
+    feature = torch.randn(1, 2)
+    proxy.reconstruct_on_target_device = Mock(return_value=feature)
     item = MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)
 
     item.reconstruct(0, ipc_consumer_count=8)
 
+    assert item.feature is feature
     proxy.reconstruct_on_target_device.assert_called_once_with(0, consumer_count=8)
 
 
@@ -1731,12 +1719,15 @@ def _image_processor(workers):
         vision_config=SimpleNamespace(merge_kernel_size=(2, 2)),
         to_dict=_KIMI_HF_CONFIG.to_dict,
     )
-    with _k3_processor(
-        _HFProcessor(),
-        hf_config=config,
-        mm_processor_worker_num=0,
-        mm_io_worker_num=workers,
-    ) as proc:
+    with (
+        auto_image_preprocessing(),
+        _k3_processor(
+            _HFProcessor(),
+            hf_config=config,
+            mm_processor_worker_num=0,
+            mm_io_worker_num=workers,
+        ) as proc,
+    ):
         yield proc
 
 

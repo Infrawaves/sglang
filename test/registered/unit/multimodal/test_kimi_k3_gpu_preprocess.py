@@ -26,9 +26,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     fill_transparent_bg as _fill_transparent_bg,
 )
-from sglang.srt.multimodal.kimi_k3_image_processing import (
-    to_chw_uint8,
-)
+from sglang.srt.multimodal.kimi_k3_image_processing import to_chw_uint8
 from sglang.srt.multimodal.media_artifacts import MediaArtifactInput
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import kimi_k3
@@ -51,6 +49,7 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
     normalization_lut,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.encoder_fixtures import auto_image_preprocessing
 from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=14, suite="base-a-test-cpu")
@@ -526,7 +525,7 @@ def test_cpu_choice_never_defers_to_the_model_process_gpu():
             mm_processor_worker_num=0,
             mm_io_worker_num=1,
         ) as args,
-        envs.SGLANG_K3_IMAGE_PREPROCESS_MODE.override("auto"),
+        auto_image_preprocessing(),
     ):
         processor = KimiK3ImageProcessor(config, args, hf, transport_mode=None)
         try:

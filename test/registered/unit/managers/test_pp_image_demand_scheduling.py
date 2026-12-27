@@ -919,8 +919,6 @@ def test_pp_buffer_mode_prefetch_ticket_gates_early_demand_hint():
     """In PP buffer-only HiCache mode, get_prefetch_prefix_hint returns None
     while a PPPrefetchDecision.TICKETED ticket is in flight, then reports
     storage_start + completed_tokens once ready (or 0 on miss)."""
-    import threading
-
     from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         HybridCacheController,
@@ -928,21 +926,11 @@ def test_pp_buffer_mode_prefetch_ticket_gates_early_demand_hint():
         PPPrefetchState,
         PrefetchOperation,
     )
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.test.hicache_fixtures import make_cache, make_controller
 
-    class TicketStore:
-        def __init__(self):
-            self.pp_prefetch_state_lock = threading.Lock()
-            self.pp_prefetch_decisions = {}
-            self.pp_prefetch_states = {}
-
-        def get_pp_prefetch_prefix_hint(self, rid):
-            return HybridCacheController.get_pp_prefetch_prefix_hint(self, rid)
-
-    controller = TicketStore()
-    cache = SimpleNamespace(
-        cache_controller=controller, ongoing_prefetch={}, buffer_pipeline=None
-    )
+    controller = make_controller(HybridCacheController, page_size=4)
+    cache = make_cache(4)
+    cache.cache_controller = controller
 
     handle = CacheRequestHandle("rid-pp-ticket", 0)
     op = PrefetchOperation(handle, list(range(32)))
@@ -955,19 +943,19 @@ def test_pp_buffer_mode_prefetch_ticket_gates_early_demand_hint():
     controller.pp_prefetch_states[handle.rid] = state
 
     # In-flight ticket: hint must be None so PP0 waits instead of sending all images.
-    assert UnifiedRadixCache.get_prefetch_prefix_hint(cache, handle) is None
+    assert cache.get_prefetch_prefix_hint(handle) is None
 
     # Ticket completes with 16 tokens starting at 8 -> prefix end is 24.
     state.ready_event.set()
-    assert UnifiedRadixCache.get_prefetch_prefix_hint(cache, handle) == 24
+    assert cache.get_prefetch_prefix_hint(handle) == 24
 
     # Ticket completed as an L3 miss (completed_tokens == 0) -> hint is 0.
     op.completed_tokens = 0
-    assert UnifiedRadixCache.get_prefetch_prefix_hint(cache, handle) == 0
+    assert cache.get_prefetch_prefix_hint(handle) == 0
 
     # Non-ticketed / skipped request falls through to 0.
     controller.pp_prefetch_decisions[handle.rid] = PPPrefetchDecision.SKIPPED
-    assert UnifiedRadixCache.get_prefetch_prefix_hint(cache, handle) == 0
+    assert cache.get_prefetch_prefix_hint(handle) == 0
 
 
 def test_pp0_tp_ranks_sync_staggered_storage_hint_via_broadcast():

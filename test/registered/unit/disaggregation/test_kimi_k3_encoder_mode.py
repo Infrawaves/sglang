@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
+    WaitingMMRequestStatus,
     WaitingZmqRequest,
 )
 from sglang.srt.managers.tokenizer_manager import (
@@ -158,7 +159,6 @@ def test_epd_rejection_reads_the_resolved_transfer_backend():
 
 def test_epd_scheduler_contains_invalid_embedding_part_metadata():
     waiting = _waiting_request(WaitingZmqRequest, "request")
-    waiting._fail_and_release = Mock(wraps=waiting._fail_and_release)
     invalid = EmbeddingData(
         req_id="request_local_part_2",
         num_parts=2,
@@ -172,7 +172,8 @@ def test_epd_scheduler_contains_invalid_embedding_part_metadata():
         [pickle.dumps(invalid.copy_without_embedding()), invalid.embedding.numpy()]
     )
 
-    waiting._fail_and_release.assert_called_once()
+    assert waiting.status == WaitingMMRequestStatus.FAIL
+    assert "part_idx" in waiting.error_msg
 
 
 def test_epd_tokenizer_contains_duplicate_embedding_part():
@@ -671,7 +672,10 @@ def test_grpc_scheduler_uses_exact_external_rid():
     args = ServerArgs(
         model_path="dummy", device="cpu", encoder_transfer_backend="zmq_to_scheduler"
     )
-    with use_context(create_context(args, role="tokenizer")):
+    with (
+        patch.dict("os.environ", SGLANG_HOST_IP="127.0.0.1"),
+        use_context(create_context(args, role="tokenizer")),
+    ):
         receiver = MMReceiverGrpc(args, encode_urls=[])
     receiver.scheduler_recv_socket = Mock()
     receiver.scheduler_recv_socket.recv_multipart.side_effect = [

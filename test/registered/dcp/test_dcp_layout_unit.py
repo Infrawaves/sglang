@@ -444,7 +444,9 @@ class TestGetDcpLens(CustomTestCase):
         layer_kv = SimpleNamespace(
             key=lambda: torch.empty(0), value=lambda: torch.empty(0)
         )
-        backend = self._triton_backend(group.world_size, layer_kv)
+        backend = self._triton_backend(
+            group.world_size, SimpleNamespace(read=lambda _: layer_kv)
+        )
         backend.forward_metadata = SimpleNamespace(
             custom_mask=None,
             kv_indptr=torch.zeros(2, dtype=torch.int32),
@@ -496,9 +498,7 @@ class TestGetDcpLens(CustomTestCase):
         self.assertTrue(torch.equal(kernel_k[0], k[:, 0:1]))
         self.assertTrue(torch.equal(out, q))
 
-    def _triton_backend(self, dcp_size, layer_kv):
-        """Rank one shares the replicated KV heads with rank zero."""
-        router = SimpleNamespace(read=lambda _: layer_kv, layer=lambda _: layer_kv)
+    def _triton_backend(self, dcp_size, router):
         runner = SimpleNamespace(
             device="cpu",
             gpu_id=0,
@@ -533,7 +533,7 @@ class TestGetDcpLens(CustomTestCase):
         layer_kv = SimpleNamespace(
             store=lambda *args, **kwargs: writes.append((args, kwargs))
         )
-        backend = self._triton_backend(2, layer_kv)
+        backend = self._triton_backend(2, SimpleNamespace(layer=lambda _: layer_kv))
         out_cache_loc = torch.tensor([8, 9, 10, 11, 12])
         forward_batch = SimpleNamespace(
             out_cache_loc=out_cache_loc,
