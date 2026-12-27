@@ -26,7 +26,10 @@ from sglang.srt.multimodal.demand_preprocess import (
 )
 from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.media_io import ImageData
-from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
+from sglang.srt.multimodal.processors.kimi_k3 import (
+    KimiK3ImageProcessor,
+    KimiK3VideoHeader,
+)
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
@@ -231,6 +234,44 @@ def test_metadata_declines_what_the_full_path_rejects(processor, payload, prompt
         )
     )
     assert result is None
+
+
+@pytest.mark.parametrize("media", ["image", "video"])
+def test_metadata_only_does_not_select_cuda_on_cold_worker(request, media):
+    """Reading headers on a cold decode worker must not open a CUDA context."""
+    req = _request()
+    images = []
+    if media == "image":
+        images = [_image_data(_png(28, 28, 0))]
+    else:
+        req.video_data = [b"encoded-video"]
+
+    with (
+        patch(
+            "sglang.srt.multimodal.processors.base_processor.is_cuda_alike",
+            return_value=True,
+        ),
+        patch.object(torch.cuda, "set_device") as set_device,
+        patch(
+            "sglang.srt.multimodal.processors.kimi_k3._probe_video_header_for_planner",
+            return_value=KimiK3VideoHeader(
+                total_frames=4, avg_fps=4, width=28, height=28
+            ),
+        ),
+    ):
+        # The pool captures the CUDA worker setup when the fixture constructs it.
+        processor = request.getfixturevalue("processor")
+        processor.gpu_image_decode = "nvjpeg_fancy"
+        meta = asyncio.run(
+            processor.process_mm_metadata_only_async(
+                images, [1, _IMAGE_TOKEN_ID, 2], req
+            )
+        )
+
+    assert meta is not None
+    assert len(meta.mm_items) == 1
+    assert meta.mm_items[0].feature is None
+    set_device.assert_not_called()
 
 
 def test_metadata_only_matches_full_path_even_without_preprocess_cache(processor):

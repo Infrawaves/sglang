@@ -74,6 +74,7 @@ from sglang.srt.multimodal.media_artifacts.kimi_k3 import (
     KimiK3PreprocessConfig,
     KimiK3ResizeConfig,
 )
+from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
 from sglang.srt.multimodal.media_io import (
     ImageData,
     get_video_bytes,
@@ -2961,15 +2962,18 @@ class KimiK3ImageProcessor(
             return None
 
         loop = asyncio.get_running_loop()
+
+        def submit_metadata(fn, *args):
+            # Otherwise the media pool opens a CUDA context even for header reads.
+            with cpu_only_media_tasks():
+                return loop.run_in_executor(self.io_executor, fn, *args)
+
         try:
             image_snapshots = (
                 await asyncio.gather(
                     *(
-                        loop.run_in_executor(
-                            self.io_executor,
-                            self.snapshot_media_source,
-                            source,
-                            Modality.IMAGE,
+                        submit_metadata(
+                            self.snapshot_media_source, source, Modality.IMAGE
                         )
                         for source in image_data
                     )
@@ -2980,11 +2984,7 @@ class KimiK3ImageProcessor(
             video_snapshots = (
                 await asyncio.gather(
                     *(
-                        loop.run_in_executor(
-                            self.io_executor,
-                            self._snapshot_video_bytes,
-                            source,
-                        )
+                        submit_metadata(self._snapshot_video_bytes, source)
                         for source in video_data
                     )
                 )
@@ -3084,11 +3084,7 @@ class KimiK3ImageProcessor(
         # Video or mixed image+video path: probe container/decoder metadata off the event loop.
         video_headers = await asyncio.gather(
             *(
-                loop.run_in_executor(
-                    self.io_executor,
-                    _probe_video_header_for_planner,
-                    snap[0],
-                )
+                submit_metadata(_probe_video_header_for_planner, snap[0])
                 if snap is not None
                 else asyncio.sleep(0, result=None)
                 for snap in video_snapshots
