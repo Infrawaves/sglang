@@ -2192,6 +2192,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Lazy + spec: this iteration's per-req scatter positions, -1 for none
     # (see mamba_lazy_spec_prepare).
     mamba_lazy_spec_track_positions_cpu: Optional[List[int]] = None  # shape: [b]
+    mamba_dynamic_slots: Optional[List[Optional[torch.Tensor]]] = None
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: torch.Tensor = None
     mamba_cow_dst_indices: torch.Tensor = None
@@ -3379,6 +3380,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
+        self.mamba_dynamic_slots = None
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
         # Decode embeds the last output token. Prompt embeddings and positional
@@ -3447,6 +3449,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
             track_mask_cpu = track_remainders_cpu == 0
+
+            if (
+                isinstance(self.tree_cache, BasePrefixCache)
+                and self.tree_cache.dynamic_mamba is not None
+            ):
+                # PD plans the final mask and destinations together after scheduling.
+                self.mamba_track_mask_cpu = track_mask_cpu.tolist()
+                self.mamba_decode_batch_idx_cpu = [
+                    req.decode_batch_idx for req in self.reqs
+                ]
+                return
 
             if len(self.reqs) == 0:
                 self.mamba_track_indices = torch.empty(
@@ -3694,6 +3707,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_mask_next_cpu=self.mamba_track_mask_next_cpu,
             mamba_decode_batch_idx_cpu=self.mamba_decode_batch_idx_cpu,
             mamba_lazy_spec_track_positions_cpu=self.mamba_lazy_spec_track_positions_cpu,
+            mamba_dynamic_slots=self.mamba_dynamic_slots,
             dp_cooperation_info=self.dp_cooperation_info,
             dp_balance_stats=self.dp_balance_stats,
             prefill_stats=self.prefill_stats,

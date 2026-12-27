@@ -1068,6 +1068,9 @@ class SchedulerBatchResultProcessor:
             next_token_ids=next_token_ids,
         )
 
+        if isinstance(batch, ScheduleBatch) and batch.mamba_dynamic_slots is not None:
+            self.tree_cache.dynamic_mamba.settle(self.tree_cache, batch, next_token_ids)
+
         batch_size = batch.batch_size()
         num_generated_tokens = result.get_num_generated_tokens(batch_size)
         self.metrics_reporter.num_generated_tokens += num_generated_tokens
@@ -1468,7 +1471,10 @@ class SchedulerBatchResultProcessor:
         known_mamba_boundary = None
         completed_mamba_boundary = None
         lookahead = 0
-        if batch.mamba_track_mask_cpu is not None:
+        if isinstance(batch, ScheduleBatch) and batch.mamba_dynamic_slots is not None:
+            # The batch-owned snapshot was already settled before retiring rows.
+            known_mamba_boundary = False
+        elif batch.mamba_track_mask_cpu is not None:
             completed_mamba_boundary = bool(batch.mamba_track_mask_cpu[i])
             lookahead = req.decode_batch_idx - batch.mamba_decode_batch_idx_cpu[i]
             assert lookahead in (0, 1), (

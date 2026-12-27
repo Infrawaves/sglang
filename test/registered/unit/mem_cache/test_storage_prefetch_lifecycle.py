@@ -193,6 +193,8 @@ def _terminated_query(cache, rid, hit_tokens):
         request_id=rid,
         handle=handle,
         storage_hit_count=hit_tokens,
+        storage_start=0,
+        query_storage_kv_end=None,
         stats_requested_tokens=8,
         all_hash_values=None,
         deadline_expired=False,
@@ -804,6 +806,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         operation = SimpleNamespace(
             request_id="unservable",
             handle=handle,
+            storage_start=0,
             storage_hit_count=6,
             stats_requested_tokens=8,
             is_terminated=lambda: False,

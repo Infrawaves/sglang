@@ -311,6 +311,13 @@ class UnifiedRadixCache(BasePrefixCache):
         self.stage_decode_state = (
             self.request_mamba_only and params.enable_mamba_extra_buffer
         )
+        if (
+            self.stage_decode_state
+            and envs.SGLANG_ENABLE_DECODE_MAMBA_DYNAMIC_BUFFER.get()
+        ):
+            from sglang.srt.mem_cache.unified_cache.dynamic_mamba import DynamicMamba
+
+            self.dynamic_mamba = DynamicMamba(self.req_to_token_pool)
         assert not (self.request_mamba_only and self.is_mamba_enabled)
         # Whether the mamba extra (ping-pong) buffer is enabled.
         self.enable_mamba_extra_buffer = (
@@ -526,6 +533,8 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
+        if self.dynamic_mamba is not None:
+            self.dynamic_mamba.reset(self)
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -714,6 +723,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self.sidecar_pool_specs.append(spec)
 
     def release_host_resources(self) -> None:
+        if self.dynamic_mamba is not None:
+            self.dynamic_mamba.reset(self)
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
@@ -1539,7 +1550,10 @@ class UnifiedRadixCache(BasePrefixCache):
             and req.finished()
         ):
             self.cache_controller.release_pp_prefetch(req.rid)
-        return self.session.try_cache_finished_req(req)
+        claimed = self.session.try_cache_finished_req(req)
+        if claimed and self.dynamic_mamba is not None:
+            self.dynamic_mamba.discard(self, req)
+        return claimed
 
     @rank_consensus(same_params=["req.rid", "checkpointed"])
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
@@ -1552,6 +1566,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def _release_request_mamba(self, req: Req) -> None:
         """Free the request's own Mamba state slot when no tree component takes
         it over (``request_mamba_only``)."""
+        if self.dynamic_mamba is not None:
+            self.dynamic_mamba.discard(self, req)
         if self.request_mamba_only and req.kv.holds_mamba:
             self.token_to_kv_pool_allocator.state.release(self.req_to_token_pool, req)
 
@@ -2487,9 +2503,11 @@ class UnifiedRadixCache(BasePrefixCache):
         # leave it past the committed KV. Select a completed tracking boundary.
         cc = self.cache_controller
         pool = self.host_pool_group.get_pool(PoolName.MAMBA)
+        dynamic = self.dynamic_mamba
+        snapshot = dynamic.host.get(req) if dynamic is not None else None
         try:
             transfer, prefix, page = self._prepare_decode_checkpoint(
-                req, node_id, length, pool
+                req, node_id, length, pool, snapshot
             )
         except Exception:
             # Do not strand peers at the backup collective on a local D2H
@@ -2500,9 +2518,17 @@ class UnifiedRadixCache(BasePrefixCache):
             raise
         slot = transfer.host_indices if transfer is not None else None
         try:
-            op_id = cc.write_checkpoint(transfer, prefix, page)
+            if transfer is not None and snapshot is not None:
+                op_id = cc.write_checkpoint(
+                    transfer, prefix, page, ready=snapshot.event
+                )
+                # Storage now owns the host slot through its backup ACK.
+                del dynamic.host[req]
+                dynamic.stats["exported"] += 1
+            else:
+                op_id = cc.write_checkpoint(transfer, prefix, page)
         except Exception:
-            if slot is not None:
+            if slot is not None and snapshot is None:
                 pool.free(slot)
             raise
         self.ongoing_backup[op_id] = _StagedCheckpoint(slot)
@@ -2528,20 +2554,27 @@ class UnifiedRadixCache(BasePrefixCache):
                 upper += width
         return upper >= boundary + mamba_track_grid(self.page_size)
 
-    def _prepare_decode_checkpoint(self, req, node_id, length, pool):
+    def _prepare_decode_checkpoint(self, req, node_id, length, pool, snapshot=None):
         # A missing slot still needs a skip ticket to keep ranks in step.
         skip = (None, None, 0)
-        checkpoint = select_finished_checkpoint(self.req_to_token_pool, req, length)
-        if checkpoint is None or node_id is None:
+        if node_id is None:
             return skip
-        boundary, idx = checkpoint
-        if (
-            boundary <= 0
-            or boundary % self.page_size
-            or idx is None
-            or req.kv.mamba_ping_pong_empty[idx]
-            or self._decode_checkpoint_may_be_overwritten(req, boundary)
-        ):
+        if self.dynamic_mamba is not None:
+            if snapshot is None:
+                return skip
+            boundary = snapshot.boundary
+        else:
+            checkpoint = select_finished_checkpoint(self.req_to_token_pool, req, length)
+            if checkpoint is None:
+                return skip
+            boundary, idx = checkpoint
+            if (
+                idx is None
+                or req.kv.mamba_ping_pong_empty[idx]
+                or self._decode_checkpoint_may_be_overwritten(req, boundary)
+            ):
+                return skip
+        if boundary <= 0 or boundary > length or boundary % self.page_size:
             return skip
         # Reuse the canonical chain, including salts and matched KV. The
         # checkpoint may fall inside an already cached compressed node.
@@ -2552,13 +2585,15 @@ class UnifiedRadixCache(BasePrefixCache):
             return skip
         page = boundary // self.page_size - 1
         prefix = hashes[:page] if self.hicache_storage_pass_prefix_keys else None
-        slot = pool.alloc(1)
+        slot = snapshot.slot if snapshot is not None else pool.alloc(1)
         if slot is None:
             return skip
         try:
-            src = req.kv.mamba_ping_pong_track_buffer[idx].reshape(-1)
-            # Finish D2H before the request returns its source slot.
-            backup_mamba_slot(self.cache_controller, slot, src.to(dtype=torch.int64))
+            if snapshot is None:
+                src = req.kv.mamba_ping_pong_track_buffer[idx].reshape(-1)
+                backup_mamba_slot(
+                    self.cache_controller, slot, src.to(dtype=torch.int64)
+                )
             transfer = PoolTransfer(
                 name=PoolName.MAMBA,
                 host_indices=slot,
@@ -2567,7 +2602,8 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             return transfer, prefix, page
         except Exception:
-            pool.free(slot)
+            if snapshot is None:
+                pool.free(slot)
             raise
 
     def _release_storage_backup(self, op_id: int) -> None:
@@ -4227,6 +4263,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 else ()
             )
 
+        # Reclaim the same FIFO prefix on every rank before planning scratch.
+        if self.dynamic_mamba is not None:
+            storage_queue_sizes += (self.dynamic_mamba.ready(),)
+
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order matched on every rank.
         digest = self.tree_core.write_back_duplicate_reclaim_digest
@@ -4285,7 +4325,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         # Across hosts the leaders' all_gather beats an all-rank gloo reduce (measured at TP8);
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
-        return get_shm_exchange(group, "hicache", multihost=True)
+        kind = "hicache_dynamic" if self.dynamic_mamba is not None else "hicache"
+        return get_shm_exchange(group, kind, multihost=True)
 
     def writing_check(
         self, write_back: bool = False, finish_count: Optional[int] = None
@@ -4525,6 +4566,9 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_queue_sizes,
             extra_pool_names,
         ) = self._sync_hicache_ready_counts()
+        if self.dynamic_mamba is not None:
+            self.dynamic_mamba.reap(self, storage_queue_sizes[-1])
+            storage_queue_sizes = storage_queue_sizes[:-1]
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
 

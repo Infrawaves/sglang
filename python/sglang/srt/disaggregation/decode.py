@@ -341,6 +341,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        dynamic_tracking: bool = False,
     ):
         DecodeReqToTokenPool.__init__(
             self,
@@ -359,6 +360,8 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
             overlap=enable_overlap_schedule,
             lazy=False,
         )
+        if dynamic_tracking:
+            self.mamba_initial_tracking_slots = 0
         self.enable_mamba_extra_buffer = enable_mamba_extra_buffer
         self.enable_memory_saver = enable_memory_saver
         # Each request needs 1 main mamba slot + ping-pong slots when extra_buffer is enabled.
@@ -4015,6 +4018,16 @@ class SchedulerDisaggregationDecodeMixin:
             running_batch = self.update_running_batch(running_batch)
             ret = running_batch if not running_batch.is_empty() else None
 
+        if (
+            ret
+            and self.enable_decode_hicache
+            and self.tree_cache.dynamic_mamba is not None
+        ):
+            queued_rows = min(
+                len(self.disagg_decode_prealloc_queue.queue),
+                self.req_to_token_pool.available_size(),
+            )
+            self.tree_cache.dynamic_mamba.plan(ret, queued_rows=queued_rows)
         self.prepare_verify_budget_pre_sync(ret)
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:

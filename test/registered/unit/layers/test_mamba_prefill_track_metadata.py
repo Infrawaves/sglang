@@ -468,6 +468,7 @@ def make_verify_batch():
             req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
         ),
         mamba_lazy_spec_track_positions_cpu=[1, 0, 0],
+        mamba_dynamic_slots=None,
     )
 
 

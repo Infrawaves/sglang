@@ -193,6 +193,23 @@ def replayssm_ring_memory_charge(
     return 0, per_req_bytes
 
 
+def _dynamic_mamba_enabled() -> bool:
+    if not envs.SGLANG_ENABLE_DECODE_MAMBA_DYNAMIC_BUFFER.get():
+        return False
+    if not envs.SGLANG_ENABLE_DECODE_MAMBA_SINGLE_BUFFER.get():
+        raise ValueError(
+            "Dynamic Mamba requires SGLANG_ENABLE_DECODE_MAMBA_SINGLE_BUFFER=1"
+        )
+    if not (
+        get_exec().mamba.decode_state_free_radix
+        and get_exec().mamba.enable_mamba_extra_buffer
+    ):
+        raise ValueError(
+            "Dynamic Mamba requires state-free Decode Mooncake write_through with extra_buffer"
+        )
+    return True
+
+
 def _needs_mamba_ping_pong() -> bool:
     # State-free decode may drop an ambiguous checkpoint at request finish.
     return not get_schedule().disable_overlap_schedule and not (
@@ -570,6 +587,23 @@ class KVCacheConfigurator:
 
     def configure(self, *, pre_model_load_memory: int) -> KVCacheConfigResult:
         """Apply a resolved MemoryPoolConfig and initialize pools."""
+        if _dynamic_mamba_enabled() and not self.is_draft_worker:
+            if (
+                not current_platform.is_cuda()
+                or get_memory().enable_unified_memory
+                or self.pp_size != 1
+                or get_schedule().max_running_requests is None
+                or self.hybrid_kda_config is None
+                or get_disagg().disaggregation_decode_enable_offload_kvcache
+                or not (
+                    self.spec_algorithm.is_none()
+                    or self.spec_algorithm.is_dflash_family()
+                )
+            ):
+                raise ValueError(
+                    "Dynamic Mamba requires CUDA, static KDA pools, PP1, max_running_requests, "
+                    "no decode KV offload and ordinary decode or DFlash"
+                )
         if current_platform.is_cpu() and self.kv_cache_dtype == torch.float8_e4m3fn:
             if self.use_mla_backend:
                 raise ValueError("CPU FP8 KV cache is only supported for MHA.")
@@ -1628,6 +1662,7 @@ class KVCacheConfigurator:
             enable_mamba_extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
             pre_alloc_size=pre_alloc_size,
             enable_overlap_schedule=_needs_mamba_ping_pong(),
+            dynamic_tracking=_dynamic_mamba_enabled(),
             mamba_size=get_schedule().max_mamba_cache_size,
             start_layer=self.layer_info.start_layer,
             **self._get_ple_req_pool_kwargs(),
@@ -3095,7 +3130,7 @@ class KVCacheConfigurator:
         # Host-only and state-free L3 writes use request tracking slots,
         # never a separate tree donation slot.
         if get_exec().mamba.decode_state_free_radix or host_only_mamba_checkpoint():
-            if not get_exec().mamba.enable_mamba_extra_buffer:
+            if not get_exec().mamba.enable_mamba_extra_buffer or _dynamic_mamba_enabled():
                 return 1
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,

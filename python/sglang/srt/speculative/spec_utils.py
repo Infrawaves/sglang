@@ -1168,7 +1168,10 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
             "lazy spec verify without a track plan: mamba_lazy_spec_prepare "
             "must run in prepare_for_decode for every spec decode iteration"
         )
-    if track_positions is None and _VERIFY_TRACK_INDICES is not None:
+    if batch.mamba_dynamic_slots is not None:
+        # PD decode planned physical scratch destinations before forward.
+        assert batch.mamba_track_indices is not None
+    elif track_positions is None and _VERIFY_TRACK_INDICES is not None:
         _VERIFY_TRACK_INDICES.set_from_reqs(batch)
     else:
         set_mamba_track_indices_from_reqs(batch, track_positions)

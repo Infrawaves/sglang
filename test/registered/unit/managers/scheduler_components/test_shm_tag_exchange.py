@@ -104,6 +104,14 @@ def _sync_hicache_ready_counts(rank: int, init_file: str) -> None:
             exchange = cache._shm_count_exchange()
             assert exchange.seq == 1, f"{exchange.seq} rows went through shm, not 1"
             exchange.close()
+
+            cache = _hicache_tp_rank(rank, 1)
+            cache.dynamic_mamba = SimpleNamespace(ready=lambda: 2 + rank)
+            counts = cache._sync_hicache_ready_counts()
+            assert counts[2] == (2, 3, 4, 5, 6, 2)
+            exchange = cache._shm_count_exchange()
+            assert exchange.seq == 1
+            exchange.close()
     finally:
         torch.distributed.destroy_process_group()
 

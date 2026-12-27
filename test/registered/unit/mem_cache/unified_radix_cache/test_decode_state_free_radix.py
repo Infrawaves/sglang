@@ -278,6 +278,49 @@ class TestDecodeStateFreeRadix(CustomTestCase):
             pool.free.assert_called_once()
         release_kv_cache(req, cache, checkpoint=False)
 
+    def test_dynamic_host_handoff_waits_in_storage_worker(self):
+        from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+        from sglang.srt.mem_cache.unified_cache.dynamic_mamba import (
+            DynamicMamba,
+            TrackingLease,
+        )
+
+        cache, allocator, table, cc, pool = self._writer()
+        cc.io_backend = "kernel"
+        cache.dynamic_mamba = tracker = DynamicMamba(
+            SimpleNamespace(
+                mamba_allocator=MambaSlotAllocator(9, "cpu"),
+                mamba_pool=SimpleNamespace(size=9),
+                device="cpu",
+            )
+        )
+        req = _request(table, allocator, list(range(12)), "dynamic")
+        req.finished_reason = FINISH_LENGTH(length=0)
+        cache.enable_storage = cache.tree_core.enable_storage = True
+        tracker.allocator.alloc(8)
+        tracker.leases[req] = TrackingLease(tracker.allocator.alloc(1), refs=1)
+        tracker._copy(cache, req, 8)
+        copy = cc.l2_transfer_engine.submit_device_to_host
+        event = copy.return_value.finish_event
+        with mock.patch(
+            "sglang.srt.mem_cache.utils.get_storage_hash_str",
+            return_value=[f"page-{i}" for i in range(1, 13)],
+        ):
+            release_kv_cache(req, cache, checkpoint=True)
+        cache.unlock(req.lock)
+        self.assertFalse(tracker.host)
+        op = cc.backup_queue.get_nowait()
+        self.assertEqual(op.hash_value, ["page-8"])
+        copy.assert_called_once()
+        event.synchronize.assert_not_called()
+        cc._page_backup_with_stable_layout(op)
+        event.synchronize.assert_called_once()
+        tracker.reap(cache, 1)
+        self.assertEqual(tracker.allocator.free_slots.tolist(), [9])
+        pool.free.assert_not_called()
+        cache._release_storage_backup(op.id)
+        pool.free.assert_called_once_with(pool.alloc.return_value)
+
     def test_missing_checkpoint_queues_skip_without_writing_kv(self):
         cache, allocator, table, cc, pool = self._writer()
         req = _request(table, allocator, list(range(12)), "skip")

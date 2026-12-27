@@ -714,6 +714,37 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     remaining, (120 - 4 * (physical_slots + 1 + 97 * 2)) << 20
                 )
 
+    def test_dynamic_shared_budget(self):
+        from sglang.srt.environ import envs
+
+        def size(capacity):
+            return self._size(
+                0,
+                draft_tokens=2,
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_radix_cache=True,
+                disaggregation_decode_extra_slots=16,
+                max_running_requests=64,
+                max_mamba_cache_size=capacity,
+                enable_hierarchical_cache=True,
+                hicache_storage_backend="mooncake",
+                hicache_write_policy="write_through",
+                mamba_radix_cache_strategy="extra_buffer",
+            )
+
+        with (
+            envs.SGLANG_ENABLE_DECODE_MAMBA_DYNAMIC_BUFFER.override(True),
+            envs.SGLANG_ENABLE_DECODE_MAMBA_SINGLE_BUFFER.override(True),
+        ):
+            for cap in (None, 64, 80, 88, 96):
+                slots, remaining = size(cap)
+                self.assertEqual(slots, cap or 64)
+                physical = max(80, slots)
+                self.assertEqual(remaining, (120 - 4 * (physical + 1 + 81 * 2)) << 20)
+            with envs.SGLANG_ENABLE_DECODE_MAMBA_SINGLE_BUFFER.override(False):
+                with self.assertRaisesRegex(ValueError, "SINGLE_BUFFER"):
+                    size(None)
+
     def test_auto_capacity_reserves_backend_state(self):
         self.assertEqual(self._size(0), (9, 80 << 20))
         self.assertEqual(self._size(4 << 20), (4, 80 << 20))

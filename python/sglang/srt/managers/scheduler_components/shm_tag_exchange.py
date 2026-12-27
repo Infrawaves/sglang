@@ -281,9 +281,11 @@ def get_shm_exchange(
         else:
             from sglang.srt.distributed.parallel_state import in_the_same_node_as
 
+            # Dynamic decode adds one FIFO completion count to the HiCache row.
+            width = 12 if kind == "hicache_dynamic" else 8
             same = in_the_same_node_as(group, source_rank=0)
             if all(same):
-                _EXCHANGES[key] = ShmTagExchange(group, kind)
+                _EXCHANGES[key] = ShmTagExchange(group, kind, width)
                 logger.info(
                     "Shared-memory exchange '%s' enabled for a %d-rank group",
                     kind,
@@ -296,7 +298,7 @@ def get_shm_exchange(
             ):
                 # Only when this group is the whole default group, so the subgroup
                 # creation inside is collective over exactly these ranks.
-                _EXCHANGES[key] = HierTagExchange(group, kind)
+                _EXCHANGES[key] = HierTagExchange(group, kind, width)
                 logger.info(
                     "Hierarchical shared-memory exchange '%s' enabled for a %d-rank group on %d hosts",
                     kind,

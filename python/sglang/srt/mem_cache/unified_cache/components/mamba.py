@@ -69,6 +69,10 @@ logger = logging.getLogger(__name__)
 def backup_mamba_slot(
     controller, host_indices: torch.Tensor, device_indices: torch.Tensor
 ) -> None:
+    submit_mamba_backup(controller, host_indices, device_indices).synchronize()
+
+
+def submit_mamba_backup(controller, host_indices, device_indices):
     from sglang.srt.managers.cache_controller import CacheOperation
 
     if controller is None or controller.l2_transfer_engine is None:
@@ -86,9 +90,7 @@ def backup_mamba_slot(
     completion = controller.l2_transfer_engine.submit_device_to_host(
         controller._l2_transfers(write_host, write_device, write_pools)
     )
-    # The transfer engine owns the layout lease. Finish before the host
-    # index is stored or the source slot is freed.
-    completion.finish_event.synchronize()
+    return completion.finish_event
 
 
 def select_finished_checkpoint(

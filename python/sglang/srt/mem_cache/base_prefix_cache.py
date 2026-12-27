@@ -418,6 +418,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     )
     cache_controller: Optional[HiCacheController] = None
     buffer_pipeline: Optional[BufferModePipeline] = None
+    dynamic_mamba = None
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
     # Set by caches that publish KV placement events; None means they don't.
     kv_events: Optional[KVCacheEventRecorder] = None

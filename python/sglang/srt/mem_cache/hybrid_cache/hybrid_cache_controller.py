@@ -213,6 +213,7 @@ def _trailing_chain_groups(
 class StorageOperation(BaseStorageOperation):
     # A checkpoint may target a page whose KV was written by an earlier op.
     checkpoint_only = False
+    checkpoint_ready = None
 
     def __init__(
         self,
@@ -1710,7 +1711,9 @@ class HybridCacheController(BaseHiCacheController):
                 if is_source and objects:
                     self.pp_prefetch_command_queue.task_done()
 
-    def write_checkpoint(self, transfer, prefix_keys, start_page: int) -> int:
+    def write_checkpoint(
+        self, transfer, prefix_keys, start_page: int, *, ready=None
+    ) -> int:
         # Even a rank without a free slot must queue a skip ticket: aggregate
         # backup performs a collective for *every* operation on the node.
         operation = StorageOperation(
@@ -1722,6 +1725,7 @@ class HybridCacheController(BaseHiCacheController):
             start_page=start_page,
         )
         operation.checkpoint_only = True
+        operation.checkpoint_ready = ready
         self.backup_queue.put(operation)
         return operation.id
 
@@ -2328,6 +2332,12 @@ class HybridCacheController(BaseHiCacheController):
         exchanged = synced = False
         results = {}
         try:
+            # Only the storage worker waits. Preserve collective order on every rank.
+            if (
+                isinstance(operation, StorageOperation)
+                and operation.checkpoint_ready is not None
+            ):
+                operation.checkpoint_ready.synchronize()
             if backup_transfers:
                 self._resolve_sidecar_kv_derived_pool_transfers(operation)
                 self._resolve_sidecar_nonkv_derived_pool_transfers(operation)

@@ -202,7 +202,7 @@ class StateStorage:
             table.mamba_ping_pong_track_buffer_size - n
         )
         req.kv.mamba_prev_track_seqlen = None
-        req.kv.mamba_next_track_idx = 0
+        req.kv.mamba_next_track_idx = 0 if n else None
         req.kv.mamba_last_track_idx = (
             0
             if table.enable_mamba_extra_buffer_lazy

@@ -6396,6 +6396,8 @@ class Scheduler(
                 tc = self.tree_cache
                 idle &= len(tc.ongoing_write_through) == 0
                 idle &= len(tc.ongoing_load_back) == 0
+                if self.enable_decode_hicache and tc.dynamic_mamba is not None:
+                    idle &= not tc.dynamic_mamba.leases
                 if tc.enable_storage:
                     idle &= len(tc.ongoing_prefetch) == 0
                     idle &= len(tc.ongoing_backup) == 0
@@ -6861,6 +6863,9 @@ class Scheduler(
             # Pending offload copies may still read the device KV that retraction frees,
             # and the paused decode loop never drains them.
             self.decode_offload_manager.drain_before_retraction()
+        if self.enable_decode_hicache and self.tree_cache.dynamic_mamba is not None:
+            # A final overlap result can enqueue D2H before polling pauses.
+            self.tree_cache.dynamic_mamba.drain(self.tree_cache)
         unresumable = []
         if retract_reqs:
             # Decode-side retract rebootstraps or aborts, so a host backup would
