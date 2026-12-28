@@ -302,6 +302,8 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                                 )
                                 cc.mem_pool_host = group
                                 cc.storage_host_pool = host
+                                cc.mla_dcp_node_aggregate = None
+                                cc.mla_host_read_only = False
                                 cc.page_size = allocator.page_size
                                 cc.enable_storage = False
                                 cc.host_memory_mode = "cache"
@@ -732,6 +734,83 @@ class TestDcpIndexerStoragePages(CustomTestCase):
             [pool.index_k_with_scale_buffer[p].data_ptr() for p in (3, 0)],
         )
         self.assertEqual(sizes, [2 * 6] * 2)
+
+    def test_get_page_buffer_meta_slices_page_starts_before_tolist(self):
+        class _CountingIndexTensor:
+            def __init__(self, tensor: torch.Tensor):
+                self._tensor = tensor
+                self.tolist_lengths: list[int] = []
+
+            def __len__(self):
+                return len(self._tensor)
+
+            def __getitem__(self, item):
+                sliced = self._tensor[item]
+                child = _CountingIndexTensor(sliced)
+                child.tolist_lengths = self.tolist_lengths
+                return child
+
+            def tolist(self):
+                self.tolist_lengths.append(len(self._tensor))
+                return self._tensor.tolist()
+
+        raw_indices = torch.cat(
+            [torch.arange(p * 128, (p + 1) * 128, dtype=torch.int64) for p in (3, 0, 2)]
+        )
+        for layout in ("layer_first", "page_first", "page_first_direct"):
+            with self.subTest(pool="mla", layout=layout):
+                mla_pool = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
+                mla_pool.page_size = PHYSICAL_PAGE
+                mla_pool.dcp_size = 2
+                mla_pool.dcp_rank = 1
+                mla_pool.layout = layout
+                mla_pool.layer_num = 2
+                mla_pool.kv_cache_dim = 12
+                mla_pool.dtype = torch.bfloat16
+                mla_pool.page_num = 6
+                mla_pool.size = mla_pool.page_num * PHYSICAL_PAGE
+                shape = (
+                    (mla_pool.layer_num, mla_pool.size, 1, mla_pool.kv_cache_dim)
+                    if layout == "layer_first"
+                    else (mla_pool.size, mla_pool.layer_num, 1, mla_pool.kv_cache_dim)
+                    if layout == "page_first"
+                    else (
+                        mla_pool.page_num,
+                        mla_pool.layer_num,
+                        mla_pool.page_size,
+                        1,
+                        mla_pool.kv_cache_dim,
+                    )
+                )
+                mla_pool.kv_buffer = torch.empty(shape, dtype=mla_pool.dtype)
+                wrapped = _CountingIndexTensor(raw_indices)
+                ptrs, sizes = mla_pool.get_page_buffer_meta(wrapped)
+                expected_ptrs, expected_sizes = mla_pool.get_page_buffer_meta(
+                    raw_indices
+                )
+                self.assertEqual(ptrs, expected_ptrs)
+                self.assertEqual(sizes, expected_sizes)
+                self.assertEqual(wrapped.tolist_lengths, [3])
+
+        for layout in ("page_first", "page_first_direct"):
+            with self.subTest(pool="dsa", layout=layout):
+                anchor = SimpleNamespace(
+                    page_size=PHYSICAL_PAGE,
+                    dcp_size=2,
+                    dcp_rank=1,
+                    layout=layout,
+                    size=6 * PHYSICAL_PAGE,
+                    page_num=6,
+                )
+                dsa_pool = _make_indexer_host(anchor)
+                wrapped = _CountingIndexTensor(raw_indices)
+                ptrs, sizes = dsa_pool.get_page_buffer_meta(wrapped)
+                expected_ptrs, expected_sizes = dsa_pool.get_page_buffer_meta(
+                    raw_indices
+                )
+                self.assertEqual(ptrs, expected_ptrs)
+                self.assertEqual(sizes, expected_sizes)
+                self.assertEqual(wrapped.tolist_lengths, [3])
 
     def test_invalid_logical_starts_are_rejected(self):
         anchor = _make_host_pool(1, dcp_size=2, layout="page_first")

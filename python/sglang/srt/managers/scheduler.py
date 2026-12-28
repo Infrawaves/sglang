@@ -4801,6 +4801,9 @@ class Scheduler(
             or self.enable_unified_cache_external_linker
             or self.enable_lmcache
         ):
+            if self._engine_paused:
+                self.tree_cache.check_hicache_events(admit_new_prefetches=False)
+                return
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
@@ -6502,6 +6505,7 @@ class Scheduler(
         self.metrics_reporter.record_scheduler_idle()
 
     def _record_scheduler_state_for_paused_engine(self) -> None:
+        self._process_hicache_events(should_retry_storage_prefetch=False)
         if self.deferred_responses.has_pending():
             self.deferred_responses.stream_released()
             time.sleep(0)
@@ -6509,6 +6513,8 @@ class Scheduler(
             self.metrics_reporter.record_scheduler_idle()
         else:
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
+            if self.enable_hierarchical_cache and self.tree_cache.enable_storage:
+                time.sleep(0)
         # Paused loops skip on_idle; publish here so a pause-time flush_cache
         # (weight update) reaches KV-event routers before resume.
         self.kv_events_publisher.publish_kv_events()
@@ -6593,6 +6599,7 @@ class Scheduler(
                 idle &= len(tc.ongoing_load_back) == 0
                 if tc.enable_storage:
                     idle &= len(tc.ongoing_prefetch) == 0
+                    idle &= not tc._inflight_prefetch_io_ops
                     idle &= len(tc.ongoing_backup) == 0
                     if get_memory().hicache_host_memory_mode == "buffer_only":
                         # Queued writes, staged prefetches, and in-flight

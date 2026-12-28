@@ -59,6 +59,9 @@ class TestPPPrefetchTicket(unittest.TestCase):
             model_name=None,
         )
         c.storage_page_group = 1
+        c.mla_dcp_node_aggregate = None
+        c.mla_host_read_only = False
+        c.enable_diagnostic_metrics = False
         c.pp_group, c.pp_prefetch_command_group = "pp", "command"
         c.pp_prefetch_command_thread = None
         c.prefetch_hits_sync_groups = c.prefetch_completion_sync_groups = ["pp", "tp"]

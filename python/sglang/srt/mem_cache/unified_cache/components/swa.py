@@ -1216,8 +1216,8 @@ class SWAComponent(TreeComponent):
             ]
 
         if phase == CacheTransferPhase.PREFETCH:
-            # Staging is allocated once the hit is known; the placeholders carry
-            # the planned page count and _sync_trailing_keys fills the real hashes.
+            # The SWA window size is known before the query, but its last
+            # key depends on the rank-agreed storage hit.
             num_pages = staging_tokens // self.tree_core.page_size
             if num_pages == 0:
                 return None

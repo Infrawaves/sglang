@@ -582,5 +582,17 @@ POSITIONAL_FIELD_ORDER = (
     "epd_enable_local_fallback",
     # EPD control-plane encoder router addition preserves all existing positional slots.
     "encoder_router_url",
+    # Previously unlisted base fields preserved in their existing constructor order.
+    "enable_hicache_diagnostic_metrics",
+    "hicache_draft_node_merge",
+    "hicache_storage_bundle_pools",
+    "hicache_storage_page_size",
+    "enable_kda_hicache_node_aggregate",
+    "enable_chunked_prefill_round_robin",
+    "enable_hrrn_prefill_chunk_limit",
+    "max_parallel_samples",
+    "max_batch_outputs",
+    # DCP MLA node aggregation appended after all existing positional slots.
+    "enable_mla_hicache_dcp_node_aggregate",
 )
 # fmt: on

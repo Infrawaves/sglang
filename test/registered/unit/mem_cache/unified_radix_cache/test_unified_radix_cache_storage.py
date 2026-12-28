@@ -4,6 +4,7 @@ import os
 import time
 import unittest
 from array import array
+from collections import OrderedDict
 from contextlib import ExitStack
 from queue import Queue
 from types import SimpleNamespace
@@ -2440,7 +2441,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             self.assertEqual(pool.available_size(), avail)
             self._pump_hicache_until(
                 cons,
-                lambda: bool(cons.buffer_pipeline.pending_hit_allocs),
+                lambda: CacheRequestHandle("r", 0) in cons.pending_hit_allocs,
                 "hit was not parked on the SWA staging shortfall",
             )
             self.assertIn(CacheRequestHandle("r", 0), cons.ongoing_prefetch)
@@ -2549,6 +2550,7 @@ class TestPrefetchCommitOrdering(CustomTestCase):
     def test_hybrid_prefetch_rejects_partial_host_allocation(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,
+            PrefetchOperation,
         )
 
         for component, pool in (
@@ -2558,6 +2560,7 @@ class TestPrefetchCommitOrdering(CustomTestCase):
             with self.subTest(component=component):
                 cache = mock.MagicMock()
                 cache.host_memory_mode = "cache"
+                cache.pending_hit_allocs = OrderedDict()
                 cache.page_size = 4
                 cache.prefetch_threshold = 4
                 cc = cache.cache_controller
@@ -2575,13 +2578,12 @@ class TestPrefetchCommitOrdering(CustomTestCase):
                     return list(range(num_tokens)) if num_tokens <= 4 else None
 
                 cc.alloc_prefetch_host_buffers.side_effect = allocate_host_buffers
-                operation = mock.Mock()
-                operation.handle = CacheRequestHandle("hybrid-capacity", 0)
+                operation = PrefetchOperation(
+                    CacheRequestHandle("hybrid-capacity", 0), list(range(8))
+                )
                 operation.storage_start = 4
                 operation.storage_hit_count = 8
                 operation.hash_value = ["h1", "h2"]
-                operation.host_indices = None
-                operation.is_terminated.return_value = False
                 cache.ongoing_prefetch = {
                     operation.handle: _OngoingPrefetch(
                         anchor_node_id=0,

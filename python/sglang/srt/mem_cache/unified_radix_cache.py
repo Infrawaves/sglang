@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from array import array
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import replace
 from http import HTTPStatus
@@ -522,6 +523,13 @@ class UnifiedRadixCache(BasePrefixCache):
         # the hit was cut back to an earlier KDA state.
         self.prefetch_storage_kv_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
+        # Paused and capacity-blocked hits share FIFO order. A cancellation must
+        # remove its own attempt without scanning or disturbing the other hits.
+        self.pending_hit_allocs: OrderedDict[CacheRequestHandle, PrefetchOperation] = (
+            OrderedDict()
+        )
+        # IO can outlive its request and overlap a retry of the same handle.
+        self._inflight_prefetch_io_ops: set[int] = set()
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
@@ -3402,6 +3410,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.pop_prefix_ctx(request)
             self.buffer_pipeline.release_anchor_lock(request)
+        self.pending_hit_allocs.pop(request, None)
         cc = self.cache_controller
         cc.append_host_mem_release(host_indices=host_indices, extra_pools=extra_pools)
         cc.prefetch_tokens_occupied = max(
@@ -3593,6 +3602,37 @@ class UnifiedRadixCache(BasePrefixCache):
             request, None, [x for xfers in info.comp_xfers.values() for x in xfers]
         )
 
+    def _queue_prefetch(
+        self,
+        operation: PrefetchOperation,
+        info: _OngoingPrefetch,
+        hit_tokens: int,
+        host_indices: torch.Tensor,
+        alloc_len: int,
+    ) -> None:
+        cc = self.cache_controller
+        request = operation.handle
+        self._resolve_storage_prefetch_tokens(
+            request, hit_tokens - alloc_len, reason="host_capacity"
+        )
+        operation.storage_hit_count = alloc_len
+        operation.scheduler_prefix_hint = operation.storage_start + alloc_len
+        operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
+        if operation.pool_transfers:
+            # All ranks need the same trailing keys even if a short KV read
+            # or cancellation skips the sidecar read on just one of them.
+            cc.prepare_prefetch_sidecars(operation, len(operation.hash_value))
+        operation.host_indices = host_indices
+        self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+        if self.buffer_pipeline is not None:
+            units = self.buffer_pipeline.host_allocation_units(
+                host_indices, operation.pool_transfers
+            )
+            operation.buffer_host_occupied_units = units
+            cc.prefetch_tokens_occupied += units
+        self._inflight_prefetch_io_ops.add(operation.id)
+        cc.prefetch_buffer.put(operation)
+
     def _drain_storage_control_queues_impl(
         self,
         n_storage_hit: Optional[int],
@@ -3601,6 +3641,7 @@ class UnifiedRadixCache(BasePrefixCache):
         n_release: Optional[int],
         extra_release_counts: Optional[dict[PoolName, int]],
         log_metrics: bool,
+        admit_new_prefetches: bool = True,
     ) -> None:
         cc = self.cache_controller
 
@@ -3731,25 +3772,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
                 return True
 
-            self._resolve_storage_prefetch_tokens(
-                request, hit_tokens - alloc_len, reason="host_capacity"
-            )
-            operation.storage_hit_count = alloc_len
-            operation.scheduler_prefix_hint = operation.storage_start + alloc_len
-            operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
-            operation.host_indices = host_indices
-            self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
-            cc.prefetch_buffer.put(operation)
+            self._queue_prefetch(operation, info, hit_tokens, host_indices, alloc_len)
             return True
 
         def _drain_and_alloc_storage_hit():
-            # Parked hits first (FIFO fairness with retries; buffer only).
-            if buffer_mode:
-                parked = self.buffer_pipeline.pending_hit_allocs
-                while parked:
-                    if not _try_alloc_storage_hit(parked[0]):
-                        break
-                    parked.popleft()
+            pending = self.pending_hit_allocs
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
                 self._invalidate_absent_from_hit_query(operation)
                 request = operation.handle
@@ -3809,15 +3836,28 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.revoke_pending_prefetch(request)
                     continue
                 self._account_prefetch_outcome(operation, revoked=False)
-                # A parked hit keeps its turn: a newer hit must not take the
-                # staging or anchor budget the parked head is waiting for.
-                parked_ahead = buffer_mode and bool(
-                    self.buffer_pipeline.pending_hit_allocs
-                )
-                if parked_ahead or not _try_alloc_storage_hit(operation):
-                    # Counted once at first parking, not per retry tick.
+                # A retry must not inherit a superseded attempt's FIFO position.
+                pending[request] = operation
+                pending.move_to_end(request)
+
+            if not admit_new_prefetches:
+                return
+            while pending:
+                # Allocation can synchronously revoke this request. Only a
+                # staging shortfall puts it back at the head of the FIFO.
+                request, operation = pending.popitem(last=False)
+                if _try_alloc_storage_hit(operation):
+                    continue
+                pending[request] = operation
+                pending.move_to_end(request, last=False)
+                # A pause alone is not a capacity stall. Only the new suffix
+                # has not been counted on a previous allocation attempt.
+                for waiting in reversed(pending.values()):
+                    if waiting.stats_rate_limited:
+                        break
+                    waiting.stats_rate_limited = True
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
-                    self.buffer_pipeline.pending_hit_allocs.append(operation)
+                break
 
         def _drain_ack_prefetch():
             for ack in _drain_queue(cc.ack_prefetch_queue, n_ack_prefetch):
@@ -3835,6 +3875,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
                         operation.pool_transfers_done = True
                 if ack.completed_req:
+                    self._inflight_prefetch_io_ops.discard(operation.id)
                     if is_current:
                         # check_prefetch_progress() is not called for this rid yet.
                         # Let us insert the prefetch result into the radix tree.
@@ -3965,6 +4006,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 name: None for name in cc.extra_host_mem_release_queues
             },
             log_metrics=False,
+            admit_new_prefetches=False,
         )
 
     # ---- HiCache: Storage backend lifecycle (delegated) ----
@@ -4320,8 +4362,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         return failed
 
-    def check_hicache_events(self) -> None:
-        """Called per scheduler step to poll async HiCache events."""
+    def check_hicache_events(self, admit_new_prefetches: bool = True) -> None:
+        """Called per scheduler step to poll async HiCache events.
+
+        When ``admit_new_prefetches`` is False (engine paused), already-admitted
+        D2H/H2D transfers, queued buffer-mode backups, L3 completion ACKs, and
+        terminal query misses still advance in lockstep, while live L3 hits are
+        held without allocating host memory or issuing new storage GETs until
+        resume.
+        """
         if self.linker is not None:
             finish_counts = torch.tensor(
                 [self.linker.num_completed_offloads()],
@@ -4367,6 +4416,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 n_release=n_release,
                 extra_release_counts=extra_release_counts,
                 log_metrics=True,
+                admit_new_prefetches=admit_new_prefetches,
             )
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
