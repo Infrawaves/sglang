@@ -9,7 +9,9 @@ import platform
 import sys
 import unittest
 from contextlib import ExitStack, nullcontext
+from datetime import timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -34,6 +36,7 @@ class HostModules:
             enable_mla_hicache_per_node=False,
             enable_kda_hicache_node_aggregate=False,
             hicache_draft_node_merge=False,
+            hicache_host_memory_fraction=0.5,
             hicache_storage_backend="mooncake",
             hicache_host_memory_mode="buffer_only",
             hicache_storage_backend_extra_config='{"extra_backend_tag":"isolated"}',
@@ -63,6 +66,57 @@ class HostModules:
     def allocator(self):
         with patch.dict(sys.modules, self.modules):
             return self.common.get_allocator_from_storage("mooncake")
+
+
+def _check_prefault_ranks(rank, rendezvous):
+    dist = torch.distributed
+    store = dist.FileStore(rendezvous, 2)
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=20)
+    )
+    try:
+        host = HostModules()
+        world = SimpleNamespace(world_size=2, cpu_group=dist.group.WORLD)
+        host.modules["sglang.srt.runtime_context"].get_parallel = lambda: (
+            SimpleNamespace(world_group=world)
+        )
+        page = mmap.PAGESIZE
+        snapshots = []
+
+        def sample(*, auto_size):
+            if rank == 1:
+                store.wait(["sampled0"], timedelta(seconds=10))
+            store.set(f"sampled{rank}", "1")
+            return 4 * page
+
+        def allocate(size, *args, **kwargs):
+            assert store.check(["sampled0", "sampled1"])
+            return mmap.mmap(-1, size)
+
+        host.modules["sglang.srt.mem_cache.pool_host.base"] = SimpleNamespace(
+            host_memory_budget_bytes=sample,
+            host_memory_budget_scope=lambda n: nullcontext(snapshots.append(n)),
+        )
+        with (
+            patch.dict(sys.modules, host.modules),
+            patch.object(host.common, "_mooncake_private_threads", return_value=1),
+            patch.object(host.mm, "_mmap_private_parallel_prefaulted", allocate),
+        ):
+            for peer_plan in ([page], [], [2 * page + 1]):
+                with ExitStack() as startup:
+                    active = host.prefault.maybe_start_prefault(
+                        startup=startup,
+                        plan=peer_plan if rank else [2 * page],
+                        memory=host.memory,
+                    )
+                    assert active == (peer_plan == [page])
+                    if active:
+                        size = page if rank else 2 * page
+                        with host.prefault.take_mapping(size) as mapping:
+                            assert len(mapping) == size
+            assert snapshots == [4 * page]
+    finally:
+        dist.destroy_process_group()
 
 
 class TestHostPrefault(unittest.TestCase):
@@ -138,9 +192,9 @@ class TestHostPrefault(unittest.TestCase):
             ) as allocate,
         ):
 
-            def reserve():
+            def reserve(size=128):
                 return pre.maybe_start_prefault(
-                    startup=startup, plan=[128], memory=self.host.memory
+                    startup=startup, plan=[size], memory=self.host.memory
                 )
 
             for flag in (
@@ -158,9 +212,20 @@ class TestHostPrefault(unittest.TestCase):
             self.assertFalse(reserve())
             allocate.assert_not_called()
             budget.side_effect = None
-            self.assertTrue(reserve())
+            # A plan just over the fractional cap rounds up to two pages.
+            self.assertFalse(reserve(mmap.PAGESIZE + 1))
+            allocate.assert_not_called()
+            self.assertTrue(reserve(mmap.PAGESIZE))
             with pre.take_mapping(mmap.PAGESIZE) as mapping:
                 self.assertEqual(len(mapping), mmap.PAGESIZE)
+
+    @unittest.skipUnless(torch.distributed.is_gloo_available(), "requires Gloo")
+    def test_prefault_waits_for_peer_budget_and_skips_together(self):
+        """A slower peer must sample before first touch, even with unequal plans."""
+        with TemporaryDirectory() as tmp:
+            torch.multiprocessing.spawn(
+                _check_prefault_ranks, args=(str(Path(tmp) / "store"),), nprocs=2
+            )
 
     def test_safe_route(self):
         self.assertEqual(self.host.allocator().private_threads, 2)

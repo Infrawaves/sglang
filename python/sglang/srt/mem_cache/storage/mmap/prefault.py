@@ -78,8 +78,10 @@ def prefault_scope(sizes, budget, allocate):
             reservations.close()
 
 
-def maybe_start_prefault(*, startup, plan, memory) -> bool:
-    """Enter both scopes together, or leave ordinary pool sizing untouched."""
+def _prepare_prefault(plan, memory):
+    """Sample rank-local headroom without starting any allocations."""
+    if not plan:
+        return None
     if (
         memory.enable_mla_hicache_per_node
         or memory.enable_kda_hicache_node_aggregate
@@ -88,22 +90,16 @@ def maybe_start_prefault(*, startup, plan, memory) -> bool:
         # Node-shared pools bypass take_mapping() and would coexist with
         # private reservations charged against the same budget snapshot.
         logger.warning("Skipping HiCache prefault for node-shared host pools")
-        return False
+        return None
 
     from mmap import PAGESIZE
 
-    from sglang.srt.mem_cache.pool_host.base import (
-        host_memory_budget_bytes,
-        host_memory_budget_scope,
-    )
+    from sglang.srt.mem_cache.pool_host.base import host_memory_budget_bytes
     from sglang.srt.mem_cache.pool_host.common import _mooncake_private_threads
-    from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
-        _mmap_private_parallel_prefaulted,
-    )
 
     threads = _mooncake_private_threads()
     if not threads:
-        return False
+        return None
     sizes = [int(s) for s in plan]
     if any(s <= 0 for s in sizes):
         raise ValueError("HiCache prefault sizes must be positive")
@@ -113,15 +109,55 @@ def maybe_start_prefault(*, startup, plan, memory) -> bool:
     except RuntimeError as exc:
         # The real pools still enforce their explicit-size or auto-size policy.
         logger.warning("Skipping HiCache prefault: %s", exc)
-        return False
-    if sum(sizes) > budget:
+        return None
+    fraction = memory.hicache_host_memory_fraction
+    limit = budget if fraction is None else int(budget * fraction)
+    if sum(sizes) > limit:
         logger.warning("HiCache prefault plan exceeds rank budget; skipping")
+        return None
+    return sizes, threads, budget, limit
+
+
+def maybe_start_prefault(*, startup, plan, memory) -> bool:
+    """Start prefault only after all ranks have accepted their own snapshots."""
+    import torch
+
+    try:
+        prepared = _prepare_prefault(plan, memory)
+        vote = int(prepared is not None)
+    except ValueError:
+        # Propagate a malformed plan to all ranks before any peer starts.
+        vote = -1
+
+    if torch.distributed.is_initialized():
+        from sglang.srt.runtime_context import get_parallel
+
+        world = get_parallel().world_group
+        if world.world_size > 1:
+            # MIN also fences sampling. If one rank skips, all ranks must use
+            # normal sizing so none samples memory depleted by a peer.
+            status = torch.tensor([vote], dtype=torch.int32, device="cpu")
+            torch.distributed.all_reduce(
+                status, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group
+            )
+            vote = status.item()
+    if vote < 0:
+        raise ValueError("HiCache prefault sizes must be positive integers")
+    if not vote:
         return False
+
+    from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
+    from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
+        _mmap_private_parallel_prefaulted,
+    )
+
+    sizes, threads, budget, limit = prepared
+    # auto_size_hicache applies the fraction itself to this raw snapshot.
     startup.enter_context(host_memory_budget_scope(budget))
     startup.enter_context(
         prefault_scope(
             sizes,
-            budget,
+            limit,
             lambda n: _mmap_private_parallel_prefaulted(n, threads, touch_pages=True),
         )
     )

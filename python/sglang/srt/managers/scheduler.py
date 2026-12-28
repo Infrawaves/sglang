@@ -1289,19 +1289,26 @@ class Scheduler(
             self.draft_worker.init_cuda_graphs()
 
     def _maybe_prefault_host(self, startup):
+        # Only use launch-wide settings here. Even ranks without a local
+        # plan must join the budget vote before peers can touch host pages.
+        memory = get_memory()
+        if (
+            not self.enable_hierarchical_cache
+            or self.enable_unified_memory
+            or get_disagg().disaggregation_mode != "prefill"
+            or memory.hicache_storage_backend != "mooncake"
+            or memory.hicache_host_memory_mode != "buffer_only"
+        ):
+            return
         plan = (
-            self._pp2_host_plan
-            if self._pp2_startup_rank is not None
-            else envs.SGLANG_HICACHE_PREFETCH_BYTES.get()
+            envs.SGLANG_HICACHE_PREFETCH_BYTES.get()
+            if get_parallel().pp_size == 1
+            else self._pp2_host_plan
         )
-        if not plan or not self.enable_hierarchical_cache or self.enable_unified_memory:
-            return
-        if get_parallel().pp_size != 1 and self._pp2_startup_rank is None:
-            return
         from sglang.srt.mem_cache.storage.mmap.prefault import maybe_start_prefault
 
         self._host_prefault_active = maybe_start_prefault(
-            startup=startup, plan=plan, memory=get_memory()
+            startup=startup, plan=plan, memory=memory
         )
 
     def init_model_worker(self):

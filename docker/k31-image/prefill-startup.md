@@ -23,8 +23,13 @@ HiCache in `buffer_only` mode, the following settings can be tested independentl
 
 Private mappings cannot be shared with standalone clients. External Mooncake configuration,
 SSD offload, SPDK and explicit huge pages retain the original allocator. Prefault requires the
-private allocator. The scheduler checks the per-rank memory budget before allocating. On an
-extent mismatch it discards unused reservations and allocates using the real dimensions.
+private allocator. Before touching pages, multi-rank Mooncake buffer-only prefill
+workers use one CPU all-reduce to check that every rank has a usable plan within
+its budget after rounding each mapping up to a page boundary. Auto-sizing applies
+the configured host memory fraction once. If any rank lacks a plan or exceeds
+its limit, all ranks skip prefault and size pools normally. If a pool's actual
+size differs from the plan, its rank discards unused reservations and allocates
+using the real dimensions.
 Node-shared MLA, KDA node aggregation and draft node merge skip reservations. If the
 cgroup budget cannot be established, only the speculative reservation is skipped;
 normal sizing rules still apply.
