@@ -113,7 +113,7 @@ def _build_cache(
     """A real UnifiedRadixCache + HybridCacheController on CPU, with the file
     L3 backend when ``storage_dir`` is given and a faked D2H engine. The
     parallel topology stays single-rank; a two-rank test installs the gloo
-    world as the cache's TP group itself."""
+    world as the cache's TP or PP group."""
     import sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler as assembler
 
     # The kit resolves its device through get_device(), which on a CUDA-less
@@ -303,6 +303,18 @@ class TestStorageBackupSettlement(_SettlementCase):
         self.collector.log_storage_backup_failed_tokens.assert_called_once_with(_TAIL)
         self.cache.sanity_check()
 
+    def test_short_write_invalidates_a_stale_tail(self):
+        """Old entries for evicted pages must not suppress the next write."""
+        tail = self.chain[STORAGE_BATCH_SIZE:]
+        self.beliefs.add(tail)
+        backend = self._settle_short_write(budget=1)
+        self.assertFalse(any(self.beliefs.contains(key) for key in tail))
+
+        self.cache.request_buffer_backup(self.leaf)
+        _tick_until(self.cache, self.pipeline.is_idle)
+        self.assertEqual(self.writes.call_count, 2)
+        self.assertEqual(backend.batch_exists(self.chain), _PAGES)
+
     def test_persistent_failure_counts_once_per_settlement(self):
         self._settle_short_write(budget=None)
         self.cache.request_buffer_backup(self.leaf)
@@ -412,12 +424,12 @@ class TestCacheModeShortSettlement(unittest.TestCase):
         self.cache.sanity_check()
 
 
-def _two_rank_settlement(rank, rendezvous_dir, skip_rank):
+def _two_rank_settlement(rank, rendezvous_dir, skip_rank, pp):
     """One rank's backend fails the second batch. With ``skip_rank`` rank 1
     is not the KV storage writer (replicated MLA KV: it writes nothing and
     acks with completed_tokens 0) and rank 0 is the failing writer; otherwise
-    rank 1 fails its own write while rank 0 writes everything. Both ranks
-    must settle the same prefix and count the same shortfall."""
+    rank 1 fails its own write while rank 0 writes everything. TP ranks
+    agree on a prefix, while PP stages settle their own writes."""
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous_dir}/gloo",
@@ -432,8 +444,13 @@ def _two_rank_settlement(rank, rendezvous_dir, skip_rank):
         cache, allocator, _ = _build_cache(
             cleanup, host_memory_mode="cache", storage_dir=storage_dir
         )
-        cache.tp_group = torch.distributed.group.WORLD
-        cache.tp_world_size = 2
+        if pp:
+            cache.pp_group = torch.distributed.group.WORLD
+            cache.pp_rank = rank
+            cache.pp_size = 2
+        else:
+            cache.tp_group = torch.distributed.group.WORLD
+            cache.tp_world_size = 2
         cache.storage_metrics_collector = mock.Mock()
         cache.enable_storage_metrics = True
         cc = cache.cache_controller
@@ -483,6 +500,7 @@ def _two_rank_settlement(rank, rendezvous_dir, skip_rank):
         else:
             raise AssertionError("the storage backups did not settle")
 
+        cache._drain_async_work()
         collector = cache.storage_metrics_collector
         outcome = (
             _write_spans(writes),
@@ -493,16 +511,12 @@ def _two_rank_settlement(rank, rendezvous_dir, skip_rank):
             node_host_lock_ref(cache, leaf, ComponentType.FULL),
             dict(cache._backup_requested_tokens),
         )
-        peers = [None, None]
-        torch.distributed.all_gather_object(peers, outcome)
-        # Same settlement on both ranks: nothing re-enqueued, the shortfall
-        # counted once from the agreed prefix, the lock released.
-        assert peers[0] == peers[1], peers
-        assert outcome == ([(_PAGES, _PAGES)], [_TAIL], 0, {}), outcome
-        # Backed-up tokens are what this rank wrote of the agreed prefix: the
-        # non-writer wrote nothing, every writer the agreed first batch.
+        short = not pp or rank == failing_rank
+        failed = [_TAIL] if short else []
+        assert outcome == ([(_PAGES, _PAGES)], failed, 0, {}), outcome
+        confirmed = STORAGE_BATCH_SIZE if short else _PAGES
         assert [c.args[0] for c in collector.log_backuped_tokens.call_args_list] == [
-            STORAGE_BATCH_SIZE if writer else 0
+            confirmed if writer else 0
         ]
         assert backend.failed_batches == (1 if rank == failing_rank else 0)
         if not writer:
@@ -510,8 +524,6 @@ def _two_rank_settlement(rank, rendezvous_dir, skip_rank):
         elif rank == failing_rank:
             assert backend.batch_exists(chain) == STORAGE_BATCH_SIZE
         else:
-            # The healthy writer wrote everything; it still settles at the
-            # agreed prefix.
             assert backend.batch_exists(chain) == _PAGES
         cache.sanity_check()
     finally:
@@ -520,10 +532,13 @@ def _two_rank_settlement(rank, rendezvous_dir, skip_rank):
 
 
 class TestTwoRankSettlement(unittest.TestCase):
-    def _spawn(self, skip_rank):
+    def _spawn(self, *, skip_rank=False, pp=False):
         with tempfile.TemporaryDirectory(prefix="hicache-backup-settle-") as directory:
             torch.multiprocessing.spawn(
-                _two_rank_settlement, args=(directory, skip_rank), nprocs=2, join=True
+                _two_rank_settlement,
+                args=(directory, skip_rank, pp),
+                nprocs=2,
+                join=True,
             )
 
     def test_rank_local_failure_settles_both_ranks_at_the_agreed_prefix(self):
@@ -531,6 +546,10 @@ class TestTwoRankSettlement(unittest.TestCase):
 
     def test_non_writer_rank_vouches_for_the_span(self):
         self._spawn(skip_rank=True)
+
+    def test_downstream_pp_short_write_is_counted_only_on_its_stage(self):
+        """A full write on PP0 must not hide PP1's failed second batch."""
+        self._spawn(pp=True)
 
 
 if __name__ == "__main__":

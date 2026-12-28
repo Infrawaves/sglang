@@ -1269,7 +1269,11 @@ class BufferModePipeline:
         beliefs = self._cache.storage_existence_cache
         for pool, keys in entry.keys_by_pool.items():
             pool_beliefs = beliefs.pool(pool)
-            pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
+            if written_pages is not None and written_pages < len(keys):
+                pool_beliefs.invalidate_beyond(keys, written_pages)
+                pool_beliefs.add(keys[:written_pages])
+            else:
+                pool_beliefs.add(keys)
             pool_beliefs.untrack_inflight(keys)
         self._free_staging_now(entry.host_indices, entry.aux_xfers)
         self.write_staged_tokens_ -= entry.occupied_units

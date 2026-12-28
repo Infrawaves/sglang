@@ -3937,14 +3937,8 @@ class UnifiedRadixCache(BasePrefixCache):
         _drain_extra_release()
 
     def _all_reduce_storage_drain(self, data: torch.Tensor) -> None:
-        """MIN-reduce a per-drain tensor over the ranks whose storage drain
-        runs in lockstep, as _sync_hicache_ready_counts reduces the counts:
-        every TP rank of each PP stage in buffer_only mode (each stage drains
-        its own completions), else PP0's TP verdict propagated along PP."""
-        if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
-            self._all_reduce_attn_groups(data, torch.distributed.ReduceOp.MIN)
-        else:
-            self._all_reduce(data, torch.distributed.ReduceOp.MIN)
+        """Each PP stage writes independent storage objects."""
+        self._all_reduce_attn_groups(data, torch.distributed.ReduceOp.MIN)
 
     def _backup_requested_tokens_of(self, operation_id: int) -> Optional[int]:
         """Requested KV tokens of an acked storage write; None for a write no
