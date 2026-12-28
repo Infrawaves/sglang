@@ -1,6 +1,7 @@
 """Early image preparation sees only scheduler-published storage boundaries."""
 
 from array import array
+from collections import OrderedDict
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -25,6 +26,8 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 def _cache():
     cache = object.__new__(UnifiedRadixCache)
+    cache.pending_hit_allocs = OrderedDict()
+    cache._inflight_prefetch_io_ops = set()
     handle = CacheRequestHandle("r", 0)
     op = PrefetchOperation(handle, list(range(24)))
     op.storage_start = 8
@@ -116,13 +119,13 @@ def test_buffer_queue_prefetch_shortens_the_preparation_hint():
         host_indices
     )
 
-    pipeline._queue_prefetch(
+    cache.buffer_pipeline = pipeline
+    cache._queue_prefetch(
         op,
         cache.ongoing_prefetch[handle],
         hit_tokens=16,
         host_indices=list(range(8)),
         alloc_len=8,
-        span_tokens=8,
     )
 
     assert cache.get_prefetch_prefix_hint(handle) == 16

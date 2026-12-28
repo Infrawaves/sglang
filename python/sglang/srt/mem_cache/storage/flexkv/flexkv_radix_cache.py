@@ -455,7 +455,9 @@ class FlexKVRadixCache(RadixCache):
         self.store_stream.synchronize()
         return super().evict(params)
 
-    def check_hicache_events(self) -> None:  # type: ignore[override]
+    def check_hicache_events(
+        self, admit_new_prefetches: bool = True
+    ) -> None:  # type: ignore[override]
         """Periodic non-blocking sweep called by the scheduler tick.
 
         Drains both store completions (so source nodes get unlocked

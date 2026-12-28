@@ -108,6 +108,7 @@ class TestUnifiedPPSyncBatching(unittest.TestCase):
             n_release=4,
             extra_release_counts={},
             log_metrics=True,
+            admit_new_prefetches=True,
         )
 
 

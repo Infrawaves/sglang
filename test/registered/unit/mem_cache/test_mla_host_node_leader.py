@@ -958,6 +958,7 @@ class TestReadOnlyAnchorTransfers(CustomTestCase):
     ) -> HybridCacheController:
         host_pool = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
         host_pool.host_buffer_read_only = mla_host_read_only
+        host_pool.dcp_node_aggregate = None
         kv = PoolEntry(
             name=PoolName.KV,
             host_pool=host_pool,

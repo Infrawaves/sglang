@@ -6,7 +6,7 @@ import tempfile
 import threading
 import unittest
 from array import array
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import timedelta
 from queue import Queue
 from types import SimpleNamespace
@@ -81,6 +81,8 @@ def _staged_fixture(full_match=2):
     cache.host_memory_mode = "buffer_only"
     cache.linker = None
     cache.storage_prefetch_retries = StoragePrefetchRetries()
+    cache.pending_hit_allocs = OrderedDict()
+    cache._inflight_prefetch_io_ops = set()
     cache._storage_prefetch_wait = {}
     cache.prefetch_loaded_tokens_by_reqid = {_REQ: 6}
     cache.prefetch_loaded_storage_start_by_reqid = {_REQ: 2}
@@ -171,12 +173,14 @@ def _hit_drain_fixture():
     cache.enable_diagnostic_metrics = False
     cache.storage_metrics_collector = None
     cache.storage_prefetch_retries = StoragePrefetchRetries()
+    cache.pending_hit_allocs = OrderedDict()
+    cache._inflight_prefetch_io_ops = set()
     cache._storage_prefetch_wait = {}
     cache._prefetch_outcome_stats = defaultdict(int)
     cache._storage_prefetch_hit_remaining_by_reqid = {}
     cache._record_storage_prefetch_hit = Mock()
     cache.revoke_pending_prefetch = Mock()
-    cache.buffer_pipeline = SimpleNamespace(pending_hit_allocs=deque())
+    cache.buffer_pipeline = SimpleNamespace()
     cache.cache_controller = SimpleNamespace(
         prefetch_hit_queue=Queue(),
         ack_prefetch_queue=Queue(),
@@ -188,21 +192,43 @@ def _hit_drain_fixture():
     return cache
 
 
-def _terminated_query(cache, rid, hit_tokens):
-    handle = CacheRequestHandle(rid, 0)
-    operation = SimpleNamespace(
-        request_id=rid,
-        handle=handle,
-        storage_hit_count=hit_tokens,
-        stats_requested_tokens=8,
-        all_hash_values=None,
-        deadline_expired=False,
-        is_terminated=lambda: True,
+def _pending_hit_fixture():
+    cache, pipeline, _ = _staged_fixture()
+    pipeline.staged_prefetches.clear()
+    cc = cache.cache_controller
+    cc.prefetch_hit_queue = Queue()
+    cc.prefetch_buffer = Queue()
+    cc.ack_prefetch_queue = Queue()
+    cc.ack_backup_queue = Queue()
+    cc.host_mem_release_queue = Queue()
+    cc.prefetch_tokens_occupied = 0
+    return cache, pipeline
+
+
+def _drain_hits(cache, count, *, admit=True):
+    cache._drain_storage_control_queues_impl(
+        n_storage_hit=count,
+        n_ack_prefetch=0,
+        n_backup=0,
+        n_release=0,
+        extra_release_counts={},
+        log_metrics=False,
+        admit_new_prefetches=admit,
     )
+
+
+def _enqueue_query_result(cache, rid, hit_tokens, *, terminated=False):
+    handle = CacheRequestHandle(rid, 0)
+    operation = PrefetchOperation(handle, list(range(8)))
+    operation.stats_requested_tokens = len(operation.token_ids)
+    operation.storage_hit_count = hit_tokens
+    if terminated:
+        operation.mark_terminate()
     cache.ongoing_prefetch[handle] = _OngoingPrefetch(
-        0, RadixKey(array("q", range(8))), None, operation, None, {}
+        0, RadixKey(array("q", operation.token_ids)), None, operation, None, {}
     )
     cache.cache_controller.prefetch_hit_queue.put(operation)
+    return operation
 
 
 def _timeout_fixture(mode="buffer_only", policy="timeout"):
@@ -770,16 +796,9 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         """A query the controller terminated (store miss or short hit) must feed
         the L3-miss counters, or a store that lost pages reads as zero misses."""
         cache = _hit_drain_fixture()
-        _terminated_query(cache, "miss", hit_tokens=0)
-        _terminated_query(cache, "short", hit_tokens=2)
-        cache._drain_storage_control_queues_impl(
-            n_storage_hit=2,
-            n_ack_prefetch=0,
-            n_backup=0,
-            n_release=0,
-            extra_release_counts={},
-            log_metrics=False,
-        )
+        _enqueue_query_result(cache, "miss", hit_tokens=0, terminated=True)
+        _enqueue_query_result(cache, "short", hit_tokens=2, terminated=True)
+        _drain_hits(cache, 2)
         stats = cache._prefetch_outcome_stats
         self.assertEqual(
             (
@@ -801,38 +820,18 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         outright: nothing is allocated or parked for a retry, and the loss is
         counted under its own reason rather than anchor loss or host capacity."""
         cache = _hit_drain_fixture()
-        handle = CacheRequestHandle("unservable", 0)
-        operation = SimpleNamespace(
-            request_id="unservable",
-            handle=handle,
-            storage_hit_count=6,
-            stats_requested_tokens=8,
-            is_terminated=lambda: False,
-            all_hash_values=None,
-            deadline_expired=False,
-        )
-        cache.ongoing_prefetch[handle] = _OngoingPrefetch(
-            0, RadixKey(array("q", range(8))), None, operation, None, {}
-        )
+        handle = _enqueue_query_result(cache, "unservable", hit_tokens=6).handle
         cache.buffer_pipeline.try_lock_anchor = Mock(return_value=("unservable", 2))
         cache.cache_controller.prefetch_rate_limited = lambda: False
-        cache.cache_controller.prefetch_hit_queue.put(operation)
         cache._storage_prefetch_hit_remaining_by_reqid[handle] = 6
         cache.storage_metrics_collector = Mock()
-        cache._drain_storage_control_queues_impl(
-            n_storage_hit=1,
-            n_ack_prefetch=0,
-            n_backup=0,
-            n_release=0,
-            extra_release_counts={},
-            log_metrics=False,
-        )
+        _drain_hits(cache, 1)
         stats = cache._prefetch_outcome_stats
         self.assertEqual(
             (stats["declined_unservable_prefix"], stats["declined_anchor_lost"]),
             (1, 0),
         )
-        self.assertEqual(list(cache.buffer_pipeline.pending_hit_allocs), [])
+        self.assertEqual(list(cache.pending_hit_allocs), [])
         cache.revoke_pending_prefetch.assert_called_once_with(handle)
         collector = cache.storage_metrics_collector
         collector.log_storage_prefetch_unfulfilled_tokens.assert_called_once_with(
@@ -1026,8 +1025,6 @@ class TestDiagnosticFlagOff(CustomTestCase):
         self.assertEqual(collector.storage_read_age_seconds.values, {})
 
 
-
-
 @unittest.skip(
     "v0.5.23 exports host Mamba occupancy itself (hicache_host_mamba_*_states); "
     "our generic hicache_host_pool_stats gauge was dropped in the v0.5.23 rebase"
@@ -1168,7 +1165,7 @@ class TestPrefetchRankSpread(CustomTestCase):
         )
         ack = PrefetchAck(
             rid="r",
-            operation=None,
+            operation=PrefetchOperation(_REQ, []),
             completed_tokens=100,
             pool_hits={PoolName.MAMBA.value: 5},
         )
@@ -1281,19 +1278,9 @@ class TestKDANodeAggregatedRead(CustomTestCase):
             host_indices=torch.tensor([3]),
             hit_policy=PoolHitPolicy.TRAILING_PAGES,
         )
-        operation = SimpleNamespace(
-            request_id="r",
-            is_terminated=lambda: False,
-            hash_value=["h0", "h1"],
-            skip_reason=None,
-            pool_transfers=[mamba],
-            prefix_keys=None,
-            sidecar_hash_values=None,
-            sidecar_hit_pages=0,
-            sidecar_ts=None,
-            start_page=0,
-            storage_plans=None,
-        )
+        operation = PrefetchOperation(_REQ, [0, 1], pool_transfers=[mamba])
+        operation.hash_value = ["h0", "h1"]
+        ctrl.prepare_prefetch_sidecars(operation, len(operation.hash_value))
         return ctrl, operation
 
     def test_leader_reads_one_object_with_every_rank_slot(self):
@@ -1302,6 +1289,7 @@ class TestKDANodeAggregatedRead(CustomTestCase):
             pool_hits = ctrl._page_transfer_sidecar(operation, 2)
         self.assertEqual(len(node.calls), 1)
         args = ctrl.storage_backend.batch_io_node_aggregated_mamba.call_args
+        self.assertEqual(args.args[0].keys, ["h1"])
         self.assertEqual(args.args[1], [[3, 5]])
         self.assertEqual(pool_hits, {PoolName.MAMBA: 1})
 
@@ -1407,6 +1395,7 @@ class TestKDANodeAggregatedBackup(CustomTestCase):
     def _setup(self):
         """Node rank 0 = TP0: a KDA follower that also writes the MLA KV."""
         ctrl = object.__new__(HybridCacheController)
+        ctrl.mla_dcp_node_aggregate = None
         ctrl.kda_node_aggregate = SimpleNamespace(is_leader=False, backup_group="bg")
         ctrl.storage_config = SimpleNamespace(is_storage_writer=True)
         ctrl.storage_page_group = 1
@@ -1487,6 +1476,7 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
     def _make_backup_ctrl(self, *, is_leader: bool):
         ctrl = object.__new__(HybridCacheController)
         ctrl.host_memory_mode = "buffer_only"
+        ctrl.mla_dcp_node_aggregate = None
         ctrl.kda_node_aggregate = SimpleNamespace(
             is_leader=is_leader, backup_group="bg"
         )
@@ -1624,8 +1614,9 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
             release_staged_hold=lambda req: False,
             pop_prefix_ctx=lambda req: None,
             release_anchor_lock=lambda req: None,
-            pending_hit_allocs=[],
         )
+        cache.pending_hit_allocs = OrderedDict()
+        cache._inflight_prefetch_io_ops = {op.id}
         cache._storage_prefetch_wait = {}
         cache.prefetch_loaded_tokens_by_reqid = {}
         cache.prefetch_loaded_storage_start_by_reqid = {}
@@ -1647,6 +1638,20 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
         cache._abandon_attempt(op.handle)
         self.assertEqual(len(released), 1)
         self.assertIsNone(released[0][1])  # MAMBA slot NOT released yet
+        self.assertEqual(cache._inflight_prefetch_io_ops, {op.id})
+
+        # A retry may already own the same handle when the old ACK arrives.
+        retry = PrefetchOperation(op.handle, op.token_ids)
+        retry.host_indices = torch.arange(20, 24)
+        cache.ongoing_prefetch[retry.handle] = _OngoingPrefetch(
+            0,
+            RadixKey(array("q", retry.token_ids)),
+            retry.host_indices,
+            retry,
+            None,
+            {},
+        )
+        cache._inflight_prefetch_io_ops.add(retry.id)
 
         # Leader finishes and MIN-reduced ACK arrives: ACK drain releases the MAMBA slot.
         cc.ack_prefetch_queue.put(
@@ -1662,6 +1667,8 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
         )
         self.assertEqual(len(released), 2)
         self.assertEqual(released[1][1], [mamba_xfer])
+        self.assertEqual(cache._inflight_prefetch_io_ops, {retry.id})
+        self.assertIs(cache.ongoing_prefetch[retry.handle].operation, retry)
 
 
 class TestStorageKvEndBranchCheckpoint(CustomTestCase):
@@ -1888,43 +1895,99 @@ class TestStorageKvEndBranchCheckpoint(CustomTestCase):
         cache.discard_storage_prefetch_accounting.assert_not_called()
         self.assertIs(cache.ongoing_prefetch[handle].operation, new_op)
 
+    def test_retry_retires_only_the_declined_hit(self):
+        """A declined FIFO head must neither underflow nor drop the next read."""
+        for reason, count, paused in (
+            ("device_covered", 1, False),
+            ("anchor_lost", 2, False),
+            ("anchor_lost", 2, True),
+        ):
+            with self.subTest(reason=reason, paused=paused):
+                cache, pipeline = _pending_hit_fixture()
+                cc = cache.cache_controller
+                cc.can_fit_prefetch_host_buffers = lambda op, tokens: True
+                cc.allocate_storage_hit = lambda op, n, **kw: (torch.arange(n), n)
+                ops = [
+                    _enqueue_query_result(cache, f"waiting-{i}", hit_tokens=8)
+                    for i in range(count)
+                ]
+                for op in ops:
+                    op.hash_value = ["h0", "h1", "h2", "h3"]
+
+                stats = cache._prefetch_outcome_stats
+                cc.prefetch_rate_limited = lambda: True
+                _drain_hits(cache, count, admit=not paused)
+                if paused:
+                    self.assertEqual(stats["declined_rate_limited"], 0)
+                    _drain_hits(cache, 0)
+                _drain_hits(cache, 0)
+                self.assertEqual(stats["declined_rate_limited"], count)
+                self.assertEqual(list(cache.pending_hit_allocs.values()), ops)
+                self.assertTrue(cc.prefetch_buffer.empty())
+                self.assertEqual(len(cache.ongoing_prefetch), count)
+
+                cc.prefetch_rate_limited = lambda: False
+                first_anchor = "anchor_lost" if reason == "anchor_lost" else "no_anchor"
+                pipeline.try_lock_anchor = lambda handle, n: (
+                    first_anchor if handle == ops[0].handle else "no_anchor",
+                    0,
+                )
+                pipeline.staged_span_covered = lambda handle, n: handle == ops[0].handle
+                _drain_hits(cache, 0)
+
+                self.assertFalse(cache.pending_hit_allocs)
+                self.assertNotIn(ops[0].handle, cache.ongoing_prefetch)
+                self.assertEqual(stats[f"declined_{reason}"], 1)
+                self.assertEqual(stats["declined_rate_limited"], count)
+                if count == 2:
+                    self.assertIs(cc.prefetch_buffer.get_nowait(), ops[1])
+                    self.assertEqual(cc.prefetch_tokens_occupied, 8)
+                self.assertTrue(cc.prefetch_buffer.empty())
+
     def test_parked_superseded_op_does_not_revoke_retry(self):
         """A parked hit from an earlier attempt must not revoke a newer retry
         installed under the same handle."""
         cache = _hit_drain_fixture()
         cache.host_memory_mode = "buffer_only"
         handle = CacheRequestHandle("parked_after_retry", 0)
-        stale_op = SimpleNamespace(
-            request_id=handle.rid,
-            handle=handle,
-            storage_start=0,
-            storage_hit_count=8,
-            is_terminated=lambda: True,
-        )
-        new_op = SimpleNamespace(
-            request_id=handle.rid,
-            handle=handle,
-            storage_start=0,
-            storage_hit_count=0,
-            is_terminated=lambda: False,
-        )
-        cache.buffer_pipeline = SimpleNamespace(pending_hit_allocs=deque([stale_op]))
+        stale_op = PrefetchOperation(handle, list(range(8)))
+        stale_op.mark_terminate()
+        new_op = PrefetchOperation(handle, list(range(8)))
+        cache.pending_hit_allocs[handle] = stale_op
         cache.ongoing_prefetch[handle] = _OngoingPrefetch(
             0, RadixKey(array("q", range(8))), None, new_op, None, {}
         )
 
-        cache._drain_storage_control_queues_impl(
-            n_storage_hit=0,
-            n_ack_prefetch=0,
-            n_backup=0,
-            n_release=0,
-            extra_release_counts={},
-            log_metrics=False,
-        )
+        _drain_hits(cache, 0)
 
-        self.assertFalse(cache.buffer_pipeline.pending_hit_allocs)
+        self.assertFalse(cache.pending_hit_allocs)
         cache.revoke_pending_prefetch.assert_not_called()
         self.assertIs(cache.ongoing_prefetch[handle].operation, new_op)
+
+    def test_paused_drain_prunes_cancelled_parked_hit_and_retires_miss(self):
+        """A paused cache retires misses and cancellations without issuing GETs."""
+        cache, pipeline = _pending_hit_fixture()
+        cancel_op = _enqueue_query_result(cache, "cancel_parked", hit_tokens=8)
+        _drain_hits(cache, 1, admit=False)
+        self.assertFalse(pipeline.is_idle())
+        cache._abandon_attempt(cancel_op.handle)
+        self.assertFalse(cache.pending_hit_allocs)
+        self.assertTrue(pipeline.is_idle())
+
+        stale_op = _enqueue_query_result(cache, "retry_parked", hit_tokens=8)
+        live_op = _enqueue_query_result(cache, "live_parked", hit_tokens=8)
+        _drain_hits(cache, 2, admit=False)
+        stale_op.mark_terminate()
+        miss = _enqueue_query_result(
+            cache, "paused_miss", hit_tokens=0, terminated=True
+        )
+        retry = _enqueue_query_result(cache, stale_op.request_id, hit_tokens=8)
+        _drain_hits(cache, 2, admit=False)
+
+        self.assertEqual(list(cache.pending_hit_allocs.values()), [live_op, retry])
+        self.assertNotIn(miss.handle, cache.ongoing_prefetch)
+        self.assertIs(cache.ongoing_prefetch[retry.handle].operation, retry)
+        self.assertTrue(cache.cache_controller.prefetch_buffer.empty())
 
     def test_storage_prefetch_retry_discards_unconsumed_kv_end(self):
         """A reissued lookup must not reuse the preceding attempt's endpoint."""
@@ -2461,6 +2524,7 @@ def _dcp_prefetch_gloo_worker(rank: int, port: int, scenario: str, results) -> N
         ctrl.prefetch_sync_queue = Queue()
         ctrl.ack_prefetch_queue = Queue()
         ctrl.prefetch_completion_sync_groups = [sync_pg]
+        ctrl._dcp_prefetch_halted = False
         ctrl.mla_dcp_node_aggregate = SimpleNamespace(
             is_leader=(rank == 0), prefetch_group=dcp_pg
         )
@@ -2494,7 +2558,7 @@ def _dcp_prefetch_gloo_worker(rank: int, port: int, scenario: str, results) -> N
             while not ctrl.prefetch_sync_queue.empty():
                 ack = ctrl.prefetch_sync_queue.get_nowait()
                 ctrl._reduce_prefetch_ack(ack)
-                if getattr(ack.operation, "dcp_node_aborted", False):
+                if ack.operation.dcp_node_aborted:
                     continue
                 ctrl.ack_prefetch_queue.put(ack)
             published = []
@@ -2589,6 +2653,7 @@ def _dcp_prefetch_gloo_worker(rank: int, port: int, scenario: str, results) -> N
                     pop_prefix_ctx=lambda req: None,
                     release_anchor_lock=lambda req: None,
                 )
+                cache.pending_hit_allocs = OrderedDict()
                 cache._storage_prefetch_wait = {}
                 cache.prefetch_loaded_tokens_by_reqid = {}
                 cache.prefetch_loaded_storage_start_by_reqid = {}
@@ -2715,6 +2780,7 @@ def _dcp_buffer_only_cancel_gloo_worker(rank: int, port: int, results) -> None:
         ctrl.host_mem_release_queue = Queue()
         ctrl.extra_host_mem_release_queues = {}
         ctrl.prefetch_completion_sync_groups = [sync_pg]
+        ctrl._dcp_prefetch_halted = False
         ctrl.mla_dcp_node_aggregate = SimpleNamespace(
             is_leader=(rank == 0), prefetch_group=dcp_pg
         )
@@ -2811,13 +2877,14 @@ def _dcp_buffer_only_cancel_gloo_worker(rank: int, port: int, results) -> None:
             release_staged_hold=lambda req: False,
             pop_prefix_ctx=lambda req: None,
             release_anchor_lock=lambda req: None,
-            pending_hit_allocs=[],
             stage_completed_prefetch=lambda req, tokens, hashes: (
                 staged_calls.append((req.rid, tokens, list(hashes))),
                 cache.ongoing_prefetch.pop(req, None),
                 True,
             )[-1],
         )
+        cache.pending_hit_allocs = OrderedDict()
+        cache._inflight_prefetch_io_ops = {op1.id, op2.id, op3.id}
         cache._storage_prefetch_wait = {}
         cache._check_hybrid_prefetch_result = lambda *a, **kw: True
         cache.prefetch_loaded_tokens_by_reqid = {}
@@ -3015,6 +3082,7 @@ def _dcp_buffer_only_mamba_short_read_gloo_worker(
         ctrl.extra_host_mem_release_queues = {}
         ctrl.prefetch_tokens_occupied = 0
         ctrl.prefetch_completion_sync_groups = [sync_pg]
+        ctrl._dcp_prefetch_halted = False
         ctrl.mla_dcp_node_aggregate = SimpleNamespace(
             is_leader=(rank == 0),
             prefetch_group=dcp_prefetch_pg,
@@ -3075,6 +3143,7 @@ def _dcp_buffer_only_mamba_short_read_gloo_worker(
         cache.cache_controller = ctrl
         cache.linker = None
         cache._inflight_prefetch_io_ops = set()
+        cache.pending_hit_allocs = OrderedDict()
         cache._storage_prefetch_wait = {}
         cache.prefetch_loaded_tokens_by_reqid = {}
         cache.prefetch_loaded_storage_start_by_reqid = {}
@@ -3128,9 +3197,8 @@ def _dcp_buffer_only_mamba_short_read_gloo_worker(
         )
         cache.ongoing_prefetch = {op.handle: info}
 
-        # Real BufferModePipeline._queue_prefetch must resolve trailing keys
-        # before putting op into prefetch_buffer.
-        pipeline._queue_prefetch(
+        # Even a short read must invalidate the original sidecar endpoint.
+        cache._queue_prefetch(
             op,
             info,
             hit_tokens=alloc_len,
@@ -3252,7 +3320,7 @@ def _dcp_buffer_only_cancel_deferred_flush_gloo_worker(
     rank: int, port: int, results
 ) -> None:
     """Two real Gloo ranks reproducing the cancel + deferred flush race:
-    1) Queue prefetches A and B via BufferModePipeline._queue_prefetch.
+    1) Queue prefetches A and B via UnifiedRadixCache._queue_prefetch.
     2) Cancel both A and B while rank 0 is still inside A's Mooncake read,
        clearing ongoing_prefetch on both ranks.
     3) Hold rank 1 between A's exit fence and its loop check while rank 0
@@ -3271,11 +3339,15 @@ def _dcp_buffer_only_cancel_deferred_flush_gloo_worker(
     except ModuleNotFoundError:
         Scheduler = None
     from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
+        StorageExistenceCache,
+    )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         HybridCacheController,
         PrefetchOperation,
     )
     from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
     from sglang.srt.mem_cache.unified_radix_cache import (
         UnifiedRadixCache,
         _OngoingPrefetch,
@@ -3308,6 +3380,7 @@ def _dcp_buffer_only_cancel_deferred_flush_gloo_worker(
         ctrl.prefetch_tokens_occupied = 0
         ctrl.pp_prefetch_command_group = None
         ctrl.prefetch_completion_sync_groups = [sync_pg]
+        ctrl._dcp_prefetch_halted = False
         ctrl.mla_dcp_node_aggregate = SimpleNamespace(
             is_leader=(rank == 0), prefetch_group=dcp_pg
         )
@@ -3383,6 +3456,7 @@ def _dcp_buffer_only_cancel_deferred_flush_gloo_worker(
         cache.ongoing_backup = {}
         cache.ongoing_prefetch = {}
         cache._inflight_prefetch_io_ops = set()
+        cache.pending_hit_allocs = OrderedDict()
         cache._storage_prefetch_wait = {}
         cache.prefetch_loaded_tokens_by_reqid = {}
         cache.prefetch_loaded_storage_start_by_reqid = {}
@@ -3454,7 +3528,7 @@ def _dcp_buffer_only_cancel_deferred_flush_gloo_worker(
                 {},
             )
             cache.ongoing_prefetch[op.handle] = info
-            pipeline._queue_prefetch(
+            cache._queue_prefetch(
                 op,
                 info,
                 hit_tokens=2 * page_size,
@@ -3596,11 +3670,15 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
         SchedulerFlushWrapper,
     )
     from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
+        StorageExistenceCache,
+    )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         HybridCacheController,
         PrefetchOperation,
     )
     from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
     from sglang.srt.mem_cache.unified_radix_cache import (
         UnifiedRadixCache,
         _OngoingPrefetch,
@@ -3644,6 +3722,7 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                 ctrl.storage_stop_event = threading.Event()
                 ctrl.prefetch_buffer = Queue()
                 ctrl.prefetch_sync_queue = Queue()
+                ctrl.write_queue = []
                 ctrl.ack_write_queue = []
                 ctrl.ack_load_queue = []
                 ctrl.ack_prefetch_queue = Queue()
@@ -3654,6 +3733,7 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                 ctrl.prefetch_tokens_occupied = 0
                 ctrl.pp_prefetch_command_group = None
                 ctrl.prefetch_completion_sync_groups = [sync_pg]
+                ctrl._dcp_prefetch_halted = False
                 ctrl.mla_dcp_node_aggregate = (
                     SimpleNamespace(is_leader=(rank == 0), prefetch_group=dcp_pg)
                     if aggregate
@@ -3699,11 +3779,20 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                 )
 
                 cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-                cache.tree_core = SimpleNamespace(page_size=page_size)
+                cache.tree_core = SimpleNamespace(
+                    page_size=page_size,
+                    write_back_duplicate_reclaim_digest=0,
+                )
                 cache.host_memory_mode = "buffer_only"
                 cache.enable_storage = True
                 cache.enable_storage_metrics = False
+                cache.enable_diagnostic_metrics = False
                 cache.storage_metrics_collector = None
+                cache.metrics_collector = None
+                cache.components = {}
+                cache.prefetch_threshold = page_size
+                cache._prefetch_outcome_stats = defaultdict(int)
+                cache.storage_existence_cache = StorageExistenceCache()
                 cache.cache_controller = ctrl
                 cache.linker = None
                 cache.pp_rank = 0
@@ -3719,6 +3808,7 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                 cache.ongoing_backup = {}
                 cache.ongoing_prefetch = {}
                 cache._inflight_prefetch_io_ops = set()
+                cache.pending_hit_allocs = OrderedDict()
                 cache._storage_prefetch_wait = {}
                 cache.prefetch_loaded_tokens_by_reqid = {}
                 cache.prefetch_loaded_storage_start_by_reqid = {}
@@ -3815,7 +3905,7 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                         {},
                     )
                     cache.ongoing_prefetch[op.handle] = info
-                    pipeline._queue_prefetch(
+                    cache._queue_prefetch(
                         op,
                         info,
                         hit_tokens=2 * page_size,
@@ -3827,15 +3917,22 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                 op_a = queue_op("req-A", rank * 1000)
                 op_b = queue_op("req-B", 2000 + rank * 1000)
 
-                # Plant an unconsumed hit-queue item (and verify parked hits
-                # separately after flush) so paused draining is proven never
-                # to admit or allocate new prefetches.
-                queued_hit_op = PrefetchOperation(
-                    CacheRequestHandle("req-hit", 1),
+                # A cancelled hit must not block flush while the engine is paused.
+                cancelled_parked_handle = CacheRequestHandle("req-cancel-parked", 1)
+                cancelled_parked_op = PrefetchOperation(
+                    cancelled_parked_handle,
                     list(range(page_size)),
                     pool_transfers=None,
                 )
-                ctrl.prefetch_hit_queue.put(queued_hit_op)
+                cache.ongoing_prefetch[cancelled_parked_handle] = _OngoingPrefetch(
+                    0,
+                    RadixKey(array("q", range(page_size))),
+                    None,
+                    cancelled_parked_op,
+                    None,
+                    {},
+                )
+                cache.pending_hit_allocs[cancelled_parked_handle] = cancelled_parked_op
                 submitted_ops = []
                 orig_put = ctrl.prefetch_buffer.put
 
@@ -3866,11 +3963,13 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                             assert a_in_read.wait(timeout=5)
                         dist.barrier(group=gate_pg)
 
-                        # Cancel A and B while A is still reading, then pause
-                        # before consuming the final completed_req ACKs.
+                        # Cancel A, B, and the parked hit while A is still
+                        # reading, then pause before consuming final ACKs.
                         cache._abandon_attempt(op_a.handle)
                         cache._abandon_attempt(op_b.handle)
+                        cache._abandon_attempt(cancelled_parked_handle)
                         assert len(cache.ongoing_prefetch) == 0
+                        assert not cache.pending_hit_allocs
                         assert len(cache._inflight_prefetch_io_ops) == 2
 
                         sched.pause_generation(
@@ -3905,10 +4004,7 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                                 and len(reset_calls) == 0
                             )
 
-                        no_new_admit_during_io = (
-                            ctrl.prefetch_hit_queue.qsize() == 1
-                            and submitted_ops == []
-                        )
+                        no_new_admit_during_io = submitted_ops == []
 
                         # Release A so both A and B finish and push both final
                         # completed_req ACKs on both ranks before requesting /
@@ -3948,21 +4044,56 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
                                 and len(reset_calls) == 1
                             )
 
-                        # Also verify a parked hit in pending_hit_allocs is
-                        # neither popped nor allocated on paused drain ticks.
+                        # Keep the live FIFO order across a superseded attempt.
+                        parked_handle = CacheRequestHandle("req-parked", 1)
                         parked_op = PrefetchOperation(
-                            CacheRequestHandle("req-parked", 1),
+                            parked_handle,
                             list(range(page_size)),
                             pool_transfers=None,
                         )
-                        pipeline.pending_hit_allocs.append(parked_op)
+                        parked_op.storage_hit_count = page_size
+                        cache.ongoing_prefetch[parked_handle] = _OngoingPrefetch(
+                            0,
+                            RadixKey(array("q", range(page_size))),
+                            None,
+                            parked_op,
+                            None,
+                            {},
+                        )
+                        retry_handle = CacheRequestHandle("req-retry", 1)
+                        stale_parked_op = PrefetchOperation(
+                            retry_handle,
+                            list(range(page_size)),
+                            pool_transfers=None,
+                        )
+                        live_retry_op = PrefetchOperation(
+                            retry_handle,
+                            list(range(page_size)),
+                            pool_transfers=None,
+                        )
+                        live_retry_op.storage_hit_count = page_size
+                        cache.ongoing_prefetch[retry_handle] = _OngoingPrefetch(
+                            0,
+                            RadixKey(array("q", range(page_size))),
+                            None,
+                            live_retry_op,
+                            None,
+                            {},
+                        )
+                        cache.pending_hit_allocs[retry_handle] = stale_parked_op
+                        cache.pending_hit_allocs[parked_handle] = parked_op
+                        ctrl.prefetch_hit_queue.put(live_retry_op)
                         sched._record_scheduler_state_for_paused_engine()
                         no_new_admit_after_drain = (
-                            len(pipeline.pending_hit_allocs) == 1
-                            and ctrl.prefetch_hit_queue.qsize() == 1
+                            list(cache.pending_hit_allocs.values())
+                            == [parked_op, live_retry_op]
+                            and ctrl.prefetch_hit_queue.qsize() == 0
+                            and cache.ongoing_prefetch[retry_handle].operation
+                            is live_retry_op
                             and submitted_ops == []
                         )
-                        pipeline.pending_hit_allocs.clear()
+                        cache._abandon_attempt(parked_handle)
+                        cache._abandon_attempt(retry_handle)
                         still_paused = sched._engine_paused
                         inflight_after = len(cache._inflight_prefetch_io_ops)
                         dist.barrier(group=gate_pg)
@@ -3999,25 +4130,23 @@ def _dcp_buffer_only_paused_flush_gloo_worker(rank: int, port: int, results) -> 
 
 
 def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
-    """Two real Gloo processes (PP0 and PP1) verifying PP=2 + cache mode
+    """Two real Gloo processes (PP0 and PP1) verifying PP=2 paused polling
     (both aggregation flags off):
-    1) Tick 1: pause in_place on PP0, relay to PP1, and run the fixed PP
-       polling point (_process_hicache_events) on both ranks.
-    2) Tick 2: send a separate immediate /flush_cache on the next tick with
-       empty queues. PP0 must not block in process_input_requests/flush_cache
-       waiting for PP1 before relaying /flush_cache; both ranks flush and
-       complete Tick 2's PP polling cleanly.
-    3) Cycle 2: with an in-flight prefetch op (completed_req ACK pending) and
-       a deferred flush while paused, verify flush stays blocked during I/O,
-       no new prefetch_hit_queue item is admitted, and once both ranks enqueue
-       the final ACK, the fixed PP polling path drains it in lockstep and the
-       deferred flush completes on both ranks without a resume.
-    4) Cycle 3 (D2H) & Cycle 4 (H2D): with all L3 queues empty, verify a
-       completed write-through ACK and a load-back ACK (initially unready then
-       ready) drain through the fixed PP polling path before the L3 early
-       return so deferred /flush_cache completes in both directions while
-       keeping new prefetches paused."""
-    from collections import deque
+    1) Tick 1-2: pause in_place on PP0, relay to PP1, immediate /flush_cache
+       with empty queues does not hang.
+    2) Cycle 2: in-flight L3 prefetch ACK + deferred flush while paused.
+    3) Cycle 3 (D2H) & Cycle 4 (H2D): ready D2H/H2D ACKs drain while paused
+       with L3 queues empty.
+    4) Cycle 5 (cache + wait_complete): zero-hit L3 miss with no other ACKs
+       retires while paused (releasing prefetch_tokens_occupied and letting
+       flush_cache succeed with ignore_waiting=True), while a live hit stays
+       held without allocation/GET/retries until resume.
+    5) Cycle 6 (buffer_only, TP=1): two queued backups (second waiting for the
+       first ACK's staging space) advance through check_hicache_events(
+       admit_new_prefetches=False) -> flush_pending_writes() while paused so
+       deferred /flush_cache resets both ranks once without resuming."""
+    from array import array
+    from collections import defaultdict, deque
     from queue import Queue
     import torch.distributed as dist
 
@@ -4035,11 +4164,24 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
         KeyedReqList,
         ListKind,
     )
+    from sglang.srt.mem_cache.buffer_mode.pipeline import (
+        BufferModePipeline,
+        _UnifiedBackupIntent,
+        _UnifiedBufferBackupEntry,
+    )
+    from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
+        StorageExistenceCache,
+    )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         HybridCacheController,
         PrefetchOperation,
     )
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
+    from sglang.srt.mem_cache.unified_radix_cache import (
+        UnifiedRadixCache,
+        _OngoingPrefetch,
+    )
     from sglang.srt.runtime_context import publish, reset_context
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils import point_to_point_pyobj
@@ -4063,6 +4205,7 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
             ctrl = object.__new__(HybridCacheController)
             ctrl.host_memory_mode = "cache"
             ctrl.page_size = 4
+            ctrl.write_queue = []
             ctrl.ack_write_queue = []
             ctrl.ack_load_queue = []
             ctrl.prefetch_hit_queue = Queue()
@@ -4070,9 +4213,20 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
             ctrl.ack_backup_queue = Queue()
             ctrl.host_mem_release_queue = Queue()
             ctrl.extra_host_mem_release_queues = {}
+            ctrl.prefetch_buffer = Queue()
+            ctrl.prefetch_tokens_occupied = 0
+            ctrl.pp_prefetch_decisions = {}
             ctrl.mla_dcp_node_aggregate = None
             ctrl.kda_node_aggregate = None
             ctrl.mem_pool_host = SimpleNamespace(page_size=4, free=Mock())
+            ctrl._finish_op_trace = lambda op: None
+            ctrl.append_host_mem_release = lambda *a, **kw: None
+            ctrl.allocate_storage_hit = Mock(
+                side_effect=lambda op, hit_tokens, **kw: (
+                    torch.arange(hit_tokens, dtype=torch.int64),
+                    hit_tokens,
+                )
+            )
 
             cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
             cache.tree_core = SimpleNamespace(
@@ -4084,9 +4238,20 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
             cache.host_memory_mode = "cache"
             cache.enable_storage = True
             cache.enable_storage_metrics = False
+            cache.enable_diagnostic_metrics = False
             cache.storage_metrics_collector = None
             cache.metrics_collector = None
             cache.components = {}
+            cache.prefetch_stop_policy = "wait_complete"
+            cache.prefetch_threshold = 256
+            cache._prefetch_outcome_stats = defaultdict(int)
+            cache.storage_existence_cache = StorageExistenceCache()
+            cache.storage_prefetch_retries = StoragePrefetchRetries()
+            cache._storage_prefetch_wait = {}
+            cache._storage_prefetch_hit_remaining_by_reqid = {}
+            cache.prefetch_loaded_tokens_by_reqid = {}
+            cache.prefetch_loaded_storage_start_by_reqid = {}
+            cache.prefetch_storage_kv_end_by_reqid = {}
             cache.cache_controller = ctrl
             cache.linker = None
             cache.pp_rank = rank
@@ -4102,6 +4267,7 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
             cache.ongoing_backup = {}
             cache.ongoing_prefetch = {}
             cache._inflight_prefetch_io_ops = set()
+            cache.pending_hit_allocs = OrderedDict()
             cache.buffer_pipeline = None
             cache.dec_lock_ref = Mock()
             cache.dec_host_lock_ref = Mock()
@@ -4216,14 +4382,7 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
                 pool_transfers=None,
             )
             inflight_op.host_indices = torch.arange(4, dtype=torch.int64)
-            cache._track_inflight_prefetch_io(inflight_op)
-
-            queued_hit = PrefetchOperation(
-                CacheRequestHandle("pp2-hit", 1),
-                list(range(4)),
-                pool_transfers=None,
-            )
-            ctrl.prefetch_hit_queue.put(queued_hit)
+            cache._inflight_prefetch_io_ops.add(inflight_op.id)
 
             # Tick 3: deferred flush stays pending while prefetch I/O is active.
             run_pp_tick([FlushCacheReqInput(timeout_s=5.0)])
@@ -4231,7 +4390,7 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
                 len(sent_outputs) == 0
                 and sched.flush_wrapper._pending is not None
                 and len(reset_calls) == 1
-                and ctrl.prefetch_hit_queue.qsize() == 1
+                and ctrl.prefetch_buffer.qsize() == 0
             )
 
             # Enqueue the final completed_req ACK on both ranks; Tick 4's fixed
@@ -4330,8 +4489,248 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
                 and sched.flush_wrapper._pending is None
                 and len(reset_calls) == 4
             )
-            hit_untouched = ctrl.prefetch_hit_queue.qsize() == 1
-            retries_skipped = sched._process_storage_prefetch_retries.call_count == 0
+            sent_outputs.clear()
+
+            # Cycle 5 (cache + wait_complete): zero-hit L3 miss with no other
+            # ACKs retires while paused (releasing the 256-token reservation
+            # and allowing flush_cache with ignore_waiting=True), while a live
+            # hit is preserved for resume with no new GETs or retries.
+            miss_handle = CacheRequestHandle("pp2-miss", 1)
+            waiting_req = SimpleNamespace(
+                rid="pp2-miss", kv=SimpleNamespace(holds_kv=False)
+            )
+            sched.waiting_queue.join([waiting_req])
+            miss_op = PrefetchOperation(
+                miss_handle, list(range(256)), pool_transfers=None
+            )
+            miss_op.storage_hit_count = 0
+            miss_op.stats_requested_tokens = 256
+            miss_op.mark_terminate()
+            cache.ongoing_prefetch[miss_handle] = _OngoingPrefetch(
+                0, RadixKey(array("q", range(256))), None, miss_op, None, {}
+            )
+            ctrl.prefetch_tokens_occupied = 256
+            ctrl.prefetch_hit_queue.put(miss_op)
+            dist.barrier(group=gate_pg)
+            run_pp_tick([])
+            miss_retired_and_flushed = (
+                ctrl.prefetch_hit_queue.qsize() == 0
+                and len(cache.ongoing_prefetch) == 0
+                and ctrl.prefetch_tokens_occupied == 0
+                and cache.check_prefetch_progress(miss_handle)
+                and sched.flush_cache(empty_cache=False)
+                and len(reset_calls) == 5
+                and ctrl.prefetch_buffer.qsize() == 0
+                and ctrl.allocate_storage_hit.call_count == 0
+                and sched._process_storage_prefetch_retries.call_count == 0
+            )
+            sched.waiting_queue.clear()
+
+            # Live hit + miss together while paused: miss retires immediately,
+            # live hit stays held with no GETs/retries until resume.
+            live_handle = CacheRequestHandle("pp2-live-hit", 1)
+            live_op = PrefetchOperation(
+                live_handle, list(range(256)), pool_transfers=None
+            )
+            live_op.storage_hit_count = 256
+            live_op.stats_requested_tokens = 256
+            live_op.hash_value = [f"h{i}" for i in range(64)]
+            cache.ongoing_prefetch[live_handle] = _OngoingPrefetch(
+                0, RadixKey(array("q", range(256))), None, live_op, None, {}
+            )
+            miss2_handle = CacheRequestHandle("pp2-miss-2", 1)
+            miss2_op = PrefetchOperation(
+                miss2_handle, list(range(256)), pool_transfers=None
+            )
+            miss2_op.storage_hit_count = 0
+            miss2_op.stats_requested_tokens = 256
+            cache.ongoing_prefetch[miss2_handle] = _OngoingPrefetch(
+                0, RadixKey(array("q", range(256))), None, miss2_op, None, {}
+            )
+            ctrl.prefetch_tokens_occupied = 512
+            ctrl.prefetch_hit_queue.put(live_op)
+            ctrl.prefetch_hit_queue.put(miss2_op)
+            dist.barrier(group=gate_pg)
+            run_pp_tick([])
+            live_hit_preserved_while_paused = (
+                miss2_handle not in cache.ongoing_prefetch
+                and live_handle in cache.ongoing_prefetch
+                and live_op.host_indices is None
+                and list(cache.pending_hit_allocs.values()) == [live_op]
+                and ctrl.prefetch_tokens_occupied == 256
+                and ctrl.prefetch_buffer.qsize() == 0
+                and ctrl.allocate_storage_hit.call_count == 0
+                and sched._process_storage_prefetch_retries.call_count == 0
+            )
+            # Resume: held live hit is allocated and queued on the next tick.
+            sched._engine_paused = False
+            dist.barrier(group=gate_pg)
+            run_pp_tick([])
+            live_hit_admitted_on_resume = (
+                not cache.pending_hit_allocs
+                and live_op.host_indices is not None
+                and ctrl.allocate_storage_hit.call_count == 1
+                and ctrl.prefetch_buffer.qsize() == 1
+                and ctrl.prefetch_buffer.get() is live_op
+            )
+            cache.ongoing_prefetch.clear()
+            cache._inflight_prefetch_io_ops.clear()
+            ctrl.prefetch_tokens_occupied = 0
+            sched._process_storage_prefetch_retries.reset_mock()
+
+            # Cycle 6 (PP=2, TP=1, buffer_only): two queued KV backups where the
+            # second waits for the first ACK's staging space must advance via
+            # flush_pending_writes() while paused so deferred /flush_cache resets
+            # both ranks exactly once without resuming.
+            reset_context()
+            publish(
+                ServerArgs(model_path="dummy", hicache_host_memory_mode="buffer_only"),
+                role="test",
+            )
+            cache.host_memory_mode = "buffer_only"
+            ctrl.host_memory_mode = "buffer_only"
+            pipeline = BufferModePipeline.__new__(BufferModePipeline)
+            pipeline._cache = cache
+            pipeline._swa_component = None
+            pipeline._auxiliary_swa_component = None
+            pipeline.reset()
+            cache.buffer_pipeline = pipeline
+            cache.inc_lock_ref = Mock(
+                return_value=SimpleNamespace(to_dec_params=lambda: "dev-lock")
+            )
+            cache.write_backup_storage = lambda *a, **kw: None
+            free_tokens = [4]
+            pending_d2h = []
+            backup_op_seq = [0]
+
+            def buf_write(device_value, node_id, extra_pools=None, flush=False):
+                n = len(device_value)
+                if free_tokens[0] < n:
+                    return None
+                free_tokens[0] -= n
+                pending_d2h.append(node_id)
+                return torch.arange(n, dtype=torch.int64)
+
+            def buf_start_writing():
+                while pending_d2h:
+                    nid = pending_d2h.pop(0)
+                    ctrl.ack_write_queue.append(
+                        SimpleNamespace(
+                            finish_event=SimpleNamespace(
+                                query=lambda: True, synchronize=lambda: None
+                            ),
+                            node_ids=[nid],
+                        )
+                    )
+
+            def buf_write_storage(
+                host_indices, token_ids, hash_value, prefix_keys, extra_pools=None
+            ):
+                backup_op_seq[0] += 1
+                op_id = backup_op_seq[0]
+                ctrl.ack_backup_queue.put(
+                    SimpleNamespace(
+                        id=op_id,
+                        completed_tokens=len(host_indices),
+                    )
+                )
+                return op_id
+
+            ctrl.write = buf_write
+            ctrl.start_writing = buf_start_writing
+            ctrl.write_storage = buf_write_storage
+            ctrl.append_host_mem_release = (
+                lambda host_indices=None, extra_pools=None: (
+                    ctrl.host_mem_release_queue.put(host_indices)
+                    if host_indices is not None and len(host_indices) > 0
+                    else None
+                )
+            )
+            ctrl.mem_pool_host = SimpleNamespace(
+                page_size=4,
+                logical_size=16,
+                anchor_entry=SimpleNamespace(
+                    host_pool=SimpleNamespace(
+                        size_per_token=1,
+                        shared_allocation_domain=None,
+                    )
+                ),
+                entry_map={},
+                free=lambda indices, **_kw: free_tokens.__setitem__(
+                    0, free_tokens[0] + len(indices)
+                ),
+            )
+            intent_1 = _UnifiedBackupIntent(
+                snapshot=SimpleNamespace(
+                    node_id=1,
+                    key=RadixKey(array("q", range(4))),
+                    hash_values=["b1"],
+                    prefix_keys=[],
+                ),
+                pool=PoolName.KV,
+                keys=["b1"],
+            )
+            intent_2 = _UnifiedBackupIntent(
+                snapshot=SimpleNamespace(
+                    node_id=2,
+                    key=RadixKey(array("q", range(4, 8))),
+                    hash_values=["b2"],
+                    prefix_keys=["b1"],
+                ),
+                pool=PoolName.KV,
+                keys=["b2"],
+            )
+            pipeline._refresh_pending_backup_intents = lambda: {
+                1: SimpleNamespace(parent_is_root=True, parent_node_id=0),
+                2: SimpleNamespace(parent_is_root=True, parent_node_id=0),
+            }
+            pipeline._backup_parent_covered = lambda *a: True
+            pipeline._launch_transfers = lambda intent: (
+                torch.arange(4, dtype=torch.int64),
+                {PoolName.KV: list(intent.keys)},
+                [],
+            )
+            pipeline._backup_oversize = lambda *a: False
+            pipeline._aux_budget_blocked = lambda *a: False
+            pipeline._release_queued_span = lambda intent: None
+            pipeline.pending_write_queue.extend([intent_1, intent_2])
+            pipeline.inflight_backup_pools = {
+                1: {PoolName.KV},
+                2: {PoolName.KV},
+            }
+
+            buf_resets_before = len(reset_calls)
+            run_pp_tick([PauseGenerationReqInput(mode="in_place")])
+            # First paused tick staged intent_1 (filling all 4 free tokens);
+            # intent_2 still waits in pending_write_queue.
+            buf_write1_staged_write2_queued = (
+                len(pipeline.pending_write_queue) == 1
+                and len(ctrl.ack_write_queue) == 1
+            )
+            run_pp_tick([FlushCacheReqInput(timeout_s=5.0)])
+            for _ in range(8):
+                if sent_outputs:
+                    break
+                run_pp_tick([])
+            if rank == 0:
+                for p2p in send_req_work:
+                    p2p.work.wait()
+                send_req_work = []
+            cache._drain_async_work()
+
+            buf_paused_backups_flushed_once = (
+                buf_write1_staged_write2_queued
+                and sched._engine_paused
+                and len(sent_outputs) == 1
+                and isinstance(sent_outputs[0][0], FlushCacheReqOutput)
+                and sent_outputs[0][0].success
+                and sched.flush_wrapper._pending is None
+                and len(reset_calls) - buf_resets_before == 1
+                and backup_op_seq[0] == 2
+                and pipeline.is_idle()
+                and ctrl.prefetch_buffer.qsize() == 0
+                and sched._process_storage_prefetch_retries.call_count == 0
+            )
             dist.barrier(group=gate_pg)
 
             results.put(
@@ -4346,8 +4745,10 @@ def _pp2_cache_paused_flush_gloo_worker(rank: int, port: int, results) -> None:
                     h2d_blocked_while_unready,
                     h2d_drained_on_paused_tick,
                     h2d_deferred_flush_ok,
-                    hit_untouched,
-                    retries_skipped,
+                    miss_retired_and_flushed,
+                    live_hit_preserved_while_paused,
+                    live_hit_admitted_on_resume,
+                    buf_paused_backups_flushed_once,
                 )
             )
         finally:
@@ -4535,10 +4936,8 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
         self.assertIsNone(ctrl._dcp_node_batch_indices(operation, 6, 3))
 
         # Default-off controller must not read dcp_node_page_starts on legacy ops.
-        off_ctrl = object.__new__(HybridCacheController)
-        off_ctrl.page_size = self.PAGE
-        self.assertIsNone(off_ctrl.mla_dcp_node_aggregate)
-        self.assertIsNone(off_ctrl._dcp_node_batch_indices(SimpleNamespace(), 0, 1))
+        ctrl.mla_dcp_node_aggregate = None
+        self.assertIsNone(ctrl._dcp_node_batch_indices(SimpleNamespace(), 0, 1))
 
     def test_ranks_disagreeing_on_count_or_fingerprint_stop_the_server(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
@@ -4775,6 +5174,45 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
         ctrl.should_backup = lambda transfer: True
         return ctrl
 
+    def test_failed_backup_fence_stops_without_publishing_an_ack(self):
+        """A failed node fence must not release staging or start the next PUT."""
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        for is_leader in (True, False):
+            with (
+                self.subTest(is_leader=is_leader),
+                patch(f"{module}.psutil.Process") as process,
+                patch.object(HybridCacheController, "_node_out_of_step", False),
+                patch(f"{module}._init_op_trace"),
+                _FakeDCPNodeCollectives(peer_starts=[80]),
+                patch(
+                    "torch.distributed.all_reduce", side_effect=RuntimeError("fence")
+                ),
+                self.assertLogs(level="ERROR"),
+            ):
+                ctrl = self._make_backup_ctrl(is_leader=is_leader)
+                ctrl.mem_pool_host = SimpleNamespace(
+                    layout_lease=contextlib.nullcontext
+                )
+                ctrl._register_thread_trace_info = Mock()
+                ctrl.page_set_func = Mock(return_value=True)
+                ctrl.storage_stop_event = Mock()
+                ctrl.storage_stop_event.is_set.side_effect = [False, False, True]
+                ctrl.backup_queue = Queue()
+                ctrl.ack_backup_queue = Queue()
+                for start in (0, self.PAGE):
+                    ctrl.write_storage(
+                        torch.arange(start, start + self.PAGE),
+                        [0] * self.PAGE,
+                        hash_value=[f"h{start}"],
+                    )
+                ctrl.backup_thread_func()
+                self.assertTrue(ctrl.ack_backup_queue.empty())
+                self.assertEqual(ctrl.backup_queue.qsize(), 1)
+                self.assertEqual(ctrl.page_set_func.call_count, int(is_leader))
+                process.return_value.parent.return_value.send_signal.assert_called_once_with(
+                    signal.SIGQUIT
+                )
+
     def test_backup_fences_followers_and_propagates_completed_tokens(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             _keys_fingerprint,
@@ -4999,6 +5437,7 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
                 ctrl = object.__new__(HybridCacheController)
                 ctrl.page_size = self.PAGE
                 ctrl.storage_page_group = 1
+                ctrl._dcp_prefetch_halted = False
                 ctrl.mla_dcp_node_aggregate = SimpleNamespace(
                     is_leader=True, prefetch_group="dcp_pg"
                 )
@@ -5404,11 +5843,12 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
                     self.assertEqual(sigquits, 0)
 
     def test_pp2_cache_paused_flush_does_not_hang(self):
-        """With PP=2 in cache mode (aggregation flags off), pausing in_place
-        and sending /flush_cache on the next tick must not deadlock PP0 before
-        PP1 receives the forwarded request, and deferred flushes must drain
-        in-flight L3 prefetch ACKs as well as ready D2H/H2D ACKs through the
-        fixed PP polling path without admitting new prefetches."""
+        """With PP=2 (aggregation flags off), pausing in_place and sending
+        /flush_cache on the next tick must not deadlock PP0 before PP1 receives
+        the forwarded request; paused check_hicache_events(admit_new_prefetches
+        =False) must drain L3/D2H/H2D ACKs, retire zero-hit misses while holding
+        live hits until resume, and advance queued buffer_only backups so
+        deferred flushes complete without resuming."""
         import socket
         import torch.multiprocessing as mp
 
@@ -5437,8 +5877,10 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
                 h2d_blocked_while_unready,
                 h2d_drained_on_paused_tick,
                 h2d_deferred_flush_ok,
-                hit_untouched,
-                retries_skipped,
+                miss_retired_and_flushed,
+                live_hit_preserved_while_paused,
+                live_hit_admitted_on_resume,
+                buf_paused_backups_flushed_once,
             ) = by_rank[rank]
             with self.subTest(rank=rank):
                 self.assertTrue(empty_flush_ok)
@@ -5450,8 +5892,10 @@ class TestMLADCPNodeAggregatedPages(CustomTestCase):
                 self.assertTrue(h2d_blocked_while_unready)
                 self.assertTrue(h2d_drained_on_paused_tick)
                 self.assertTrue(h2d_deferred_flush_ok)
-                self.assertTrue(hit_untouched)
-                self.assertTrue(retries_skipped)
+                self.assertTrue(miss_retired_and_flushed)
+                self.assertTrue(live_hit_preserved_while_paused)
+                self.assertTrue(live_hit_admitted_on_resume)
+                self.assertTrue(buf_paused_backups_flushed_once)
 
 
 if __name__ == "__main__":

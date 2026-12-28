@@ -341,11 +341,6 @@ class BufferModePipeline:
     def reset(self) -> None:
         self._insert_is_request_end = None
         self._insert_key_len = 0
-        # Load pipeline: hits awaiting a staging grant (park-and-retry),
-        # enqueue-time prefix context, completed prefetches staged until
-        # prefill admission, and load-backs in flight (keyed by synthetic
-        # negative ack id).
-        self.pending_hit_allocs: deque = deque()
         self._staged_admission_defers: dict[CacheRequestHandle, int] = {}
         self._prefetch_prefix_ctx: dict[
             CacheRequestHandle, tuple[list[int], Optional[str], Optional[str]]
@@ -481,7 +476,8 @@ class BufferModePipeline:
     def is_idle(self) -> bool:
         """No queued, staged, or in-flight buffer-mode work or anchor pins."""
         return not (
-            self.pending_hit_allocs
+            self._cache.pending_hit_allocs
+            or self._cache._inflight_prefetch_io_ops
             or self.staged_prefetches
             or self.ongoing_buffer_load_back
             or self.pending_write_queue
@@ -489,7 +485,6 @@ class BufferModePipeline:
             or self.ongoing_write_through
             or self.ongoing_backup
             or self.anchor_locks
-            or bool(getattr(self._cache, "_inflight_prefetch_io_ops", None))
         )
 
     # ---- backup pipeline (device -> staging -> storage) ----
@@ -1321,7 +1316,7 @@ class BufferModePipeline:
             return self._defer_prefetch_for_host_capacity(
                 operation.handle, max(alloc_len, aux_hit_tokens)
             )
-        self._queue_prefetch(operation, info, hit_tokens, host_indices, alloc_len)
+        cache._queue_prefetch(operation, info, hit_tokens, host_indices, alloc_len)
         return True
 
     def _reject_oversized_prefetch(
@@ -1359,58 +1354,6 @@ class BufferModePipeline:
         self.release_anchor_lock(request)
         self._cache._log_storage_prefetch_deferred(tokens, "host_capacity")
         return False
-
-    def _queue_prefetch(
-        self,
-        operation: PrefetchOperation,
-        info: _OngoingPrefetch,
-        hit_tokens: int,
-        host_indices: torch.Tensor,
-        alloc_len: int,
-        *,
-        span_tokens: Optional[int] = None,
-    ) -> None:
-        # alloc_len counts FULL host slots; span_tokens counts accepted key tokens.
-        cache = self._cache
-        cc = cache.cache_controller
-        request = operation.handle
-        if span_tokens is None:
-            span_tokens = alloc_len
-        cache._resolve_storage_prefetch_tokens(
-            request, hit_tokens - span_tokens, reason="host_capacity"
-        )
-        operation.storage_hit_count = span_tokens
-        operation.scheduler_prefix_hint = operation.storage_start + span_tokens
-        operation.hash_value = operation.hash_value[: alloc_len // cache.page_size]
-        if operation.pool_transfers and hasattr(cc, "_sync_trailing_keys"):
-            # Resolve trailing sidecar keys before enqueue so a leader short
-            # read or early termination still heals the same belief keys on
-            # every rank when the ACK drains.
-            nonkv_transfers = [
-                transfer
-                for transfer in operation.pool_transfers
-                if transfer.indices_from_pool != PoolName.KV
-            ]
-            sidecar_hashes = (
-                operation.sidecar_hash_values
-                if operation.sidecar_hash_values is not None
-                else operation.hash_value
-            )
-            sidecar_hit_pages = (
-                operation.sidecar_hit_pages
-                if operation.sidecar_hash_values is not None
-                else len(operation.hash_value)
-            )
-            cc._sync_trailing_keys(nonkv_transfers, sidecar_hashes, sidecar_hit_pages)
-        operation.host_indices = host_indices
-        cache.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
-        operation.buffer_host_occupied_units = self.host_allocation_units(
-            host_indices, operation.pool_transfers
-        )
-        cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
-        if hasattr(cache, "_track_inflight_prefetch_io"):
-            cache._track_inflight_prefetch_io(operation)
-        cc.prefetch_buffer.put(operation)
 
     def try_lock_anchor(
         self, request: CacheRequestHandle, remaining_full_tokens: int

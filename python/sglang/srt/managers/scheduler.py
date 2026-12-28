@@ -4801,13 +4801,8 @@ class Scheduler(
             or self.enable_unified_cache_external_linker
             or self.enable_lmcache
         ):
-            if (
-                getattr(self, "_engine_paused", False)
-                and getattr(self, "enable_hierarchical_cache", False)
-                and getattr(getattr(self, "tree_cache", None), "enable_storage", False)
-                and hasattr(self.tree_cache, "drain_paused_storage_completions")
-            ):
-                self.tree_cache.drain_paused_storage_completions()
+            if self._engine_paused:
+                self.tree_cache.check_hicache_events(admit_new_prefetches=False)
                 return
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
@@ -6509,18 +6504,8 @@ class Scheduler(
             self.maybe_sleep_on_idle()
         self.metrics_reporter.record_scheduler_idle()
 
-    def _drain_paused_hicache_completions(self) -> None:
-        if not getattr(self, "enable_hierarchical_cache", False):
-            return
-        tc = getattr(self, "tree_cache", None)
-        if not getattr(tc, "enable_storage", False):
-            return
-        drain_fn = getattr(tc, "drain_paused_storage_completions", None)
-        if drain_fn is not None:
-            drain_fn()
-
     def _record_scheduler_state_for_paused_engine(self) -> None:
-        self._drain_paused_hicache_completions()
+        self._process_hicache_events(should_retry_storage_prefetch=False)
         if self.deferred_responses.has_pending():
             self.deferred_responses.stream_released()
             time.sleep(0)
@@ -6528,9 +6513,7 @@ class Scheduler(
             self.metrics_reporter.record_scheduler_idle()
         else:
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
-            if getattr(self, "enable_hierarchical_cache", False) and getattr(
-                getattr(self, "tree_cache", None), "enable_storage", False
-            ):
+            if self.enable_hierarchical_cache and self.tree_cache.enable_storage:
                 time.sleep(0)
         # Paused loops skip on_idle; publish here so a pause-time flush_cache
         # (weight update) reaches KV-event routers before resume.
@@ -6616,7 +6599,7 @@ class Scheduler(
                 idle &= len(tc.ongoing_load_back) == 0
                 if tc.enable_storage:
                     idle &= len(tc.ongoing_prefetch) == 0
-                    idle &= not getattr(tc, "_inflight_prefetch_io_ops", None)
+                    idle &= not tc._inflight_prefetch_io_ops
                     idle &= len(tc.ongoing_backup) == 0
                     if get_memory().hicache_host_memory_mode == "buffer_only":
                         # Queued writes, staged prefetches, and in-flight

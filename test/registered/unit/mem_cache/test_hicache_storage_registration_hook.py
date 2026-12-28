@@ -114,6 +114,8 @@ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
     controller.prefetch_hits_sync_groups = []
     controller.prefetch_completion_sync_groups = []
     if cls is HybridCacheController:
+        controller.mla_dcp_node_aggregate = None
+        controller.mla_host_read_only = False
         controller.pp_prefetch_command_thread = None
         controller.pp_prefetch_command_group = None
         controller.extra_host_mem_release_queues = {}

@@ -272,7 +272,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if req.finished():
             self._request_session_finish(req.rid)
 
-    def check_hicache_events(self) -> None:
+    def check_hicache_events(self, admit_new_prefetches: bool = True) -> None:
         """Poll LMCache retrieve/store futures at the scheduler safe point."""
         load_flows = [
             flow

@@ -12,7 +12,7 @@ from unittest import mock
 from unittest.mock import MagicMock
 
 import sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller as hybrid_cc_module
-from sglang.srt.managers.cache_controller import PrefetchAck
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageExtraInfo,
     PoolName,
@@ -30,6 +30,9 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 def _hybrid_ctrl(page_size=2):
     ctrl = HybridCacheController.__new__(HybridCacheController)
     ctrl.page_size = page_size
+    ctrl.storage_page_group = 1
+    ctrl.mla_dcp_node_aggregate = None
+    ctrl.mem_pool_host = SimpleNamespace(entry_map={})
     ctrl.storage_backend = MagicMock()
     return ctrl
 
@@ -137,6 +140,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             pool_transfers=None,
             pool_storage_result=MagicMock(),
             assume_stored=False,
+            start_page=0,
         )
         with (
             mock.patch.object(
@@ -172,6 +176,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             pool_transfers=transfers,
             pool_storage_result=MagicMock(),
             assume_stored=False,
+            start_page=0,
         )
         with (
             mock.patch.object(
@@ -202,6 +207,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             pool_transfers=None,
             pool_storage_result=MagicMock(),
             assume_stored=False,
+            start_page=0,
         )
         with (
             mock.patch.object(
@@ -236,6 +242,7 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
             pool_transfers=None,
             pool_storage_result=MagicMock(),
             assume_stored=False,
+            start_page=0,
             trace_ctx=object(),
             trace_id="0" * 31 + "1",
             span_id="0" * 15 + "2",
@@ -290,32 +297,26 @@ class TestHybridCacheControllerRequestId(unittest.TestCase):
 
     def test_page_transfer_sidecar_injects_request_id_into_batch_get_v2(self):
         ctrl = _hybrid_ctrl()
-        ctrl._sync_trailing_keys = MagicMock()
-        ctrl._resolve_sidecar_nonkv_derived_pool_transfers = MagicMock()
-        ctrl.storage_backend.batch_get_v2.return_value = {"swa": [True, True]}
         ctrl.prefetch_sync_queue = MagicMock()
-
-        op = SimpleNamespace(
-            pool_transfers=[PoolTransfer(name=PoolName.SWA, indices_from_pool=None)],
-            is_terminated=lambda: False,
-            hash_value=["h0", "h1"],
-            request_id="r-1",
-            prefix_keys=None,
-            sidecar_hash_values=None,
-            sidecar_hit_pages=0,
+        ctrl.page_get_func = MagicMock(return_value=2)
+        ctrl.storage_backend.batch_get_v2.return_value = {"swa": [True, True]}
+        op = hybrid_cc_module.PrefetchOperation(
+            CacheRequestHandle("r-1", 0),
+            [0, 1, 2, 3],
+            pool_transfers=[PoolTransfer(name=PoolName.SWA, keys=["h0", "h1"])],
         )
+        op.host_indices = list(range(4))
+        op.hash_value = ["h0", "h1"]
         with mock.patch.object(
             hybrid_cc_module, "get_thread_caller_info", return_value=None
         ):
-            ctrl._page_transfer_sidecar(op, kv_completed_pages=2)
+            ctrl._page_transfer_with_stable_layout(op)
 
         sidecar_extra = ctrl.storage_backend.batch_get_v2.call_args.kwargs["extra_info"]
         self.assertEqual(sidecar_extra.extra_info, {"request_id": "r-1"})
         self.assertIsNone(sidecar_extra.prefix_keys)
-        ctrl._sync_trailing_keys.assert_called_once()
-        ctrl._resolve_sidecar_nonkv_derived_pool_transfers.assert_called_once_with(op)
-        ack = ctrl.prefetch_sync_queue.put.call_args[0][0]
-        self.assertIsInstance(ack, PrefetchAck)
+        ack = ctrl.prefetch_sync_queue.put.call_args.args[0]
+        self.assertIsInstance(ack, hybrid_cc_module.PrefetchAck)
         self.assertEqual(ack.rid, "r-1")
         self.assertEqual(ack.pool_hits, {"swa": 2})
 

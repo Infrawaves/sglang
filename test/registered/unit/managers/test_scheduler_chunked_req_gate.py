@@ -68,6 +68,7 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
     s.enable_hisparse = False
     s.enable_fpm = False
     # Exercise the unconditional scheduler-loop HiCache event-drain point.
+    s._engine_paused = False
     s.enable_hierarchical_cache = True
     s.enable_hicache_storage = False
     s.enable_unified_cache_external_linker = False

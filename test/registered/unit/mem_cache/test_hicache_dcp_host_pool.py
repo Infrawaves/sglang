@@ -302,6 +302,8 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                                 )
                                 cc.mem_pool_host = group
                                 cc.storage_host_pool = host
+                                cc.mla_dcp_node_aggregate = None
+                                cc.mla_host_read_only = False
                                 cc.page_size = allocator.page_size
                                 cc.enable_storage = False
                                 cc.host_memory_mode = "cache"

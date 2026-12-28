@@ -257,6 +257,7 @@ class PrefetchOperation(StorageOperation):
         # A background query may finish at different times across ranks. Only
         # the scheduler's consensus drain publishes this preparation hint.
         self.scheduler_prefix_hint: Optional[int] = None
+        self.stats_rate_limited = False
         # KV pages the hit-time plan skips in front of the KV transfer: the
         # device trim, then the span head a component's block groups serve.
         self.prefetch_kv_page_offset = 0
@@ -395,10 +396,7 @@ def _find_pool_transfer(
 
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
-    # Class defaults so controllers built without __init__ keep per-rank IO.
     kda_node_aggregate: Optional[KDANodeAggregateContext] = None
-    mla_dcp_node_aggregate: Optional[MLADCPNodeAggregateContext] = None
-    _dcp_prefetch_halted: bool = False
     # SGLANG_KDA_L3_STATS, read once at import: log each L3 Mamba hit query.
     _kda_l3_stats_enabled: bool = kda_l3_stats.enabled()
 
@@ -461,8 +459,10 @@ class HybridCacheController(BaseHiCacheController):
         self.kda_node_aggregate = getattr(
             getattr(mamba_entry, "host_pool", None), "node_aggregate", None
         )
-        self.mla_dcp_node_aggregate = getattr(
-            anchor_host_pool, "dcp_node_aggregate", None
+        self.mla_dcp_node_aggregate = (
+            anchor_host_pool.dcp_node_aggregate
+            if isinstance(anchor_host_pool, MLATokenToKVPoolHost)
+            else None
         )
         self._dcp_prefetch_halted = False
         if self._kda_l3_stats_enabled:
@@ -633,22 +633,14 @@ class HybridCacheController(BaseHiCacheController):
                     )
                 except Exception as exc:
                     reg_error = exc
-        sync_group = getattr(
-            getattr(kda_node_aggregate, "allocator", None),
-            "tp_cache_group",
-            None,
-        ) or getattr(
-            getattr(self.mla_dcp_node_aggregate, "allocator", None),
-            "tp_cache_group",
-            None,
-        )
-        if sync_group is not None:
+        aggregate = kda_node_aggregate or self.mla_dcp_node_aggregate
+        if aggregate is not None:
             from sglang.srt.mem_cache.mla_host_node_leader import (
                 synchronize_shared_host_error,
             )
 
             synchronize_shared_host_error(
-                sync_group,
+                aggregate.allocator.tp_cache_group,
                 reg_error,
                 operation="Mooncake buffer registration",
             )
@@ -1103,15 +1095,7 @@ class HybridCacheController(BaseHiCacheController):
         allocated = self._alloc_shared_host_requests_with_reclaim(requests)
         if allocated is None:
             return None
-        self._sync_trailing_keys(
-            operation.pool_transfers or [],
-            operation.sidecar_hash_values or operation.hash_value,
-            (
-                operation.sidecar_hit_pages
-                if operation.sidecar_hash_values is not None
-                else need_size // self.page_size
-            ),
-        )
+        self.prepare_prefetch_sidecars(operation, need_size // self.page_size)
         for transfer, indices in zip(independent_transfers, allocated[1:], strict=True):
             transfer.host_indices = indices
         return allocated[0]
@@ -1349,7 +1333,7 @@ class HybridCacheController(BaseHiCacheController):
         node = self.mla_dcp_node_aggregate
         if node is None or not node.is_leader:
             return None
-        starts = getattr(operation, "dcp_node_page_starts", None)
+        starts = operation.dcp_node_page_starts
         if starts is None:
             return None
         offset = start_page - operation.start_page
@@ -1929,6 +1913,10 @@ class HybridCacheController(BaseHiCacheController):
                     operation.mark_terminate()
                 if operation.pool_transfers:
                     self._resolve_sidecar_kv_derived_pool_transfers(operation)
+                    if storage_hit_count:
+                        self.prepare_prefetch_sidecars(
+                            operation, len(operation.hash_value)
+                        )
                 self.prefetch_buffer.put(operation)
             except Exception:
                 logger.exception("PP HiCache ticket processing failed.")
@@ -2342,14 +2330,6 @@ class HybridCacheController(BaseHiCacheController):
                     for transfer in operation.pool_transfers
                     if transfer.indices_from_pool != PoolName.KV
                 ]
-                sidecar_hit_pages = (
-                    operation.sidecar_hit_pages
-                    if operation.sidecar_hash_values is not None
-                    else kv_completed_pages
-                )
-                self._sync_trailing_keys(
-                    transfers_nonkv, sidecar_hashes, sidecar_hit_pages
-                )
                 self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
                 operation.sidecar_ts = time.monotonic()
             local_skip = operation.skip_reason is not None
@@ -2625,6 +2605,32 @@ class HybridCacheController(BaseHiCacheController):
                 prefix_keys = prefix_keys + batch_hashes
             operation.completed_tokens += self.page_size * len(batch_hashes)
 
+    def _finish_dcp_backup(
+        self,
+        node: MLADCPNodeAggregateContext,
+        operation: StorageOperation,
+        body_ok: bool,
+    ) -> None:
+        if node.is_leader:
+            local_tokens = operation.completed_tokens
+        elif body_ok and operation.dcp_node_page_starts is not None:
+            local_tokens = operation.dcp_node_page_starts.shape[1] * self.page_size
+        else:
+            local_tokens = 0
+        try:
+            operation.completed_tokens = self._min_reduce_int(
+                node.backup_group, local_tokens
+            )
+        except Exception:
+            # A failed fence gives no permission to reuse a peer's staging pages.
+            operation.dcp_node_aborted = True
+            operation.completed_tokens = 0
+            self._stop_out_of_step_node(
+                "MLA DCP node aggregation: post-backup collective failed; "
+                "stopping the server."
+            )
+            raise
+
     def _page_backup_with_stable_layout(self, operation):
         dcp_node = self.mla_dcp_node_aggregate
         dcp_status = _DCPNodeExchange.READY
@@ -2636,7 +2642,7 @@ class HybridCacheController(BaseHiCacheController):
             dcp_node is not None
             and dcp_status is not _DCPNodeExchange.GROUP_FAILED
         )
-        dcp_fatal = dcp_status in (
+        operation.dcp_node_aborted = dcp_status in (
             _DCPNodeExchange.OUT_OF_STEP,
             _DCPNodeExchange.GROUP_FAILED,
         )
@@ -2647,13 +2653,12 @@ class HybridCacheController(BaseHiCacheController):
         mamba = None
         mamba_ok = False
         exchanged = synced = False
-        dcp_kv_completed_tokens: Optional[int] = None
         backup_transfers: list[PoolTransfer] = []
         results = {}
         try:
             try:
                 try:
-                    if not dcp_fatal:
+                    if not operation.dcp_node_aborted:
                         # Write primary KV only on its selected shard writer.
                         # Rank-sharded sidecars can still need every TP rank.
                         backup_transfers = [
@@ -2738,23 +2743,7 @@ class HybridCacheController(BaseHiCacheController):
                 # Isolated from KDA cleanup so an error on node.backup_group
                 # cannot skip the DCP fence on dcp_node.backup_group.
                 if dcp_synced:
-                    # Hold every follower's node-shared KV/indexer pages until
-                    # the leader's KV write finishes, and share its token count.
-                    local_kv_tokens = (
-                        getattr(operation, "completed_tokens", 0)
-                        if dcp_node.is_leader
-                        else (
-                            int(operation.dcp_node_page_starts.shape[1])
-                            * self.page_size
-                            if body_ok and operation.dcp_node_page_starts is not None
-                            else 0
-                        )
-                    )
-                    dcp_kv_completed_tokens = self._min_reduce_int(
-                        dcp_node.backup_group, local_kv_tokens
-                    )
-                    if not self.backup_skip:
-                        operation.completed_tokens = dcp_kv_completed_tokens
+                    self._finish_dcp_backup(dcp_node, operation, body_ok)
             if mamba is not None:
                 results[PoolName.MAMBA] = [mamba_ok] * len(mamba.keys or [])
             if backup_transfers:
@@ -2781,8 +2770,6 @@ class HybridCacheController(BaseHiCacheController):
                 operation.completed_tokens = (
                     len(operation.hash_value) * self.page_size if sidecar_ok else 0
                 )
-            elif dcp_kv_completed_tokens is not None:
-                operation.completed_tokens = dcp_kv_completed_tokens
         finally:
             if needs_backup:
                 _finish_op_trace(operation)
@@ -2835,6 +2822,8 @@ class HybridCacheController(BaseHiCacheController):
                 if operation is None:
                     continue
                 self._page_backup_or_log(operation)
+                if operation.dcp_node_aborted:
+                    return
                 self.ack_backup_queue.put(operation)
             except Empty:
                 continue
@@ -2864,22 +2853,20 @@ class HybridCacheController(BaseHiCacheController):
             else:
                 pass
 
-    def _sync_trailing_keys(
-        self,
-        pool_transfers: list[PoolTransfer],
-        all_hashes: list[str],
-        kv_hit_pages: int,
+    def prepare_prefetch_sidecars(
+        self, operation: PrefetchOperation, kv_hit_pages: int
     ) -> None:
-        """Re-align trailing-page sidecar keys after KV hit truncation.
-
-        When the storage hit is shorter than the original target prefix, each
-        pool transfer's keys must be updated to the last N hashes of the actual
-        hit range instead of the last N hashes of the original target range.
-        For mamba (N=1) this is just the last hit page hash; for SWA (N>1) it
-        is a sliding window of the last N hit pages.
-        """
-        for transfer in pool_transfers:
-            if transfer.hit_policy != PoolHitPolicy.TRAILING_PAGES:
+        """Align SWA windows and Mamba checkpoints to the accepted prefix."""
+        all_hashes = operation.hash_value
+        if operation.sidecar_hash_values is not None:
+            # Device-resident FULL pages can be trimmed without moving the tail.
+            all_hashes = operation.sidecar_hash_values
+            kv_hit_pages = operation.sidecar_hit_pages
+        for transfer in operation.pool_transfers or ():
+            if (
+                transfer.indices_from_pool == PoolName.KV
+                or transfer.hit_policy != PoolHitPolicy.TRAILING_PAGES
+            ):
                 continue
             trailing_n = len(transfer.keys) if transfer.keys else 1
             transfer.keys = all_hashes[max(0, kv_hit_pages - trailing_n) : kv_hit_pages]
@@ -2968,7 +2955,7 @@ class HybridCacheController(BaseHiCacheController):
         return extra_pools
 
     def _reduce_prefetch_ack(self, ack: PrefetchAck) -> None:
-        if getattr(ack.operation, "dcp_node_aborted", False):
+        if ack.operation.dcp_node_aborted:
             ack.operation.ack_releases_incomplete_host_indices = False
             ack.operation.pool_transfers_done = False
             return
@@ -3000,12 +2987,12 @@ class HybridCacheController(BaseHiCacheController):
                 if ack is None:
                     continue
                 self._reduce_prefetch_ack(ack)
-                if getattr(ack.operation, "dcp_node_aborted", False):
+                if ack.operation.dcp_node_aborted:
                     # Unsynchronized completion ACK from prefetch_io_aux_func's
                     # finally block: drop it so shared memfd pages stay pinned
                     # while shutdown completes.
                     continue
-                if not getattr(ack.operation, "is_pp_broadcast", False):
+                if not ack.operation.is_pp_broadcast:
                     self.ack_prefetch_queue.put(ack)
                     continue
 

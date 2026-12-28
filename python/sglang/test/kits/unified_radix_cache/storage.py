@@ -422,7 +422,7 @@ class UnifiedRadixCacheStorageFixtures(UnifiedRadixCacheFixtures):
         with mock.patch.object(cons.swa_kv_pool_host, "alloc", return_value=None):
             self._pump_hicache_until(
                 cons,
-                lambda: bool(cons.buffer_pipeline.pending_hit_allocs),
+                lambda: req_id in cons.pending_hit_allocs,
                 "SWA-only hit was not parked on the staging shortfall",
             )
             self.assertEqual(

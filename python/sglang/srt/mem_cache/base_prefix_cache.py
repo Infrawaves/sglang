@@ -704,7 +704,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """
         raise NotImplementedError()
 
-    def check_hicache_events(self) -> Any:
+    def check_hicache_events(self, admit_new_prefetches: bool = True) -> Any:
         """
         Check HiCache related activities to update radix tree and synchronize across TP workers if needed
         """
