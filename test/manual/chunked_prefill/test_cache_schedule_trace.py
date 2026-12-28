@@ -233,6 +233,7 @@ def test_wire_field_counts_match_call_sites():
     files = [
         "observability/cache_schedule_trace.py",
         "managers/scheduler.py",
+        "managers/scheduler_components/request_receiver.py",
         "managers/cache_controller.py",
         "managers/schedule_policy.py",
         "disaggregation/prefill.py",

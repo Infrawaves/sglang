@@ -114,6 +114,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_hicache_storage = True
         self.chunked_req = None
         self.enable_overlap = False
+        self.enable_chunked_prefill_round_robin = False
         self.scheduler_stage_metrics = None
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None

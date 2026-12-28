@@ -25,7 +25,7 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -102,6 +102,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_memory,
     get_parallel,
     get_schedule,
 )
@@ -817,6 +818,23 @@ class SchedulerDisaggregationPrefillMixin:
             )
         return enabled
 
+    def _transfer_read_ahead(self: Scheduler) -> Optional[Callable[[], None]]:
+        if not envs.SGLANG_ENABLE_DISAGG_PREFILL_EARLY_INGEST.get():
+            return None
+        # Async HiCache requires PP1 buffer_only Mooncake without DP attention.
+        # Only the tokenizer socket owner can do local work during the TP MIN.
+        parallel = get_parallel()
+        if (
+            not get_memory().enable_hicache_async_prefetch
+            or parallel.num_dp_ranks != 1
+            or parallel.attn_cp_size != 1
+            or parallel.attn_tp_size <= 1
+            or parallel.attn_tp_rank != 0
+            or self.uocr_runtime is not None
+        ):
+            return None
+        return self.request_receiver.tokenizer_read_ahead()
+
     def _war_barrier_is_coarse(self: Scheduler) -> bool:
         # Same condition as Scheduler._apply_war_barrier's whole-forward fallback.
         if not self._war_barrier_enabled:
@@ -843,6 +861,7 @@ class SchedulerDisaggregationPrefillMixin:
             self._is_continuous_input_polling_enabled()
         )
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
+        read_ahead = self._transfer_read_ahead()
         self.result_queue = deque()
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         # True when intake repeats while the oldest batch result is unfinished.
@@ -952,7 +971,18 @@ class SchedulerDisaggregationPrefillMixin:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
 
-            self.process_disagg_prefill_transfer_queue()
+            # Only use the regular post-launch transfer poll. Never insert a
+            # poll for intake or get in front of a pending sampling launch.
+            if (
+                read_ahead is not None
+                and batch_result is not None
+                and batch_result.delay_sample_func is None
+                and not self.gracefully_exit
+                and not self._deferred_input_requests
+            ):
+                self.process_disagg_prefill_transfer_queue(read_ahead=read_ahead)
+            else:
+                self.process_disagg_prefill_transfer_queue()
 
             if war_barrier_pending:
                 self._apply_war_barrier()
@@ -1286,7 +1316,12 @@ class SchedulerDisaggregationPrefillMixin:
                 if hasattr(req.disagg_kv_sender, "abort"):
                     req.disagg_kv_sender.abort()
 
-    def poll_prefill_transfer_releasable(self: Scheduler, reqs: List[Req]):
+    def poll_prefill_transfer_releasable(
+        self: Scheduler,
+        reqs: List[Req],
+        *,
+        read_ahead: Optional[Callable[[], None]] = None,
+    ):
         """Poll terminal transfers only after source reads and GPU work drain.
 
         PP release-ID consensus uses this same gate, so an early Failed on one
@@ -1311,6 +1346,7 @@ class SchedulerDisaggregationPrefillMixin:
             [req.disagg_kv_sender for req in reqs],
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
+            read_ahead,
         )
 
         terminal_indices = [
@@ -1343,7 +1379,10 @@ class SchedulerDisaggregationPrefillMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_disagg_prefill_transfer_queue(
-        self: Scheduler, rids_to_check: Optional[Dict[str, bool]] = None
+        self: Scheduler,
+        rids_to_check: Optional[Dict[str, bool]] = None,
+        *,
+        read_ahead: Optional[Callable[[], None]] = None,
     ) -> List[Req]:
         """
         Poll the requests in the middle of transfer. If done, return the request.
@@ -1360,7 +1399,9 @@ class SchedulerDisaggregationPrefillMixin:
         # downgraded to Transferring until every rank agrees the source buffers
         # drained (lease + abort + no pending GPU result).
         transfer_queue = list(self.disagg_prefill_transfer_queue)
-        polls = self.poll_prefill_transfer_releasable(transfer_queue)
+        polls = self.poll_prefill_transfer_releasable(
+            transfer_queue, read_ahead=read_ahead
+        )
 
         undone_reqs: List[Req] = []
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue

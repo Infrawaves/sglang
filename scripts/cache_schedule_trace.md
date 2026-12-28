@@ -35,6 +35,13 @@ The converter produces `sceneB.jsonl` (metadata then monotonic-ordered events **
 
 `exists_start/end` wrap the storage backend lookup; assumed hits skip the lookup. `kv_read_done` and `aux_read_done` are **local host-side phase boundaries**; they may include failed/short reads, waits or skipped work, not pure network time. `ack_sync` records the reduced progress. `h2d_queued`, merged `h2d_submit` and `h2d_ack` are host observations, not GPU copy start/end. `run_batch CPU` is not GPU time. Use monotonic timestamps within a process. Wall times use a startup calibration; check host clock skew before comparing nodes. For PyTorch trace alignment use `baseTimeNanoseconds + ts * 1000` (Chrome timestamps in microseconds) and check `forward_id`.
 
+With `SGLANG_ENABLE_DISAGG_PREFILL_EARLY_INGEST=1`, PP1 async HiCache can
+stage one raw tokenizer frame on TP0 while the post-forward transfer MIN is
+pending. `transfer_read_ahead` records the frame size (zero on a missed read)
+and local receive duration in ns. A completed MIN skips the read. Decode,
+request broadcast and L3 submission still occur at regular intake. The event
+does not measure time saved or identify a request.
+
 ## Perturbation check
 
 Alternate matched waves with tracing disabled and enabled, without GPU profiling first. Compare request arrival spacing, hit lengths, batch membership, step sizes, prefetch wait, latency and completion time. A change in batching matters even if median latency barely changes. Record an additional short GPU sample only if needed; explicitly set `with_stack: false`, `record_shapes: false`, `detailed_annotations: false`, and omit `MEM`. No zero-overhead guarantee.

@@ -32,6 +32,7 @@ STAMP = struct.Struct("<Q")
 # Positional CPU integers on the hot path; field names applied offline.
 FIELDS = {
     "scheduler_received": "api_created_perf_ns scheduler_recv_perf_ns",
+    "transfer_read_ahead": "frame_bytes duration_ns",
     "exists_start": "",
     "exists_end": "pages",
     "poll_cut": "hits acks",

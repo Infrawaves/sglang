@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 import pickle
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -28,6 +29,7 @@ from sglang.srt.managers.io_struct import (
     MMInputsProcessError,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    decode_ipc_frame,
     sock_recv,
 )
 from sglang.srt.managers.mm_utils import (
@@ -39,6 +41,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     get_shm_exchange,
 )
+from sglang.srt.observability import cache_schedule_trace as cst
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_RECV_REQUESTS,
     SchedulerStageMetricsRecorder,
@@ -79,6 +82,46 @@ class SchedulerRequestReceiver:
     rust_server_mode: bool
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
+    # Logically still the head of the socket. Never dispatch or decode it
+    # outside regular intake, even for pause, abort or batched requests.
+    _tokenizer_head: list[zmq.Frame] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
+
+    def tokenizer_read_ahead(self) -> Optional[Callable[[], None]]:
+        """Select the ordinary synchronous ZMQ path once at loop entry."""
+        if (
+            self.rust_server_mode
+            or not isinstance(self.recv_from_tokenizer, zmq.Socket)
+            or self.scripted_scheduler_hook is not None
+            or self.recv_skipper is not None
+            or self.input_blocker is not None
+            or self.mm_receiver is not None
+            or self.max_recv_per_poll == 0
+        ):
+            return None
+        return self._stage_tokenizer_frame
+
+    def _stage_tokenizer_frame(self) -> None:
+        if self._tokenizer_head:
+            return
+        trace = cst.leader
+        if trace is not None:
+            start = time.monotonic_ns()
+        try:
+            frame = self.recv_from_tokenizer.recv(flags=zmq.NOBLOCK, copy=False)
+        except zmq.ZMQError:
+            # Match ordinary intake, including a socket closing at shutdown.
+            frame = None
+        else:
+            self._tokenizer_head.append(frame)
+        if trace is not None:
+            trace.record(
+                "transfer_read_ahead",
+                None,
+                len(frame) if frame is not None else 0,
+                time.monotonic_ns() - start,
+            )
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -143,6 +186,11 @@ class SchedulerRequestReceiver:
                         self.recv_from_tokenizer.drain(self.max_recv_per_poll)
                     )
                     return recv_reqs
+
+                # Count the staged frame against the same poll limit and
+                # still drain later arrivals before RPC / local aborts.
+                if self._tokenizer_head:
+                    recv_reqs.append(decode_ipc_frame(self._tokenizer_head.pop()))
 
                 while True:
                     try:

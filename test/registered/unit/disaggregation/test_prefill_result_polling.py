@@ -13,17 +13,19 @@ from unittest.mock import Mock, call, patch
 
 import torch
 import torch.distributed as dist
+import zmq
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
+from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, all_reduce_flags
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     ContinueGenerationReqInput,
     PauseGenerationReqInput,
     ShutdownReq,
     TokenizedGenerateReqInput,
+    sock_send,
 )
 from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import SchedulePolicy
@@ -35,6 +37,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
+)
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -137,6 +142,10 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     continue_generation = Scheduler.continue_generation
     increment_scheduler_iterations = Scheduler.increment_scheduler_iterations
     _on_step_processed = Scheduler._on_step_processed
+    reset_prefill_ready_seq_if_idle = Scheduler.reset_prefill_ready_seq_if_idle
+    enqueue_prefill_ready = Scheduler.enqueue_prefill_ready
+    enable_chunked_prefill_round_robin = False
+    suspended_prefill_queue = ()
 
     def __init__(
         self,
@@ -200,7 +209,8 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_async_d2h_copy = False
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            pop_bootstrapped=lambda: []
+            pop_bootstrapped=lambda: [],
+            kv_manager=Mock(spec=["mark_prefill_forward_synced"]),
         )
         self.ngram_embedding_manager = SimpleNamespace(
             prepare_for_forward=lambda batch, chunked_req: batch
@@ -397,6 +407,9 @@ def _rank_consensus_worker(rank, rendezvous):
         timeout=timedelta(seconds=20),
     )
     try:
+        cp = [dist.new_group([i]) for i in range(2)][rank]
+        for enabled in (False, True):
+            _check_transfer_read_ahead(rank, cp, enabled)
         scheduler = _Scheduler(
             [_batch(1), None, _batch(2)] + [None] * 6,
             {name: _result() for name in (1, 2)},
@@ -521,6 +534,198 @@ def _rank_consensus_worker(rank, rendezvous):
                     raise AssertionError("An unsubmitted copy was polled")
     finally:
         dist.destroy_process_group()
+
+
+@contextmanager
+def _tokenizer_pipe(limit=-1):
+    with (
+        zmq.Context() as ctx,
+        ctx.socket(zmq.PUSH) as sender,
+        ctx.socket(zmq.PULL) as tokenizer,
+        ctx.socket(zmq.PULL) as rpc,
+    ):
+        tokenizer.bind("inproc://early-prefill")
+        sender.connect("inproc://early-prefill")
+        receiver = SchedulerRequestReceiver(
+            recv_from_tokenizer=tokenizer,
+            recv_from_rpc=rpc,
+            max_recv_per_poll=limit,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=None,
+            server_args=None,
+            model_config=SimpleNamespace(is_multimodal=False),
+            get_last_batch=lambda: None,
+            stream_output=None,
+            rust_server_mode=False,
+        )
+
+        def send(value):
+            if isinstance(value, int):
+                req = _input(_batch(value))
+                req.bootstrap_room = value
+                value = req
+            sock_send(sender, value)
+
+        yield send, receiver
+
+
+def _check_transfer_read_ahead(rank, cp, enabled):
+    """Run a real TP MIN followed by normal intake on both Gloo ranks."""
+    group = dist.group.WORLD
+    parallel = SimpleNamespace(
+        attn_tp_rank=rank,
+        attn_cp_rank=0,
+        pp_rank=0,
+        attn_dp_enabled=False,
+        tp_size=2,
+        tp_group=SimpleNamespace(rank=rank, ranks=[0, 1], cpu_group=group),
+    )
+
+    class TransferScheduler(_Scheduler):
+        process_disagg_prefill_transfer_queue = (
+            SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue
+        )
+
+        def run_batch(self, batch):
+            result = super().run_batch(batch)
+            if rank == 0 and batch.forward_iter == 1:
+                send(2)
+            return result
+
+    with (
+        _tokenizer_pipe() as (send, receiver),
+        patch(
+            "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+            return_value=parallel,
+        ),
+        envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(False),
+        envs.SGLANG_ENABLE_DISAGG_PREFILL_EARLY_INGEST.override(enabled),
+        patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reductions,
+        patch.object(dist, "broadcast", wraps=dist.broadcast) as broadcasts,
+    ):
+        scheduler = TransferScheduler(
+            [_batch(1), _batch(2)], {1: _result(), 2: _result(delayed=True)}, {}
+        )
+        scheduler.request_receiver = receiver
+        scheduler.attn_tp_cpu_group = group
+        scheduler.attn_cp_cpu_group = cp
+        scheduler.output_streamer = Mock(spec=["stream_output"])
+        req = _batch(3).reqs[0]
+        req.disagg_kv_sender = SimpleNamespace(
+            poll=lambda: KVPoll.Success if rank == 0 else KVPoll.Transferring
+        )
+        # Processing the first result adds its own transfer to the second poll.
+        first = scheduler.batches[1].reqs[0]
+        first.disagg_kv_sender = SimpleNamespace(poll=lambda: KVPoll.Transferring)
+        scheduler.disagg_prefill_transfer_queue = _sending([req])
+        if rank == 0:
+            send(1)
+        _run_loop(
+            scheduler,
+            enabled=False,
+            tp_size=2,
+            ranks={"world_rank": rank},
+            enable_hierarchical_cache=True,
+            hicache_host_memory_mode="buffer_only",
+            hicache_storage_backend="mooncake",
+            disaggregation_mode="prefill",
+            enable_hicache_async_prefetch=True,
+        )
+        assert [a for a in scheduler.actions if a[1] in ("dispatch", "launch")] == [
+            (0, "dispatch", "1"),
+            (0, "launch", 1),
+            (1, "dispatch", "2"),
+            (1, "launch", 2),
+        ], scheduler.actions
+        assert list(scheduler.disagg_prefill_transfer_queue) == [req, first]
+        # Two int32 transfer votes and two normal length/payload broadcasts.
+        # The delayed sampling step must still use a blocking transfer vote.
+        assert broadcasts.call_count == 4, broadcasts.call_args_list
+        assert reductions.call_count == 2, reductions.call_args_list
+        for i, vote in enumerate(reductions.call_args_list):
+            assert vote.kwargs["group"] is group
+            assert vote.kwargs["op"] == dist.ReduceOp.MIN
+            assert vote.args[0].dtype == torch.int32
+            assert vote.args[0].tolist() == [KVPoll.Transferring] * (i + 1)
+            assert vote.kwargs.get("async_op", False) == (
+                enabled and rank == 0 and i == 0
+            )
+
+
+class TestTransferReadAhead(CustomTestCase):
+    def test_no_transfer_or_single_rank_leaves_input_on_socket(self):
+        with (
+            _tokenizer_pipe() as (send, receiver),
+            published_topology(),
+            patch.object(dist, "get_world_size", return_value=1),
+        ):
+            send(1)
+            for states in ([], [KVPoll.Transferring]):
+                result = all_reduce_flags(
+                    states,
+                    object(),
+                    dist.ReduceOp.MIN,
+                    during_reduce=receiver.tokenizer_read_ahead(),
+                )
+                self.assertEqual(result, states)
+                self.assertTrue(receiver.recv_from_tokenizer.poll(0, zmq.POLLIN))
+            self.assertEqual([r.rid for r in receiver.recv_requests()], ["1"])
+
+    def test_staged_input_counts_toward_limit_and_preserves_control_order(self):
+        for pickle_ipc in (False, True):
+            with (
+                self.subTest(pickle_ipc=pickle_ipc),
+                published_topology(),
+                patch("sglang.srt.managers.io_struct._USE_PICKLE_IPC", pickle_ipc),
+                _tokenizer_pipe(limit=2) as (send, receiver),
+            ):
+                read_ahead = receiver.tokenizer_read_ahead()
+                read_ahead()  # Empty socket.
+                send(1)
+                send(PauseGenerationReqInput(mode="in_place"))
+                read_ahead()
+                read_ahead()
+                self.assertEqual(len(receiver._tokenizer_head), 1)
+                self.assertIsInstance(receiver._tokenizer_head[0], zmq.Frame)
+                send(2)
+                first, pause = receiver.recv_requests()
+                self.assertEqual(first.rid, "1")
+                self.assertIsInstance(pause, PauseGenerationReqInput)
+                self.assertEqual([r.rid for r in receiver.recv_requests()], ["2"])
+                self.assertEqual(receiver.recv_requests(), [])
+
+    def test_wait_before_reading_min_even_on_failure_or_fast_completion(self):
+        for completed, error in ((False, False), (False, True), (True, False)):
+            events = []
+
+            def reduce(tensor, op, group, async_op):
+                def wait():
+                    events.append("wait")
+                    tensor.fill_(KVPoll.Transferring)
+
+                return SimpleNamespace(is_completed=lambda: completed, wait=wait)
+
+            def intake():
+                events.append("read")
+                if error:
+                    raise RuntimeError("receive failed")
+
+            with (
+                self.subTest(completed=completed, error=error),
+                patch.object(dist, "get_world_size", return_value=2),
+                patch.object(dist, "all_reduce", side_effect=reduce),
+                (
+                    self.assertRaisesRegex(RuntimeError, "receive failed")
+                    if error
+                    else nullcontext()
+                ),
+            ):
+                polls = all_reduce_flags(
+                    [KVPoll.Success], object(), dist.ReduceOp.MIN, during_reduce=intake
+                )
+                self.assertEqual(polls, [KVPoll.Transferring])
+            self.assertEqual(events, ["wait"] if completed else ["read", "wait"])
 
 
 class TestPrefillResultPolling(CustomTestCase):

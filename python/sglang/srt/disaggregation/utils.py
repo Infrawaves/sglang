@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
+    Callable,
     Iterable,
     List,
     Literal,
@@ -306,7 +307,11 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
 
 
 def all_reduce_flags(
-    flags: List[int], group: dist.ProcessGroup, op: dist.ReduceOp
+    flags: List[int],
+    group: dist.ProcessGroup,
+    op: dist.ReduceOp,
+    *,
+    during_reduce: Optional[Callable[[], None]] = None,
 ) -> List[int]:
     """Reduce one small int per entry across `group`; every rank must pass the
     same number of entries in the same order. Empty or single-rank: unchanged."""
@@ -314,7 +319,17 @@ def all_reduce_flags(
         return flags
 
     tensor_to_reduce = torch.tensor(flags, dtype=torch.int32, device="cpu")
-    dist.all_reduce(tensor_to_reduce, op=op, group=group)
+    if during_reduce is None:
+        dist.all_reduce(tensor_to_reduce, op=op, group=group)
+    else:
+        # Only the local wait changes. All peers submit the same collective
+        # and must finish it before reading the tensor or starting CP consensus.
+        work = dist.all_reduce(tensor_to_reduce, op=op, group=group, async_op=True)
+        try:
+            if not work.is_completed():
+                during_reduce()
+        finally:
+            work.wait()
     return tensor_to_reduce.tolist()
 
 
@@ -342,10 +357,16 @@ def poll_and_all_reduce_attn_cp_tp_group(
     pollers,
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
+    during_tp_reduce: Optional[Callable[[], None]] = None,
 ):
     # First sync across attn-tp ranks so all TP participants for a given (dp, cp)
     # shard observe the same status transitions.
-    polls = poll_and_all_reduce(pollers, attn_tp_cpu_group)
+    polls = all_reduce_flags(
+        _poll_with_failure_injection(pollers),
+        attn_tp_cpu_group,
+        dist.ReduceOp.MIN,
+        during_reduce=during_tp_reduce,
+    )
 
     # Then sync across attn-cp ranks, so all TPxCP participants in one DP shard
     # converge to the same global status.

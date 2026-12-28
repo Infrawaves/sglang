@@ -2880,7 +2880,7 @@ def msgpack_encode(obj: Any) -> bytes:
     return _msgpack_encoder.encode(_maybe_wrap_pickle(obj))
 
 
-def msgpack_decode(data: bytes) -> Any:
+def msgpack_decode(data: Union[bytes, memoryview]) -> Any:
     return _maybe_unwrap_pickle(_msgpack_decoder.decode(data))
 
 
@@ -2890,6 +2890,13 @@ def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0):
         return socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
 
     return socket.send(msgpack_encode(obj), flags=flags)
+
+
+def decode_ipc_frame(frame: zmq.Frame) -> Any:
+    """Decode a frame already received from a synchronous IPC socket."""
+    if _USE_PICKLE_IPC:
+        return pickle.loads(frame.buffer)
+    return msgpack_decode(frame.buffer)
 
 
 def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:
