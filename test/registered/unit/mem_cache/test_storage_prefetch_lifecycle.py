@@ -27,6 +27,9 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
+from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
+    StorageExistenceCache,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageFailureInjector,
     PoolHitPolicy,
@@ -1372,6 +1375,40 @@ class TestKDANodeAggregatedRead(CustomTestCase):
         ctrl.storage_backend.batch_get_v2.assert_not_called()
         self.assertEqual(pool_hits, {})
         self.assertEqual(operation.skip_reason, "kv_short")
+
+    def test_kv_short_read_invalidates_target_mamba_checkpoint(self):
+        """A KV short read must clear the checkpoint at the planned endpoint."""
+        cache, _, _ = _staged_fixture()
+        cache.storage_existence_cache = StorageExistenceCache()
+        cache._retire_ongoing_prefetch = Mock()
+        beliefs = cache.storage_existence_cache.pool(PoolName.MAMBA)
+        beliefs.add(["h1", "h2"])
+
+        ctrl, operation = self._setup()
+        ctrl.page_size = cache.page_size
+        ctrl.mem_pool_host.anchor_entry = SimpleNamespace(host_pool=SimpleNamespace())
+        ctrl.mem_pool_host.alloc = torch.arange
+        mamba = operation.pool_transfers[0]
+        mamba.host_indices = None
+        op = PrefetchOperation(_REQ, list(range(6)), pool_transfers=[mamba])
+        op.hash_value = ["h0", "h1", "h2"]
+        op.storage_hit_count = 6
+        ctrl.trim_prefetch_full_head(op, ctrl.page_size)
+        op.host_indices = ctrl.alloc_prefetch_host_buffers(op, op.storage_hit_count)
+        mamba.host_indices = torch.tensor([3])
+
+        with _FakeNodeCollectives() as node:
+            ctrl._page_transfer_sidecar(op, 1)
+        self.assertEqual([c[2] for c in node.calls], [[-1, 0]])
+        op.completed_tokens = ctrl.page_size
+        op.pool_transfers_done = True
+        self.assertFalse(
+            cache._check_hybrid_prefetch_result(
+                _REQ, op, op.hash_value, op.host_indices
+            )
+        )
+        self.assertFalse(beliefs.contains("h2"))
+        self.assertTrue(beliefs.contains("h1"))
 
     def test_failed_preparation_still_joins_the_exchange_as_a_skip(self):
         """An error before the exchange must not drop this rank's collective,
