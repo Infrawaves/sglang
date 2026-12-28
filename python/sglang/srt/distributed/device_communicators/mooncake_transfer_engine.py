@@ -126,6 +126,7 @@ class MooncakeTransferEngine:
             ) from e
 
         self.engine = TransferEngine()
+        self.pd_registration_failed = False
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,

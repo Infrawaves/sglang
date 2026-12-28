@@ -8,7 +8,7 @@ import os
 import platform
 import sys
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -31,12 +31,16 @@ class HostModules:
 
     def __init__(self):
         self.memory = SimpleNamespace(
+            enable_mla_hicache_per_node=False,
+            enable_kda_hicache_node_aggregate=False,
+            hicache_draft_node_merge=False,
             hicache_storage_backend="mooncake",
             hicache_host_memory_mode="buffer_only",
             hicache_storage_backend_extra_config='{"extra_backend_tag":"isolated"}',
         )
         self.disagg = SimpleNamespace(disaggregation_mode="prefill")
         self.original = object()
+        self.prefault = load_file("prefault", "mem_cache/storage/mmap/prefault.py")
         self.modules = {
             "sglang.srt.environ": load_file("environment", "environ.py"),
             "sglang.srt.utils": SimpleNamespace(is_hip=lambda: False),
@@ -51,8 +55,10 @@ class HostModules:
         with patch.dict(sys.modules, self.modules):
             self.mm = load_file("allocator", "mem_cache/storage/mmap/mmap_allocator.py")
             self.modules["sglang.srt.mem_cache.storage.mmap"] = self.mm
+            self.modules["sglang.srt.mem_cache.storage.mmap.mmap_allocator"] = self.mm
             with patch.dict(sys.modules, self.modules):
                 self.common = load_file("host", "mem_cache/pool_host/common.py")
+                self.modules["sglang.srt.mem_cache.pool_host.common"] = self.common
 
     def allocator(self):
         with patch.dict(sys.modules, self.modules):
@@ -114,6 +120,47 @@ class TestHostPrefault(unittest.TestCase):
                     self.assertEqual(
                         hint, mm._MADV_NOHUGEPAGE if private else mm._MADV_HUGEPAGE
                     )
+
+    def test_reservations_require_private_pools_and_known_budget(self):
+        """A shared pool must not coexist with an unclaimable private reservation."""
+        pre = self.host.prefault
+        budget = Mock(return_value=2 * mmap.PAGESIZE)
+        self.host.modules["sglang.srt.mem_cache.pool_host.base"] = SimpleNamespace(
+            host_memory_budget_bytes=budget, host_memory_budget_scope=nullcontext
+        )
+        with (
+            ExitStack() as startup,
+            patch.dict(sys.modules, self.host.modules),
+            patch.object(
+                self.host.mm,
+                "_mmap_private_parallel_prefaulted",
+                side_effect=lambda n, *a, **kw: mmap.mmap(-1, n),
+            ) as allocate,
+        ):
+
+            def reserve():
+                return pre.maybe_start_prefault(
+                    startup=startup, plan=[128], memory=self.host.memory
+                )
+
+            for flag in (
+                "enable_mla_hicache_per_node",
+                "enable_kda_hicache_node_aggregate",
+                "hicache_draft_node_merge",
+            ):
+                with (
+                    self.subTest(flag=flag),
+                    patch.object(self.host.memory, flag, True),
+                ):
+                    self.assertFalse(reserve())
+                    self.assertIsNone(pre.take_mapping(mmap.PAGESIZE))
+            budget.side_effect = RuntimeError("cgroup unavailable")
+            self.assertFalse(reserve())
+            allocate.assert_not_called()
+            budget.side_effect = None
+            self.assertTrue(reserve())
+            with pre.take_mapping(mmap.PAGESIZE) as mapping:
+                self.assertEqual(len(mapping), mmap.PAGESIZE)
 
     def test_safe_route(self):
         self.assertEqual(self.host.allocator().private_threads, 2)
@@ -199,6 +246,7 @@ class TestHostPrefault(unittest.TestCase):
             fallback.assert_called_once()
             self.assertEqual(t.shape, (65, 19))
             self.assertTrue(t.is_contiguous())
+            self.assertEqual(t._sglang_host_mapping, "shared_anon")
 
     def test_original_registration_and_unlock_order(self):
         host = self.host.common

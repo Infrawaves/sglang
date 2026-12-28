@@ -27,7 +27,7 @@ class TestPreregistration(unittest.TestCase):
             state_data_ptrs=[[10, 40], [50, 60]],
             state_data_lens=[[2, 4], [6, 0]],
         )
-        self.engine = Mock()
+        self.engine = Mock(pd_registration_failed=False)
         self.engine.batch_register.return_value = 0
         self.engine.batch_deregister.return_value = 0
         self.bind = Mock()
@@ -88,6 +88,8 @@ class TestPreregistration(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "registration failed"):
             with self.attempt() as pending:
                 pending.finish(self.engine, self.args)
+        with self.assertRaisesRegex(RuntimeError, "restart required"):
+            reg.register_pd_regions(self.engine, reg.registerable_regions(self.args))
         self.engine.batch_register.assert_called_once()
         self.engine.batch_deregister.assert_not_called()
 

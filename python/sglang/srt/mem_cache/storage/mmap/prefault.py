@@ -76,3 +76,53 @@ def prefault_scope(sizes, budget, allocate):
         finally:
             _current.reset(token)
             reservations.close()
+
+
+def maybe_start_prefault(*, startup, plan, memory) -> bool:
+    """Enter both scopes together, or leave ordinary pool sizing untouched."""
+    if (
+        memory.enable_mla_hicache_per_node
+        or memory.enable_kda_hicache_node_aggregate
+        or memory.hicache_draft_node_merge
+    ):
+        # Node-shared pools bypass take_mapping() and would coexist with
+        # private reservations charged against the same budget snapshot.
+        logger.warning("Skipping HiCache prefault for node-shared host pools")
+        return False
+
+    from mmap import PAGESIZE
+
+    from sglang.srt.mem_cache.pool_host.base import (
+        host_memory_budget_bytes,
+        host_memory_budget_scope,
+    )
+    from sglang.srt.mem_cache.pool_host.common import _mooncake_private_threads
+    from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
+        _mmap_private_parallel_prefaulted,
+    )
+
+    threads = _mooncake_private_threads()
+    if not threads:
+        return False
+    sizes = [int(s) for s in plan]
+    if any(s <= 0 for s in sizes):
+        raise ValueError("HiCache prefault sizes must be positive")
+    sizes = [(s + PAGESIZE - 1) // PAGESIZE * PAGESIZE for s in sizes]
+    try:
+        budget = host_memory_budget_bytes(auto_size=True)
+    except RuntimeError as exc:
+        # The real pools still enforce their explicit-size or auto-size policy.
+        logger.warning("Skipping HiCache prefault: %s", exc)
+        return False
+    if sum(sizes) > budget:
+        logger.warning("HiCache prefault plan exceeds rank budget; skipping")
+        return False
+    startup.enter_context(host_memory_budget_scope(budget))
+    startup.enter_context(
+        prefault_scope(
+            sizes,
+            budget,
+            lambda n: _mmap_private_parallel_prefaulted(n, threads, touch_pages=True),
+        )
+    )
+    return True

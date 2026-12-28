@@ -256,9 +256,11 @@ def alloc_mmap(
         else:
             try:
                 array = _alloc_hugepage(n_bytes, alloc_bytes, extra_flags)
-                return torch.frombuffer(
+                tensor = torch.frombuffer(
                     array, dtype=dtype, count=math.prod(dims)
                 ).reshape(dims)
+                tensor._sglang_host_mapping = "shared_hugetlb"
+                return tensor
             except OSError as e:
                 logger.error(
                     "Hugepage mmap via libc failed (%s); falling back to plain mmap. "
@@ -290,9 +292,11 @@ def alloc_mmap(
                 mm = _mmap_private_parallel_prefaulted(
                     alloc_bytes, num_threads, touch_pages=private_threads is not None
                 )
-            return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(
+            tensor = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(
                 dims
             )
+            tensor._sglang_host_mapping = "private_anon"
+            return tensor
         except OSError as e:
             logger.error(
                 "Parallel private host allocation failed (%s); falling back to the "
@@ -300,7 +304,9 @@ def alloc_mmap(
                 e,
             )
     mm = _mmap_prefaulted(-1, alloc_bytes, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
-    return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
+    tensor = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
+    tensor._sglang_host_mapping = "shared_anon"
+    return tensor
 
 
 def map_shm(

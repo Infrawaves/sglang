@@ -531,10 +531,11 @@ def alloc_with_host_register(
 
         p = get_parallel()
         logger.info(
-            "[seed-pp2] host rank=%d bytes=%d allocator=%s alloc_s=%.4f pin_s=%.4f locked=%d",
+            "[seed-pp2] host rank=%d bytes=%d allocator=%s mapping=%s alloc_s=%.4f pin_s=%.4f locked=%d",
             p.pp_rank * p.tp_size + p.tp_rank,
             buffer.numel() * buffer.element_size(),
             type(allocator).__name__,
+            getattr(buffer, "_sglang_host_mapping", "unknown"),
             allocated - start,
             time.perf_counter() - allocated,
             int(getattr(buffer, _HOST_LOCKED_RANGE_ATTR, None) is not None),

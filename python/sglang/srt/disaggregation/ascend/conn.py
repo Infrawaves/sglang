@@ -94,6 +94,8 @@ def _build_page_interleaved_dcp_plan(
 
 
 class AscendKVManager(MooncakeKVManager):
+    defer_bootstrap_registration = False
+
     def __init__(
         self,
         args,
@@ -127,6 +129,10 @@ class AscendKVManager(MooncakeKVManager):
             npu_id=self.kv_args.gpu_id,
             disaggregation_mode=self.disaggregation_mode,
         )
+
+    def _register_staging_memory(self, ptr: int, size: int) -> None:
+        # Ascend's transfer engine does not return Mooncake status codes.
+        self.engine.batch_register([ptr], [size])
 
     def register_buffer_to_engine(self):
         # MemFabric aligns registered buffers to 2 MiB. Register everything in

@@ -6,6 +6,8 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.environ import envs
@@ -176,6 +178,122 @@ class TestRegisterToBootstrap(CustomTestCase):
         self.assertNotIn("0.0.0.0", url_used)
         self.assertIn("127.0.0.1", url_used)
 
+    def test_mooncake_route_requires_registered_buffers(self):
+        """A failed GPU/metadata handoff must not advertise an unusable endpoint."""
+        from sglang.srt.disaggregation.common import conn as common
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.disaggregation.mooncake import conn as mooncake
+        from sglang.srt.disaggregation.mooncake.preregister import preregister
+
+        args = SimpleNamespace(
+            kv_data_ptrs=[10],
+            kv_data_lens=[4096],
+            kv_item_lens=[16],
+            aux_data_ptrs=[20],
+            aux_data_lens=[128],
+            state_data_ptrs=[],
+            state_data_lens=[],
+            state_item_lens=[],
+            state_types=[],
+            kv_cache_dtype_str="auto",
+            kv_layout=None,
+            system_dp_rank=0,
+            engine_rank=0,
+            pp_rank=0,
+            num_draft_entries=0,
+            page_size=16,
+        )
+        mgr = mooncake.MooncakeKVManager
+        events = []
+        with (
+            get_parallel().override(
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dcp_rank=0,
+                attn_dp_rank=0,
+                pp_group=None,
+            ),
+            envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.override(0),
+            envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.override(False),
+            envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
+            envs.SGLANG_K31_SEED_PP2.override(False),
+            envs.SGLANG_K31_DUMMY_PP2.override(False),
+            patch.object(common.zmq, "Context"),
+            patch.object(common, "get_local_ip_auto", return_value="127.0.0.1"),
+            patch.object(
+                common, "get_zmq_socket_on_host", return_value=(4321, MagicMock())
+            ),
+            patch.object(mooncake, "get_mooncake_transfer_engine") as get_engine,
+            patch.object(
+                mgr,
+                "start_prefill_thread",
+                side_effect=lambda: events.append("receive"),
+            ),
+            patch.object(common.requests, "put") as put,
+        ):
+
+            def publish(*args, **kwargs):
+                events.append("publish")
+                return SimpleNamespace(status_code=200)
+
+            put.side_effect = publish
+            for early, results in [
+                (False, [-1]),
+                (True, [-1]),
+                (True, [0, -1]),
+                (True, [0, 0]),
+                (False, [0]),
+            ]:
+                with self.subTest(early=early, results=results):
+                    events.clear()
+                    engine = MagicMock(pd_registration_failed=False)
+                    get_engine.return_value = engine
+                    engine.batch_deregister.return_value = 0
+                    codes = iter(results)
+
+                    def register(ptrs, sizes):
+                        events.append(tuple(ptrs))
+                        return next(codes)
+
+                    engine.batch_register.side_effect = register
+                    scope = (
+                        preregister(engine, args, 0, lambda _: None)
+                        if early
+                        else nullcontext()
+                    )
+                    failed = results[-1] != 0
+                    outcome = (
+                        self.assertRaisesRegex(RuntimeError, "registration failed")
+                        if failed
+                        else nullcontext()
+                    )
+                    with outcome, scope as pending:
+                        manager = mgr(
+                            args,
+                            DisaggregationMode.PREFILL,
+                            None,
+                            preregistration=pending,
+                        )
+                        manager.teardown()
+                    batches = [(10,), (20,)] if early else [(10, 20)]
+                    self.assertEqual(
+                        events,
+                        batches[: len(results)]
+                        + ([] if failed else ["receive", "publish"]),
+                    )
+
+    def test_mooncake_bootstrap_retries_exhausted(self):
+        """An unpublished Mooncake worker must not report successful startup."""
+        manager = self._make_manager()
+        manager.defer_bootstrap_registration = True
+        with (
+            patch("sglang.srt.disaggregation.common.conn.time.sleep"),
+            patch("sglang.srt.disaggregation.common.conn.requests.put") as put,
+            self.assertRaisesRegex(RuntimeError, "failed to register to bootstrap"),
+        ):
+            put.return_value.status_code = 503
+            manager.register_to_bootstrap()
+
     def _make_manager(self, dist_init_addr=None):
         """Create a lightweight mock manager that has the attributes needed
         by register_to_bootstrap, without going through CommonKVManager.__init__
@@ -192,6 +310,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         )
 
         # Set attributes that register_to_bootstrap reads
+        mgr.defer_bootstrap_registration = False
         mgr.dist_init_addr = dist_init_addr
         mgr.bootstrap_host = "127.0.0.1"
         mgr.bootstrap_port = 8765

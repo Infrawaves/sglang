@@ -1,6 +1,8 @@
 import argparse
+import logging
 
 from sglang.cli.utils import get_git_commit_hash
+from sglang.srt.environ import envs
 from sglang.version import __version__
 
 
@@ -9,37 +11,59 @@ def version(args, extra_argv):
     print(f"git revision: {get_git_commit_hash()[:7]}")
 
 
-def _load_serve(argv):
+def _should_overlap_cuda_init(argv):
     # For a dedicated CUDA launch with fixed device visibility, overlap
     # driver enumeration with Python imports before the engine spawns workers.
     import os
 
-    if os.environ.get("SGLANG_K31_CUDA_INIT_OVERLAP") != "1":
-        from sglang.cli.serve import serve
-
-        return serve
-
-    def has(option, value):
-        return f"{option}={value}" in argv or any(
-            argv[i : i + 2] == [option, value] for i in range(len(argv) - 1)
-        )
-
-    seed_reader = (
-        os.environ.get("SGLANG_K31_SEED_PP2") == "1"
-        and has("--load-format", "remote_instance")
-        and has("--remote-instance-weight-loader-backend", "transfer_engine")
-        and has("--disaggregation-mode", "prefill")
-        and has("--pp-size", "2")
-        and has("--nnodes", "2")
-        and has("--tp-size", "8")
-    )
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if (
-        not os.environ.get("CUDA_VISIBLE_DEVICES")
-        or not has("--model-type", "llm")
+        not envs.SGLANG_K31_CUDA_INIT_OVERLAP.get()
+        or mask.split(",", 1)[0].strip() in ("", "-1")
         or "--help" in argv
         or "-h" in argv
-        or not (has("--load-format", "dummy") or seed_reader)
     ):
+        return False
+
+    # Parse only launch selectors, leaving validation to the actual backend.
+    parser = argparse.ArgumentParser(
+        add_help=False, allow_abbrev=False, exit_on_error=False
+    )
+    for name in (
+        "model-type",
+        "device",
+        "load-format",
+        "disaggregation-mode",
+        "pp-size",
+        "nnodes",
+        "tp-size",
+        "remote-instance-weight-loader-backend",
+        "config",
+    ):
+        parser.add_argument(f"--{name}")
+    try:
+        options, _ = parser.parse_known_args(argv)
+    except argparse.ArgumentError:
+        return False
+
+    seed_reader = (
+        envs.SGLANG_K31_SEED_PP2.get()
+        and options.load_format == "remote_instance"
+        and options.remote_instance_weight_loader_backend == "transfer_engine"
+        and options.disaggregation_mode == "prefill"
+        and options.pp_size == options.nnodes == "2"
+        and options.tp_size == "8"
+    )
+    return (
+        options.config is None
+        and options.device in (None, "cuda")
+        and options.model_type == "llm"
+        and (options.load_format == "dummy" or seed_reader)
+    )
+
+
+def _load_serve(argv):
+    if not _should_overlap_cuda_init(argv):
         from sglang.cli.serve import serve
 
         return serve
@@ -64,7 +88,13 @@ def _load_serve(argv):
         initialized = worker.submit(initialize)
         from sglang.cli.serve import serve
 
-        initialized.result()
+        try:
+            initialized.result()
+        except (OSError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning(
+                "Skipping early CUDA initialization; using normal device startup: %s",
+                exc,
+            )
     return serve
 
 

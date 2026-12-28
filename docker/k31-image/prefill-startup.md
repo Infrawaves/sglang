@@ -1,6 +1,10 @@
 # K3.1 prefill startup
 
-All of these optimizations are opt-in. Keep the image, host memory ratios, graph shapes,
+The performance options are opt-in. Mooncake PD always checks registration status and
+publishes the prefill route only after registration and receiver startup. If a batch
+fails, restart the worker rather than retrying on the same engine.
+
+Keep the image, host memory ratios, graph shapes,
 warmups and cache state fixed when comparing runs. Record the time from the earlier
 container start to the leader's Ready log and verify HTTP readiness separately.
 
@@ -21,6 +25,9 @@ Private mappings cannot be shared with standalone clients. External Mooncake con
 SSD offload, SPDK and explicit huge pages retain the original allocator. Prefault requires the
 private allocator. The scheduler checks the per-rank memory budget before allocating. On an
 extent mismatch it discards unused reservations and allocates using the real dimensions.
+Node-shared MLA, KDA node aggregation and draft node merge skip reservations. If the
+cgroup budget cannot be established, only the speculative reservation is skipped;
+normal sizing rules still apply.
 
 ## Two-stage calibration
 
@@ -33,8 +40,10 @@ weight loading. Choose exactly one startup mode.
 - `SGLANG_K31_DUMMY_PP2=1` is for isolated `--load-format dummy` runs without a
   Seed endpoint or Seed publishing. Dummy timings do not include real weight transfer.
 
-With either mode, fixed pools can register as soon as their addresses are final. Resizable
-pools register after capture. Leave the PP1 size list empty. To calibrate a real reader,
+With either mode, fixed pools can register during attention initialization. Their GPU
+registration finishes before graph capture to avoid concurrent CUDA calls. CPU prefault
+can continue during capture. Resizable pools register after capture. Leave the PP1 size
+list empty. To calibrate a real reader,
 first disable preregistration and private allocation, leave both size hints unset, and
 collect one complete startup log per stage. Keep the PP/TP prefixes.
 
@@ -54,6 +63,12 @@ model, parallelism, partition or capacity changes.
 python3 test/manual/k31_seed_report.py candidate0.log candidate1.log --mode candidate --baseline control.json
 python3 test/manual/k31_seed_report.py planned0.log planned1.log --mode planned --baseline control.json
 ```
+
+Use fresh logs and a fresh control JSON. Each host allocation must report the actual
+mapping: `mooncake_native` for control and `private_anon` for candidate/planned. The
+per-rank `pd_s` is registration work (synchronous batch or `gpu_s + remaining_s`), not
+elapsed startup time. `before_capture_wait_s`, `before_pin_wait_s` and `join_s` are
+main-thread waits; do not add them to registration work. Compare HTTP readiness separately.
 
 ## Independent options
 

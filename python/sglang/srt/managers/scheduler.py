@@ -522,6 +522,7 @@ class Scheduler(
     # Class-level default so a scheduler built without init_chunked_prefill
     # registers no round-robin lists.
     enable_chunked_prefill_round_robin: bool = False
+    _startup_stack: ExitStack | None = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
 
     def __init__(
@@ -621,6 +622,11 @@ class Scheduler(
         # so patching them afterwards is a no-op.
         maybe_revert_pr_fix()
 
+        self.maybe_init_pp2_startup()
+        self.init_worker_and_cache(port_args)
+        self._init_scheduler_tail()
+
+    def maybe_init_pp2_startup(self):
         self._pp2_startup_rank = None
         self._pp2_host_plan = ()
         seed_pp2 = envs.SGLANG_K31_SEED_PP2.get()
@@ -651,30 +657,29 @@ class Scheduler(
                 get_model().load_format,
             )
 
-        # Launch a model worker and draft model worker if using speculative decoding
+    def init_worker_and_cache(self, port_args):
+        # Keep the no-argument worker hook. Its early allocations must outlive
+        # graph capture and stay owned until the cache and PD manager take over.
         with ExitStack() as startup:
-            self.init_model_worker(startup)
+            self._startup_stack = startup
+            self._early_pd = None
+            self._host_prefault_active = False
+            try:
+                self.init_model_worker()
+            finally:
+                self._startup_stack = None
 
             if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
                 time.sleep(t)
 
-            # A resizable pool must wait until after capture. Fixed pools
-            # may already have registered before the first graph.
-            registration = (
-                nullcontext(self._early_pd)
-                if self._early_pd is not None
-                else self._maybe_preregister_pd()
-            )
-            with registration as preregistration:
-                if (
-                    preregistration is not None
-                    and self._early_pd is None
-                    and self._host_prefault_active
-                ):
-                    preregistration.wait_before_pinning()
-                self._init_cache_and_disaggregation(port_args, preregistration)
-        self._early_pd = None
-        self._init_scheduler_tail()
+            registration = self._early_pd
+            self._early_pd = None
+            if registration is None:
+                # Resizable pools only have stable addresses after capture.
+                registration = startup.enter_context(self._maybe_preregister_pd())
+                if registration is not None and self._host_prefault_active:
+                    registration.wait_before_pinning()
+            self._init_cache_and_disaggregation(port_args, registration)
 
     def _maybe_preregister_pd(self):
         if (
@@ -823,7 +828,10 @@ class Scheduler(
         self.maybe_init_rust_server(port_args)
 
         # Init prefill-decodedisaggregation
-        self.init_disaggregation(preregistration)
+        if preregistration is None:
+            self.init_disaggregation()
+        else:
+            self.init_disaggregation(preregistration=preregistration)
 
     def _init_scheduler_tail(self):
         self.maybe_init_disaggregation_pin_source()
@@ -1281,7 +1289,6 @@ class Scheduler(
             self.draft_worker.init_cuda_graphs()
 
     def _maybe_prefault_host(self, startup):
-        self._host_prefault_active = False
         plan = (
             self._pp2_host_plan
             if self._pp2_startup_rank is not None
@@ -1289,46 +1296,15 @@ class Scheduler(
         )
         if not plan or not self.enable_hierarchical_cache or self.enable_unified_memory:
             return
-        from mmap import PAGESIZE
-
-        from sglang.srt.mem_cache.pool_host.base import (
-            host_memory_budget_bytes,
-            host_memory_budget_scope,
-        )
-        from sglang.srt.mem_cache.pool_host.common import _mooncake_private_threads
-        from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
-            _mmap_private_parallel_prefaulted,
-        )
-        from sglang.srt.mem_cache.storage.mmap.prefault import prefault_scope
-
-        threads = _mooncake_private_threads()
-        if not threads or (
-            get_parallel().pp_size != 1 and self._pp2_startup_rank is None
-        ):
+        if get_parallel().pp_size != 1 and self._pp2_startup_rank is None:
             return
-        sizes = [int(s) for s in plan]
-        if any(s <= 0 for s in sizes):
-            raise ValueError("HiCache prefault sizes must be positive")
-        sizes = [(s + PAGESIZE - 1) // PAGESIZE * PAGESIZE for s in sizes]
-        budget = host_memory_budget_bytes(auto_size=True)
-        if sum(sizes) > budget:
-            logger.warning("HiCache prefault plan exceeds rank budget; skipping")
-            return
-        # Reserve against a single cgroup-aware snapshot. The consumers
-        # still book each actual pool size against this same budget.
-        startup.enter_context(host_memory_budget_scope(budget))
-        startup.enter_context(
-            prefault_scope(
-                sizes,
-                budget,
-                lambda n: _mmap_private_parallel_prefaulted(
-                    n, threads, touch_pages=True
-                ),
-            )
-        )
-        self._host_prefault_active = True
+        from sglang.srt.mem_cache.storage.mmap.prefault import maybe_start_prefault
 
-    def init_model_worker(self, startup):
+        self._host_prefault_active = maybe_start_prefault(
+            startup=startup, plan=plan, memory=get_memory()
+        )
+
+    def init_model_worker(self):
         # Load model weights.
         self.init_tp_model_worker()
         if get_model().is_startup_weight_load_overlap:
@@ -1347,16 +1323,20 @@ class Scheduler(
 
         # Only fixed pools are safe to register before CUDA graph capture.
         # Stage-local regions are verified again by the final KV manager.
-        self._early_pd = None
+        startup = self._startup_stack
         if (
-            self._pp2_startup_rank is not None
+            startup is not None
+            and self._pp2_startup_rank is not None
             and not self.tp_worker.model_runner.token_to_kv_pool.post_capture_active
         ):
             self._early_pd = startup.enter_context(self._maybe_preregister_pd())
         self.init_all_attention_backends()
-        self._maybe_prefault_host(startup)
-        if self._early_pd is not None:
-            self._early_pd.wait_before_pinning()
+        if startup is not None:
+            self._maybe_prefault_host(startup)
+            if self._early_pd is not None:
+                # Do not let device-bound registration issue CUDA calls during
+                # graph capture. Only CPU prefault runs across this boundary.
+                self._early_pd.wait_before_capture()
         self.init_all_cuda_graphs()
         model_runner = self.tp_worker.model_runner
         if model_runner.token_to_kv_pool.post_capture_active:
@@ -1979,8 +1959,7 @@ class Scheduler(
 
         # In rust-server mode the KV bootstrap server is already up before the
         # PrefillBootstrapQueue's KVManager below registers to it (synchronously;
-        # a failed registration only retries ~60s then logs, leaving every PD
-        # request unroutable): either the rust api listener serves the HTTP
+        # registration retries are bounded): either the rust api listener serves the HTTP
         # registry (maybe_init_rust_server runs before this method), or, for a
         # transfer backend with its own bootstrap server, the main process has
         # started that server (start_disagg_service_for_rust_server). Only the

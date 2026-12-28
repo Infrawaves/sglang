@@ -31,11 +31,19 @@ class TestEarlyDriverInit(unittest.TestCase):
             patch.dict(
                 os.environ,
                 {
-                    "SGLANG_K31_CUDA_INIT_OVERLAP": "1",
                     "CUDA_VISIBLE_DEVICES": "0",
                 },
                 clear=True,
             )
+        )
+        env_spec = importlib.util.spec_from_file_location(
+            "sglang.srt.environ", path.parents[1] / "srt/environ.py"
+        )
+        environment = importlib.util.module_from_spec(env_spec)
+        env_spec.loader.exec_module(environment)
+        stack.enter_context(patch.dict(sys.modules, {env_spec.name: environment}))
+        stack.enter_context(
+            environment.envs.SGLANG_K31_CUDA_INIT_OVERLAP.override(True)
         )
         spec.loader.exec_module(self.cli)
         self.load = stack.enter_context(patch("ctypes.CDLL", return_value=self.driver))
@@ -45,12 +53,17 @@ class TestEarlyDriverInit(unittest.TestCase):
         for args in (
             [],
             self.args + ["--help"],
+            self.args + ["--device", "cpu"],
+            self.args + ["--device=xpu"],
+            self.args + ["--load-format=auto"],
             self.args[2:],
             ["--model-type=llm", "--load-format=auto"],
         ):
             self.assertIs(self.cli._load_serve(args), self.serve)
-        for key in ("SGLANG_K31_CUDA_INIT_OVERLAP", "CUDA_VISIBLE_DEVICES"):
-            with patch.dict(os.environ, {key: ""}):
+        with self.cli.envs.SGLANG_K31_CUDA_INIT_OVERLAP.override(False):
+            self.assertIs(self.cli._load_serve(self.args), self.serve)
+        for value in ("", "-1"):
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": value}):
                 self.assertIs(self.cli._load_serve(self.args), self.serve)
         self.load.assert_not_called()
 
@@ -66,7 +79,10 @@ class TestEarlyDriverInit(unittest.TestCase):
         ]
         self.cli._load_serve(args)
         self.load.assert_not_called()
-        with patch.dict(os.environ, {"SGLANG_K31_SEED_PP2": "1"}):
+        with (
+            self.cli.envs.SGLANG_K31_SEED_PP2.override(True),
+            self.cli.envs.SGLANG_K31_CUDA_INIT_OVERLAP.override(True),
+        ):
             self.assertIs(self.cli._load_serve(args), self.serve)
         self.driver.cuInit.assert_called_once_with(0)
 
@@ -76,8 +92,11 @@ class TestEarlyDriverInit(unittest.TestCase):
             return 1
 
         self.driver.cuInit.side_effect = init
-        with self.assertRaisesRegex(RuntimeError, "CUDA driver initialization failed"):
-            self.cli._load_serve(self.args)
+        with self.assertLogs(self.cli.__name__, level="WARNING"):
+            self.assertIs(self.cli._load_serve(self.args), self.serve)
+        self.load.side_effect = OSError("no driver")
+        with self.assertLogs(self.cli.__name__, level="WARNING"):
+            self.assertIs(self.cli._load_serve(self.args), self.serve)
         self.serve.assert_not_called()
 
 

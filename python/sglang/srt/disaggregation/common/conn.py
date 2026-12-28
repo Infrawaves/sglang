@@ -339,6 +339,8 @@ class DeferredAbortAckState(msgspec.Struct):
 
 
 class CommonKVManager(BaseKVManager):
+    # Backends that finish registration asynchronously publish their own route.
+    defer_bootstrap_registration = False
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -507,7 +509,8 @@ class CommonKVManager(BaseKVManager):
             self.bootstrap_port = self._sync_bootstrap_port_across_nodes(
                 self.bootstrap_port
             )
-            self.register_to_bootstrap()
+            if not self.defer_bootstrap_registration:
+                self.register_to_bootstrap()
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
             self.decode_kv_args_table = {}
@@ -2041,9 +2044,10 @@ class CommonKVManager(BaseKVManager):
                 0.75 + 0.25 * (time.monotonic() % 1)
             )
             time.sleep(delay)
-        logger.error(
-            f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
-        )
+        message = f"Prefill instance failed to register to bootstrap server after {max_retries} attempts"
+        if self.defer_bootstrap_registration:
+            raise RuntimeError(message)
+        logger.error(message)
 
     def _connect(self, endpoint: str, is_ipv6: bool = False):
         with self._socket_lock:

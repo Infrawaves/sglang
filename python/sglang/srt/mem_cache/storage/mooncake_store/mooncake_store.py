@@ -111,7 +111,9 @@ class MooncakeHostTensorAllocator(HostTensorAllocator):
             assert size % element_size == 0, "Size must be divisible by element size"
             tensor = tensor.view(dtype)
 
-        return tensor.view(dims)
+        tensor = tensor.view(dims)
+        tensor._sglang_host_mapping = "mooncake_native"
+        return tensor
 
 
 def _parse_global_segment_size(value) -> int:

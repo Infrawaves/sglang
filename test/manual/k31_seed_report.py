@@ -78,11 +78,13 @@ def collect(streams, mode):
                 row["sizes"].append(size)
                 for key in ("alloc_s", "pin_s"):
                     row[key] += float(fields[key])
-                if mode != "control":
-                    require(
-                        fields["allocator"] == "HostTensorAllocator",
-                        f"rank {rank}: private allocation not enabled",
-                    )
+                expected = "mooncake_native" if mode == "control" else "private_anon"
+                mapping = fields.get("mapping", "unknown")
+                require(
+                    mapping == expected,
+                    f"rank {rank}: expected {expected} mapping, got {mapping}",
+                )
+                row["mapping"] = mapping
             elif event == "hicache_prefault_take":
                 row["takes"].append(int(fields["bytes"]))
             elif event == "seed_pp2_scheduler_ready":
@@ -99,8 +101,17 @@ def collect(streams, mode):
                     row["regions"] = int(fields["gpu_regions"]) + int(
                         fields["remaining"]
                     )
-                    row["pd_s"] = float(fields["gpu_s"])
-                    row["join_s"] = float(fields["join_s"])
+                    for key in (
+                        "gpu_s",
+                        "remaining_s",
+                        "join_s",
+                        "before_pin_wait_s",
+                        "before_capture_wait_s",
+                        "overlap_s",
+                    ):
+                        row[key] = float(fields[key])
+                    # Work, not critical-path time. Waits overlap the GPU batch.
+                    row["pd_s"] = row["gpu_s"] + row["remaining_s"]
             elif event == "kda_cache":
                 row["kda_hits" if "cache hit" in line else "kda_misses"] += 1
     require(ready == 1, "expected exactly one leader Ready marker")
@@ -122,8 +133,9 @@ def collect(streams, mode):
         )
         require(
             all(
-                math.isfinite(row[x]) and row[x] >= 0
-                for x in ("seed_s", "scheduler_s", "pd_s", "alloc_s", "pin_s")
+                math.isfinite(value) and value >= 0
+                for key, value in row.items()
+                if key.endswith("_s")
             ),
             "invalid timings",
         )
@@ -155,6 +167,10 @@ def compare(control, current):
         "expected a 16-rank control",
     )
     for a, b in zip(control["ranks"], current["ranks"], strict=True):
+        require(
+            a.get("mapping") == "mooncake_native",
+            "recollect control with mapping evidence",
+        )
         for k in ("rank", "protocol", "sizes", "tokens", "regions"):
             require(a[k] == b[k], f"rank {a['rank']}: {k} differs from control")
 

@@ -60,7 +60,10 @@ from sglang.srt.disaggregation.mooncake.draft_peer_gather import (
     gather_draft_rows_into_pack,
     init_draft_peer_gather,
 )
-from sglang.srt.disaggregation.mooncake.preregister import registerable_regions
+from sglang.srt.disaggregation.mooncake.preregister import (
+    register_pd_regions,
+    registerable_regions,
+)
 from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
     check_mooncake_custom_mem_pool_enabled,
@@ -288,6 +291,7 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
+    defer_bootstrap_registration = True
 
     AUX_DATA_HEADER = b"AUX_DATA"
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -454,6 +458,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 t.start()
                 self._worker_threads.append(t)
+            if self.defer_bootstrap_registration:
+                # Decode can use a route as soon as it is published. All ranks
+                # reach the registry collective after the receive path is live.
+                try:
+                    self.register_to_bootstrap()
+                except Exception:
+                    self.teardown()
+                    raise
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
             if self.enable_staging:
@@ -475,12 +487,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def register_buffer_to_engine(self):
         regions = self._registerable_regions()
         if regions:
-            ptrs, lens = zip(*regions)
             started = time.perf_counter()
-            rc = self.engine.batch_register(list(ptrs), list(lens))
+            register_pd_regions(self.engine, regions)
             if envs.SGLANG_K31_SEED_PP2.get() or envs.SGLANG_K31_DUMMY_PP2.get():
-                if rc != 0:
-                    raise RuntimeError(f"Mooncake startup registration failed ({rc=})")
                 logger.info(
                     "[seed-pp2] pd_sync pp=%d tp=%d regions=%d elapsed=%.4f",
                     self.pp_rank,
@@ -628,7 +637,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         }
 
     def _register_staging_memory(self, ptr: int, size: int) -> None:
-        self.engine.batch_register([ptr], [size])
+        register_pd_regions(self.engine, [(ptr, size)])
 
     def _register_pack_buffers(self, buffers) -> None:
         registered = []

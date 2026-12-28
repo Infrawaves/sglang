@@ -33,7 +33,7 @@ def fake(mode="control"):
             messages = [
                 f"[startup-timing] seed_pp2 rank={rank} pp={pp} tp={tp} planned_pools={int(mode == 'planned')}",
                 f"[seed-pp2] target_loaded rank={rank} protocol=rdma elapsed=2.7",
-                f"[seed-pp2] host rank={rank} bytes={4096 * (pp + 1) + tp} allocator={'MooncakeHostTensorAllocator' if mode == 'control' else 'HostTensorAllocator'} alloc_s=1 pin_s=2 locked=1",
+                f"[seed-pp2] host rank={rank} bytes={4096 * (pp + 1) + tp} allocator={'MooncakeHostTensorAllocator' if mode == 'control' else 'HostTensorAllocator'} mapping={'mooncake_native' if mode == 'control' else 'private_anon'} alloc_s=1 pin_s=2 locked=1",
                 f"[startup-timing] seed_pp2_scheduler_ready rank={rank} tokens=250 elapsed=93.1s",
             ]
             if mode == "planned":
@@ -46,7 +46,7 @@ def fake(mode="control"):
                 )
             else:
                 messages.append(
-                    f"[startup-timing] mooncake_prereg_summary tp_rank={tp} gpu_regions=95 remaining=10 gpu_s=2 join_s=0"
+                    f"[startup-timing] mooncake_prereg_summary tp_rank={tp} gpu_regions=95 remaining=10 gpu_s=2 join_s=0.1 remaining_s=20 before_pin_wait_s=0.75 before_capture_wait_s=0 overlap_s=1.25"
                 )
             log.extend(prefix + s + "\n" for s in messages)
         if not pp:
@@ -154,6 +154,10 @@ class SeedTest(unittest.TestCase):
             b = read(fake(mode), mode)
             compare(a, b)
             self.assertEqual(b["target_seed_ranks"], 16)
+            row = b["ranks"][0]
+            self.assertEqual(row["pd_s"], 22)
+            self.assertEqual(row["before_pin_wait_s"], 0.75)
+            self.assertEqual(row["join_s"], 0.1)
 
     def test_invalid_log(self):
         for old, new in (
@@ -175,6 +179,15 @@ class SeedTest(unittest.TestCase):
             s[0] += extra
             with self.assertRaises(ValueError):
                 read(s)
+
+        for mode, original in [
+            ("control", "mooncake_native"),
+            ("candidate", "private_anon"),
+        ]:
+            logs = fake(mode)
+            logs[1] = logs[1].replace(f"mapping={original}", "mapping=shared_anon", 1)
+            with self.assertRaisesRegex(ValueError, "mapping"):
+                read(logs, mode)
 
     def test_drift(self):
         a = read(fake())

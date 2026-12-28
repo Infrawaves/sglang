@@ -22,13 +22,21 @@ def registerable_regions(args, *, include_aux=True):
     return list(regions)
 
 
-def _register(engine, regions):
+def register_pd_regions(engine, regions):
+    if engine.pd_registration_failed:
+        raise RuntimeError(
+            "Mooncake PD registration previously failed; restart required"
+        )
     ptrs, lengths = zip(*regions)
-    rc = engine.batch_register(list(ptrs), list(lengths))
-    if rc != 0:
-        # A failed batch may have registered a subset. Never retry or advertise
-        # that engine. The scheduler process must exit and release its context.
-        raise RuntimeError(f"Mooncake startup registration failed ({rc=})")
+    try:
+        rc = engine.batch_register(list(ptrs), list(lengths))
+        if rc != 0:
+            raise RuntimeError(f"Mooncake startup registration failed ({rc=})")
+    except Exception:
+        # A failed batch may have registered an unknown subset. Never retry it
+        # or unregister unconfirmed pointers on this process's shared engine.
+        engine.pd_registration_failed = True
+        raise
 
 
 class _PendingRegistration:
@@ -37,33 +45,35 @@ class _PendingRegistration:
         self.regions = frozenset(regions)
         self.claimed = False
         self.registered = False
+        self.before_pin_wait_s = 0.0
+        self.before_capture_wait_s = 0.0
+        self._first_join = None
 
     def _run(self, bind_device, gpu_id, regions):
         bind_device(gpu_id)
         self.started = time.perf_counter()
-        _register(self.engine, regions)
+        register_pd_regions(self.engine, regions)
         self.registered = True
         self.finished = time.perf_counter()
 
+    def wait_before_capture(self):
+        self.before_capture_wait_s = self._wait()
+
     def wait_before_pinning(self):
-        """When CPU prefault is already done there is no CPU work to hide
-        the registrations behind. Finish GPU registration before locking the
-        much larger host mappings in the same process.
-        """
+        self.before_pin_wait_s = self._wait()
+
+    def _wait(self):
         started = time.perf_counter()
+        if self._first_join is None:
+            self._first_join = started
         self.future.result()
-        logger.info(
-            "[startup-timing] pd_before_host_pin wait_s=%.4f",
-            time.perf_counter() - started,
-        )
+        return time.perf_counter() - started
 
     def finish(self, engine, args):
         """Validate the final pool layout before transferring ownership to PD."""
         if self.claimed:
             raise RuntimeError("Mooncake registration already consumed")
-        before_join = time.perf_counter()
-        self.future.result()
-        joined = time.perf_counter()
+        join_s = self._wait()
         if engine is not self.engine or self.regions != frozenset(
             registerable_regions(args, include_aux=False)
         ):
@@ -71,19 +81,25 @@ class _PendingRegistration:
         remaining = [
             pair for pair in registerable_regions(args) if pair not in self.regions
         ]
+        remaining_s = 0.0
         if remaining:
-            _register(engine, remaining)
+            start = time.perf_counter()
+            register_pd_regions(engine, remaining)
+            remaining_s = time.perf_counter() - start
         self.claimed = True
         logger.info(
             "[startup-timing] mooncake_prereg_summary tp_rank=%d gpu_regions=%d "
-            "remaining=%d gpu_s=%.3f join_s=%.3f remaining_s=%.3f overlap_s=%.3f",
+            "remaining=%d gpu_s=%.4f join_s=%.4f remaining_s=%.4f overlap_s=%.4f "
+            "before_pin_wait_s=%.4f before_capture_wait_s=%.4f",
             args.engine_rank,
             len(self.regions),
             len(remaining),
             self.finished - self.started,
-            joined - before_join,
-            time.perf_counter() - joined,
-            max(0.0, min(before_join, self.finished) - self.started),
+            join_s,
+            remaining_s,
+            max(0.0, min(self._first_join, self.finished) - self.started),
+            self.before_pin_wait_s,
+            self.before_capture_wait_s,
         )
 
 
@@ -109,6 +125,8 @@ def preregister(engine, args, gpu_id, bind_device):
             try:
                 rc = engine.batch_deregister([ptr for ptr, _ in regions])
                 if rc != 0:
+                    engine.pd_registration_failed = True
                     logger.error("Mooncake startup rollback failed: %s", rc)
             except Exception:
+                engine.pd_registration_failed = True
                 logger.exception("Mooncake startup rollback failed")

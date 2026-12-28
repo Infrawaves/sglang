@@ -976,6 +976,7 @@ class Envs:
     SGLANG_HICACHE_MOONCAKE_DISABLE_THP = EnvBool(False)
     # Ordered byte sizes per rank from a matching startup. Empty disables.
     SGLANG_HICACHE_PREFETCH_BYTES = EnvTuple(())
+    SGLANG_K31_CUDA_INIT_OVERLAP = EnvBool(False)
     # Mutually exclusive PP2 reader and offline sizing modes.
     SGLANG_K31_SEED_PP2 = EnvBool(False)
     SGLANG_K31_DUMMY_PP2 = EnvBool(False)
