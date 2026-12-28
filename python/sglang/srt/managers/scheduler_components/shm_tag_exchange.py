@@ -281,8 +281,8 @@ def get_shm_exchange(
         else:
             from sglang.srt.distributed.parallel_state import in_the_same_node_as
 
-            # Dynamic decode adds one FIFO completion count to the HiCache row.
-            width = 12 if kind == "hicache_dynamic" else 8
+            # Decode adds host pools. Dynamic also tracks D2H completions.
+            width = 12 if kind in ("hicache_dynamic", "hicache_decode") else 8
             same = in_the_same_node_as(group, source_rank=0)
             if all(same):
                 _EXCHANGES[key] = ShmTagExchange(group, kind, width)

@@ -3,7 +3,7 @@
 import sys
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -45,6 +45,7 @@ def _hicache_tp_rank(rank: int, extra_pools: int) -> UnifiedRadixCache:
     queues = [_queue(count) for count in counts[2:]]
     ready = SimpleNamespace(finish_event=SimpleNamespace(query=lambda: True))
     cache = object.__new__(UnifiedRadixCache)
+    cache.stage_decode_state = False
     cache.tree_core = SimpleNamespace(
         enable_storage=True, write_back_duplicate_reclaim_digest=_DIGEST
     )
@@ -66,12 +67,19 @@ def _hicache_tp_rank(rank: int, extra_pools: int) -> UnifiedRadixCache:
     return cache
 
 
+@contextmanager
 def _shm_names():
     # macOS caps POSIX shared-memory names at 30 bytes;
     # elsewhere keep the prefix the CI stale-shm sweep reclaims.
     if sys.platform == "darwin":
-        return patch.object(stale_shm_cleanup, "_SGL_SHM_PREFIX", "s")
-    return nullcontext()
+        make_name = stale_shm_cleanup.make_shm_name
+        with (
+            patch.object(stale_shm_cleanup, "_SGL_SHM_PREFIX", "s"),
+            patch.object(stale_shm_cleanup, "make_shm_name", lambda _: make_name("tp")),
+        ):
+            yield
+    else:
+        yield
 
 
 def _sleep_on_idle(on: bool):
@@ -111,6 +119,16 @@ def _sync_hicache_ready_counts(rank: int, init_file: str) -> None:
             assert counts[2] == (2, 3, 4, 5, 6, 2)
             exchange = cache._shm_count_exchange()
             assert exchange.seq == 1
+            exchange.close()
+
+            # Decode fits four extra host pools in 12 columns. Five need Gloo.
+            for extra_pools, expected_seq in ((2, 1), (4, 2), (5, 2)):
+                cache = _hicache_tp_rank(rank, extra_pools)
+                cache.stage_decode_state = True
+                counts = cache._sync_hicache_ready_counts()
+                assert counts[2] == tuple(range(2, 6 + extra_pools))
+                exchange = cache._shm_count_exchange()
+                assert exchange.seq == expected_seq
             exchange.close()
     finally:
         torch.distributed.destroy_process_group()

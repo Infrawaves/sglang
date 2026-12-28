@@ -1123,7 +1123,12 @@ class VerifyTrackIndices:
             ]
             batch.mamba_track_indices = self._indices
             return
-        set_mamba_track_indices_from_reqs(batch)
+        # A released request has no position, even if its row has been reused.
+        if mapping.shape[1] == 1 and all(p == 0 for p in positions):
+            batch.mamba_track_buffer_indices = [0] * len(positions)
+            batch.mamba_track_indices = mapping[req_pool_indices, 0]
+        else:
+            set_mamba_track_indices_from_reqs(batch)
         self._req_pool_indices, self._mapping = req_pool_indices, mapping
         self._indices, self._positions = batch.mamba_track_indices, positions
         self._versions = _versions(req_pool_indices, mapping, self._indices)
@@ -1137,10 +1142,11 @@ def _versions(*tensors: torch.Tensor) -> Optional[tuple[int, ...]]:
     return tuple(t._version for t in tensors)
 
 
-# SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: the verify rounds of this process reuse the last indices.
+# Single-buffer decode can reuse the same slot across consecutive verifies.
 _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
     VerifyTrackIndices()
     if envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get()
+    or envs.SGLANG_ENABLE_DECODE_MAMBA_SINGLE_BUFFER.get()
     else None
 )
 

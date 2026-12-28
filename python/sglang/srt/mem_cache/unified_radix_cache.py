@@ -4325,7 +4325,11 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         # Across hosts the leaders' all_gather beats an all-rank gloo reduce (measured at TP8);
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
-        kind = "hicache_dynamic" if self.dynamic_mamba is not None else "hicache"
+        kind = "hicache"
+        if self.dynamic_mamba is not None:
+            kind = "hicache_dynamic"
+        elif self.stage_decode_state:
+            kind = "hicache_decode"
         return get_shm_exchange(group, kind, multihost=True)
 
     def writing_check(

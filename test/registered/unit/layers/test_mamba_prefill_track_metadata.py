@@ -545,6 +545,24 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
                 )
                 self.assertEqual(got, self._prepare(batch, None))
 
+    def test_single_slot_reuse_after_remap_and_release(self):
+        batch, reuse = make_verify_batch(), spec_utils.VerifyTrackIndices()
+        mapping = track_mapping(batch)[:, :1]
+        batch.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping = (
+            mapping
+        )
+        for req in batch.reqs:
+            req.kv.mamba_next_track_idx = 0
+        self.assertEqual(self._prepare(batch, reuse), ([30, 10, 20], [0, 0, 0]))
+        previous = batch.mamba_track_indices
+        self._prepare(batch, reuse)
+        self.assertIs(batch.mamba_track_indices, previous)
+        mapping[2, 0] = 91
+        self.assertEqual(self._prepare(batch, reuse)[0], [91, 10, 20])
+        batch.reqs[0].kv.mamba_next_track_idx = None
+        self.assertEqual(self._prepare(batch, reuse)[0], [0, 10, 20])
+        self.assertEqual(previous.tolist(), [30, 10, 20])
+
     def test_inference_tensors_are_rebuilt_every_round(self):
         # SGLANG_ENABLE_TORCH_INFERENCE_MODE: inference tensors keep no version
         with torch.inference_mode():
