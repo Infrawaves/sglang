@@ -213,7 +213,14 @@ def _cuda_host_register(
         time.perf_counter() - register_tic,
     )
     if total > 0:
-        _mlock_host_buffer(buffer)
+        if envs.SGLANG_HICACHE_HOST_MLOCK.get():
+            _mlock_host_buffer(buffer)
+        else:
+            logger.info(
+                "Skipping HiCache host mlock for buffer=%s size=%.2f GiB",
+                type(buffer).__name__,
+                total / 2**30,
+            )
 
 
 def _cuda_host_unregister_ranges(

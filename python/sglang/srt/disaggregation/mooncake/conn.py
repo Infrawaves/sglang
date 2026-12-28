@@ -504,11 +504,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ptrs, lens = zip(*regions)
             # TODO(yhz): temporary startup timing for prefill-start-opt; remove after analysis.
             tic = time.perf_counter()
-            self.engine.batch_register(list(ptrs), list(lens))
+            rc = self.engine.batch_register(list(ptrs), list(lens))
+            elapsed = time.perf_counter() - tic
             logger.info(
                 "[startup-timing] mooncake_batch_register pp_rank=%d tp_rank=%d "
                 "num_regions=%d (kv=%d aux=%d state=%d) total=%.2f GiB "
-                "max_region=%.3f GiB elapsed=%.3fs",
+                "max_region=%.3f GiB elapsed=%.3fs rc=%s",
                 self.pp_rank,
                 self.kv_args.engine_rank,
                 len(regions),
@@ -517,8 +518,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 sum(len(p or []) for p in self.kv_args.state_data_ptrs),
                 sum(lens) / 2**30,
                 max(lens) / 2**30,
-                time.perf_counter() - tic,
+                elapsed,
+                rc,
             )
+            if rc != 0:
+                raise RuntimeError(
+                    "Mooncake batch memory registration failed "
+                    f"(pp_rank={self.pp_rank}, tp_rank={self.kv_args.engine_rank}, "
+                    f"regions={len(regions)}, rc={rc}, elapsed={elapsed:.3f}s)"
+                )
 
     def deregister_buffer_to_engine(self):
         regions = self._registerable_regions()
