@@ -1,4 +1,4 @@
-"""One-shot GPU registration during prefill startup. Never used to transfer data."""
+"""Mooncake PD startup registrations and staging buffer ownership."""
 
 import logging
 import time
@@ -37,6 +37,46 @@ def register_pd_regions(engine, regions):
         # or unregister unconfirmed pointers on this process's shared engine.
         engine.pd_registration_failed = True
         raise
+
+
+class StagingRegistrations:
+    """Keep staging memory live on the engine until deregistration succeeds."""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.confirmed = []
+
+    def register(self, ptr, size, owner):
+        engine = self.engine
+        if ptr in engine.pd_staging_owners:
+            raise RuntimeError("Mooncake staging address already registered")
+        # A failed call may have registered the address. Keep its owner but
+        # only roll back addresses that the engine confirmed.
+        engine.pd_staging_owners[ptr] = (owner, size)
+        register_pd_regions(engine, [(ptr, size)])
+        self.confirmed.append(ptr)
+
+    def release(self):
+        engine = self.engine
+        failed = False
+        for ptr in self.confirmed:
+            try:
+                rc = engine.batch_deregister([ptr])
+                if rc != 0:
+                    raise RuntimeError(
+                        f"Mooncake staging deregistration failed ({rc=})"
+                    )
+            except Exception:
+                engine.pd_registration_failed = True
+                failed = True
+                logger.exception("Retaining Mooncake staging buffer at %#x", ptr)
+            else:
+                del engine.pd_staging_owners[ptr]
+        self.confirmed.clear()
+        if failed:
+            raise RuntimeError(
+                "Mooncake staging deregistration failed; restart required"
+            )
 
 
 class _PendingRegistration:

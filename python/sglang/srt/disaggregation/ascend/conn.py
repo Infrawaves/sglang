@@ -130,7 +130,7 @@ class AscendKVManager(MooncakeKVManager):
             disaggregation_mode=self.disaggregation_mode,
         )
 
-    def _register_staging_memory(self, ptr: int, size: int) -> None:
+    def _register_staging_memory(self, ptr: int, size: int, *, owner=None) -> None:
         # Ascend's transfer engine does not return Mooncake status codes.
         self.engine.batch_register([ptr], [size])
 

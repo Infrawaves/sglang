@@ -648,7 +648,7 @@ class CommonKVManager(BaseKVManager):
                 )
         return src_token_lens
 
-    def _register_staging_memory(self, ptr: int, size: int) -> None:
+    def _register_staging_memory(self, ptr: int, size: int, *, owner=None) -> None:
         raise NotImplementedError(
             f"{type(self).__name__} does not support staging memory registration"
         )
@@ -1269,31 +1269,23 @@ class CommonKVManager(BaseKVManager):
             return
         self._kv_replica_factor = info.required_dst_info_num
 
-    def _make_worker_recv(self, socket, timeout_ms: int = 500):
-        """Build the blocking multipart recv used by a worker thread.
-
-        Plain blocking recv unless role switching is enabled: teardown flips a
-        stop flag that a blocked recv can never observe, so in that mode poll
-        with a timeout and return None when it expires. Deployments without
-        --enable-pd-role-switch keep the original blocking recv and pay nothing.
-        Deferred allocation consumes endpoint registration here, before backend
-        metadata handling; ABORT still reaches the backend's drain/ACK handler.
-        """
-        if self.deferred_bootstrap is not None:
-
-            def recv_bootstrap():
-                msg = socket.recv_multipart()
-                return None if self._handle_bootstrap_message(msg) else msg
-
-            return recv_bootstrap
-        if not self.server_args.enable_pd_role_switch:
+    def _make_worker_recv(self, socket, timeout_ms: int = 500, *, interruptible=False):
+        """Poll when teardown must join an idle receiver before releasing memory."""
+        deferred = self.deferred_bootstrap is not None
+        poller = None
+        if interruptible or (not deferred and self.server_args.enable_pd_role_switch):
+            poller = zmq.Poller()
+            poller.register(socket, zmq.POLLIN)
+        elif not deferred:
             return socket.recv_multipart
 
-        poller = zmq.Poller()
-        poller.register(socket, zmq.POLLIN)
-
         def recv():
-            return socket.recv_multipart() if poller.poll(timeout_ms) else None
+            if poller is not None and not poller.poll(timeout_ms):
+                return None
+            msg = socket.recv_multipart()
+            if deferred and self._handle_bootstrap_message(msg):
+                return None
+            return msg
 
         return recv
 

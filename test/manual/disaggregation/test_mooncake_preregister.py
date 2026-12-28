@@ -1,8 +1,10 @@
 """CPU-only checks for the prefill registration lifetime, no SGLang install needed."""
 
+import gc
 import importlib.util
 import threading
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -70,6 +72,34 @@ class TestPreregistration(unittest.TestCase):
                 raise ValueError("cache")
         self.assertTrue(pending.future.done())
         self.engine.batch_deregister.assert_called_once_with([10, 20, 40, 50])
+
+    def test_staging_failed_release_keeps_only_unconfirmed_owners(self):
+        """An engine can outlive both the manager and the last local buffer."""
+
+        class Buffer:
+            pass
+
+        self.engine.pd_staging_owners = {}
+        refs = []
+        staging = reg.StagingRegistrations(self.engine)
+        for ptr in (100, 200, 300, 400):
+            owner = Buffer()
+            refs.append(weakref.ref(owner))
+            staging.register(ptr, 64, owner)
+        del owner
+        self.engine.batch_deregister.side_effect = [0, -1, OSError("transport"), 0]
+        with (
+            self.assertLogs(reg.logger, level="ERROR"),
+            self.assertRaisesRegex(RuntimeError, "restart required"),
+        ):
+            staging.release()
+        del staging
+        gc.collect()
+        self.assertEqual(
+            [ref() is not None for ref in refs], [False, True, True, False]
+        )
+        with self.assertRaisesRegex(RuntimeError, "restart required"):
+            reg.register_pd_regions(self.engine, [(500, 64)])
 
     def test_no_aux(self):
         self.args.aux_data_ptrs = self.args.aux_data_lens = []

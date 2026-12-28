@@ -48,6 +48,7 @@ class HostModules:
             "sglang.srt.environ": load_file("environment", "environ.py"),
             "sglang.srt.utils": SimpleNamespace(is_hip=lambda: False),
             "sglang.srt.runtime_context": SimpleNamespace(
+                get_parallel=lambda: SimpleNamespace(dp_size=1),
                 get_memory=lambda: self.memory,
                 get_disagg=lambda: self.disagg,
             ),
@@ -78,7 +79,7 @@ def _check_prefault_ranks(rank, rendezvous):
         host = HostModules()
         world = SimpleNamespace(world_size=2, cpu_group=dist.group.WORLD)
         host.modules["sglang.srt.runtime_context"].get_parallel = lambda: (
-            SimpleNamespace(world_group=world)
+            SimpleNamespace(world_group=world, dp_size=1, attn_dp_size=2)
         )
         page = mmap.PAGESIZE
         snapshots = []
@@ -208,6 +209,15 @@ class TestHostPrefault(unittest.TestCase):
                 ):
                     self.assertFalse(reserve())
                     self.assertIsNone(pre.take_mapping(mmap.PAGESIZE))
+            # Each independent replica can see the full host budget even
+            # when its own WORLD contains just one scheduler.
+            with patch.object(
+                self.host.modules["sglang.srt.runtime_context"],
+                "get_parallel",
+                return_value=SimpleNamespace(dp_size=2, attn_dp_size=1),
+            ):
+                self.assertFalse(reserve())
+                self.assertIsNone(pre.take_mapping(mmap.PAGESIZE))
             budget.side_effect = RuntimeError("cgroup unavailable")
             self.assertFalse(reserve())
             allocate.assert_not_called()

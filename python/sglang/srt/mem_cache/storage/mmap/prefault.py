@@ -121,6 +121,15 @@ def _prepare_prefault(plan, memory):
 def maybe_start_prefault(*, startup, plan, memory) -> bool:
     """Start prefault only after all ranks have accepted their own snapshots."""
     import torch
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    # Resolved dp_size counts independent TP/PP worlds. Attention DP is
+    # already inside WORLD and has its own attn_dp_size.
+    if parallel.dp_size > 1:
+        if plan:
+            logger.warning("Skipping HiCache prefault for independent DP replicas")
+        return False
 
     try:
         prepared = _prepare_prefault(plan, memory)
@@ -130,9 +139,7 @@ def maybe_start_prefault(*, startup, plan, memory) -> bool:
         vote = -1
 
     if torch.distributed.is_initialized():
-        from sglang.srt.runtime_context import get_parallel
-
-        world = get_parallel().world_group
+        world = parallel.world_group
         if world.world_size > 1:
             # MIN also fences sampling. If one rank skips, all ranks must use
             # normal sizing so none samples memory depleted by a peer.

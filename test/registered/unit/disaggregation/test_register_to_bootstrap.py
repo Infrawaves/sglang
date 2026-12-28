@@ -6,7 +6,7 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -178,14 +178,13 @@ class TestRegisterToBootstrap(CustomTestCase):
         self.assertNotIn("0.0.0.0", url_used)
         self.assertIn("127.0.0.1", url_used)
 
-    def test_mooncake_route_requires_registered_buffers(self):
-        """A failed GPU/metadata handoff must not advertise an unusable endpoint."""
+    @contextmanager
+    def _mooncake_startup(self, events, *, staging=False):
         from sglang.srt.disaggregation.common import conn as common
-        from sglang.srt.disaggregation.mode import DisaggregationMode
         from sglang.srt.disaggregation.mooncake import conn as mooncake
-        from sglang.srt.disaggregation.mooncake.preregister import preregister
 
         args = SimpleNamespace(
+            gpu_id=0,
             kv_data_ptrs=[10],
             kv_data_lens=[4096],
             kv_item_lens=[16],
@@ -204,7 +203,6 @@ class TestRegisterToBootstrap(CustomTestCase):
             page_size=16,
         )
         mgr = mooncake.MooncakeKVManager
-        events = []
         with (
             get_parallel().override(
                 attn_tp_rank=0,
@@ -213,24 +211,38 @@ class TestRegisterToBootstrap(CustomTestCase):
                 attn_dp_rank=0,
                 pp_group=None,
             ),
-            envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.override(0),
+            envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.override(4 if staging else 0),
             envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.override(False),
-            envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
+            envs.SGLANG_DISAGG_STAGING_BUFFER.override(staging),
             envs.SGLANG_K31_SEED_PP2.override(False),
             envs.SGLANG_K31_DUMMY_PP2.override(False),
-            patch.object(common.zmq, "Context"),
+            nullcontext() if staging else patch.object(common.zmq, "Context"),
             patch.object(common, "get_local_ip_auto", return_value="127.0.0.1"),
             patch.object(
-                common, "get_zmq_socket_on_host", return_value=(4321, MagicMock())
+                common,
+                "get_zmq_socket_on_host",
+                side_effect=lambda ctx, kind, host: (4321, ctx.socket(kind)),
             ),
             patch.object(mooncake, "get_mooncake_transfer_engine") as get_engine,
-            patch.object(
+            # Use an idle real receiver to exercise teardown after route failure.
+            nullcontext()
+            if staging
+            else patch.object(
                 mgr,
                 "start_prefill_thread",
                 side_effect=lambda: events.append("receive"),
             ),
             patch.object(common.requests, "put") as put,
         ):
+            yield args, mgr, get_engine, put
+
+    def test_mooncake_route_requires_registered_buffers(self):
+        """A failed GPU/metadata handoff must not advertise an unusable endpoint."""
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.disaggregation.mooncake.preregister import preregister
+
+        events = []
+        with self._mooncake_startup(events) as (args, mgr, get_engine, put):
 
             def publish(*args, **kwargs):
                 events.append("publish")
@@ -281,6 +293,100 @@ class TestRegisterToBootstrap(CustomTestCase):
                         batches[: len(results)]
                         + ([] if failed else ["receive", "publish"]),
                     )
+
+    def test_mooncake_staging_rollback(self):
+        """Only confirmed buffers may be unregistered after a partial startup."""
+        from sglang.srt.disaggregation.common import staging_buffer, staging_handler
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.disaggregation.mooncake import conn as mooncake
+
+        with (
+            self._mooncake_startup([], staging=True) as (args, mgr, get_engine, _),
+            patch.object(
+                mooncake, "get_device", return_value=SimpleNamespace(device="cuda")
+            ),
+            patch.object(
+                mooncake,
+                "get_schedule",
+                return_value=SimpleNamespace(chunked_prefill_size=128),
+            ),
+            patch.object(mooncake, "run_on_device"),
+            patch.object(
+                staging_handler, "_get_custom_mem_pool", return_value=(None, None)
+            ),
+            patch.object(staging_buffer, "StagingBuffer") as allocate,
+        ):
+            for failed_ptr in (33, None):
+                with self.subTest(failed_ptr=failed_ptr):
+                    engine = MagicMock(
+                        pd_registration_failed=False, pd_staging_owners={}
+                    )
+                    get_engine.return_value = engine
+                    engine.batch_register.side_effect = (
+                        lambda ptrs, sizes, failed=failed_ptr: (
+                            -1 if ptrs == [failed] else 0
+                        )
+                    )
+                    engine.batch_deregister.return_value = 0
+                    buffers = [MagicMock() for _ in range(4)]
+                    for ptr, buf in enumerate(buffers, 31):
+                        buf.get_ptr.return_value = ptr
+                        buf.get_size.return_value = 128
+                    allocate.side_effect = buffers
+                    with (
+                        patch.object(
+                            mgr,
+                            "register_to_bootstrap",
+                            side_effect=RuntimeError("route failed"),
+                        ),
+                        self.assertRaisesRegex(
+                            RuntimeError,
+                            "registration failed" if failed_ptr else "route failed",
+                        ),
+                    ):
+                        mgr(args, DisaggregationMode.PREFILL, None)
+                    released = [
+                        c.args[0] for c in engine.batch_deregister.call_args_list
+                    ]
+                    if failed_ptr:
+                        self.assertEqual(released, [[31], [32], [10, 20]])
+                        self.assertEqual(
+                            engine.pd_staging_owners, {33: (buffers[2], 128)}
+                        )
+                        self.assertTrue(engine.pd_registration_failed)
+                    else:
+                        self.assertEqual(released, [[31], [32], [33], [34], [10, 20]])
+                        self.assertFalse(engine.pd_staging_owners)
+
+    def test_decode_staging_retained_on_deregistration_failure(self):
+        """The shared engine must own a failed ring even after teardown raises."""
+        from sglang.srt.disaggregation.common import staging_buffer, staging_handler
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.disaggregation.mooncake import conn as mooncake
+
+        engine = MagicMock(pd_registration_failed=False, pd_staging_owners={})
+        engine.batch_register.return_value = 0
+        engine.batch_deregister.return_value = -1
+        ring = MagicMock(allocations={}, _scatter_stream=None)
+        ring.get_base_ptr.return_value = 41
+        ring.get_total_size.return_value = 4096
+        with (
+            self._mooncake_startup([], staging=True) as (args, mgr, get_engine, _),
+            patch.object(
+                mooncake, "get_device", return_value=SimpleNamespace(device="cuda")
+            ),
+            patch.object(
+                staging_handler, "_get_custom_mem_pool", return_value=(None, None)
+            ),
+            patch.object(staging_buffer, "StagingAllocator", return_value=ring),
+            patch.object(mgr, "start_decode_thread"),
+        ):
+            get_engine.return_value = engine
+            manager = mgr(args, DisaggregationMode.DECODE, None)
+            with self.assertRaisesRegex(RuntimeError, "staging deregistration failed"):
+                manager.teardown()
+            self.assertTrue(engine.pd_registration_failed)
+            self.assertEqual(engine.pd_staging_owners, {41: (ring, 4096)})
 
     def test_mooncake_bootstrap_retries_exhausted(self):
         """An unpublished Mooncake worker must not report successful startup."""

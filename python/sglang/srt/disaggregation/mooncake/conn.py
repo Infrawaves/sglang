@@ -61,6 +61,7 @@ from sglang.srt.disaggregation.mooncake.draft_peer_gather import (
     init_draft_peer_gather,
 )
 from sglang.srt.disaggregation.mooncake.preregister import (
+    StagingRegistrations,
     register_pd_regions,
     registerable_regions,
 )
@@ -302,6 +303,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Set only on prefill ranks that may serve page-layout DCP draft gathers.
     _draft_peer_gather: Optional[DraftPeerGather] = None
     _draft_pack_buffers: Optional[list] = None
+    _staging_registrations: StagingRegistrations | None = None
 
     def __init__(
         self,
@@ -339,6 +341,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
+        try:
+            self._start_workers()
+        except Exception:
+            # This covers partial staging allocation, worker startup and
+            # route publication. Preserve the original startup failure.
+            try:
+                self.teardown()
+            except Exception:
+                logger.exception("Mooncake startup cleanup failed")
+            raise
+
+    def _start_workers(self):
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
         self.enable_failed_session_probe = envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.get()
@@ -461,11 +475,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if self.defer_bootstrap_registration:
                 # Decode can use a route as soon as it is published. All ranks
                 # reach the registry collective after the receive path is live.
-                try:
-                    self.register_to_bootstrap()
-                except Exception:
-                    self.teardown()
-                    raise
+                self.register_to_bootstrap()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
             if self.enable_staging:
@@ -554,9 +564,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         for t in self._worker_threads:
             t.join(timeout=3.0)
         pack_buffers = getattr(self, "_registered_pack_buffers", {})
-        if (pack_buffers or self._draft_peer_gather is not None) and any(
-            thread.is_alive() for thread in self._worker_threads
-        ):
+        staging = self._staging_registrations
+        workers_alive = any(t.is_alive() for t in self._worker_threads)
+        if staging is not None:
+            allocator = getattr(self._staging_ctx, "allocator", None)
+            if (
+                workers_alive
+                or self._deferred_ack_poisoned_rooms
+                or any(self._staging_outstanding.values())
+                or (allocator is not None and allocator.allocations)
+            ):
+                self.engine.pd_registration_failed = True
+                raise RuntimeError(
+                    "Cannot unmap Mooncake staging with unsettled transfers"
+                )
+        if (pack_buffers or self._draft_peer_gather is not None) and workers_alive:
             raise RuntimeError(
                 "Cannot unmap DCP buffers while Mooncake workers are running"
             )
@@ -594,6 +616,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._zmq_ctx.destroy(linger=0)
         except Exception:
             logger.exception("Failed to destroy mooncake zmq context during teardown")
+
+        if staging is not None:
+            # Only teardown releases staging. The KV suspend/resume path
+            # keeps these same staging buffers and their registrations.
+            try:
+                if allocator is not None and allocator._scatter_stream is not None:
+                    allocator._scatter_stream.synchronize()
+                staging.release()
+            except Exception:
+                self.engine.pd_registration_failed = True
+                raise
+            self._staging_ctx = None
+            self._staging_registrations = None
 
         self._release_pack_buffers(list(pack_buffers))
         if pack_buffers:
@@ -636,8 +671,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "slot_layer_ids": list(slot_layer_ids or []),
         }
 
-    def _register_staging_memory(self, ptr: int, size: int) -> None:
-        register_pd_regions(self.engine, [(ptr, size)])
+    def _register_staging_memory(self, ptr: int, size: int, *, owner) -> None:
+        if self._staging_registrations is None:
+            self._staging_registrations = StagingRegistrations(self.engine)
+        self._staging_registrations.register(ptr, size, owner)
 
     def _register_pack_buffers(self, buffers) -> None:
         registered = []
@@ -3709,7 +3746,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def start_prefill_thread(self):
         rejected_sessions: Dict[str, str] = {}
-        recv = self._make_worker_recv(self.server_socket)
+        recv = self._make_worker_recv(
+            self.server_socket, interruptible=self._staging_registrations is not None
+        )
 
         def bootstrap_thread():
             """This thread recvs pre-alloc notification from the decode engine"""
@@ -3818,7 +3857,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._worker_threads.append(t)
 
     def start_decode_thread(self):
-        recv = self._make_worker_recv(self.server_socket)
+        recv = self._make_worker_recv(
+            self.server_socket, interruptible=self._staging_registrations is not None
+        )
 
         def decode_thread():
             while not self._stopped:

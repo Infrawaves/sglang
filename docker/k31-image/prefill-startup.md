@@ -30,6 +30,9 @@ the configured host memory fraction once. If any rank lacks a plan or exceeds
 its limit, all ranks skip prefault and size pools normally. If a pool's actual
 size differs from the plan, its rank discards unused reservations and allocates
 using the real dimensions.
+Independent DP replicas (resolved `dp_size > 1`) skip reservations because their
+separate TP/PP worlds can share one host budget. Size their regular pools for
+the combined footprint. Attention DP within one world remains eligible.
 Node-shared MLA, KDA node aggregation and draft node merge skip reservations. If the
 cgroup budget cannot be established, only the speculative reservation is skipped;
 normal sizing rules still apply.
