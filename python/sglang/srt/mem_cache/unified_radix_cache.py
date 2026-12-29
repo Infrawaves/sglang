@@ -4363,6 +4363,19 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
+            # Buffer-mode write queues are local to each PP stage. A source
+            # lock surviving into admission can change the KV eviction victim
+            # or spare a shallow Mamba checkpoint on only one stage. Finish
+            # this stage's copies before the next tree mutation. Storage I/O
+            # stays asynchronous. Never broadcast rank 0's queue length here.
+            if (
+                self.pp_size > 1
+                and self.cache_controller.ack_write_queue
+                and get_disagg().disaggregation_mode == "prefill"
+            ):
+                self.writing_check(
+                    finish_count=len(self.cache_controller.ack_write_queue)
+                )
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
             if storage_metrics is None:

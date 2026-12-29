@@ -5815,3 +5815,136 @@ def test_load_back_action_tuple_preserves_chunk_order_and_tensor_ownership():
         assert torch.UntypedStorage._expired(storage_ref)
     finally:
         torch.UntypedStorage._free_weak_ref(storage_ref)
+
+
+def _pp_buffer_stage(rank, ready, *, pp_size=2):
+    """A one-page D2H with controllable completion and a real Rust tree."""
+    from queue import Queue
+
+    from sglang.srt.mem_cache.buffer_mode.pipeline import (
+        BufferModePipeline,
+        _UnifiedBackupIntent,
+    )
+    from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
+        StorageExistenceCache,
+    )
+
+    page = 512
+    core = _mamba_tree_core(page_size=page, mamba_max_states_per_path=1)
+    core.set_hicache_enabled()
+    core.enable_storage = True
+    indices = list(range(page, 2 * page))
+    leaf = _mamba_insert(core, [1] * page, indices, 7).last_device_node
+    snap = core.snapshot_buffer_backup(leaf, pass_prefix_keys=True)
+    intent = _UnifiedBackupIntent(snap, PoolName.KV, snap.hash_values)
+
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.tree_core = core
+    cache.disable = False
+    cache.linker = None
+    cache.work_list = []
+    cache.pp_size = pp_size
+    cache.pp_rank = rank
+    cache.pp_group = None
+    cache.attn_cp_group = cache.attn_tp_group = None
+    cache.tp_world_size = 1
+    cache.host_memory_mode = "buffer_only"
+    cache.storage_existence_cache = StorageExistenceCache()
+    cache.token_to_kv_pool_allocator = SimpleNamespace(size_full=16 * page)
+    cache.enable_storage_metrics = False
+    cache._drain_storage_control_queues_impl = Mock()
+    cache.metrics_collector = None
+    event = Mock()
+    event.query.return_value = ready
+    cc = cache.cache_controller = SimpleNamespace(
+        ack_write_queue=[],
+        ack_load_queue=[],
+        prefetch_tokens_occupied=0,
+        prefetch_hit_queue=Queue(),
+        ack_prefetch_queue=Queue(),
+        ack_backup_queue=Queue(),
+        host_mem_release_queue=Queue(),
+        mem_pool_host=SimpleNamespace(
+            logical_size=16 * page, anchor_entry=SimpleNamespace(host_pool=None)
+        ),
+        start_writing=Mock(),
+        write_storage=Mock(return_value=123),
+    )
+
+    def write(src, *, node_id, **kwargs):
+        cc.ack_write_queue.append(
+            SimpleNamespace(node_ids=[node_id], finish_event=event)
+        )
+        return src
+
+    cc.write = write
+    pipe = cache.buffer_pipeline = BufferModePipeline(cache, None, 16 * page)
+
+    pipe._launch_transfers = Mock(
+        return_value=(torch.tensor(indices), {PoolName.KV: intent.keys}, [])
+    )
+    pipe._retain_queued_span(intent)
+    pipe.inflight_backup_pools[leaf] = {PoolName.KV}
+    pipe.pending_write_queue.append(intent)
+    return cache, event
+
+
+@pytest.mark.parametrize(
+    "ready", [(False, True), (True, False), (False, False), (True, True)]
+)
+@pytest.mark.parametrize("request_pinned", [False, True])
+def test_pp_prefill_d2h_timing_cannot_change_checkpoint_eviction(ready, request_pinned):
+    from collections import defaultdict
+
+    from sglang.srt.mem_cache.unified_cache.cache_action import (
+        MambaEvictExcessPathStates,
+    )
+
+    matches = []
+    for rank, completed in enumerate(ready):
+        cache, event = _pp_buffer_stage(rank, completed)
+        core = cache.tree_core
+        page = cache.page_size
+        if request_pinned:
+            anchor = core.match_prefix(
+                MatchPrefixParams(key=_key([1] * page))
+            ).best_match_node
+            release = cache.inc_lock_ref(anchor).to_dec_params()
+        with get_context().override_server_args(disaggregation_mode="prefill"):
+            cache.check_hicache_events()  # Stage a backup of the first page.
+            cache.check_hicache_events()  # Only one stage may see a ready event.
+
+        # Extending the path enforces a soft cap of one checkpoint. A stray
+        # source lock would save slot 7 on just the slower stage.
+        result = _mamba_insert(
+            core, [1] * page + [2] * page, list(range(page, 3 * page)), 8
+        )
+        (action,) = [
+            a for a in result.cache_actions if isinstance(a, MambaEvictExcessPathStates)
+        ]
+        freed = defaultdict(list)
+        core.evict_excess_path_states(action.tail_node_id, freed, defaultdict(list), [])
+        if request_pinned:
+            cache.dec_lock_ref(anchor, release)
+        match = core.match_prefix(MatchPrefixParams(key=_key([1] * page + [3] * page)))
+        matches.append((match.full_kv_hit_length, match.device_prefix_len))
+        assert [v.item() for v in freed[ComponentType.MAMBA]] == (
+            [] if request_pinned else [7]
+        )
+        event.synchronize.assert_called_once()
+        cache.cache_controller.write_storage.assert_called_once()
+        assert not cache.buffer_pipeline.ongoing_write_through
+        assert 123 in cache.buffer_pipeline.ongoing_backup  # Storage is still async.
+    assert matches == [(512, 512 if request_pinned else 0)] * 2
+
+
+@pytest.mark.parametrize("size,mode", [(1, "prefill"), (2, "decode"), (2, "null")])
+def test_other_modes_keep_async_buffer_backups(size, mode):
+    cache, event = _pp_buffer_stage(0, False, pp_size=size)
+    with get_context().override_server_args(disaggregation_mode=mode):
+        cache.check_hicache_events()
+        event.synchronize.assert_not_called()
+        event.query.return_value = True
+        cache.check_hicache_events()
+        event.synchronize.assert_called_once()
+        cache.cache_controller.write_storage.assert_called_once()
