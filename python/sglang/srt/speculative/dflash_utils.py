@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
+from sglang.kernels.ops.sampling.renorm import get_top_p_renorm_into
 from sglang.kernels.ops.speculative.verify_sampling import (
     tree_speculative_sampling_target_only,
 )
@@ -21,7 +22,11 @@ from sglang.srt.layers.sampler import (
     apply_custom_logit_processor,
     top_p_normalize_probs_torch,
 )
-from sglang.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_prob
+from sglang.srt.layers.sampling_renorm import (
+    renorm_deterministic,
+    top_k_renorm_prob,
+    top_p_renorm_prob,
+)
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import get_spec
@@ -113,8 +118,12 @@ def _dflash_top_k_renorm_prob(
 
 
 def _dflash_top_p_renorm_prob(
-    probs: torch.Tensor, top_ps: torch.Tensor
+    probs: torch.Tensor, top_ps: torch.Tensor, *, out: torch.Tensor | None = None
 ) -> torch.Tensor:
+    if out is not None:
+        return get_top_p_renorm_into()(
+            probs, top_ps, out=out, deterministic=renorm_deterministic()
+        )
     if top_p_renorm_prob is not None:
         return top_p_renorm_prob(probs, top_ps)
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ps=top_ps)
@@ -1380,14 +1389,40 @@ def build_speculative_verify_target_probs(
             expanded = values.index_select(0, row_to_request)
         else:
             expanded = torch.repeat_interleave(values, draft_token_num, dim=0)
-        if pad_rows == 0:
+        if pad_rows == 0 or live_top_p:
             return expanded
         pad = expanded.new_full((pad_rows, *expanded.shape[1:]), pad_value)
         return torch.cat((expanded, pad), dim=0)
 
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
+    live_top_p = (
+        pad_rows > 0
+        and need_top_p
+        and not need_top_k
+        and next_token_logits.is_cuda
+        and next_token_logits.dtype == torch.float32
+        and sampling_info.temperatures.dtype == torch.float32
+        and sampling_info.top_ps.dtype == torch.float32
+        and get_top_p_renorm_into() is not None
+    )
+
     temperatures = expand(sampling_info.temperatures, 1.0)
+    if live_top_p:
+        # Uniform rows stall AIR even with p=1. Reuse the bucket for the output
+        # after softmax, passing only its live prefix to each operation.
+        scaled = next_token_logits.new_empty((padded_rows, next_token_logits.shape[-1]))
+        if logit_rows is None:
+            torch.div(next_token_logits, temperatures, out=scaled[:rows])
+        else:
+            torch.index_select(next_token_logits, 0, logit_rows, out=scaled[:rows])
+            scaled[:rows].div_(temperatures)
+        probs = torch.empty_like(scaled)[:rows]
+        torch.softmax(scaled[:rows], dim=-1, out=probs)
+        return _dflash_top_p_renorm_prob(
+            probs, expand(sampling_info.top_ps, 1.0).reshape(-1), out=scaled
+        ).view(bs, draft_token_num, -1)
+
     if logit_rows is None:
         if pad_rows == 0:
             scaled_logits = next_token_logits / temperatures
@@ -1452,7 +1487,10 @@ def build_speculative_verify_target_probs(
                         - torch.logsumexp(scaled_logits, dim=-1)
                     )
                     adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
-                topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
+                topk_probs = _dflash_top_p_renorm_prob(
+                    topk_probs[:rows], adjusted_top_ps[:rows]
+                )
+                topk_indices = topk_indices[:rows]
 
             target_shape = scaled_logits.shape
             target_dtype = topk_probs.dtype
