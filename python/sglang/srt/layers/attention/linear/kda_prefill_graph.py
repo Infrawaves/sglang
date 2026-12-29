@@ -70,7 +70,13 @@ _PAD_CHUNK = 1 << 20
 def _is_large_bucket(num_tokens: int) -> bool:
     # Only the CP bucket selection (layers/cp/bcg/bcg.py) enforces the lower bound.
     limit = envs.SGLANG_KDA_PREFILL_GRAPH_LARGE_BUCKET_MAX_SEQS.get()
-    return limit > 0 and num_tokens > 2048 and get_parallel().attn_cp_size > 1
+    return (
+        limit > 0
+        and num_tokens > 2048
+        and get_parallel().attn_cp_size > 1
+        # An eager KDA extend takes any number of sequences.
+        and not envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
+    )
 
 
 def bucket_max_seqs(num_tokens: int, cap: int) -> int:

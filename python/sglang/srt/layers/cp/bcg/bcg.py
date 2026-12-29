@@ -341,6 +341,12 @@ def execute_prefill_cp_bcg(
         else:
             hidden_states = local_output
 
+        # Draft extend consumes the target's global, unpadded MM embeddings.
+        if static_forward_batch.mm_input_embeds is not None:
+            forward_batch.mm_input_embeds = static_forward_batch.mm_input_embeds[
+                :raw_num_tokens
+            ]
+
         if torch.is_tensor(aux_hidden_states) and torch.is_tensor(hidden_states):
             from sglang.srt.layers.cp.tail_gather import cp_gather_tail
 
@@ -390,11 +396,6 @@ def execute_prefill_cp_bcg(
             hidden_states, hidden_states_before_norm = hidden_states
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        # Draft extend consumes the target's global, unpadded MM embeddings.
-        if static_forward_batch.mm_input_embeds is not None:
-            forward_batch.mm_input_embeds = static_forward_batch.mm_input_embeds[
-                :raw_num_tokens
-            ]
         return model.logits_processor(
             forward_batch.input_ids,
             hidden_states,

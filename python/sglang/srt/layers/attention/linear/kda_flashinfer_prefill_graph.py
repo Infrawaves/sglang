@@ -1,5 +1,6 @@
 """Fixed-capacity FlashInfer KDA plans for breakable prefill graphs."""
 
+import logging
 from contextlib import contextmanager, nullcontext
 
 import numpy as np
@@ -7,6 +8,8 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.kda_input_pack import contiguous_kda_inputs
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -24,6 +27,20 @@ def _two_kernel_route():
         kda_chunked_bt16.compile = compile_auto
 
 
+def _share_offsets(wrapper, cu_seqlens: torch.Tensor) -> bool:
+    """Make ``wrapper`` read ``cu_seqlens`` itself instead of plan()'s copy of it.
+    False if this FlashInfer keeps that copy somewhere else."""
+    own = vars(wrapper._impl).get("cu_seqlens_buf")
+    if (
+        not isinstance(own, torch.Tensor)
+        or own.shape != cu_seqlens.shape
+        or own.dtype != cu_seqlens.dtype
+    ):
+        return False
+    wrapper._impl.cu_seqlens_buf = cu_seqlens
+    return True
+
+
 class FlashInferKDAPrefillGraph:
     # Scratch of the two-kernel route (~150 MB at 16K tokens). Layers run one after
     # another on one stream, so all plans share the largest one.
@@ -36,6 +53,8 @@ class FlashInferKDAPrefillGraph:
         self.wrapper_cls = wrapper_cls
         # A workspace can be captured only once: each layer owns its plan.
         self.wrappers = {}
+        # Those whose offsets fill() has to refresh one by one.
+        self.planned_wrappers = []
         self.cu_seqlens = torch.empty(max_seqs + 1, dtype=torch.int64, device=device)
         self.cache_indices = torch.empty(max_seqs, dtype=torch.int32, device=device)
         self.track = track
@@ -68,6 +87,8 @@ class FlashInferKDAPrefillGraph:
             self.checkpoint_indices.copy_(
                 torch.from_numpy(indices).pin_memory(), non_blocking=True
             )
+        for wrapper in self.planned_wrappers:
+            wrapper.plan(self.cu_seqlens)
 
     def run(self, *, layer, q, k, v, g, beta, ssm_states, h_track):
         num_tokens = q.shape[1]
@@ -85,7 +106,13 @@ class FlashInferKDAPrefillGraph:
             wrapper.plan(self.cu_seqlens)
             # Every layer reads this bucket's one offsets buffer, so fill()
             # refreshes all plans with a single copy.
-            wrapper._impl.cu_seqlens_buf = self.cu_seqlens
+            if not _share_offsets(wrapper, self.cu_seqlens):
+                if not self.planned_wrappers:
+                    logger.warning(
+                        "FlashInfer KDA plans cannot share one offsets buffer; "
+                        "refreshing the plan of every layer in each prefill."
+                    )
+                self.planned_wrappers.append(wrapper)
             self.wrappers[layer.layer_id] = wrapper
             if FlashInferKDAPrefillGraph._scratch is not None:
                 wrapper._impl.workspace.__dict__["_cute_dsl_workspace"] = (

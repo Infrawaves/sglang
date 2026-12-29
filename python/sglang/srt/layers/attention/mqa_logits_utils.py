@@ -8,6 +8,7 @@ helpers bound that matrix and slice it by query rows.
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, Optional, Tuple
 
 import torch
@@ -17,6 +18,8 @@ from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils import get_device_module, is_hip, is_xpu
 from sglang.srt.utils.common import ceil_div
 
+logger = logging.getLogger(__name__)
+
 MQA_LOGITS_BYTES_PER_ELEM = 4
 MQA_LOGITS_STATIC_SKIP_ELEMS = 8_000_000
 MQA_LOGITS_TOTAL_MEM_FRACTION = 0.3
@@ -24,6 +27,8 @@ MQA_LOGITS_TOTAL_MEM_FRACTION = 0.3
 MQA_LOGITS_MAX_BYTES_ROCM = 2**31 - 1
 # DeepGEMM pads the logits row stride to 1024 bytes, i.e. 256 fp32 columns.
 MQA_LOGITS_ROW_ALIGN_ELEMS = 256
+# Free memory a fixed budget leaves for the rest of the prefill. Arbitrary.
+MQA_LOGITS_FIXED_BUDGET_HEADROOM_BYTES = 1 << 30
 
 
 def mqa_logits_free_mem_fraction() -> float:
@@ -58,15 +63,37 @@ def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
     return max(1, budget)
 
 
+def _cap_fixed_budget(*, budget: int, free_mem: int) -> int:
+    """A fixed budget as far as free memory allows it, and never below what the
+    fraction of free memory would give."""
+    capped = min(
+        budget,
+        max(
+            free_mem - MQA_LOGITS_FIXED_BUDGET_HEADROOM_BYTES,
+            int(free_mem * mqa_logits_free_mem_fraction()),
+        ),
+    )
+    if capped < budget:
+        logger.warning(
+            "SGLANG_DSA_MQA_LOGITS_BUDGET_MB lowered from %d to %d MiB: only %d MiB "
+            "of GPU memory is free.",
+            budget >> 20,
+            capped >> 20,
+            free_mem >> 20,
+        )
+    return capped
+
+
 def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
     """Static budget capped by current free memory; mem_get_info syncs, so
-    callers pass allow_sync=False under CUDA graph capture. A fixed budget
-    (SGLANG_DSA_MQA_LOGITS_BUDGET_MB) is taken as is."""
+    callers pass allow_sync=False under CUDA graph capture."""
     budget = mqa_logits_static_budget_bytes(device_index=device_index)
-    fixed = envs.SGLANG_DSA_MQA_LOGITS_BUDGET_MB.get() > 0
-    if allow_sync and not fixed and not is_xpu():
+    if allow_sync and not is_xpu():
         free_mem, _ = torch.cuda.mem_get_info(device_index)
-        budget = min(int(free_mem * mqa_logits_free_mem_fraction()), budget)
+        if envs.SGLANG_DSA_MQA_LOGITS_BUDGET_MB.get() > 0:
+            budget = _cap_fixed_budget(budget=budget, free_mem=free_mem)
+        else:
+            budget = min(int(free_mem * mqa_logits_free_mem_fraction()), budget)
     if is_hip():
         budget = min(budget, MQA_LOGITS_MAX_BYTES_ROCM)
     return max(1, budget)

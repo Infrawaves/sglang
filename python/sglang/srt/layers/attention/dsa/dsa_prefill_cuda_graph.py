@@ -79,7 +79,6 @@ def pcg_dsa_indexer_prefill_split(
     forward_context = get_tc_piecewise_forward_context()
     forward_batch = forward_context.forward_batch
     indexer = forward_context.dsa_indexers[layer_id]
-    indexer.early_kv = None if kv_nope is None else (kv_nope, kv_rope)
     metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
 
     extend_num_tokens = forward_batch.extend_num_tokens
@@ -108,6 +107,10 @@ def pcg_dsa_indexer_prefill_split(
             topk_result=topk_result,
         )
         return
+
+    # Only the scoring path below takes it. Set above, the K-only return would
+    # leave it to the next batch; the attention writes and gathers KV itself then.
+    indexer.early_kv = None if kv_nope is None else (kv_nope, kv_rope)
 
     # Same fused Q/K writer as the eager ROCm path, sliced to the unpadded count.
     if indexer._aiter_fused_fp8_active(forward_batch):

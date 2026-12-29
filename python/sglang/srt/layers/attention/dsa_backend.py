@@ -2278,6 +2278,7 @@ class DeepseekSparseAttnBackend(
         # Drop the previous forward's entries so they do not pin its metadata.
         self._indexer_metadata_cache = None
         self._temp_multi_ctas_kv_counter = None
+        self._early_kv = None
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;

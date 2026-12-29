@@ -2517,6 +2517,7 @@ class Envs:
     # Fixed budget for the same scratch, in place of the fraction of whatever is
     # free at the first large prefill (0 = use the fraction). The chunk count sets
     # the cost: at 3.3 GiB of logits, 6 chunks take 1.6x the time of 2.
+    # Lowered, with a warning, when that much memory is not free.
     SGLANG_DSA_MQA_LOGITS_BUDGET_MB = EnvInt(0)
     # Requires a DeepGEMM paged-MQA scheduler supporting batches > SM count
     # (0.2.3 does); set to 0 for an older DeepGEMM.

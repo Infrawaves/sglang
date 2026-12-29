@@ -3291,7 +3291,9 @@ class KimiK3DecoderLayer(nn.Module):
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
             )
-        # kda_cp_fast.DenseMlpRows of a dense layer, built after weight loading.
+        # Prefill-CP helpers of kda_cp_fast, built after weight loading: KdaCpFast
+        # of a KDA layer and DenseMlpRows of a dense one.
+        self.cp_fast = None
         self.mlp_rows = None
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -3446,7 +3448,7 @@ class KimiK3DecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
-        cp_fast = getattr(self.self_attn, "cp_fast", None)
+        cp_fast = self.cp_fast
         mlp_rows = self.mlp_rows if is_interleave_extend(forward_batch) else None
         ffn_gather = kda_cp_fast.skip("gather") if mlp_rows else nullcontext()
         if (
@@ -4291,22 +4293,26 @@ class KimiK3LinearForCausalLM(nn.Module):
                     envs.SGLANG_K3_LATENT_DOWN_FP8.get()
                     and down_proj is not None
                     and down_proj.weight.dtype == torch.bfloat16
+                    # Without an EP all-to-all it is a view of the merged bf16 front.
+                    and layer.mlp._front_w is None
                 ):
-                    assert layer.mlp._front_w is None, "still merged with the gate"
                     kda_cp_fast.quantize_linears(down_proj)
                     layer.mlp.latent_down_fp8 = True
             elif (
                 envs.SGLANG_K3_DENSE_MLP_CP_FP8.get()
                 and get_parallel().enable_cp_tp_group_sharing
+                and layer.mlp_rows is None
             ):
                 layer.mlp_rows = kda_cp_fast.DenseMlpRows(layer.mlp)
             if isinstance(layer.self_attn, KimiK3DeltaAttention):
                 layer.self_attn._merge_bfa_weights()
-                layer.self_attn.cp_fast = kda_cp_fast.maybe_build(layer.self_attn)
+                if layer.cp_fast is None:
+                    layer.cp_fast = kda_cp_fast.maybe_build(layer.self_attn)
                 layer.self_attn._prepare_fused_decode()
             if (
                 isinstance(layer.self_attn, KimiK3MLAAttention)
                 and envs.SGLANG_K3_MLA_CP_FP8.get()
+                and get_parallel().enable_cp_tp_group_sharing
                 and layer.self_attn.use_output_gate
             ):
                 kda_cp_fast.quantize_linears(
@@ -4319,6 +4325,7 @@ class KimiK3LinearForCausalLM(nn.Module):
                 layer.self_attn.indexer.prepare_merged_k_gate()
 
         self._setup_shared_weight_stream()
+        self._log_prefill_cp_switches()
 
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer) or not isinstance(
@@ -4342,6 +4349,65 @@ class KimiK3LinearForCausalLM(nn.Module):
             ):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
             break
+
+    def _log_prefill_cp_switches(self) -> None:
+        """Name the opt-in prefill switches that took effect, and warn about each
+        one that is set while something it needs is missing."""
+        cp = get_parallel().attn_cp_size > 1
+        dcp = cp and get_parallel().attn_dcp_size > 1
+        kda_in_graph = cp and not envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
+        layers = [x for x in self.model.layers if not isinstance(x, PPMissingLayer)]
+        moes = [x.mlp for x in layers if isinstance(x.mlp, KimiK3MoE)]
+        kda = next((x.cp_fast for x in layers if x.cp_fast is not None), None)
+        kda_fp8 = kda is not None and kda.fp8
+        stream = moes[0]._shared_weight_stream if moes else None
+        stream_fp8 = stream is not None and stream.fp8
+
+        def in_fp8(modules) -> bool:
+            return any(
+                isinstance(x.quant_method, kda_cp_fast.Mxfp8InPlaceMethod)
+                for x in modules
+                if x is not None
+            )
+
+        mlas = [
+            x.self_attn for x in layers if isinstance(x.self_attn, KimiK3MLAAttention)
+        ]
+        kda_cp_fast.log_switches(
+            [
+                (envs.SGLANG_K3_KDA_CP_FAST, kda is not None),
+                (envs.SGLANG_K3_KDA_CP_FP8, kda_fp8),
+                (envs.SGLANG_K3_KDA_CP_ROWS_CONV, kda_fp8 and kda_in_graph),
+                (envs.SGLANG_KDA_PREFILL_GRAPH_LARGE_BUCKET_MAX_SEQS, kda_in_graph),
+                (envs.SGLANG_K3_MLA_CP_FP8, in_fp8(x.o_proj for x in mlas)),
+                (
+                    envs.SGLANG_K3_LATENT_UP_FP8,
+                    in_fp8(x.routed_expert_up_proj for x in moes),
+                ),
+                (
+                    envs.SGLANG_K3_LATENT_DOWN_FP8,
+                    in_fp8(x.routed_expert_down_proj for x in moes),
+                ),
+                (
+                    envs.SGLANG_K3_DENSE_MLP_CP_FP8,
+                    any(x.mlp_rows is not None for x in layers),
+                ),
+                (envs.SGLANG_K3_SHARED_EXPERTS_STREAM_FP8, stream_fp8),
+                (envs.SGLANG_K3_SHARED_EXPERTS_RESIDENT, stream_fp8),
+                (envs.SGLANG_K3_SHARED_EXPERTS_BEFORE_MEGA_MOE, stream is not None),
+                (envs.SGLANG_DSA_DCP_EARLY_KV_GATHER, dcp),
+                (envs.SGLANG_DFLASH_PREFILL_TAIL_GATHER, cp),
+            ]
+        )
+        if (
+            envs.SGLANG_DSA_MQA_LOGITS_BUDGET_MB.get()
+            and not envs.SGLANG_ENABLE_DSA_CANONICAL_TOPK.get()
+        ):
+            rank0_log(
+                "SGLANG_DSA_MQA_LOGITS_BUDGET_MB sets the DSA scoring chunks; "
+                "without SGLANG_ENABLE_DSA_CANONICAL_TOPK the keys kept among tied "
+                "scores can change with it."
+            )
 
     def _setup_shared_weight_stream(self) -> None:
         """Move the local MoE layers' shared-expert shards into one IPC pool and

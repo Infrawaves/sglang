@@ -14,6 +14,7 @@ o_proj output. Here the stage boundary hands over this rank's CP rows as they ar
 
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from typing import Optional
 
@@ -24,6 +25,8 @@ import torch.nn.functional as F
 from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.compile_utils import precompile_mxfp8_gemm
 from sglang.srt.runtime_context import get_parallel, get_schedule
+
+logger = logging.getLogger(__name__)
 
 # Set around the attention stage's prepare (its CP gather passes the local rows
 # through) and around the following FFN stage's prepare (the reduce-scatter that
@@ -42,6 +45,34 @@ tail_mask: Optional[torch.Tensor] = None
 # Set while mixed_qkv is handed over in rank-major order: sequence row -> its row.
 # The captured extend reads through it (kda_rows_conv) instead of a reordered copy.
 qkv_row_index: Optional[torch.Tensor] = None
+
+
+_UPDATE_ERROR = (
+    "Online weight updates are not supported while Kimi-K3's prefill-CP weight "
+    "copies are active: in-place weight writes do not refresh them. Restart with "
+    "the SGLANG_K3_*_FP8 and SGLANG_K3_KDA_CP_FAST switches off to update weights."
+)
+_EXPORT_ERROR = (
+    "Weight export is not supported while Kimi-K3 weights are held in MXFP8: their "
+    "scales are not parameters. Restart with the SGLANG_K3_*_FP8 switches off."
+)
+
+
+def refuse_weight_sync(module: torch.nn.Module, *, exports: bool) -> None:
+    """Make the online weight updater refuse ``module``, whose weights have copies
+    outside its parameters. exports: the parameters still can be exported."""
+    module._derived_weight_cache_error = _UPDATE_ERROR
+    if not exports:
+        module._weight_export_error = _EXPORT_ERROR
+
+
+def log_switches(switches) -> None:
+    """switches: (env var, whether what it needs is in place)."""
+    switches = [(env.name, ready) for env, ready in switches if env.get()]
+    if idle := [name for name, ready in switches if not ready]:
+        logger.warning("K3 prefill switches set but without effect: %s", idle)
+    if active := [name for name, ready in switches if ready]:
+        logger.info("K3 prefill switches in effect: %s", active)
 
 
 def skips(move: str) -> bool:
@@ -102,9 +133,10 @@ class _Mxfp8LinearMethod:
 def _replace_bf16(linear: torch.nn.Module, weight: Mxfp8Weight) -> None:
     linear.quant_method = _Mxfp8LinearMethod(weight)
     linear.weight.data = linear.weight.data.new_empty(0)
+    refuse_weight_sync(linear, exports=False)
 
 
-class _Mxfp8InPlaceMethod(_Mxfp8LinearMethod):
+class Mxfp8InPlaceMethod(_Mxfp8LinearMethod):
     """Reads weight and weight_scale from the layer, so CP decode attention TP can
     swap in this rank's slices of both."""
 
@@ -126,13 +158,16 @@ def matmul_mxfp8(x, linear: torch.nn.Module) -> torch.Tensor:
 
 
 def quantize_linears(*linears: torch.nn.Module) -> None:
-    """Move bf16 linears to MXFP8 in place. Only for full-width weights applied to
-    this rank's CP rows."""
+    """Move bf16 linears to MXFP8 in place; one already converted stays as it is.
+    Only for full-width weights applied to this rank's CP rows."""
     for linear in linears:
+        if linear.weight.dtype != torch.bfloat16:
+            continue
         q, s = quant_mxfp8(linear.weight.data.contiguous())
         linear.weight.data = q
         linear.weight_scale = s
-        linear.quant_method = _Mxfp8InPlaceMethod()
+        linear.quant_method = Mxfp8InPlaceMethod()
+        refuse_weight_sync(linear, exports=False)
     torch.cuda.empty_cache()
 
 
@@ -174,6 +209,7 @@ class KdaCpFast:
             # same MXFP8 [q, k, v, g] and an MXFP8 copy of this rank's o_proj shard.
             _replace_bf16(layer.fused_qkvg_proj, self.qkvg)
             _replace_bf16(layer.o_proj, Mxfp8Weight(layer.o_proj.weight.data))
+        refuse_weight_sync(layer, exports=True)
         torch.cuda.empty_cache()
 
     # -- input: my rows -> all rows, sequence order ---------------------------
@@ -265,8 +301,10 @@ class KdaCpFast:
         bfa = sides[:, ks:].contiguous().view(torch.bfloat16).index_select(0, slots)
         return full.view(torch.float8_e4m3fn), xs.t()[:total], bfa
 
-    def _rank_major(self, metadata) -> bool:
-        """The merged reorder + conv exists only in the captured extend."""
+    def _rank_major(self, metadata, rows: int) -> bool:
+        """The merged reorder + conv exists only in the captured extend, and its
+        index has to cover every gathered row: buckets that are whole multiples of
+        size ** 2 (rows are padded to a multiple of size)."""
         from sglang.srt.layers.radix_linear_attention import (
             linear_extend_reads_row_index,
         )
@@ -275,6 +313,7 @@ class KdaCpFast:
             self.fp8
             and envs.SGLANG_K3_KDA_CP_ROWS_CONV.get()
             and metadata.graph_gather_index is not None
+            and metadata.graph_gather_index.shape[0] == self.size * rows
             and linear_extend_reads_row_index()
         )
 
@@ -330,7 +369,7 @@ class KdaCpFast:
         global tail_mask, qkv_row_index
         layer, rows = self.layer, x.shape[0]
         metadata = forward_batch.attn_cp_metadata
-        slots, rank_major = self._slots(metadata), self._rank_major(metadata)
+        slots, rank_major = self._slots(metadata), self._rank_major(metadata, rows)
         gather = self._gather_rank_major if rank_major else self._gather_inputs
         full, scales, bfa = gather(x.contiguous(), slots)
         on_gathered()
@@ -344,14 +383,17 @@ class KdaCpFast:
         first = self.n_fa + self.rank * self.local_heads
         beta = bfa[:, first : first + self.local_heads].contiguous()
         tail_mask, qkv_row_index = None, slots if rank_major else None
-        with skip("tail_fill"):
-            out = layer.attn(
-                forward_batch,
-                mixed_qkv=qkv,
-                a=forget.unflatten(-1, (-1, layer.head_dim)).unsqueeze(0),
-                b=beta.unsqueeze(0),
-            )
-        tail, tail_mask, qkv_row_index = tail_mask, None, None
+        try:
+            with skip("tail_fill"):
+                out = layer.attn(
+                    forward_batch,
+                    mixed_qkv=qkv,
+                    a=forget.unflatten(-1, (-1, layer.head_dim)).unsqueeze(0),
+                    b=beta.unsqueeze(0),
+                )
+            tail = tail_mask
+        finally:
+            tail_mask, qkv_row_index = None, None
         if rank_major:
             # Back to the order of the gate rows, which is also the send order.
             # As 8-byte words: index_copy_ moves one element at a time.
@@ -377,9 +419,14 @@ class DenseMlpRows:
         )
         self.act_fn = mlp.act_fn
         self.down = Mxfp8Weight(_gather_weight(mlp.down_proj.weight.data, 1, group))
+        refuse_weight_sync(mlp, exports=True)
         torch.cuda.empty_cache()
         # Interleaved shards hold at most ceil(tokens / size) rows plus padding.
-        rows = get_schedule().chunked_prefill_size // group.world_size + 128
+        # chunked_prefill_size is -1 (or None) without chunked prefill.
+        schedule = get_schedule()
+        tokens = max(schedule.chunked_prefill_size or 0, 0)
+        tokens = tokens or schedule.max_prefill_tokens
+        rows = tokens // group.world_size + 128
         for weight in (self.gate_up.q, self.down.q):
             precompile_mxfp8_gemm(*weight.shape, max_m=rows)
 

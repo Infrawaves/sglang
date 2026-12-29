@@ -24,6 +24,7 @@ import torch.distributed as dist
 
 from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.linear.kda_cp_fast import refuse_weight_sync
 
 logger = logging.getLogger(__name__)
 
@@ -238,22 +239,24 @@ class SharedWeightStream:
 
         self._lib = CudaRTLibrary()
         block = shard * hidden
-        self._fp8 = envs.SGLANG_K3_SHARED_EXPERTS_STREAM_FP8.get()
+        self.fp8 = envs.SGLANG_K3_SHARED_EXPERTS_STREAM_FP8.get()
         # FP8 plans count bytes; bf16 plans count elements.
-        elem = 1 if self._fp8 else torch.empty((), dtype=dtype).element_size()
+        elem = 1 if self.fp8 else torch.empty((), dtype=dtype).element_size()
         slot_size = 3 * block
-        if self._fp8:
+        if self.fp8:
             assert hidden % 128 == 0 and shard % 128 == 0, (hidden, shard)
             slot_size += (hidden // 128) * 2 * shard * 4 + (shard // 128) * hidden * 4
         nbytes = slot_size * len(mlps) * elem
         pool_ptr = self._lib.cudaMalloc(nbytes)
         pool = torch.as_tensor(_DeviceBuffer(pool_ptr.value, nbytes), device=device)
-        pool = pool.view(torch.uint8 if self._fp8 else dtype)
+        pool = pool.view(torch.uint8 if self.fp8 else dtype)
         # The pool replaces the module parameters, so the activation path and
         # weight reloads keep working on the same storage.
         for slot, mlp in enumerate(mlps):
-            if self._fp8:
+            if self.fp8:
+                # An MXFP8 copy beside the bf16 parameters, which stay exportable.
                 self._fill_fp8_slot(pool[slot * slot_size :][:slot_size], mlp)
+                refuse_weight_sync(mlp, exports=True)
                 continue
             base = slot * 3 * block
             gate_up = pool[base : base + 2 * block].view(2 * shard, hidden)
@@ -274,7 +277,7 @@ class SharedWeightStream:
         ]
 
         full = shard * world_size
-        self._resident = self._fp8 and envs.SGLANG_K3_SHARED_EXPERTS_RESIDENT.get()
+        self.resident = self.fp8 and envs.SGLANG_K3_SHARED_EXPERTS_RESIDENT.get()
 
         def fp8_staging():
             fp8 = torch.float8_e4m3fn
@@ -290,8 +293,8 @@ class SharedWeightStream:
             }
 
         # One staging copy that the layers share, or one per layer when resident.
-        if self._fp8:
-            stagings = [fp8_staging() for _ in (mlps if self._resident else mlps[:1])]
+        if self.fp8:
+            stagings = [fp8_staging() for _ in (mlps if self.resident else mlps[:1])]
         else:
             stagings = [
                 {
@@ -320,7 +323,7 @@ class SharedWeightStream:
                     _CUDA_MEMCPY_DEFAULT,
                     stream_handle,
                 )
-                for op in (fp8_slot_copy_plan if self._fp8 else slot_copy_plan)(
+                for op in (fp8_slot_copy_plan if self.fp8 else slot_copy_plan)(
                     slot=slot,
                     rank=rank,
                     world_size=world_size,
@@ -343,7 +346,7 @@ class SharedWeightStream:
         # and whether it was queued by graph replay (joined via _ready_event).
         self._pending_slot: Optional[int] = None
         self._pending_replayed = False
-        if self._resident:
+        if self.resident:
             self._fill_resident(cpu_group, pool_ptrs, rank)
             logger.info(
                 "K3 shared experts resident in MXFP8: %d layers, %.2f GiB",
@@ -366,7 +369,7 @@ class SharedWeightStream:
         # Stand-ins for the linear layers: quant_method.apply only reads .weight.
         self._gate_up = SimpleNamespace(weight=staging[_GATE_UP])
         self._down = SimpleNamespace(weight=staging[_DOWN])
-        if self._fp8:
+        if self.fp8:
             self._scales = (staging[_GATE_UP_SCALE].t(), staging[_DOWN_SCALE].t())
 
     def _fill_resident(self, cpu_group, pool_ptrs: List[int], rank: int) -> None:
@@ -426,7 +429,7 @@ class SharedWeightStream:
     def prefetch(self, slot: Optional[int]) -> None:
         """Queue the copy of ``slot`` after all work on the current stream, which
         must already have joined every reader of the staging weights."""
-        if slot is None or slot == self._pending_slot or self._resident:
+        if slot is None or slot == self._pending_slot or self.resident:
             return
         current = torch.cuda.current_stream()
         if self._slot_graphs is None or self._is_capturing(current):
@@ -449,7 +452,7 @@ class SharedWeightStream:
         on the current stream so a breakable-CUDA-graph segment boundary
         between prefetch and acquire is covered by the segment-end join.
         prefetch and acquire of a slot run under the same capture state."""
-        if self._resident:
+        if self.resident:
             self._use_staging(slot)
             return
         self.prefetch(slot)
@@ -514,7 +517,7 @@ class SharedWeightStream:
     ):
         """Full-width shared MLP on the staged weights (call after acquire).
         quantized: the MXFP8 (rows, scales) of hidden_states, if at hand."""
-        if self._fp8:
+        if self.fp8:
             x = self._fp8_gemm(
                 hidden_states, self._gate_up.weight, self._scales[0], quantized
             )
