@@ -11,7 +11,10 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
-from sglang.kernels.ops.sampling.renorm import get_top_p_renorm_into
+from sglang.kernels.ops.sampling.renorm import (
+    supports_top_p_renorm_into,
+    top_p_renorm_into,
+)
 from sglang.kernels.ops.speculative.verify_sampling import (
     tree_speculative_sampling_target_only,
 )
@@ -121,7 +124,7 @@ def _dflash_top_p_renorm_prob(
     probs: torch.Tensor, top_ps: torch.Tensor, *, out: torch.Tensor | None = None
 ) -> torch.Tensor:
     if out is not None:
-        return get_top_p_renorm_into()(
+        return top_p_renorm_into(
             probs, top_ps, out=out, deterministic=renorm_deterministic()
         )
     if top_p_renorm_prob is not None:
@@ -1360,6 +1363,27 @@ def dflash_verify_bs_bucket(bs: int) -> int:
     return bucket
 
 
+def _live_verify_top_p(
+    *,
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ps: torch.Tensor,
+    logit_rows: torch.Tensor | None,
+    padded_rows: int,
+) -> torch.Tensor:
+    # Uniform padding stalls AIR even at p=1. Keep only the allocation bucketed.
+    rows = temperatures.shape[0]
+    scaled_logits = logits.new_empty((padded_rows, logits.shape[-1]))
+    if logit_rows is None:
+        torch.div(logits, temperatures, out=scaled_logits[:rows])
+    else:
+        torch.index_select(logits, 0, logit_rows, out=scaled_logits[:rows])
+        scaled_logits[:rows].div_(temperatures)
+    probs = torch.empty_like(scaled_logits)[:rows]
+    torch.softmax(scaled_logits[:rows], dim=-1, out=probs)
+    return _dflash_top_p_renorm_prob(probs, top_ps.reshape(-1), out=scaled_logits)
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1384,19 +1408,21 @@ def build_speculative_verify_target_probs(
         )
     pad_rows = padded_rows - rows
 
-    def expand(values: torch.Tensor, pad_value: float | int) -> torch.Tensor:
+    def expand(
+        values: torch.Tensor, pad_value: float | int | None = None
+    ) -> torch.Tensor:
         if row_to_request is not None:
             expanded = values.index_select(0, row_to_request)
         else:
             expanded = torch.repeat_interleave(values, draft_token_num, dim=0)
-        if pad_rows == 0 or live_top_p:
+        if pad_rows == 0 or pad_value is None:
             return expanded
         pad = expanded.new_full((pad_rows, *expanded.shape[1:]), pad_value)
         return torch.cat((expanded, pad), dim=0)
 
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
-    live_top_p = (
+    if (
         pad_rows > 0
         and need_top_p
         and not need_top_k
@@ -1404,25 +1430,17 @@ def build_speculative_verify_target_probs(
         and next_token_logits.dtype == torch.float32
         and sampling_info.temperatures.dtype == torch.float32
         and sampling_info.top_ps.dtype == torch.float32
-        and get_top_p_renorm_into() is not None
-    )
-
-    temperatures = expand(sampling_info.temperatures, 1.0)
-    if live_top_p:
-        # Uniform rows stall AIR even with p=1. Reuse the bucket for the output
-        # after softmax, passing only its live prefix to each operation.
-        scaled = next_token_logits.new_empty((padded_rows, next_token_logits.shape[-1]))
-        if logit_rows is None:
-            torch.div(next_token_logits, temperatures, out=scaled[:rows])
-        else:
-            torch.index_select(next_token_logits, 0, logit_rows, out=scaled[:rows])
-            scaled[:rows].div_(temperatures)
-        probs = torch.empty_like(scaled)[:rows]
-        torch.softmax(scaled[:rows], dim=-1, out=probs)
-        return _dflash_top_p_renorm_prob(
-            probs, expand(sampling_info.top_ps, 1.0).reshape(-1), out=scaled
+        and supports_top_p_renorm_into()
+    ):
+        return _live_verify_top_p(
+            logits=next_token_logits,
+            temperatures=expand(sampling_info.temperatures),
+            top_ps=expand(sampling_info.top_ps),
+            logit_rows=logit_rows,
+            padded_rows=padded_rows,
         ).view(bs, draft_token_num, -1)
 
+    temperatures = expand(sampling_info.temperatures, 1.0)
     if logit_rows is None:
         if pad_rows == 0:
             scaled_logits = next_token_logits / temperatures

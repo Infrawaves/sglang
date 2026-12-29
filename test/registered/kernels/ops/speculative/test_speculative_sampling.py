@@ -238,7 +238,8 @@ def test_target_only_sampling_cdf_boundaries(
 def test_verify_top_p_skips_uniform_padding(tp_size, force):
     """Uniform padding stalls AIR. Only real rows may reach it, even in a larger bucket."""
     bs, width, vocab = 3, 5, 8224
-    logits = torch.randn(bs * width, vocab, device="cuda")
+    generator = torch.Generator(device="cuda").manual_seed(233)
+    logits = torch.randn(bs * width, vocab, device="cuda", generator=generator)
     sampling = SimpleNamespace(
         temperatures=torch.tensor([[0.5], [1.0], [1.5]], device="cuda"),
         top_ps=torch.tensor([0.6, 1.0, 0.95], device="cuda"),
@@ -251,14 +252,18 @@ def test_verify_top_p_skips_uniform_padding(tp_size, force):
         sampling.top_ps.repeat_interleave(width),
         is_deterministic=deterministic,
     )
+    renorm = dflash_utils._dflash_top_p_renorm_prob
+
+    def check_live_rows(probs, top_ps, **kwargs):
+        assert probs.shape == logits.shape
+        return renorm(probs, top_ps, **kwargs)
+
     with (
         get_context().override_server_args(
             tp_size=tp_size, enable_deterministic_inference=force
         ),
         patch.object(
-            dflash_utils,
-            "_dflash_top_p_renorm_prob",
-            wraps=dflash_utils._dflash_top_p_renorm_prob,
+            dflash_utils, "_dflash_top_p_renorm_prob", side_effect=check_live_rows
         ) as top_p,
     ):
         out = build_speculative_verify_target_probs(
@@ -267,7 +272,7 @@ def test_verify_top_p_skips_uniform_padding(tp_size, force):
             draft_token_num=width,
             bs=bs,
         )
-    assert top_p.call_args.args[0].shape == logits.shape
+    top_p.assert_called_once()
     assert out.untyped_storage().nbytes() == 4 * width * vocab * out.element_size()
     if deterministic:
         assert torch.equal(out.flatten(0, 1), expected)
