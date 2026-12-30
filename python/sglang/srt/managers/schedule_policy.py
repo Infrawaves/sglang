@@ -592,8 +592,9 @@ class SchedulePolicy:
           - Snapshot `req.arrival_processed_tokens = counter` when the req enters waiting_queue
             (pop_bootstrapped for disagg prefill, _add_request_to_queue for unified).
 
-        Call sites that omit `processed_tokens` (dllm, disagg decode)
-        degrade to rid-lexicographic order; those queues carry no prefill work.
+        Equal ratios favor fewer uncached tokens, then the smaller request ID.
+        Pass `processed_tokens` on every prefill path, including dLLM; without
+        it all waits are zero and shorter requests always win.
 
         `staged_cached_len` (rid -> cached tokens) overrides the matched length
         for buffer-only requests whose L3 fetch is staged outside the tree.
@@ -603,7 +604,7 @@ class SchedulePolicy:
         def _key(r: Req):
             rid = r.rid
             if rid in temporary_deprioritized:
-                return (float("inf"), rid)
+                return (float("inf"), 0, rid)
             staged = staged_cached_len.get(rid)
             if staged is None:
                 uncached = SchedulePolicy._uncached_len(r)
@@ -611,10 +612,10 @@ class SchedulePolicy:
                 uncached = max(0, len(r.origin_input_ids) - staged)
             if uncached <= 0:
                 # No prefill work; drain immediately.
-                return (-float("inf"), rid)
+                return (-float("inf"), 0, rid)
             waited_tokens = max(0, processed_tokens - r.arrival_processed_tokens)
             ratio_delta = waited_tokens / uncached
-            return (-ratio_delta, rid)
+            return (-ratio_delta, uncached, rid)
 
         waiting_queue.sort(key=_key)
 

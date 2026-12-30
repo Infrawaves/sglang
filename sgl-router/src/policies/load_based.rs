@@ -48,7 +48,8 @@ impl LoadBasedPolicy {
     /// `tokens` ranking: workers whose request count exceeds the minimum by
     /// more than `token_slack` are ineligible; among the rest the fewest
     /// pending tokens wins, and loads within `token_tie_band` tie and rank by
-    /// request count.
+    /// request count. Workers still tied after that are picked at random (see
+    /// `selector`).
     fn token_scores(&self, counts: &[u64], tokens: &[u64]) -> Vec<f32> {
         let min_count = counts.iter().copied().min().unwrap_or(0);
         let eligible: Vec<bool> = (counts.iter())
@@ -99,6 +100,12 @@ impl ScoringPolicy for LoadBasedPolicy {
     }
 
     fn needs_token_count(&self) -> bool {
+        self.metric == LoadBasedMetric::Tokens
+    }
+
+    /// `tokens` breaks ties at random: router replicas see the same stale
+    /// engine load, and a shared rotation order sent their bursts to one worker.
+    fn random_tie_break(&self) -> bool {
         self.metric == LoadBasedMetric::Tokens
     }
 
@@ -302,6 +309,9 @@ mod tests {
         let model = ModelId("tiny".into());
         let w0 = worker("w0");
         let w1 = worker("w1");
+        // w0 has 2 in-flight requests already reflected in its snapshot (running=2);
+        // they must not be added on top of running=2 (which would make w0 look
+        // like 4 and beat w1's 3).
         let _before_snapshot = [w0.timestamped_load_guard(1), w0.timestamped_load_guard(1)];
         std::thread::sleep(std::time::Duration::from_millis(5));
         let captured_at = Instant::now();
@@ -311,7 +321,7 @@ mod tests {
                 (
                     w0.url.clone(),
                     EngineReportedWorkerLoad {
-                        num_running_reqs: 0,
+                        num_running_reqs: 2,
                         num_waiting_reqs: 0,
                         num_tokens: 0,
                         max_total_num_tokens: 0,
@@ -321,7 +331,7 @@ mod tests {
                 (
                     w1.url.clone(),
                     EngineReportedWorkerLoad {
-                        num_running_reqs: 1,
+                        num_running_reqs: 3,
                         num_waiting_reqs: 0,
                         num_tokens: 0,
                         max_total_num_tokens: 0,
@@ -337,6 +347,48 @@ mod tests {
             LoadBasedPolicy::new().select(&workers, &ctx).unwrap().id,
             w0.id,
             "slots already covered by the snapshot must not be added again"
+        );
+    }
+
+    /// When a worker's HTTP/tokenizer layer stalls before requests enter its
+    /// scheduler, the scheduler keeps publishing 0 waiting / 0 running and
+    /// advancing `captured_at` (which clears `slots_acquired_since`). Flooring
+    /// `score_load` by this router's own in-flight count stops the stalled
+    /// worker from bypassing the request-count gate and becoming a traffic
+    /// black hole.
+    #[test]
+    fn stalled_frontend_worker_reporting_zero_load_is_gated_by_router_inflight_floor() {
+        let model = ModelId("tiny".into());
+        let stalled = worker("w0");
+        let healthy = worker("w1");
+        // Router already has 20 in-flight requests stuck before w0's scheduler.
+        let _stuck: Vec<_> = (0..20)
+            .map(|_| stalled.timestamped_load_guard(10_000))
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // A fresh heartbeat arrives after those dispatches: w0's scheduler still
+        // reports 0 reqs / 0 tokens while w1 has 5 reqs / 100K tokens.
+        let fresh_at = Instant::now();
+        let snapshot = EngineReportedLoadSnapshot::from_native_cache_workers(
+            73,
+            HashMap::from([
+                (stalled.url.clone(), native(0, 0, fresh_at)),
+                (healthy.url.clone(), native(5, 100_000, fresh_at)),
+            ]),
+        );
+        let ctx = SelectionContext::new(&model, None).with_load_snapshot(&snapshot);
+        let ws = vec![Arc::clone(&stalled), Arc::clone(&healthy)];
+
+        // Token metric: 20 > 5 + slack(8), so w0 is excluded despite 0 reported tokens.
+        assert_eq!(
+            pick_gated(8, 16_384, &ws, &ctx),
+            healthy.id,
+            "router in-flight floor must exclude a stalled worker reporting 0"
+        );
+        // Request metric: w0's floored count (20) exceeds w1's (5).
+        assert_eq!(
+            LoadBasedPolicy::new().select(&ws, &ctx).unwrap().id,
+            healthy.id
         );
     }
 
@@ -678,6 +730,43 @@ mod tests {
             pick_gated(8, 0, &ws, &ctx),
             ws[0].id,
             "no band: fewest tokens win"
+        );
+    }
+
+    /// `tokens` must break ties at random; the shared `ARGMAX` rotor makes
+    /// router replicas walk a tie in the same order.
+    #[test]
+    fn only_the_tokens_metric_breaks_ties_at_random() {
+        let tokens = LoadBasedPolicy::with_metric(LoadBasedMetric::Tokens);
+        let requests = LoadBasedPolicy::with_metric(LoadBasedMetric::Requests);
+        assert_eq!(
+            format!("{:?}", ScoringPolicy::selector(&tokens)),
+            "RandomTie"
+        );
+        assert!(format!("{:?}", ScoringPolicy::selector(&requests)).starts_with("Argmax"));
+    }
+
+    /// Randomness stays inside the band: a worker with a clearly larger
+    /// backlog is never picked while a lighter one is eligible.
+    #[test]
+    fn a_worker_outside_the_tie_band_is_never_picked() {
+        let model = ModelId("tiny".into());
+        let ws = vec![worker("w0"), worker("w1"), worker("w2")];
+        let at = Instant::now();
+        let snapshot = EngineReportedLoadSnapshot::from_native_cache_workers(
+            69,
+            HashMap::from([
+                (ws[0].url.clone(), native(2, 2_000, at)),
+                (ws[1].url.clone(), native(2, 10_000, at)),
+                (ws[2].url.clone(), native(2, 120_000, at)),
+            ]),
+        );
+        let ctx = SelectionContext::new(&model, None).with_load_snapshot(&snapshot);
+        let picked: std::collections::HashSet<_> =
+            (0..200).map(|_| pick_gated(8, 16_384, &ws, &ctx)).collect();
+        assert_eq!(
+            picked,
+            std::collections::HashSet::from([ws[0].id.clone(), ws[1].id.clone()])
         );
     }
 

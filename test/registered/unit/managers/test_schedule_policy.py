@@ -3,8 +3,13 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -27,18 +32,9 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
 
 class TestSchedulePolicyHRRN(CustomTestCase):
     def test_calc_priority_hrrn(self):
-        """HRRN sorts by response ratio (waited_tokens / uncached_tokens).
-
-        With three fresh reqs (waited_tokens = 0 for all), the ratio is 0 / uncached for each,
-        and stable sort keeps original order among equal keys -- effectively pure SUF via the
-        rid tie-breaker is avoided, so we set a non-zero arrival snapshot on some reqs to exercise
-        the aging half of the formula.
-        """
+        """For equal positive waits, less uncached work gives a higher ratio."""
         tree_cache = RadixCache.create_simulated()
 
-        # r_short: small uncached, just arrived (waited=0)
-        # r_long:  large uncached, just arrived (waited=0)
-        # r_aged:  medium uncached, arrived long ago (waited>>0)
         r_short = _make_req("short", "a", [1])
         r_long = _make_req("long", "a" * 10, list(range(10)))
         r_aged = _make_req("aged", "a" * 3, [1, 2, 3])
@@ -65,6 +61,60 @@ class TestSchedulePolicyHRRN(CustomTestCase):
         self.assertEqual(waiting_queue[0].rid, "short")
         self.assertEqual(waiting_queue[1].rid, "aged")
         self.assertEqual(waiting_queue[2].rid, "long")
+
+    def test_hrrn_ties_prefer_less_uncached_work(self):
+        """A smaller RID must not put a large prefill ahead of a tied short one."""
+        cold = _make_req("a", "x" * 80, range(80))
+        cached = _make_req("b", "y" * 100, range(100))
+        cached.num_matched_prefix_tokens = 90
+
+        # The longer prompt needs only 10 tokens of work. Tie both requests
+        # on arrival and again with different waits but equal positive ratios.
+        for ratio in (0, 1):
+            with self.subTest(ratio=ratio):
+                cold.arrival_processed_tokens = 100 - ratio * 80
+                cached.arrival_processed_tokens = 100 - ratio * 10
+                queue = [cold, cached]
+                SchedulePolicy._sort_by_hrrn(queue, set(), processed_tokens=100)
+                self.assertEqual([r.rid for r in queue], ["b", "a"])
+
+    def test_dllm_hrrn_ages_requests_between_admissions(self):
+        """With one dLLM slot, a fresh short request must not keep winning
+        after the long request has waited through a prefill."""
+        scheduler = SchedulerDllmMixin()
+        scheduler.enable_priority_preemption = False
+        scheduler.get_num_allocatable_reqs = lambda running_bs: 1
+        scheduler.dllm_config = SimpleNamespace(max_running_requests=1)
+        scheduler.dllm_manager = DllmManager(scheduler.dllm_config, abort=self.fail)
+        scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.policy = SchedulePolicy(
+            policy="hrrn",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        running = SimpleNamespace(reqs=[], batch_is_full=False)
+        long_req = _make_req("long", "x" * 100, range(100))
+        scheduler.waiting_queue.join([long_req])
+
+        # Exercise admission into the dLLM manager without allocating KV or a batch.
+        with (
+            patch.object(
+                scheduler,
+                "_create_dllm_prefill_adder",
+                return_value=SimpleNamespace(can_run_list=[]),
+            ),
+            patch.object(scheduler, "_process_dllm_batches"),
+        ):
+            for counter, expected in [(0, "short0"), (8, "long")]:
+                scheduler.processed_tokens_counter = counter
+                fresh = _make_req(f"short{counter}", "y" * 8, range(100, 108))
+                fresh.arrival_processed_tokens = counter
+                scheduler.waiting_queue.join([fresh])
+                scheduler.get_new_batch_dllm(running)
+                admitted = scheduler.dllm_manager.waiting_queue.take()
+                self.assertEqual([req.rid for req in admitted], [expected])
 
     def test_calc_priority_hrrn_aging_overtakes_short(self):
         """A long request that has waited enough should overtake a
@@ -98,8 +148,8 @@ class TestSchedulePolicyHRRN(CustomTestCase):
 
     def test_calc_priority_hrrn_cached_length_affects_order(self):
         """Cached prefix length shortens uncached, so reqs with the same input
-        length can sort differently by HRRN. Also verifies rid tie-break for
-        equal-ratio reqs.
+        length can sort differently by HRRN. Also verifies the RID tie-break
+        for requests with equal ratios and equal uncached lengths.
 
         Uses _sort_by_hrrn directly to bypass the prefix-match pass inside
         calc_priority, which would overwrite num_matched_prefix_tokens.
