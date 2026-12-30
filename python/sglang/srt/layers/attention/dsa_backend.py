@@ -733,6 +733,11 @@ class DeepseekSparseAttnBackend(
         self.kv_scale_ue8m0 = model_runner.token_to_kv_pool.kv_scale_ue8m0
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         kimi_k31 = is_kimi_k31(hf_config)
+        self._kv64_target = kimi_k31 and not model_runner.is_draft_worker
+        self._kv64_verified = set()
+        self._kv64_blocked = set()
+        self._kv64_pending = {}
+        self._kv64_logged = set()
         self.dsa_packed_extend_topk = _is_hip or kimi_k31
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
@@ -1393,14 +1398,157 @@ class DeepseekSparseAttnBackend(
             return metadata.page_table_1.shape[1]
         return self.req_to_token.shape[1]
 
+
+    def _kv64_log(self, key, event, reason):
+        marker = (key, event, reason)
+        if marker not in self._kv64_logged:
+            self._kv64_logged.add(marker)
+            logger.info("KV64 %s pp=%d tp=%d rows=%d reason=%s", event, *key, reason)
+
+    def _kv64_guard(self, local, cache, fb, metadata, p, key):
+        from sglang.srt.distributed.device_communicators import pynccl_allocator
+        from sglang.srt.runtime_context import get_disagg, get_forward
+
+        pp, tp, n = key
+        if (not self._kv64_target or get_disagg().disaggregation_mode != "prefill"
+                or not get_platform().is_sm100 or not dsa_shards_index_k()
+                or self.dcp_size != 1 or self.attn_dcp_size != 8
+                or self.dsa_index_kpool != 1 or self.physical_page_size != 64
+                or self.dsa_prefill_impl != "prims_ts" or self._prims_ts is None
+                or self.dsa_kv_cache_store_fp8 is not False
+                or self.kv_cache_dim != 576 or self.kv_lora_rank != 512
+                or self.qk_rope_head_dim != 64
+                or self.kv_cache_dtype != torch.float8_e4m3fn
+                or cache.dtype not in (torch.uint8, torch.float8_e4m3fn)
+                or self._kv_shard_pool is not None or self.hisparse_coordinator is not None):
+            return "backend"
+        if (p.pp_size != 2 or pp not in (0, 1) or not p.dcp_enabled
+                or not p.tp_size == p.attn_tp_size == p.attn_dcp_size == p.dcp_size == 8
+                or not p.attn_cp_size == p.attn_dp_size == 1
+                or not 0 <= tp < 8 or not tp == p.attn_tp_rank == p.dcp_rank
+                or not tp == p.attn_dcp_rank == self.attn_dcp_rank == p.dcp_group.rank_in_group
+                or p.dcp_group.ranks != p.attn_tp_group.ranks):
+            return "parallel"
+        if (pynccl_allocator._active_symmetric_memory_context is not None
+                or get_forward().sp_active or is_cp_active(fb)
+                or torch.is_grad_enabled() or torch.is_autocast_enabled()
+                or fb.attn_cp_metadata is not None
+                or getattr(fb, "tbo_parent_token_range", None) is not None
+                or getattr(fb, "tbo_split_seq_index", None) is not None):
+            return "execution"
+        sizes = fb.extend_seq_lens_cpu
+        if (type(fb.batch_size) is not int or (n, fb.batch_size) not in ((16320, 3), (16352, 2))
+                or type(fb.global_num_token_non_padded_cpu) is not int
+                or fb.global_num_token_non_padded_cpu != n or fb.input_ids.shape != (n,)
+                or type(sizes) not in (list, tuple) or len(sizes) != fb.batch_size
+                or not all(type(v) is int and v > 0 for v in sizes)
+                or sum(sizes) != n):
+            return "batch"
+        lens = fb.seq_lens_cpu
+        if (lens is not metadata.indexer_seq_lens_cpu or lens.device.type != "cpu"
+                or lens.dtype not in (torch.int32, torch.int64)
+                or lens.shape != (fb.batch_size,) or not lens.is_contiguous()):
+            return "metadata"
+        lengths = lens.tolist()
+        if not all(90000 <= v <= 100000 and v % 8 == 0 for v in lengths):
+            return "lengths"
+        total = sum(lengths)
+        index = metadata.dcp_local_kv_rows
+        if (type(fb.seq_lens_sum) is not int or fb.seq_lens_sum != total
+                or index.shape != (total // 8,) or index.dtype not in (torch.int32, torch.int64)
+                or not local.is_cuda or not local.device == cache.device == index.device
+                or local.device != torch.cuda.current_stream().device
+                or local.dtype != torch.uint8 or local.shape != (total // 8, 576)
+                or not local.is_contiguous() or local.storage_offset() != 0):
+            return "layout"
+        return None
+
+    def _kv64_gather(self, local, cache, fb, metadata):
+        # Graph and non-target paths do not poll events or change host state.
+        if (torch.compiler.is_compiling() or fb.forward_mode != ForwardMode.EXTEND
+                or type(fb.extend_num_tokens) is not int
+                or fb.extend_num_tokens not in (16320, 16352)
+                or self._is_in_breakable_cuda_graph() or self._is_in_tc_piecewise_cuda_graph()
+                or torch.cuda.is_current_stream_capturing() or get_in_autotune_dummy_run()):
+            return dcp_gather_request_rows(local, fb.seq_lens_cpu)
+        try:
+            from sglang.srt.model_executor.runner import get_is_capture_mode
+            from sglang.srt.model_executor.runner_utils.prefill_graph import is_in_prefill_graph_scope
+            if get_is_capture_mode() or is_in_prefill_graph_scope():
+                key = None
+            else:
+                p = get_parallel()
+                key = (p.pp_group.rank_in_group, p.tp_rank, fb.extend_num_tokens)
+        except (AttributeError, ImportError, TypeError):
+            key = None
+        if key is None:
+            return dcp_gather_request_rows(local, fb.seq_lens_cpu)
+        try:
+            from sglang.srt.layers.dcp.comm import _all_gather_dcp_kv_cache
+            reason = self._kv64_guard(local, cache, fb, metadata, p, key)
+        except (AttributeError, ImportError, TypeError, ValueError):
+            reason = "unknown"
+        if reason is not None:
+            self._kv64_log(key, "native", reason)
+            return dcp_gather_request_rows(local, fb.seq_lens_cpu)
+
+        # A request starts at position zero, with one token per turn. For
+        # length 8*m, every rank owns exactly m rows and both native pads
+        # are zero. The input cats concatenate an empty column and adjacent
+        # slices. The output cat joins disjoint adjacent spans of 8*m rows.
+        # All paths send identical contiguous uint8 data through the same
+        # single collective, even when a peer's check is still pending.
+        pending = self._kv64_pending.get(key)
+        if pending is not None:
+            done, host, flag = pending
+            if not done.query():
+                return dcp_gather_request_rows(local, fb.seq_lens_cpu)
+            del self._kv64_pending[key]
+            if bool(host.item()):
+                self._kv64_verified.add(key)
+                self._kv64_log(key, "shadow_ok", "local_bytes")
+            else:
+                self._kv64_blocked.add(key)
+                self._kv64_log(key, "rejected", "local_bytes")
+        if key in self._kv64_blocked:
+            return dcp_gather_request_rows(local, fb.seq_lens_cpu)
+        if key in self._kv64_verified:
+            result = _all_gather_dcp_kv_cache(local)
+            self._kv64_log(key, "active", "aligned")
+            return result
+
+        # First eligible layer returns the untouched native result. Each
+        # sender compares its own full byte payload with every eighth row
+        # before page padding. Compare all 512 + 64 raw FP8 bytes as words.
+        # Only a pinned scalar crosses to the host. No replay or GPU wait.
+        result = dcp_gather_request_rows(local, fb.seq_lens_cpu)
+        if (result.shape != (local.shape[0] * 8, 576) or result.dtype != torch.uint8
+                or result.device != local.device or not result.is_contiguous()
+                or result.storage_offset() != 0):
+            self._kv64_blocked.add(key)
+            self._kv64_log(key, "rejected", "output_layout")
+            return result
+        host = torch.empty((), dtype=torch.bool, device="cpu", pin_memory=True)
+        if not host.is_pinned():
+            self._kv64_blocked.add(key)
+            self._kv64_log(key, "rejected", "pin")
+            return result
+        done = torch.cuda.Event(enable_timing=False)
+        flag = (result.view(torch.int64)[key[1]::8] == local.view(torch.int64)).all()
+        host.copy_(flag, non_blocking=True)
+        done.record(torch.cuda.current_stream())
+        self._kv64_pending[key] = done, host, flag
+        self._kv64_log(key, "shadow", "local_bytes")
+        return result
+
     def dcp_gather_kv_cache(
         self, kv_cache: torch.Tensor, forward_batch: ForwardBatch, metadata: DSAMetadata
     ) -> torch.Tensor:
         # DCP prefill: the batch's KV rows from all ranks, request after request
         # in position order, padded to whole pages (the ragged top-k layout)
         rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
-        gathered = dcp_gather_request_rows(
-            rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
+        gathered = self._kv64_gather(
+            rows[metadata.dcp_local_kv_rows], kv_cache, forward_batch, metadata
         )
         pad = -gathered.shape[0] % self.physical_page_size
         if pad:
@@ -4596,8 +4744,23 @@ class DeepseekSparseAttnBackend(
             self.kv_layers.layer(layer.layer_id).store_mla(layer, cache_loc, k, k_rope)
 
         k_cache = self.kv_layers.read(layer.layer_id).key()
+        _use72 = None
         if sharded_dcp and not dcp_partial:
-            k_cache = self.dcp_gather_kv_cache(k_cache, forward_batch, metadata)
+            _kv72 = None
+            if (not torch.compiler.is_compiling() and is_prefill
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and not torch.cuda.is_current_stream_capturing()):
+                from sglang.srt.models.dcp72 import current as _current72
+                _scope72 = _current72()
+                if _scope72 is not None:
+                    _kv72 = _scope72.gather(
+                        self, forward_batch, metadata, k_cache, layer.layer_id,
+                        use_prims_ts and not is_cp_active(forward_batch)
+                        and not get_in_autotune_dummy_run())
+                    if _kv72 is not None:
+                        _use72 = _scope72
+            k_cache = (self.dcp_gather_kv_cache(k_cache, forward_batch, metadata)
+                       if _kv72 is None else _kv72)
         kv_cache = k_cache.view(
             -1, self.physical_page_size, self.kv_cache_dim
         ).unsqueeze(1)
@@ -4697,7 +4860,7 @@ class DeepseekSparseAttnBackend(
         batch_size, num_heads, head_dim = q_all.shape
 
         if use_prims_ts:
-            return self._forward_prims_ts(
+            _out72 = self._forward_prims_ts(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
@@ -4710,6 +4873,9 @@ class DeepseekSparseAttnBackend(
                 clamp_lengths=not dcp_partial,
                 row_plan=row_plan,
             )
+            if _use72 is not None:
+                _use72.consumed(layer.layer_id, _out72)
+            return _out72
 
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
 

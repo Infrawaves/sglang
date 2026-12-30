@@ -1,0 +1,38 @@
+--- a/prefill.yaml.tmpl
++++ b/prefill.yaml.tmpl
+@@ -234,6 +234,17 @@
+             )
+             echo "[seed] SEED_HOST=$SEED_HOST MY_GROUP_LEADER=$MY_GROUP_LEADER"
+             echo "[seed] REMOTE_LOAD_ARGS=${REMOTE_LOAD_ARGS[*]}"
++            # Populate the local Transformers module cache before TP workers import it.
++            if ! python3 - "$LOAD_PATH" <<'PREPARE_KIMI_PROCESSOR'
++            import sys
++
++            from transformers.dynamic_module_utils import get_cached_module_file
++
++            get_cached_module_file(sys.argv[1], "kimi_k3_processor.py", local_files_only=True)
++            PREPARE_KIMI_PROCESSOR
++            then
++              echo "[startup] Processor cache warmup failed, continuing with the default loader." >&2
++            fi
+             # K3.1 编译缓存直接写入节点本地 hostPath，按版本及 P/D 角色隔离。
+             # 保持容器内缓存路径不变，复用编译产物；不再从 K3 的目录灌入。
+             sglang serve \
+@@ -664,6 +675,17 @@
+             )
+             echo "[seed] SEED_HOST=$SEED_HOST MY_GROUP_LEADER=$MY_GROUP_LEADER"
+             echo "[seed] REMOTE_LOAD_ARGS=${REMOTE_LOAD_ARGS[*]}"
++            # Populate the local Transformers module cache before TP workers import it.
++            if ! python3 - "$LOAD_PATH" <<'PREPARE_KIMI_PROCESSOR'
++            import sys
++
++            from transformers.dynamic_module_utils import get_cached_module_file
++
++            get_cached_module_file(sys.argv[1], "kimi_k3_processor.py", local_files_only=True)
++            PREPARE_KIMI_PROCESSOR
++            then
++              echo "[startup] Processor cache warmup failed, continuing with the default loader." >&2
++            fi
+             # K3.1 编译缓存直接写入节点本地 hostPath，按版本及 P/D 角色隔离。
+             # 保持容器内缓存路径不变，复用编译产物；不再从 K3 的目录灌入。
+             sglang serve \

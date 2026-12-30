@@ -58,6 +58,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.platforms.device_mixin import _DEVICE_TO_DISTRIBUTED_BACKEND
 from sglang.srt.runtime_context import (
     derive_parallel_widths,
+    get_disagg,
     get_flags,
     get_global_dwdp_manager,
     get_parallel,
@@ -136,6 +137,419 @@ class GraphCaptureContext:
 class P2PWork:
     work: Optional[torch.distributed.Work]
     payload: Optional[torch.Tensor]
+
+
+
+def _proxy49(pp, src, tp, metadata):
+    # Reject the whole message before any new allocation or P2P operation.
+    # Only PP0's two captures (7,23) and four residual blocks are covered.
+    if (pp.world_size != 2 or pp.rank_in_group != 1 or src != 0 or tp is None
+            or tp.world_size != 8 or not isinstance(metadata,list) or not metadata
+            or not _proxy_tag49(metadata[-1])):
+        return False
+    if not getattr(pp,"_recv49_observed",False):
+        pp._recv49_observed = True
+        specs = [(pair[0],tuple(pair[1].size),str(pair[1].dtype),str(pair[1].device))
+                 for pair in metadata if type(pair) is tuple and len(pair)==2
+                 and type(pair[0]) is str and type(pair[1]) is TensorMetadata
+                 and isinstance(pair[1].size,torch.Size)]
+        logger.info("RECV49 proxy pp=1 tp=%d tensors=%s",tp.rank_in_group,specs)
+    if (len(metadata)!=4
+            or not all(type(pair) is tuple and len(pair)==2 for pair in metadata)
+            or tuple(k for k,v in metadata) != (
+                "hidden_states","attn_res_bank","dspark_hidden_states","__msg_type__")):
+        return False
+    fields = metadata[:3]
+    if not all(type(m) is TensorMetadata and m.device == "cuda" and m.dtype == torch.bfloat16
+               and isinstance(m.size,torch.Size) and m.size.numel() > 0
+               and m.size.numel() % 8 == 0 for _,m in fields):
+        return False
+    if len(fields[0][1].size) != 2:
+        return False
+    n = fields[0][1].size[0]
+    if not (2048 < n <= 16384 and n % 8 == 0 and
+            [tuple(m.size) for _,m in fields] == [(n,7168),(n,4,7168),(n,14336)]):
+        return False
+    p = get_parallel()
+    r = tp.rank_in_group
+    return (get_disagg().disaggregation_mode == "prefill"
+            and p.pp_size == 2 and p.pp_rank == 1 and p.pp_group is pp
+            and p.tp_size == p.attn_tp_size == 8 and p.attn_tp_group is tp
+            and p.tp_rank == p.attn_tp_rank == r and 0 <= r < 8
+            and tuple(pp.ranks) == (r,8+r) and tuple(tp.ranks) == tuple(range(8,16))
+            and pp.device_group is not None and tp.device_group is not None
+            and pp.device_group is not tp.device_group
+            and is_cuda() and not torch.cuda.is_current_stream_capturing())
+
+
+def _proxy_tag49(pair):
+    return (type(pair) is tuple and len(pair)==2 and pair[0]=="__msg_type__"
+            and type(pair[1]) is str and pair[1]=="proxy")
+
+
+def _receive49(pp, src, tp, metadata):
+    # Allocate all three rank-local shards before submitting anything. Never
+    # retry the native loop after an irecv: PP0 sent each tensor only once.
+    fields = metadata[:3]
+    stream = torch.cuda.current_stream()
+    shards = [torch.empty((m.size.numel()//8,),dtype=m.dtype,device=m.device)
+              for _,m in fields]
+    works = [torch.distributed.irecv(shard,src=pp.ranks[src],group=pp.device_group)
+             for shard in shards]
+    result = {}
+    # All references survive the final AG submission. NCCL Work.wait inserts
+    # the receive dependency on the scheduler's current PP comm stream. TP AG
+    # uses its normal backend and the same stream. The caller records its
+    # completion event and record_stream(forward_stream) on each full result.
+    for (name,m),shard,work in zip(fields,shards,works):
+        work.wait()
+        result[name] = tp.all_gather(shard,dim=0).reshape(m.size)
+        shard.record_stream(stream)
+    result["__msg_type__"] = "proxy"
+    # One hit per rank, then one per representative request or batch size.
+    n = fields[0][1].size[0]
+    if not hasattr(pp, "_recv49_seen"):
+        pp._recv49_seen = set()
+    if not pp._recv49_seen or (n in (9888, 16320, 16352, 16384) and n not in pp._recv49_seen):
+        pp._recv49_seen.add(n)
+        logger.info("RECV49 active pp=1 tp=%d rows=%d shards=3", tp.rank_in_group, n)
+    return result
+
+
+
+
+class _SharpGather:
+    """A private TP8 symmetric destination with explicit ownership rules."""
+
+    def __init__(self, pp, tp, mode, path, mult=None):
+        from torch.distributed import _symmetric_memory as sm
+
+        self.pp, self.rank, self.path = pp, tp.rank_in_group, path
+        self.mode = mode
+        self.selected = None
+        self.seen = set()
+        self.last_stream = None
+        self.done = torch.cuda.Event()
+        dev = torch.device("cuda", torch.cuda.current_device())
+        self.group = tp.device_group.group_name
+        sm.enable_symm_mem_for_group(self.group)
+        self.op = (torch.ops.symm_mem._low_contention_all_gather_ce_multicast_out
+                   if mode == "ce" else torch.ops.symm_mem.multimem_all_gather_out)
+        count = 16384 * 7168 * (mult or (4 if path == "proxy" else 1))
+        self.slab = sm.empty((count,), dtype=torch.bfloat16, device=dev)
+        h = self.mapping = sm.rendezvous(self.slab, self.group)
+        if not h or not h.multicast_ptr or h.world_size != 8 or h.rank != self.rank:
+            raise RuntimeError("SHARPAG requires TP8 NVLink multicast")
+        off = self.slab.data_ptr() - h.buffer_ptrs[self.rank]
+        if off < 0 or off + self.slab.nbytes > h.buffer_size or (h.multicast_ptr + off) % 16:
+            raise RuntimeError("SHARPAG invalid mapping")
+        self._check(tp, dev)
+        logger.info("SHARPAG ready pp=%d tp=%d path=%s mode=%s bytes=%d bit_exact=1",
+                    pp, self.rank, path, mode, self.slab.nbytes)
+
+    def _check(self, tp, dev):
+        # Include all BF16 bit patterns and check the first output only
+        # after overwriting the scratch area with a second collective.
+        expected, outputs = [], []
+        for trial, count in enumerate((65536, 65792)):
+            bits = torch.arange(count, device=dev, dtype=torch.int32)
+            bits = bits + trial
+            ranks = torch.arange(8, device=dev, dtype=torch.int32)
+            expected.append((bits[None, :] + 17 * ranks[:, None]).to(torch.int16))
+            x = (bits + 17 * self.rank).to(torch.int16).view(torch.bfloat16)
+            outputs.append(self.gather(x).view(torch.int16).view(8, count))
+        ok = all(torch.equal(a, b) for a, b in zip(expected, outputs))
+        if not all(tp.all_gather_object(ok)):
+            raise RuntimeError("SHARPAG bitwise mismatch")
+
+    def enabled(self, rows):
+        if self.selected is None:
+            self.selected = True
+            logger.info("SHARPAG selected pp=%d tp=%d path=%s mode=%s",
+                        self.pp, self.rank, self.path, self.mode)
+        if not self.seen or (rows in (9888, 16320, 16352, 16384) and rows not in self.seen):
+            self.seen.add(rows)
+            logger.info("SHARPAG active pp=%d tp=%d rows=%d shards=%d path=%s mode=%s",
+                        self.pp, self.rank, rows, getattr(self, "shards", 3 if self.path == "proxy" else 1),
+                        self.path, self.mode)
+        return True
+
+    def gather(self, shard, output=None, *, borrow=False):
+        stream = torch.cuda.current_stream()
+        # Wait for the last *local* copy before allowing any peer to
+        # overwrite this slab. All ranks join the barrier on their current
+        # stream. Keep the two independent paths on separate signal pads.
+        if self.last_stream is not None and stream != self.last_stream:
+            stream.wait_event(self.done)
+        self.mapping.barrier(channel=0)
+        x = shard.view(-1, 256)
+        dst = self.slab[:8 * shard.numel()].view(-1, 256)
+        self.op(x, self.group, dst)
+        if borrow:
+            # Caller owns the reuse fence. PP waits for the forward event.
+            # TP uses the original single-stream scratch-buffer contract.
+            return dst
+        # The collective completes on this stream. The returned data must
+        # outlive this call, including PP residuals consumed by D-Spark.
+        if output is None:
+            output = torch.empty_like(dst)
+        output.view(-1).copy_(dst.view(-1))
+        self.done.record(stream)
+        self.last_stream = stream
+        return output
+
+    def try_hidden(self, x, out):
+        if (x.ndim != 2 or x.shape[1] != 7168 or not 256 < x.shape[0] <= 2048
+                or out.shape != (8 * x.shape[0], 7168)
+                or x.dtype != torch.bfloat16 or out.dtype != torch.bfloat16
+                or x.device != self.slab.device or out.device != x.device
+                or not x.is_contiguous() or not out.is_contiguous()
+                or torch.cuda.is_current_stream_capturing()
+                or not self.enabled(out.shape[0])):
+            return False
+        # Don't choose different collectives based on rank-local pointer
+        # alignment. Only fix up the local source when necessary.
+        if x.data_ptr() % 16:
+            x = x.clone()
+        self.gather(x, out)
+        return True
+
+    def hook_attention(self, tp):
+        # Only the fallback inside attn_tp_gather_with borrows scratch.
+        # Custom stage gathers (AGMM23), owned calls, and the general
+        # all_gather_into_tensor API retain their original behavior.
+        from sglang.srt.layers.layer_boundary import ops
+
+        original = ops.attn_tp_gather_with
+        self.consumer_stream = None
+
+        def boundary(hidden_states, gather):
+            x = hidden_states
+            if (x.ndim != 2 or x.shape[1] != 7168 or not 256 < x.shape[0] <= 2048
+                    or x.dtype != torch.bfloat16 or x.device != self.slab.device
+                    or not x.is_contiguous() or torch.cuda.is_current_stream_capturing()
+                    or ops.get_parallel().attn_tp_group is not tp):
+                return original(x, gather)
+            if gather is not None:
+                custom = gather(x)
+                if custom is not None:
+                    return custom
+            if not self.enabled(8 * x.shape[0]):
+                return original(x, None)
+            stream = torch.cuda.current_stream()
+            if self.consumer_stream is not None and stream != self.consumer_stream:
+                raise RuntimeError("SHARPAG scratch consumer stream changed")
+            self.consumer_stream = stream
+            if x.data_ptr() % 16:
+                x = x.clone()
+            return self.gather(x, borrow=True).view(-1, 7168)
+
+        ops.attn_tp_gather_with = boundary
+
+
+class _SharpProxySlots:
+    """Two PP1 receive slots. A stashed message retains its slot until launch."""
+
+    def __init__(self, pp, tp, mode):
+        from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+
+        self.slots = [
+            {key: _SharpGather(1, tp, mode, "proxy", mult)
+             for key, mult in (("hidden_states", 1), ("attn_res_bank", 4))}
+            for _ in range(2)
+        ]
+        self.selector = self.slots[0]["hidden_states"]
+        self.selector.shards = 2
+        self.next_slot = 0
+        self.status = [None, None]
+        self.pointers = {slot["hidden_states"].slab.data_ptr(): i
+                         for i, slot in enumerate(self.slots)}
+        launch = SchedulerPPMixin._pp_launch_batch
+
+        def fenced(scheduler, mb_id, cur_batch, pp_proxy_tensors, mb_metadata, last_rank_comm_queue):
+            index = None
+            if scheduler.pp_group is pp and pp_proxy_tensors is not None:
+                x = pp_proxy_tensors.tensors.get("hidden_states")
+                if x is not None:
+                    index = self.pointers.get(x.data_ptr())
+            result, event = launch(scheduler, mb_id, cur_batch, pp_proxy_tensors,
+                                   mb_metadata, last_rank_comm_queue)
+            if index is not None:
+                if self.status[index] is not False or event is None:
+                    raise RuntimeError("SHARPAG unexpected PP forward completion")
+                # _pp_launch_batch records this on forward_stream after
+                # run_batch, by which point the residual bank is closed.
+                self.status[index] = event
+            return result, event
+
+        SchedulerPPMixin._pp_launch_batch = fenced
+        logger.info("SHARPAG PP slots ready pp=1 tp=%d slots=2 dspark=nccl", tp.rank_in_group)
+
+    def acquire(self, rows):
+        if not self.selector.enabled(rows):
+            return None
+        i = self.next_slot
+        event = self.status[i]
+        if event is False:
+            raise RuntimeError("SHARPAG PP slot still queued for forward")
+        if event is not None:
+            torch.cuda.current_stream().wait_event(event)
+        # Every rank must clear this fence before the barrier in gather.
+        self.status[i] = False
+        self.next_slot = 1 - i
+        return self.slots[i]
+
+
+class _DeepEPProxy:
+    """One RDMA ring per PP rank pair. Only PP0 -> PP1 proxy tensors use it."""
+
+    tag = ("__msg_type__", "deep_ep_proxy_v1")
+    max_bytes = 16384 * 4 * 7168 * 2 // 8
+    slots = 3
+
+    def __init__(self, pp, tp):
+        self.index = pp.rank_in_group
+        self.rank = tp.rank_in_group
+        self.tp = tp
+        self.seen = set()
+        self.sms = int(os.getenv("SGLANG_K31_DEEPEP_PP_SMS", "8"))
+        if (self.index not in (0, 1) or tuple(pp.ranks) != (self.rank, self.rank + 8)
+                or tuple(tp.ranks) != tuple(range(8 * self.index, 8 * self.index + 8))
+                or self.sms < 1 or self.sms > torch.cuda.get_device_properties(
+                    torch.cuda.current_device()).multi_processor_count):
+            raise RuntimeError("DEEPPP invalid PP2/TP8 pairing or SM count")
+
+        # The image's torch PP group may not be device-bound. Give GIN a
+        # separate NCCL comm in this process and keep legacy P2P available.
+        os.environ["EP_REUSE_NCCL_COMM"] = "0"
+        from deep_ep import ElasticBuffer
+
+        self.stream = torch.cuda.Stream()
+        size = ElasticBuffer.get_pp_buffer_size_hint(self.max_bytes, self.slots)
+        logger.info("DEEPPP init pp=%d tp=%d bytes=%d sms=%d",
+                    self.index, self.rank, size, self.sms)
+        self.buffer = ElasticBuffer(pp.device_group, num_bytes=size, sl_idx=0,
+                                    allow_hybrid_mode=False, explicitly_destroy=True)
+        if (self.buffer.num_rdma_ranks, self.buffer.num_nvlink_ranks) != (2, 1):
+            raise RuntimeError("DEEPPP requires a two-rank RDMA group")
+        self.buffer.pp_set_config(self.max_bytes, self.slots)
+        torch.cuda.synchronize()
+        self._check_pair(pp)
+        logger.info("DEEPPP selected pp=%d tp=%d mode=gin", self.index, self.rank)
+        self.proxy_sharp = None
+        ag_mode = os.getenv("SGLANG_K31_SHARP_AG", "off")
+        ag_hidden = os.getenv("SGLANG_K31_SHARP_TP_AG", "0")
+        ag_borrow = os.getenv("SGLANG_K31_SHARP_BORROW", "0")
+        ag_proxy = os.getenv("SGLANG_K31_SHARP_PP_AG", "1")
+        if (ag_mode not in ("ce", "sm", "off") or ag_hidden not in ("0", "1")
+                or ag_borrow not in ("0", "1") or ag_proxy not in ("0", "1")
+                or len(set(tp.all_gather_object((ag_mode, ag_hidden, ag_borrow, ag_proxy)))) != 1):
+            raise RuntimeError("SHARPAG invalid TP configuration")
+        if ag_mode != "off":
+            if self.index == 1 and ag_proxy == "1":
+                self.proxy_sharp = (_SharpProxySlots(pp, tp, ag_mode) if ag_borrow == "1"
+                                    else _SharpGather(self.index, tp, ag_mode, "proxy"))
+            if ag_hidden == "1":
+                hidden = _SharpGather(self.index, tp, ag_mode, "hidden")
+                if ag_borrow == "1":
+                    hidden.hook_attention(tp)
+                else:
+                    tp._sharp_hidden = hidden
+        logger.info("DEEPPP ready pp=%d tp=%d sms=%d slots=%d bytes=%d",
+                    self.index, self.rank, self.sms, self.slots, size)
+
+    def _check_pair(self, pp):
+        # Exercise every ring slot and wrap once before serving. Compare the
+        # raw BF16 bits using only synthetic, rank- and sequence-specific data.
+        expected, received = [], []
+        with torch.cuda.stream(self.stream):
+            for i, kib in enumerate((28, 112, 56, 28, 112, 56)):
+                bits = torch.arange(kib * 512, device="cuda", dtype=torch.int32)
+                bits = (bits + 100 * self.rank + i).to(torch.int16)
+                expected.append(bits)
+                if self.index == 0:
+                    self.buffer.pp_send(bits.view(torch.bfloat16), 1, self.sms)
+                else:
+                    output = torch.empty_like(bits)
+                    self.buffer.pp_recv(output.view(torch.bfloat16), 0, self.sms)
+                    received.append(output)
+        self.stream.synchronize()
+        ok = not self.index or all(torch.equal(a, b) for a, b in zip(expected, received))
+        if not all(pp.all_gather_object(ok)):
+            raise RuntimeError("DEEPPP proxy ring data mismatch")
+
+    def close(self):
+        torch.cuda.synchronize()
+        self.buffer.destroy()
+
+    @staticmethod
+    def accepts(meta):
+        if (len(meta) != 4 or tuple(k for k, _ in meta) != (
+                "hidden_states", "attn_res_bank", "dspark_hidden_states", "__msg_type__")
+                or not all(isinstance(m, TensorMetadata) and m.device == "cuda" and
+                           m.dtype == torch.bfloat16 for _, m in meta[:3])
+                or len(meta[0][1].size) != 2):
+            return False
+        n = meta[0][1].size[0]
+        return (2048 < n <= 16384 and n % 8 == 0
+                and [tuple(m.size) for _, m in meta[:3]]
+                == [(n, 7168), (n, 4, 7168), (n, 14336)])
+
+    def note(self, meta):
+        rows = meta[0][1].size[0]
+        if not self.seen or (rows in (9888, 16320, 16352, 16384) and rows not in self.seen):
+            self.seen.add(rows)
+            logger.info("DEEPPP active pp=%d tp=%d rows=%d shards=3",
+                        self.index, self.rank, rows)
+
+    def send(self, pp, meta, tensors):
+        # Announce the transport over the existing CPU metadata channel.
+        # From here on, errors are fatal. Retrying with NCCL would desync
+        # both the ring credits and the fallback communicator.
+        works = pp.send_object(meta[:3] + [self.tag], dst=1, async_send=True)
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            for x in tensors:
+                x.record_stream(self.stream)
+                shard = x.reshape(8, -1)[self.rank].contiguous()
+                if shard.data_ptr() % 32:
+                    shard = shard.clone()
+                self.buffer.pp_send(shard, 1, self.sms)
+                # The scheduler only calls work.wait() on the PP comm
+                # stream. Event.wait() inserts precisely this stream fence.
+                works.append(P2PWork(self.stream.record_event(), shard))
+        self.note(meta)
+        return works
+
+    def receive(self, tp, src, meta):
+        if (self.index != 1 or src != 0 or tp is not self.tp or not self.accepts(meta)
+                or torch.cuda.is_current_stream_capturing()):
+            raise RuntimeError("DEEPPP unexpected tagged proxy")
+        stream = torch.cuda.current_stream()
+        # Give each irecv an event, then start the first TP gather while
+        # the next shards are being received. No per-batch CPU sync.
+        pending = []
+        with torch.cuda.stream(self.stream):
+            for key, m in meta[:3]:
+                shard = torch.empty(m.size.numel() // 8, dtype=m.dtype, device=m.device)
+                self.buffer.pp_recv(shard, 0, self.sms)
+                pending.append((key, m, shard, self.stream.record_event()))
+        out = {}
+        sharp = self.proxy_sharp
+        rows = meta[0][1].size[0]
+        slot = sharp.acquire(rows) if isinstance(sharp, _SharpProxySlots) else None
+        use_sharp = isinstance(sharp, _SharpGather) and sharp.enabled(rows)
+        for key, m, shard, ready in pending:
+            stream.wait_event(ready)
+            if slot is not None and key in slot:
+                full = slot[key].gather(shard, borrow=True)
+            else:
+                full = sharp.gather(shard) if use_sharp else tp.all_gather(shard, dim=0)
+            out[key] = full.reshape(m.size)
+            shard.record_stream(stream)
+        out["__msg_type__"] = "proxy"
+        self.note(meta)
+        return out
 
 
 def _split_tensor_dict(
@@ -1312,6 +1726,9 @@ class GroupCoordinator:
             return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        sharp = getattr(self, "_sharp_hidden", None)
+        if sharp is not None and sharp.try_hidden(input, output):
+            return
         # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
         # Aiter's should_custom_ag still owns shape/layout validation:
         # 16B alignment, weak-contiguous, supported topology, and per-rank
@@ -1841,6 +2258,13 @@ class GroupCoordinator:
         # Thus the net performance gain justifies this approach.
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
+        transport = getattr(self, "_deep_pp", None)
+        if (transport is not None and transport.index == 0 and dst == 1 and async_send
+                and all_gather_group is transport.tp and metadata_list
+                and metadata_list[-1] == ("__msg_type__", "proxy")
+                and transport.accepts(metadata_list) and len(tensor_list) == 3
+                and not torch.cuda.is_current_stream_capturing()):
+            return transport.send(self, metadata_list, tensor_list)
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
 
         for tensor in tensor_list:
@@ -1883,6 +2307,10 @@ class GroupCoordinator:
         assert src < self.world_size, f"Invalid src rank ({src})"
 
         recv_metadata_list = self.recv_object(src=src)
+        if recv_metadata_list and recv_metadata_list[-1] == _DeepEPProxy.tag:
+            return self._deep_pp.receive(all_gather_group, src, recv_metadata_list)
+        if self is _PP and self.rank_in_group == 1 and _proxy49(self, src, all_gather_group, recv_metadata_list):
+            return _receive49(self,src,all_gather_group,recv_metadata_list)
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
@@ -2997,6 +3425,8 @@ def initialize_model_parallel(
     get_parallel().override_permanently(
         **{name: group for name, group in built.items() if group is not None}
     )
+    if os.getenv("SGLANG_K31_DEEPEP_PP") == "1":
+        _PP._deep_pp = _DeepEPProxy(_PP, _ATTN_TP)
 
 
 def create_custom_parallel_group(
@@ -3287,6 +3717,9 @@ def destroy_model_parallel():
 
     global _PP
     if _PP:
+        if hasattr(_PP, "_deep_pp"):
+            _PP._deep_pp.close()
+            del _PP._deep_pp
         _PP.destroy()
     _PP = None
 

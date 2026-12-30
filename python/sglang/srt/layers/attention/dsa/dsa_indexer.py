@@ -2524,10 +2524,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
 
         if multicast_plan is not None:
-            # Preserve the full GEMM shapes. The multicast plan slices the
-            # quantization inputs, and already returns global, ordered TopK.
+            q_input, q_probe = multicast_plan._q53_select(
+                self, layer_id, q_lora, forward_batch
+            )
             query, key, _ = self._get_q_k_bf16(
-                q_lora, x, positions, False, forward_batch=forward_batch
+                q_input, x, positions, False, forward_batch=forward_batch
             )
             gate = self._project_head_gates(x)
             self._store_index_k_cache(
@@ -2537,7 +2538,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant=act_quant,
             )
             topk_result = multicast_plan.run(
-                self, layer_id, metadata.get_logical_page_table(), query, gate
+                self, layer_id, metadata.get_logical_page_table(), query, gate, q53=q_probe
             )
             topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
             return maybe_capture_indexer_topk(layer_id, topk_result)

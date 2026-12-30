@@ -2634,7 +2634,11 @@ class KimiK3DeltaAttention(nn.Module):
                     cur.wait_stream(alt)
                     return qkv, beta, forget_gate, g_proj_states
 
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                if (not torch.compiler.is_compiling() and _AGMM23_TX.get() is not None
+                        and _AGMM23_TX.get().pending is not None):
+                    fused_states = _AGMM23_TX.get().take(self, hidden_states)
+                else:
+                    fused_states, _ = self.fused_qkvg_proj(hidden_states)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
                 bfa = gemm(hidden_states, w)
                 forget_gate = (
@@ -2644,7 +2648,11 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 beta = bfa[..., n_fa : n_fa + n_b]
             else:
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                if (not torch.compiler.is_compiling() and _AGMM23_TX.get() is not None
+                        and _AGMM23_TX.get().pending is not None):
+                    fused_states = _AGMM23_TX.get().take(self, hidden_states)
+                else:
+                    fused_states, _ = self.fused_qkvg_proj(hidden_states)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
                 beta = self.b_proj(hidden_states)[0]
                 f_a = self.f_a_proj(hidden_states)[0]
@@ -3155,6 +3163,346 @@ def _stage_facts(
     )
 
 
+
+_ROW21_TAPS = (7, 23, 51, 67, 83, 91)
+_ROW21_READS = (
+    (2,3,4,5,6,9,10,11,13,14,15,16,17,18,19,20,21,22,25,26,27,28,29,30,31,32,33,34,35,37,38,39,40,41,42,43,44,45,46),
+    (50,53,54,55,56,57,58,59,61,62,63,64,65,66,69,70,71,73,74,75,76,77,78,79,80,81,82,85,86,87,88,89,90),
+)
+
+
+def _row21_require(ok, msg):
+    if not ok:
+        raise RuntimeError("R21 " + msg)
+
+
+
+from contextvars import ContextVar as _AgmmContext23
+
+_AGMM23_TX = _AgmmContext23("k31_agmm23", default=None)
+
+_AGMM23_ROWS = (13312, 13760, 16320, 16352, 16384)
+
+
+def _agmm23_check(ok, msg):
+    if not ok:
+        raise RuntimeError("AGMM23 " + msg)
+
+
+def _agmm23_hook(i):
+    def gather(x):
+        return _AGMM23_TX.get().gather(i, x)
+    return gather
+
+
+def _agmm23_vote(pg, device, pp, n, row, enabled, checked):
+    # Same collective in both arms, independent of filesystem state.
+    # Drain this vote before any fused operation or native AG is launched.
+    sent = torch.tensor([[pp, n, int(row), int(enabled), int(checked)]],
+                        dtype=torch.int64, device="cpu").to(device, non_blocking=True)
+    recv = sent.new_empty((8, 5))
+    torch.distributed.all_gather_into_tensor(recv, sent, group=pg)
+    values = recv.tolist()
+    _agmm23_check(all(x == values[0] for x in values), "TP switch/shape/state mismatch")
+    _agmm23_check(row or not enabled, "enable R21 before AGMM23")
+
+
+def _agmm23_tensor(t, rows, width, device):
+    return (t.shape == (rows, width) and t.is_cuda and t.device == device
+            and t.dtype == torch.bfloat16 and t.is_contiguous() and t.data_ptr() % 16 == 0)
+
+
+def _agmm23_validate(model, ids, p, pg, device):
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+    from torch.distributed import _symmetric_memory as sm
+    g = p.attn_tp_group
+    pp = p.pp_group.rank_in_group
+    _agmm23_check(not sm._is_test_mode and pg.size() == 8
+                  and pg.rank() == g.rank_in_group == p.tp_rank
+                  and tuple(g.ranks) == tuple(range(8*pp, 8*pp+8))
+                  and torch.cuda.get_device_capability(device) == (10, 0),
+                  "requires same-host B200 TP8")
+    for i in ids:
+        m = model.layers[i].self_attn
+        proj = m.fused_qkvg_proj
+        _agmm23_check(type(m) is KimiK3DeltaAttention and m.layer_idx == i
+                      and m.use_full_rank_gate and m.head_tp_rank == p.tp_rank
+                      and m.head_tp_size == 8 and tuple(m.split_sizes) == (4608, 1536)
+                      and isinstance(proj, MergedColumnParallelLinear)
+                      and isinstance(proj.quant_method, UnquantizedLinearMethod)
+                      and proj.bias is None and not proj.gather_output
+                      and proj.tp_group.rank_in_group == p.tp_rank
+                      and tuple(proj.tp_group.ranks) == tuple(g.ranks)
+                      and _agmm23_tensor(proj.weight, 6144, 7168, device),
+                      "unsupported KDA projection")
+    sm.enable_symm_mem_for_group(pg.group_name)
+
+
+class _Agmm23:
+    def __init__(self, model, pg, p, n, device):
+        self.model, self.pg, self.n, self.device = model, pg, n, device
+        self.pp, self.rank = p.pp_group.rank_in_group, p.tp_rank
+        self.ids = model._agmm23_ids
+        self.shadow = n not in model._agmm23_checked
+        self.stream = torch.cuda.current_stream()
+        self.scope = (id(pg), pg.group_name, self.stream, device)
+        self.flags, self.index, self.pending = [], 0, None
+        if self.shadow:
+            _agmm23_validate(model, self.ids, p, pg, device)
+        self.keys = {}
+        if not self.shadow:
+            scope, self.keys = model._agmm23_checked[n]
+            _agmm23_check(self.scope == scope, "execution scope changed")
+
+    def __enter__(self):
+        _agmm23_check(_AGMM23_TX.get() is None, "nested forward")
+        self.token = _AGMM23_TX.set(self)
+        return self.model._agmm23_pairs
+
+    def compare(self, native, trial):
+        # BF16 signed zero and NaN payloads must agree too. No host transfer
+        # per layer. Only a combined boolean leaves the device at PP exit.
+        same = (native.view(torch.int16) == trial.view(torch.int16)).all()
+        self.flags.append(same & torch.isfinite(trial).all())
+
+    def gather(self, i, x):
+        _agmm23_check(self.pending is None and self.ids[self.index] == i
+                      and torch.cuda.current_stream() == self.stream
+                      and _agmm23_tensor(x, self.n // 8, 7168, self.device),
+                      "wrong local rows/stream/order")
+        m = self.model.layers[i].self_attn
+        proj = m.fused_qkvg_proj
+        w = proj.weight
+        key = (id(m), id(proj), id(w), w.data_ptr(), None if w.is_inference() else w._version)
+        if self.shadow:
+            self.keys[i] = key
+        else:
+            _agmm23_check(self.keys[i] == key, "projection changed since shadow")
+        y, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+            x, [w.t()], 0, self.pg.group_name, return_A=True)
+        q, = outputs
+        _agmm23_check(_agmm23_tensor(y, self.n, 7168, self.device)
+                      and _agmm23_tensor(q, self.n, 6144, self.device), "bad output layout")
+        if self.shadow:
+            from sglang.srt.layers.layer_boundary.ops import attn_tp_gather_with
+            native = attn_tp_gather_with(x, None)
+            self.compare(native, y)
+            y = native
+        self.pending = (m, y, q)
+        return y
+
+    def take(self, m, x):
+        module, carried, q = self.pending
+        self.pending = None
+        _agmm23_check(m is module and carried is x and self.ids[self.index] == m.layer_idx
+                      and torch.cuda.current_stream() == self.stream, "wrong KDA handoff")
+        self.index += 1
+        if self.shadow:
+            native, bias = m.fused_qkvg_proj(x)
+            _agmm23_check(bias is None and _agmm23_tensor(native, self.n, 6144, self.device),
+                          "native projection changed")
+            self.compare(native, q)
+            return native
+        return q
+
+    def __exit__(self, typ, exc, tb):
+        try:
+            if typ is not None:
+                return False
+            _agmm23_check(self.pending is None and self.index == len(self.ids), "incomplete pass")
+            if self.shadow:
+                _agmm23_check(len(self.flags) == 2 * len(self.ids), "incomplete shadow")
+                valid = torch.stack(self.flags).all().to(torch.int32)
+                torch.distributed.all_reduce(valid, op=torch.distributed.ReduceOp.MIN, group=self.pg)
+                _agmm23_check(valid.item() == 1, "BF16 disagreement, stop the test")
+                self.model._agmm23_checked[self.n] = (self.scope, self.keys)
+                if self.rank == 0:
+                    logger.info("AGMM23 shadow_ok pp=%d rows=%d layers=%d", self.pp, self.n, self.index)
+            elif self.n not in self.model._agmm23_seen:
+                self.model._agmm23_seen.add(self.n)
+                if self.rank == 0:
+                    logger.info("AGMM23 live pp=%d rows=%d layers=%d", self.pp, self.n, self.index)
+        finally:
+            self.pending = None
+            _AGMM23_TX.reset(self.token)
+        return False
+
+
+def _begin72(model,fb,hidden,plan):
+    if plan is None or fb.extend_num_tokens not in (9888, 16320, 16352):
+        return nullcontext()
+    from sglang.srt.models.dcp72 import Scope
+    return Scope(model,fb,hidden,KimiK3MLAAttention)
+
+
+def _agmm23_start(model, fb, hidden, plan):
+    if plan is None:
+        return nullcontext(None)
+    row = True
+    n = fb.extend_num_tokens
+    if n in _AGMM23_ROWS:
+        p = get_parallel()
+        pg = p.attn_tp_group.device_group
+        enabled = True
+        _agmm23_vote(pg, hidden.device, p.pp_group.rank_in_group, n,
+                     row, enabled, n in model._agmm23_checked)
+        if enabled:
+            _agmm23_check(not any(getattr(fb, "lora_ids", None) or ()), "LoRA unsupported")
+            return _Agmm23(model, pg, p, n, hidden.device)
+    return nullcontext(plan if row else None)
+
+
+def _row21_build(model, sp_collective, agmm23=False):
+    from dataclasses import replace
+    from functools import partial
+    from sglang.srt.layers.attn_residual import _use_fast
+    from sglang.srt.layers.layer_boundary.contracts import BatchVariant
+    from sglang.srt.layers.layer_boundary.factories import check_declared_stages, layer_stack
+
+    p = get_parallel()
+    cfg = model.config
+    if (get_disagg().disaggregation_mode != "prefill" or p.pp_size != 2
+            or cfg.num_hidden_layers != 93 or cfg.hidden_size != 7168):
+        return None
+    pp = p.pp_group.rank_in_group
+    group = p.attn_tp_group
+    start, end = model.start_layer, model.end_layer
+    # Stop an incompatible experiment at construction. Never swallow a
+    # collective error or change paths mid-forward on an individual rank.
+    _row21_require(
+        pp in (0, 1) and (start, end) == ((0, 48), (48, 93))[pp]
+        and cfg.first_k_dense_replace == cfg.moe_layer_freq == 1
+        and cfg.attn_res_block_size == 12 and not model.carries_bank_slices
+        and model.attn_bank is not None and not model._dp_attention
+        and p.attn_tp_size == p.tp_size == p.moe_ep_size == 8
+        and p.dcp_enabled and p.attn_dcp_size == p.dcp_size == 8
+        and p.attn_cp_size == p.attn_dp_size == 1 and p.shared_experts_tp_size == 4
+        and p.attn_dcp_rank == p.dcp_rank == p.tp_rank == p.attn_tp_rank
+        and group is p.tp_group and group.world_size == 8
+        and p.dcp_group.ranks == group.ranks and group.rank_in_group == p.tp_rank
+        and not p.enable_cp_tp_group_sharing and _use_fast(7168)
+        and not envs.SGLANG_K3_SP_ATTN_RES.get() and not sp_collective,
+        "incompatible PP2/DCP8 bank layout")
+
+    moved = frozenset(_ROW21_READS[pp])
+    active = {j for i in moved for j in (i - 1, i)}
+    _row21_require(len(moved) == (39, 33)[pp] and all(i % 12 for i in moved)
+                   and not active.intersection(_ROW21_TAPS), "invalid target set")
+    for i in active:
+        layer = model.layers[i]
+        _row21_require(start < i < end - 1 and layer.layer_idx == i
+                       and layer._sp_moe and layer._ffn_writes_stream
+                       and layer.mlp._use_mega_moe
+                       and layer.is_block_write_layer == (i % 12 == 0),
+                       "incompatible residual edge")
+
+    hooks = {}
+    if agmm23:
+        model._agmm23_ids = tuple(i for i in _ROW21_READS[pp] if cfg.is_kda_layer(i))
+        _agmm23_check(model._agmm23_ids == tuple(i for i in _ROW21_READS[pp] if i % 4 != 3)
+                      and len(model._agmm23_ids) == (30, 26)[pp], "KDA topology")
+        hooks = {i: _agmm23_hook(i) for i in model._agmm23_ids}
+
+    def stages(i, bank=None):
+        if bank is None:
+            bank = AttnBankState.facts(reads_slices=i in moved)
+        attn, ffn = _stage_facts(cfg, i, sp_collective=False, bank=bank)
+        if i in hooks:
+            _agmm23_check(attn.attn_tp_gather is None, "conflicting gather")
+            attn = replace(attn, attn_tp_gather=hooks[i])
+        return attn, ffn
+
+    pairs = {}
+    with layer_stack(
+        previous_layers=[partial(stages, i) for i in reversed(range(start))],
+        next_layers=[partial(stages, i) for i in range(end, 93)],
+        final_read=model._final_read if model.pp_group.is_last_rank else None,
+    ) as stack:
+        for i in range(start, end):
+            old = len(stack.appends)
+            layer = model.layers[i]
+            state = layer.attn_boundary.declaration.read.state
+            _row21_require(type(state) is AttnBankState and state.bank is model.attn_bank
+                           and not state.reads_slices and not state.fuses_slice_collectives,
+                           "incompatible bank state")
+            if i in moved:
+                _row21_require(not state.writes_block, "snapshot write cannot move")
+                state = replace(state, reads_slices=True)
+            attn, ffn = stages(i, state.residual_ops())
+            pairs[i] = append_stages((attn, layer.input_layernorm),
+                                     (ffn, layer.post_attention_layernorm))
+            check_declared_stages(stack, old, stages(i), "R21 layer %d" % i)
+
+    ordinary = BatchVariant.ORDINARY
+    selected = {}
+    for i in moved:
+        src = pairs[i - 1][1].plan.paths[ordinary]
+        dst = pairs[i][0].plan.paths[ordinary].entry
+        # input_gather_declared means custom callback, not native gather.
+        _row21_require(not src.output_gathers_attn_tp and dst.input_gather_declared == (i in hooks)
+                       and dst.input_move is not None, "invalid gather placement")
+    for i in active:
+        layer = model.layers[i]
+        # Keep snapshot writes intact. Switch the FFN on BOTH ends, including
+        # the final consumer in a run, so a shard cannot escape to a full read.
+        attn = pairs[i][0] if i in moved else layer.attn_boundary
+        ffn = pairs[i][1]
+        incoming = ffn.plan.edges[ordinary].incoming
+        native = layer.ffn_boundary.plan.edges[ordinary].incoming
+        _row21_require(attn.plan.edges[ordinary].incoming.residual_to == incoming.residual
+                       and incoming.residual_to == native.residual_to
+                       and (incoming.residual != native.residual) == (i in moved),
+                       "inconsistent FFN partition")
+        selected[i] = (attn, ffn)
+    model._row21_report_sizes = set() if p.tp_rank == 0 else None
+    if p.tp_rank == 0:
+        logger.info("R21 plan_ready pp=%d moved=%d agmm23_hooks=%d", pp, len(moved), len(hooks))
+    return selected
+
+
+def _row21_select(model, fb, hidden):
+    from sglang.srt.layers.layer_boundary.contracts import BatchVariant
+    from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.model_executor.runner_utils.prefill_graph import is_in_prefill_graph_scope
+    from sglang.srt.runtime_context import get_forward
+
+    # Identical host batch metadata on every TP rank. No local rank, RID,
+    # GPU state or cache content determines the slice length.
+    if model._row21_pairs is None or fb.forward_mode != ForwardMode.EXTEND:
+        return None
+    n = fb.extend_num_tokens
+    sizes = fb.extend_seq_lens_cpu
+    if (not (2048 < n <= 16384) or n % 8 or not 1 <= fb.batch_size <= 64
+            or sizes is None or len(sizes) != fb.batch_size
+            or min(sizes) <= 0 or sum(sizes) != n
+            or fb.global_num_token_non_padded_cpu != n
+            or fb.input_ids is None or fb.input_ids.shape != (n,)
+            or fb.attn_cp_metadata is not None or is_interleave_extend(fb)
+            or getattr(fb, "tbo_parent_token_range", None) is not None
+            or getattr(fb, "tbo_split_seq_index", None) is not None
+            or get_is_capture_mode() or is_in_prefill_graph_scope()
+            or is_in_breakable_cuda_graph() or torch.cuda.is_current_stream_capturing()
+            or get_in_autotune_dummy_run() or get_forward().sp_active
+            or torch.is_grad_enabled() or torch.is_autocast_enabled()
+            or tuple(model.dspark_layers_to_capture or ()) != _ROW21_TAPS
+            or model.layers[model.start_layer].attn_boundary.plan.variant_for(fb)
+               != BatchVariant.ORDINARY):
+        return None
+    bank = model.attn_bank.require().block_residual
+    _row21_require(hidden.is_cuda and hidden.shape == (n, 7168)
+                   and hidden.dtype == torch.bfloat16 and hidden.is_contiguous()
+                   and bank.shape == (n, 4 if model.start_layer == 0 else 8, 7168)
+                   and bank.dtype == hidden.dtype and bank.device == hidden.device
+                   and bank.is_contiguous(), "inconsistent physical rows")
+    if (model._row21_report_sizes is not None
+            and (not model._row21_report_sizes or n in (9888, 16384))
+            and n not in model._row21_report_sizes):
+        model._row21_report_sizes.add(n)
+        logger.info("R21 first_hit pp=%d rows=%d", model.pp_group.rank_in_group, n)
+    return model._row21_pairs
+
+
 class KimiK3DecoderLayer(nn.Module):
     """Decoder layer carrying the K3 attention-residual stream."""
 
@@ -3357,15 +3705,20 @@ class KimiK3DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
+        _row21_pair=None,
     ) -> torch.Tensor:
-        hidden_states = self.attn_boundary.prepare(
+        if _row21_pair is None:
+            attn_boundary, ffn_boundary = self.attn_boundary, self.ffn_boundary
+        else:
+            attn_boundary, ffn_boundary = _row21_pair
+        hidden_states = attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
         hidden_states = self._run_self_attn(
             hidden_states, positions, forward_batch, zero_allocator
         )
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -3392,11 +3745,11 @@ class KimiK3DecoderLayer(nn.Module):
                 hidden_states,
                 prefix_sum=residual_batch.written_residual(forward_batch),
             )
-        elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
+        elif ffn_boundary.outputs_on_cp_shards(forward_batch):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
         else:
             hidden_states = self.mlp(hidden_states)
-        return self.ffn_boundary.finish(hidden_states, forward_batch)
+        return ffn_boundary.finish(hidden_states, forward_batch)
 
 
 class KimiK3LinearModel(nn.Module):
@@ -3500,6 +3853,11 @@ class KimiK3LinearModel(nn.Module):
                 config, idx, sp_collective=sp_collective
             ),
         )
+        self._row21_pairs = _row21_build(self, sp_collective)
+        self._agmm23_checked = {}
+        self._agmm23_seen = set()
+        self._agmm23_pairs = None if self._row21_pairs is None else _row21_build(
+            self, sp_collective, agmm23=True)
 
     def forward(
         self,
@@ -3544,6 +3902,8 @@ class KimiK3LinearModel(nn.Module):
             )
             self.attn_bank.open(hidden_states, attn_res_block_num, inherited)
 
+        _row21 = None if torch.compiler.is_compiling() else _row21_select(
+            self, forward_batch, hidden_states)
         packs_aux = self.packs_aux_hidden_states
         aux_hidden_states: AuxHiddenStateAccumulator = (
             AuxHiddenStatePacker.for_batch(
@@ -3570,27 +3930,30 @@ class KimiK3LinearModel(nn.Module):
                         self.start_layer - 1, hidden_states, forward_batch
                     )
                 )
-        for i in range(self.start_layer, self.end_layer):
-            with get_global_expert_distribution_recorder().with_current_layer(i):
-                hidden_states = self.layers[i](
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    zero_allocator=zero_allocator,
-                    capture_gathered=(
-                        aux_hidden_states
-                        if captures_at_input and i - 1 in captures
-                        else None
-                    ),
-                )
-            if (
-                not captures_at_input
-                and i in captures
-                and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
-            ):
-                aux_hidden_states.append(
-                    self._dspark_capture_stream(i, hidden_states, forward_batch)
-                )
+        with _begin72(self, forward_batch, hidden_states, _row21), _agmm23_start(
+                self, forward_batch, hidden_states, _row21) as _row21:
+            for i in range(self.start_layer, self.end_layer):
+                with get_global_expert_distribution_recorder().with_current_layer(i):
+                    hidden_states = self.layers[i](
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        zero_allocator=zero_allocator,
+                        _row21_pair=None if _row21 is None else _row21.get(i),
+                        capture_gathered=(
+                            aux_hidden_states
+                            if captures_at_input and i - 1 in captures
+                            else None
+                        ),
+                    )
+                if (
+                    not captures_at_input
+                    and i in captures
+                    and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
+                ):
+                    aux_hidden_states.append(
+                        self._dspark_capture_stream(i, hidden_states, forward_batch)
+                    )
 
         if not self.pp_group.is_last_rank:
             if self.attn_bank is not None:
