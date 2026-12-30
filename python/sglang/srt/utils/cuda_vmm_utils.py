@@ -269,6 +269,15 @@ def get_device_allocation_handle_type(device_id: int) -> int:
     raise RuntimeError("no supported CUDA VMM allocation handle type") from last_error
 
 
+def supports_vmm_rdma(device_id: int) -> bool:
+    """Whether cuMemCreate supports requesting GPUDirect RDMA on this GPU."""
+    drv = _get_cuda_driver()
+    attr = drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED
+    return bool(
+        check_drv(drv.cuDeviceGetAttribute(attr, device_id), "VMM RDMA support")
+    )
+
+
 def make_device_allocation_prop(
     device_id: int,
     *,

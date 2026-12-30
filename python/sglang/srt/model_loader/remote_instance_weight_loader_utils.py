@@ -289,7 +289,11 @@ def _iter_manifest_parameters(model):
     the child's vanishes. The client is a fresh skeleton that has run neither
     the aliasing nor post_load_weights, and looks the child name up.
     """
-    return model.named_parameters(remove_duplicate=False)
+    # A projection may temporarily point at a staging buffer shared by
+    # several layers. Both MR registration and publication need its stable
+    # rank-local slice, even when a forward is swapping Parameter.data.
+    for name, param in model.named_parameters(remove_duplicate=False):
+        yield name, getattr(param, "_remote_instance_source", param)
 
 
 class RemoteInstanceWeightLoaderBackend(str, enum.Enum):

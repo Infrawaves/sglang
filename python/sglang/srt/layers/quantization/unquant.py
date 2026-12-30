@@ -492,8 +492,10 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
-        m, weight.shape[0], weight.shape[1]
+    if (
+        _enable_bf16_splitk_gemm
+        and weight.is_contiguous()
+        and use_bf16_splitk_gemm(m, weight.shape[0], weight.shape[1])
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
     elif _use_bf16_tiny_gemv(x, weight, bias):
@@ -514,8 +516,10 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
-    elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
-        m, weight.shape[0], weight.shape[1]
+    elif (
+        _use_cutedsl_bf16_gemm is not None
+        and weight.is_contiguous()
+        and _use_cutedsl_bf16_gemm(m, weight.shape[0], weight.shape[1])
     ):
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
@@ -819,6 +823,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and x.ndim == 2
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16
+            and layer.weight.is_contiguous()
             and output.dtype == torch.bfloat16
             and output.is_contiguous()
             and output.shape == (x.shape[0], layer.weight.shape[0])
@@ -834,6 +839,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and x.ndim == 2
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16
+            and layer.weight.is_contiguous()
             and output.dtype == torch.bfloat16
             and output.is_contiguous()
             and output.shape == (x.shape[0], layer.weight.shape[0])
