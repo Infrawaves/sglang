@@ -174,6 +174,9 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
     get_request_return_hidden_states_mode,
 )
+from sglang.srt.managers.scheduler_components.prefill_work_admission import (
+    prepare_prefill_pull_request,
+)
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
 from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
 from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerScoreMixin
@@ -1004,6 +1007,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
         self._subprocess_watchdog = None
+        # Set by the HTTP server; accepted pull work can precede rid registration.
+        self.prefill_pull_agent = None
 
     def is_healthy(self) -> bool:
         """Return whether startup completed and the server is neither unhealthy nor shutting down."""
@@ -1859,6 +1864,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         self.auto_create_handle_loop()
 
+        prefill_pull_internal = False
+        if get_disagg().prefill_pull_router is not None:
+            prefill_pull_internal = prepare_prefill_pull_request(
+                obj,
+                request,
+                starting=self.server_status == ServerStatus.Starting,
+                allow_push=get_disagg().prefill_pull_allow_push,
+            )
+
         self._resolve_cache_identity(obj, request)
         if isinstance(obj, GenerateReqInput):
             self._validate_cache_request(obj)
@@ -1921,6 +1935,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Tokenize the request and send it to the scheduler
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
+                    if isinstance(tokenized_obj, TokenizedGenerateReqInput):
+                        tokenized_obj.prefill_pull_internal = prefill_pull_internal
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
@@ -2690,6 +2706,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 routed_experts_start_len=obj.routed_experts_start_len,
                 return_indexer_topk=obj.return_indexer_topk,
                 routed_dp_rank=obj.routed_dp_rank,
+                prefill_pull_reservation_id=obj.prefill_pull_reservation_id,
+                prefill_pull_assignment_id=obj.prefill_pull_assignment_id,
                 disagg_prefill_dp_rank=obj.disagg_prefill_dp_rank,
                 priority=obj.priority,
                 kv_hints=obj.kv_hints,
@@ -4220,12 +4238,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         raises ValueError/HTTPException for non-stream aborts."""
         finish_reason = out["meta_info"]["finish_reason"]
 
+        if finish_reason.get("type") != "abort":
+            return None
         status_code = finish_reason.get("status_code")
         if (
-            finish_reason.get("type") != "abort"
-            or status_code is None
-            or not HTTPStatus.BAD_REQUEST <= status_code < 600
+            status_code is None
+            and not is_stream
+            and getattr(state.obj, "prefill_pull_reservation_id", None)
+            and get_disagg().prefill_pull_router is not None
         ):
+            # The agent drains successful responses without parsing the body.
+            # Surface a scheduler cancellation as client cancellation over HTTP.
+            status_code = 499
+        if status_code is None or not HTTPStatus.BAD_REQUEST <= status_code < 600:
             return None
 
         # A newer request may already be using the same rid.
@@ -4239,7 +4264,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if status_code == HTTPStatus.BAD_REQUEST:
                 raise ValueError(finish_reason["message"])
             raise fastapi.HTTPException(
-                status_code=status_code, detail=finish_reason["message"]
+                status_code=status_code,
+                detail=finish_reason.get("message") or "Aborted",
             )
         return out
 
@@ -4273,7 +4299,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             # Skipped by _skip_dispatch_if_aborted. Finish it here, once the
             # waiter holds its state, as the scheduler finishes a queued abort.
-            self._handle_abort_req(AbortReq(rid=obj.rid))
+            abort = AbortReq(rid=obj.rid)
+            if get_disagg().prefill_pull_router is not None and getattr(
+                obj, "prefill_pull_reservation_id", None
+            ):
+                # The local pull agent treats a 2xx as proof of consumption.
+                # This grant is still bound and only the agent can release it.
+                abort.finished_reason = {
+                    "type": "abort",
+                    "message": "Prefill aborted before scheduler dispatch",
+                    "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                }
+            self._handle_abort_req(abort)
         return self._stream_one_response(obj=obj, state=state, request=request)
 
     async def _stream_one_response(
@@ -6020,6 +6057,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         while not self.gracefully_exit:
             await asyncio.sleep(5)
 
+        pull_drain = (
+            asyncio.create_task(self.prefill_pull_agent.drain())
+            if self.prefill_pull_agent is not None
+            else None
+        )
         # Drain requests
         while True:
             remain_num_req = len(self.rid_to_state)
@@ -6042,12 +6084,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.force_exit_handler()
                 break
 
+            pull_draining = pull_drain is not None and not pull_drain.done()
             logger.info(
-                f"Gracefully exiting... Remaining number of requests {remain_num_req}. Remaining requests {remaining_rids=}."
+                f"Gracefully exiting... Remaining number of requests {remain_num_req}. Remaining requests {remaining_rids=}. Pull agent draining {pull_draining}."
             )
-            if remain_num_req > 0:
+            if remain_num_req > 0 or pull_draining:
                 await asyncio.sleep(5)
             else:
+                if pull_drain is not None:
+                    await pull_drain
                 break
 
         await self.close_cache_accounting()

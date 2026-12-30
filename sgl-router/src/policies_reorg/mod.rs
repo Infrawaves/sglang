@@ -8,6 +8,7 @@ pub mod admission;
 mod affinity;
 pub mod cache_aware;
 pub mod factory;
+pub mod load_based;
 pub mod power_of_two;
 pub mod session_aware;
 
@@ -107,6 +108,17 @@ pub trait Policy: Send + Sync + Debug {
     /// Whether picks read request tokens (prefix matching). Load-only policies
     /// work from the request-size estimate when no tokenizer is loaded.
     fn needs_request_tokens(&self) -> bool {
+        false
+    }
+
+    /// Whether dispatches carry timestamps, so picks count requests sent after
+    /// the last engine load report.
+    fn needs_dispatch_timestamps(&self) -> bool {
+        false
+    }
+
+    /// Whether picks weigh requests by a prompt-length count.
+    fn needs_token_count(&self) -> bool {
         false
     }
 

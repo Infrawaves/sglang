@@ -4,6 +4,7 @@
 mod forward;
 mod openai;
 mod preparation;
+mod pull;
 mod reorg;
 
 pub(super) use preparation::enforce_minimax_m31_thinking;
@@ -355,7 +356,7 @@ impl<'a> ModelRouting<'a> {
     fn needs_token_count(&self) -> bool {
         match self {
             Self::Legacy(policy) => policy.needs_token_count(),
-            Self::Reorg(_) => false,
+            Self::Reorg(resolver) => resolver.needs_token_count(),
         }
     }
 
@@ -366,10 +367,20 @@ impl<'a> ModelRouting<'a> {
         &self,
         ctx: &AppContext,
         mut request: PreparedRequest,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         start: Instant,
     ) -> Result<Response<Body>, ApiError> {
-        let mut excluded = Vec::new();
+        let pull_enabled = ctx.config.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull;
+        if pull_enabled {
+            match pull::dispatch(ctx, self, request, headers, start).await? {
+                pull::Pulled::Served(response) => return Ok(response),
+                pull::Pulled::Push(unserved, unserved_headers) => {
+                    request = *unserved;
+                    headers = unserved_headers;
+                }
+            }
+        }
+        let mut failed_workers = Vec::new();
         let mut failed = None;
         let mut duration = None;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {
@@ -387,7 +398,7 @@ impl<'a> ModelRouting<'a> {
                 }
             }
             let workers = match self
-                .select_workers(ctx, &request, &headers, &excluded)
+                .select_workers(ctx, &request, &headers, &failed_workers)
                 .await
             {
                 Ok(workers) => workers,
@@ -399,13 +410,20 @@ impl<'a> ModelRouting<'a> {
             }
             let duration = duration
                 .get_or_insert_with(|| RequestDurationGuard::new(ctx, &request.model, start));
-            let attempt =
-                forward_request(ctx, &mut request, workers, headers.clone(), start, duration)
-                    .await?;
+            let attempt = forward_request(
+                ctx,
+                &mut request,
+                workers,
+                headers.clone(),
+                start,
+                duration,
+                None,
+            )
+            .await?;
             if attempt.retry_excluding.is_empty() {
                 return Ok(attempt.response);
             }
-            excluded.extend(attempt.retry_excluding);
+            failed_workers.extend(attempt.retry_excluding);
             failed = Some(attempt.response);
         }
         Ok(failed.expect("at least one attempt"))

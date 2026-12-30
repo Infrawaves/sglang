@@ -359,9 +359,7 @@ async fn handle_discovery_event(
             if let Some(prev) = pending.remove(&id) {
                 let _ = prev.await;
             }
-            if let Some(worker) = registry.get(&id) {
-                worker.set_services(services);
-            }
+            registry.set_services(&id, services);
         }
         DiscoveryEvent::ModeChanged { id, mode } => {
             if let Some(prev) = pending.remove(&id) {
@@ -375,18 +373,14 @@ async fn handle_discovery_event(
             //
             // workers_for_mode filters at query time via w.mode(), so no
             // secondary index needs updating.
-            match registry.get(&id) {
-                Some(w) => {
-                    tracing::info!("discovery: ~worker {id} mode→{mode:?}");
-                    w.set_mode(mode);
-                }
-                None => {
-                    tracing::warn!(
-                        id = %id,
-                        mode = ?mode,
-                        "discovery: ModeChanged for unknown worker — out-of-order event from backend",
-                    );
-                }
+            if registry.set_mode(&id, mode) {
+                tracing::info!("discovery: ~worker {id} mode→{mode:?}");
+            } else {
+                tracing::warn!(
+                    id = %id,
+                    mode = ?mode,
+                    "discovery: ModeChanged for unknown worker — out-of-order event from backend",
+                );
             }
         }
     }
@@ -593,6 +587,30 @@ async fn register_one(
             ),
         }
     }
+    // The pull push fallback skips a prefill that refuses push, so a fleet
+    // where none allow it answers every fallback request 503. Warned once:
+    // reconcile re-runs this for a worker still missing a field.
+    if spec.mode == WorkerMode::Prefill
+        && registry.get(&spec.id).is_none()
+        && cfg.as_ref().is_some_and(|c| {
+            c.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull
+                && c.proxy.pull.push_fallback
+        })
+    {
+        match info.accepts_push {
+            Some(true) => {}
+            Some(false) => tracing::warn!(
+                worker_url = %worker_url,
+                "worker manager: prefill runs without --prefill-pull-allow-push; \
+                 --pull-push-fallback will not send it requests pull cannot serve",
+            ),
+            None => tracing::warn!(
+                worker_url = %worker_url,
+                "worker manager: /server_info does not report prefill_pull_allow_push; \
+                 --pull-push-fallback assumes the prefill accepts push requests",
+            ),
+        }
+    }
     let cleartext = dials_cleartext(&worker_url);
     let protocol = resolve_protocol(info.enable_http2, cleartext);
     // Captured before the insert: `reconcile_unresolved_workers` re-runs this
@@ -609,6 +627,7 @@ async fn register_one(
         dp_ranks: info.dp_ranks,
         openai: info.openai.map(Arc::new),
         grpc_port: info.grpc_port,
+        accepts_push: info.accepts_push,
     };
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +21,7 @@ pub enum StreamEndReason {
     IdleTimeout,
     /// The router's stale-request deadline expired, regardless of worker health.
     Expired,
-    /// The router aborted the stream before its first chunk.
+    /// The router aborted the stream.
     Aborted,
     ClientDisconnect,
     PumpPanicked,
@@ -77,59 +77,137 @@ pub(crate) fn is_error_payload(payload: &[u8]) -> bool {
 /// Line-start bytes that suffice to decide `is_error_event_line`.
 const LINE_PROBE: usize = 32;
 
-/// Native `/generate` streams an error as an abort with a status code,
-/// which a user abort leaves null; neither key can occur unescaped in a JSON string.
-const NATIVE_ABORT: &[u8] = br#""type":"abort""#;
-const NATIVE_STATUS: &[u8] = br#""status_code":"#;
+#[derive(Default, PartialEq)]
+enum ReasonField {
+    #[default]
+    Other,
+    Type,
+    Status,
+}
+
+/// Follow only the native /generate meta_info.finish_reason object. A numeric
+/// status makes an abort an error. A user abort still ends a Pull pair.
+/// Keep one short token across chunks, never a whole line of text or logprobs.
+#[derive(Default)]
+struct NativeFinish {
+    depth: usize,
+    meta_info: bool,
+    finish_reason: bool,
+    field: ReasonField,
+    quoted: bool,
+    escaped: bool,
+    // One byte past the longest key, so a longer string cannot match its prefix.
+    word: [u8; b"finish_reason".len() + 1],
+    len: usize,
+    aborted: bool,
+    has_status: bool,
+}
+
+impl NativeFinish {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.quoted {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                    self.len = self.word.len(); // Engine field names never need escapes.
+                } else if byte == b'"' {
+                    self.quoted = false;
+                    if self.depth == 3 && self.field == ReasonField::Type {
+                        self.aborted |= &self.word[..self.len] == b"abort";
+                    }
+                } else if self.len < self.word.len() {
+                    self.word[self.len] = byte;
+                    self.len += 1;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => {
+                    self.quoted = true;
+                    self.len = 0;
+                }
+                b'{' | b'[' => self.depth += 1,
+                b',' | b'}' | b']' => {
+                    // A sibling key or object must not inherit the previous path.
+                    match self.depth {
+                        1 => self.meta_info = false,
+                        2 => self.finish_reason = false,
+                        3 => self.field = ReasonField::Other,
+                        _ => {}
+                    }
+                    if byte != b',' {
+                        self.depth = self.depth.saturating_sub(1);
+                    }
+                }
+                b':' => {
+                    let key = &self.word[..self.len];
+                    match self.depth {
+                        1 => self.meta_info = key == b"meta_info",
+                        2 => self.finish_reason = self.meta_info && key == b"finish_reason",
+                        3 => {
+                            self.field = match key {
+                                b"type" if self.finish_reason => ReasonField::Type,
+                                b"status_code" if self.finish_reason => ReasonField::Status,
+                                _ => ReasonField::Other,
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                b'0'..=b'9' if self.depth == 3 && self.field == ReasonField::Status => {
+                    self.has_status = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) fn native_abort(json: &[u8]) -> bool {
+    let mut finish = NativeFinish::default();
+    finish.feed(json);
+    finish.aborted
+}
 
 /// Finds error events emitted after an SSE response commits a 200.
 /// Line-anchored, so lookalike text inside event payloads cannot match.
 #[derive(Default)]
 pub struct ErrorEventScanner {
     line_start: Vec<u8>,
-    /// The current line's last bytes, so a native key split across chunks matches.
-    line_tail: Vec<u8>,
-    native_abort: bool,
-    native_status: bool,
+    native: NativeFinish,
+    saw_abort: bool,
+    saw_data: bool,
 }
 
 impl ErrorEventScanner {
     fn feed(&mut self, chunk: &[u8]) -> bool {
         let mut hit = false;
-        for (i, segment) in chunk.split(|&b| b == b'\n').enumerate() {
+        for (i, segment) in chunk.split(|&b| b == b'\n' || b == b'\r').enumerate() {
             if i > 0 {
-                let native = self.native_abort && self.native_status;
-                hit |= is_error_event_line(&self.line_start)
-                    || (native && self.line_start.starts_with(b"data:"));
+                let error = is_error_event_line(&self.line_start);
+                hit |= error || (self.native.aborted && self.native.has_status);
+                // Headers, comments and fragmented lines can all arrive before
+                // KV transfer. Only a complete data line proves decode started.
+                if !self.saw_data && !error && !self.native.aborted {
+                    self.saw_data = self.line_start.strip_prefix(b"data:").is_some_and(|data| {
+                        let data = data.trim_ascii();
+                        !data.is_empty() && data != b"[DONE]"
+                    });
+                }
                 self.line_start.clear();
-                self.line_tail.clear();
-                (self.native_abort, self.native_status) = (false, false);
+                self.native = NativeFinish::default();
             }
             let room = LINE_PROBE - self.line_start.len();
             self.line_start
                 .extend_from_slice(&segment[..segment.len().min(room)]);
-            self.scan_native(segment);
-        }
-        hit
-    }
-
-    /// Look for the native error keys in `segment` and where it joins the line so far.
-    fn scan_native(&mut self, segment: &[u8]) {
-        let head = &segment[..segment.len().min(NATIVE_STATUS.len())];
-        let boundary = [self.line_tail.as_slice(), head].concat();
-        for hay in [boundary.as_slice(), segment] {
-            let quotes = hay.iter().enumerate().filter(|&(_, &b)| b == b'"');
-            for rest in quotes.map(|(i, _)| &hay[i..]) {
-                self.native_abort |= rest.starts_with(NATIVE_ABORT);
-                let status = rest.strip_prefix(NATIVE_STATUS).and_then(<[u8]>::first);
-                self.native_status |= status.is_some_and(u8::is_ascii_digit);
+            if self.line_start.starts_with(b"data:") {
+                self.native.feed(segment);
+                self.saw_abort |= self.native.aborted;
             }
         }
-        let keep = segment.len().min(NATIVE_STATUS.len());
-        self.line_tail
-            .extend_from_slice(&segment[segment.len() - keep..]);
-        let excess = self.line_tail.len().saturating_sub(NATIVE_STATUS.len());
-        self.line_tail.drain(..excess);
+        hit
     }
 }
 
@@ -144,11 +222,20 @@ pub trait PumpItem: Send + 'static {
     fn is_error_event(&self, _scanner: &mut ErrorEventScanner) -> bool {
         false
     }
+
+    /// gRPC yields a complete message. An SSE chunk can be only a heartbeat.
+    fn started(&self, _scanner: &ErrorEventScanner) -> bool {
+        true
+    }
 }
 
 impl PumpItem for Bytes {
     fn is_error_event(&self, scanner: &mut ErrorEventScanner) -> bool {
         scanner.feed(self)
+    }
+
+    fn started(&self, scanner: &ErrorEventScanner) -> bool {
+        scanner.saw_data
     }
 }
 
@@ -159,7 +246,7 @@ pub struct StreamLimits {
     pub idle_timeout: Option<Duration>,
     /// Fires when the stale-request janitor expires the request.
     pub expiration: Option<CancellationToken>,
-    /// Aborts the stream if it fires before the first upstream chunk.
+    /// Aborts the stream if it fires before the first decode data.
     pub abort: Option<CancellationToken>,
 }
 
@@ -184,7 +271,7 @@ where
 /// slow client backpressures the upstream read. The pump stops as soon as the
 /// client disconnects, even while upstream is silent, when `limits.idle_timeout`
 /// elapses between chunks, when `limits.expiration` fires, or when
-/// `limits.abort` fires before the first chunk.
+/// `limits.abort` fires before the first decode data.
 ///
 /// The terminal result travels on a separate channel and is chained after the
 /// data, so a full queue cannot block cleanup or turn a failed stream into a
@@ -194,11 +281,89 @@ where
 /// `Ok` chunk; `on_complete` runs exactly once with the final [`StreamEnd`].
 /// An upstream error is wrapped, not stringified, so a gRPC caller can recover its `Status`.
 pub fn pump<T, S, E>(
+    stream: S,
+    guards: Option<Box<dyn Send + 'static>>,
+    on_complete: Option<Box<dyn FnOnce(StreamEnd) + Send + 'static>>,
+    on_first_byte: Option<Box<dyn FnOnce() + Send + 'static>>,
+    limits: StreamLimits,
+) -> impl futures::Stream<Item = Result<T, std::io::Error>> + Send + 'static
+where
+    T: PumpItem,
+    S: futures::Stream<Item = Result<T, E>> + Send + Unpin + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    pump_inner(
+        stream,
+        guards,
+        on_complete,
+        on_first_byte,
+        limits,
+        None,
+        None,
+    )
+}
+
+/// Only held HTTP responses can accumulate a prefix. Do not pass transport
+/// fragments through the bounded client queue until prefill can release it.
+const MAX_PREFILL_READ_AHEAD: usize = 1024 * 1024;
+
+struct PrefillBuffer<T> {
+    done: CancellationToken,
+    bytes: BytesMut,
+    as_bytes: fn(&T) -> &[u8],
+    into_item: fn(BytesMut) -> T,
+}
+
+impl<T> PrefillBuffer<T> {
+    fn flush(self, tx: &tokio::sync::mpsc::Sender<T>) {
+        if !self.bytes.is_empty() {
+            // This is always the first send, so the queue has room unless
+            // the client has disconnected.
+            let _ = tx.try_send((self.into_item)(self.bytes));
+        }
+    }
+}
+
+/// A pull prefill may still be waiting for this decode. Signal its failure
+/// before waiting for the client to drain the error event or for upstream EOF.
+pub(super) fn pump_with_failure<S, E>(
+    stream: S,
+    guards: Option<Box<dyn Send + 'static>>,
+    on_complete: Option<Box<dyn FnOnce(StreamEnd) + Send + 'static>>,
+    on_first_byte: Option<Box<dyn FnOnce() + Send + 'static>>,
+    limits: StreamLimits,
+    on_failure: Option<Box<dyn FnOnce() + Send>>,
+    prefill_done: Option<CancellationToken>,
+) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static
+where
+    S: futures::Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let pending = prefill_done.map(|done| PrefillBuffer {
+        done,
+        bytes: BytesMut::new(),
+        as_bytes: Bytes::as_ref,
+        into_item: BytesMut::freeze,
+    });
+    pump_inner(
+        stream,
+        guards,
+        on_complete,
+        on_first_byte,
+        limits,
+        on_failure,
+        pending,
+    )
+}
+
+fn pump_inner<T, S, E>(
     mut stream: S,
     guards: Option<Box<dyn Send + 'static>>,
     on_complete: Option<Box<dyn FnOnce(StreamEnd) + Send + 'static>>,
     mut on_first_byte: Option<Box<dyn FnOnce() + Send + 'static>>,
     limits: StreamLimits,
+    mut on_failure: Option<Box<dyn FnOnce() + Send>>,
+    mut pending: Option<PrefillBuffer<T>>,
 ) -> impl futures::Stream<Item = Result<T, std::io::Error>> + Send + 'static
 where
     T: PumpItem,
@@ -241,7 +406,21 @@ where
                 }
                 result = async {
                     loop {
-                        let item = match tokio::time::timeout(idle, stream.next()).await {
+                        let mut next = std::pin::pin!(tokio::time::timeout(idle, stream.next()));
+                        let incoming = if let Some(buffer) = &pending {
+                            tokio::select! {
+                                biased;
+                                _ = buffer.done.cancelled() => {
+                                    // Wake even if D is silent after its first token.
+                                    pending.take().unwrap().flush(&tx);
+                                    next.await
+                                }
+                                item = &mut next => item,
+                            }
+                        } else {
+                            next.await
+                        };
+                        let item = match incoming {
                             Ok(None) => return (StreamEndReason::Completed, Ok(())),
                             Ok(Some(Ok(item))) => item,
                             Ok(Some(Err(e))) => return (
@@ -253,12 +432,30 @@ where
                                 Err(RouterStreamError::io(StreamEndReason::IdleTimeout, "SSE upstream idle timeout")),
                             ),
                         };
-                        started.store(true, Ordering::Relaxed);
                         if let Some(hook) = on_first_byte.take() {
                             hook();
                         }
-                        if !end.saw_error_event {
-                            end.saw_error_event = item.is_error_event(&mut scanner);
+                        // A user abort ends the pair without counting as a worker fault.
+                        end.saw_error_event = end.saw_error_event || item.is_error_event(&mut scanner);
+                        if item.started(&scanner) {
+                            started.store(true, Ordering::Relaxed);
+                        }
+                        if end.saw_error_event || scanner.saw_abort {
+                            if let Some(failed) = on_failure.take() {
+                                failed();
+                            }
+                        }
+                        if let Some(buffer) = &mut pending {
+                            let bytes = (buffer.as_bytes)(&item);
+                            if bytes.len() > MAX_PREFILL_READ_AHEAD - buffer.bytes.len() {
+                                return (
+                                    StreamEndReason::Aborted,
+                                    Err(RouterStreamError::io(StreamEndReason::Aborted, "SSE read-ahead limit exceeded while waiting for prefill")),
+                                );
+                            }
+                            buffer.bytes.extend_from_slice(bytes);
+                            tokio::task::consume_budget().await;
+                            continue;
                         }
                         if tx.send(item).await.is_err() {
                             // Receiver gone; the `tx.closed()` arm reports the disconnect.
@@ -286,6 +483,17 @@ where
                 ))
             }
         };
+        // EOF after headers, heartbeats or [DONE] alone leaves no decode
+        // receiver. Release a pending Pull prefill without rewriting the SSE
+        // bytes or classifying a clean EOF as a transport failure.
+        if result.is_err() || (end.reason == StreamEndReason::Completed && !scanner.saw_data) {
+            if let Some(failed) = on_failure {
+                failed();
+            }
+        }
+        if let Some(buffer) = pending {
+            buffer.flush(&tx);
+        }
         if let Some(hook) = on_complete {
             hook(end);
         }
@@ -337,6 +545,77 @@ mod tests {
             limits,
         );
         (body, rx)
+    }
+
+    #[tokio::test]
+    async fn native_user_abort_ends_the_pair_without_a_worker_error() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (done, outcome) = tokio::sync::oneshot::channel();
+        let data = b"data: {\"meta_info\":{\"finish_reason\":{\"status_code\":null, \"type\": \"abort\"}}}\n\n";
+        let chunks = data
+            .chunks(2)
+            .map(|part| Ok::<_, std::io::Error>(Bytes::from_static(part)));
+        let mut body = pump_with_failure(
+            stream::iter(chunks),
+            None,
+            Some(Box::new(move |end| done.send(end).unwrap())),
+            None,
+            StreamLimits::default(),
+            Some(Box::new(move || tx.send(()).unwrap())),
+            None,
+        );
+        while let Some(item) = body.next().await {
+            item.unwrap();
+        }
+        rx.await.expect("D no longer needs KV");
+        let end = outcome.await.unwrap();
+        assert!(!end.saw_error_event);
+        assert_eq!(end.reason, StreamEndReason::Completed);
+    }
+
+    #[test]
+    fn native_abort_only_matches_the_finish_reason() {
+        let unrelated = [
+            r#"{"text":"{\"type\":\"abort\"}","meta_info":{"finish_reason":{"type":"stop"}}}"#,
+            r#"{"meta_info":{"finish_reason":null,"other":{"type":"abort"}}}"#,
+            r#"{"meta_info":{"finish_reason":{"type":"stop"}},"choices":[{"type":"abort"}]}"#,
+            r#"{"meta_info":{"finish_reason":{"type":"stop"},"extra":{"abort":"ok"}}}"#,
+            r#"{"meta_info":{"finish_reason":null},"other":{"finish_reason":{"type":"abort"}}}"#,
+            r#"{"other":{"finish_reason":{"type":"abort"}}}"#,
+            r#"{"meta_info":{"finish_reason":{"type":"stop","message":"abort"}}}"#,
+            r#"{"meta_info":{"finish_reason_ext":{"type":"abort","status_code":500}}}"#,
+        ];
+        for payload in unrelated {
+            assert!(!native_abort(payload.as_bytes()), "{payload}");
+            let mut scanner = ErrorEventScanner::default();
+            for part in format!("data: {payload}\n\n").as_bytes().chunks(1) {
+                assert!(!scanner.feed(part), "{payload}");
+            }
+            assert!(!scanner.saw_abort, "{payload}");
+        }
+    }
+
+    #[tokio::test]
+    async fn split_sse_error_signals_failure_before_eof_even_with_an_unread_body() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let upstream = stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"err")),
+            Ok(Bytes::from_static(b"or\":{}}\n\n")),
+        ])
+        .chain(stream::pending());
+        let _body = pump_with_failure(
+            upstream,
+            None,
+            None,
+            None,
+            StreamLimits::default(),
+            Some(Box::new(move || tx.send(()).unwrap())),
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("a failed decode may leave its connection open")
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -425,7 +704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abort_ends_the_stream_only_before_its_first_chunk() {
+    async fn abort_ends_the_stream_only_before_its_first_data_line() {
         for started in [false, true] {
             let token = CancellationToken::new();
             let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -437,10 +716,15 @@ mod tests {
                 },
             );
             let mut data = body.into_data_stream();
+            for fragment in [
+                &b": heartbeat\r\n\r\nevent: message\ndata: \n\nda"[..],
+                b"ta: a",
+            ] {
+                tx.send(Ok(Bytes::from_static(fragment))).await.unwrap();
+                assert_eq!(data.next().await.unwrap().unwrap(), fragment);
+            }
             if started {
-                tx.send(Ok(Bytes::from_static(b"data: a\n\n")))
-                    .await
-                    .unwrap();
+                tx.send(Ok(Bytes::from_static(b"\n\n"))).await.unwrap();
                 data.next().await.unwrap().unwrap();
             }
             token.cancel();
@@ -454,6 +738,99 @@ mod tests {
             };
             assert_eq!(end.await.unwrap().reason, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_keeps_first_byte_timing_and_abort_works_with_a_full_queue() {
+        let abort = CancellationToken::new();
+        let (first, first_rx) = tokio::sync::oneshot::channel();
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        let upstream =
+            stream::repeat_with(|| Ok::<_, std::io::Error>(Bytes::from_static(b": ping\n\n")));
+        let body = bytes_stream_to_body(
+            upstream,
+            None,
+            Some(Box::new(move |end| done.send(end).unwrap())),
+            Some(Box::new(move || first.send(()).unwrap())),
+            StreamLimits {
+                abort: Some(abort.clone()),
+                ..Default::default()
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(1), first_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        abort.cancel();
+        let end = tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("a full queue must not delay cancellation")
+            .unwrap();
+        assert_eq!(end.reason, StreamEndReason::Aborted);
+        assert!(body.collect().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn prefill_completion_flushes_a_silent_decode_and_restores_normal_streaming() {
+        let prefill_done = CancellationToken::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (first, first_rx) = tokio::sync::oneshot::channel();
+        let mut body = pump_with_failure(
+            ReceiverStream::new(rx),
+            None,
+            None,
+            Some(Box::new(move || first.send(()).unwrap())),
+            StreamLimits::default(),
+            None,
+            Some(prefill_done.clone()),
+        );
+        tx.send(Ok::<_, std::io::Error>(Bytes::from_static(b"data: a\n\n")))
+            .await
+            .unwrap();
+        first_rx.await.unwrap();
+        prefill_done.cancel();
+        let first = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .expect("flushing must not wait for the next decode chunk")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, "data: a\n\n");
+        let large = Bytes::from(vec![b'x'; MAX_PREFILL_READ_AHEAD + 1]);
+        tx.send(Ok(large.clone())).await.unwrap();
+        drop(tx);
+        assert_eq!(body.next().await.unwrap().unwrap(), large);
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn prefill_read_ahead_overflow_cancels_the_pair_without_client_reads() {
+        let (failed, failure) = tokio::sync::oneshot::channel();
+        let (done, outcome) = tokio::sync::oneshot::channel();
+        let chunk = Bytes::from(vec![b'x'; MAX_PREFILL_READ_AHEAD / 128]);
+        let upstream = stream::repeat_with(move || Ok::<_, std::io::Error>(chunk.clone()));
+        let mut body = pump_with_failure(
+            upstream,
+            None,
+            Some(Box::new(move |end| done.send(end).unwrap())),
+            None,
+            StreamLimits::default(),
+            Some(Box::new(move || failed.send(()).unwrap())),
+            Some(CancellationToken::new()),
+        );
+        tokio::time::timeout(Duration::from_secs(1), failure)
+            .await
+            .unwrap()
+            .unwrap();
+        let end = outcome.await.unwrap();
+        assert_eq!(end.reason, StreamEndReason::Aborted);
+        assert!(!end.saw_error_event);
+        assert_eq!(
+            body.next().await.unwrap().unwrap().len(),
+            MAX_PREFILL_READ_AHEAD
+        );
+        let error = body.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("read-ahead limit"));
+        assert!(body.next().await.is_none());
     }
 
     #[tokio::test]
@@ -723,8 +1100,7 @@ mod tests {
         let text = r#"data: {"text":"\"type\":\"abort\",\"status_code\":500"}"#;
         assert!(!has_error_event(format!("{text}\n\n").as_bytes()));
         let mut scanner = ErrorEventScanner::default();
-        let bytes = error.as_bytes().chunks(1);
-        assert!(bytes.fold(false, |hit, byte| scanner.feed(byte) || hit));
+        assert!(error.as_bytes().chunks(1).any(|byte| scanner.feed(byte)));
     }
 
     #[test]
@@ -761,10 +1137,11 @@ mod tests {
     #[test]
     fn error_event_scanner_bounds_line_buffer() {
         let mut scanner = ErrorEventScanner::default();
-        let big = vec![b'x'; 1 << 20];
+        let mut big = br#"data: {"text":""#.to_vec();
+        big.extend(std::iter::repeat_n(b'x', 1 << 20));
         assert!(!scanner.feed(&big));
         assert_eq!(scanner.line_start.len(), LINE_PROBE);
-        assert_eq!(scanner.line_tail.len(), NATIVE_STATUS.len());
+        assert_eq!(scanner.native.len, scanner.native.word.len());
     }
 
     fn body_with_completion(

@@ -52,6 +52,11 @@ pub struct EngineProfile {
     pub openai: Option<Arc<OpenAiSettings>>,
     /// The engine's native gRPC port; `None` means gRPC clients cannot reach it.
     pub grpc_port: Option<u16>,
+    /// Whether the engine takes push dispatches ([`ServerInfo::accepts_push`]);
+    /// `None` if unread. Only `Some(false)` makes the pull push fallback skip it.
+    ///
+    /// [`ServerInfo::accepts_push`]: crate::workers::introspect::ServerInfo::accepts_push
+    pub accepts_push: Option<bool>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -61,6 +66,7 @@ impl From<WireProtocol> for EngineProfile {
             dp_ranks: 1,
             openai: None,
             grpc_port: None,
+            accepts_push: None,
         }
     }
 }
@@ -297,6 +303,7 @@ pub struct Worker {
     /// Round-robin position over this worker's DP ranks.
     dp_rank_turn: AtomicUsize,
     openai: Option<Arc<OpenAiSettings>>,
+    accepts_push: Option<bool>,
 }
 
 impl Worker {
@@ -317,6 +324,7 @@ impl Worker {
             dp_ranks,
             openai,
             grpc_port,
+            accepts_push,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -346,11 +354,19 @@ impl Worker {
             dp_rank_inflight: (0..dp_ranks.max(1)).map(|_| AtomicUsize::new(0)).collect(),
             dp_rank_turn: AtomicUsize::new(0),
             openai,
+            accepts_push,
         }
     }
 
     pub fn openai_settings(&self) -> Option<&Arc<OpenAiSettings>> {
         self.openai.as_ref()
+    }
+
+    /// Whether the engine reported that it rejects push dispatches: pull on,
+    /// `--prefill-pull-allow-push` off. A pull engine that did not report the
+    /// flag is assumed to accept them.
+    pub fn refuses_push(&self) -> bool {
+        self.accepts_push == Some(false)
     }
 
     pub fn services(&self) -> BTreeSet<String> {

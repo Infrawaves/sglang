@@ -851,7 +851,10 @@ async fn streaming_oversized_upstream_error_body_is_truncated() {
         bytes.len(),
     );
     let text = String::from_utf8(bytes.to_vec()).expect("truncated body must stay UTF-8");
-    assert!(text.contains("[truncated,"), "cut must be marked: {text:.256}");
+    assert!(
+        text.contains("[truncated,"),
+        "cut must be marked: {text:.256}"
+    );
 }
 
 #[tokio::test]
@@ -2073,9 +2076,14 @@ async fn responses_forwards_to_responses_path_with_request_id() {
     );
     let sent: serde_json::Value =
         serde_json::from_slice(captured.last_body.as_ref().expect("forwarded")).unwrap();
-    let request_id = sent["request_id"].as_str().expect("router injects request_id");
+    let request_id = sent["request_id"]
+        .as_str()
+        .expect("router injects request_id");
     assert!(request_id.starts_with("resp_"), "got {request_id}");
-    assert!(sent.get("rid").is_none(), "chat `rid` must not leak into Responses: {sent}");
+    assert!(
+        sent.get("rid").is_none(),
+        "chat `rid` must not leak into Responses: {sent}"
+    );
     assert!(
         sent.get("input_ids").is_none(),
         "chat tokens cannot represent Responses input: {sent}",
@@ -2138,7 +2146,9 @@ async fn configured_body_limit_applies_to_chat_and_responses() {
     let policies = Arc::new(build_policy_registry(&cfg).unwrap());
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
     let proxy = Arc::new(Proxy::new(TEST_TIMEOUT).unwrap());
-    let app = build_router(Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies)));
+    let app = build_router(Arc::new(AppContext::new(
+        cfg, tokenizers, proxy, registry, policies,
+    )));
 
     for uri in ["/v1/chat/completions", "/v1/responses"] {
         let res = post_json(app.clone(), uri, vec![b' '; 1025]).await;

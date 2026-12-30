@@ -44,6 +44,16 @@ class _HttpRequestMetrics:
             multiprocess_mode="livesum",
         )
 
+        self.prefill_pull_pending_releases = Gauge(
+            name="sglang:prefill_pull_pending_releases",
+            documentation="Unconfirmed reservation releases in background retry.",
+            multiprocess_mode="livesum",
+        )
+        self.prefill_pull_release_failures = Counter(
+            name="sglang:prefill_pull_release_failures_total",
+            documentation="Failed prefill reservation release IPC attempts, including retries.",
+        )
+
         self.routing_keys_active = RefCountedGauge(
             Gauge(
                 name="sglang:routing_keys_active",
@@ -62,6 +72,14 @@ def init_http_request_metrics():
     global _http_request_metrics
     if _http_request_metrics is None:
         _http_request_metrics = _HttpRequestMetrics()
+
+
+def record_prefill_pull_releases(pending: int, failed: bool) -> None:
+    metrics = _http_request_metrics
+    if metrics is not None:
+        metrics.prefill_pull_pending_releases.set(pending)
+        if failed:
+            metrics.prefill_pull_release_failures.inc()
 
 
 def add_http_request_metrics_middleware(app):

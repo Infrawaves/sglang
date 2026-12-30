@@ -12,7 +12,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::policies::dp_rank::select_dp_rank;
 use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
-use crate::proxy::{DecodeTransferFailure, Proxy};
+use crate::proxy::{CommittedPull, DecodeTransferFailure, Proxy};
 use crate::server::app_context::AppContext;
 use crate::server::error::{ApiError, PREFILL_REQUEST_REJECTED, X_ROUTER_ERROR_CODE};
 use crate::server::metrics::{
@@ -62,9 +62,13 @@ pub(super) async fn forward_request(
     headers: HeaderMap,
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
+    pull: Option<Arc<crate::state::work_pull::Assignment>>,
 ) -> Result<HttpDispatched, ApiError> {
+    let prefill_done =
+        (pull.is_some() && request.streaming && ctx.config.proxy.stream_after_prefill)
+            .then(CancellationToken::new);
     let dispatched = dispatch(
-        Http,
+        Http { pull, prefill_done },
         ctx,
         request,
         workers,
@@ -108,6 +112,14 @@ pub(super) async fn forward_request_grpc<R: EngineRpc>(
     Result<GrpcResponse<R::Reply>, ApiError>,
     Option<RequestLogContext>,
 ) {
+    if ctx.config.proxy.pull.mode == crate::config::PrefillDispatchMode::Pull {
+        return (
+            Err(ApiError::BadRequest(
+                "pull only supports HTTP requests".into(),
+            )),
+            None,
+        );
+    }
     let transport = Grpc(Arc::new(rpc));
     let mut excluded = Vec::new();
     let mut failed = None;
@@ -191,13 +203,18 @@ async fn dispatch<T: Transport>(
     }
     // Only the router chooses DP ranks; a client-supplied rank is never forwarded.
     headers.remove(X_DATA_PARALLEL_RANK);
-    let dp_aware = ctx.config.model.dp_aware && request.accepts_dp_rank();
+    let pull = transport.pulled();
+    let dp_aware = (ctx.config.model.dp_aware || pull) && request.accepts_dp_rank();
     // The engine gives fan-out item i the room `room + i`, so in PD decode looks
     // for each item on a different prefill rank; one pinned rank would break that.
     let unpin_prefill = dp_aware && decode.is_some() && request.fans_out;
-    let prefill_rank = (dp_aware && !unpin_prefill)
-        .then(|| prompt_dp_rank(ctx, request, &headers, &prefill))
-        .flatten();
+    let prefill_rank = if pull {
+        Some(0)
+    } else {
+        (dp_aware && !unpin_prefill)
+            .then(|| prompt_dp_rank(ctx, request, &headers, &prefill))
+            .flatten()
+    };
 
     // Track worker occupancy and the prompt's contribution to active load.
     let worker_load_guard = if track_dispatch_timestamps {
@@ -267,6 +284,18 @@ async fn dispatch<T: Transport>(
         prefill_rank,
         None,
     );
+    // Counted from arrival, so decode selection sees requests waiting here;
+    // held across the pull offer so D admission counts offers awaiting accept.
+    let decode_load = pd.as_ref().map(|(decode, _)| {
+        if track_dispatch_timestamps {
+            decode.timestamped_load_guard(request.prefill_token_estimate())
+        } else {
+            decode.load_guard()
+        }
+    });
+    transport
+        .prepare_prefill(&prefill_leg, engine_rid.as_deref(), path)
+        .await?;
     let prefill_load_guards = (
         worker_load_guard,
         active_request_guard,
@@ -305,8 +334,7 @@ async fn dispatch<T: Transport>(
                 stream_abort.clone(),
                 decode_slot.clone(),
             );
-            // Counted from arrival, so decode selection sees requests waiting here.
-            let decode_load = decode.load_guard();
+            let decode_load = decode_load.expect("PD request holds a decode load guard");
             if let Some(slot) = &decode_slot {
                 let mut abort = ctx.proxy.abort_on_drop(
                     &prefill.url,
@@ -326,9 +354,15 @@ async fn dispatch<T: Transport>(
                 .await?;
                 abort.disarm();
             }
-            let decode_rank = dp_aware
-                .then(|| select_dp_rank(&decode, None, &[], ctx.config.model.dp_rank_policy))
-                .flatten();
+            let decode_rank = if pull {
+                // A multi-rank decode places the request with its own DP
+                // controller (`--load-balance-method`); pull only pins P.
+                (decode.dp_ranks() <= 1).then_some(0)
+            } else {
+                dp_aware
+                    .then(|| select_dp_rank(&decode, None, &[], ctx.config.model.dp_rank_policy))
+                    .flatten()
+            };
             let decode_load_guards = (
                 decode_load,
                 ctx.router_inflight_load.register_aged(
@@ -377,6 +411,7 @@ async fn dispatch<T: Transport>(
         match prefill_task {
             Some((task, prefill)) => {
                 let wait = PdWait {
+                    pull,
                     stream_after_prefill: ctx.config.proxy.stream_after_prefill,
                     slot: unanswered.0.as_ref(),
                     model: &metrics.model,
@@ -509,6 +544,22 @@ trait Transport: Clone + Send + Sync + 'static {
         decode_slot: Option<DecodeSlot>,
     ) -> impl Future<Output = Result<Self::Response, ApiError>> + Send;
 
+    /// Whether this dispatch serves a pull assignment. In pull mode a request
+    /// pull cannot serve still goes through push, with push's DP-rank rules.
+    fn pulled(&self) -> bool {
+        false
+    }
+
+    /// Publish a pull offer and wait for an atomic commit before dispatching D.
+    fn prepare_prefill(
+        &self,
+        _leg: &Leg,
+        _rid: Option<&str>,
+        _path: &'static str,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Run a PD prefill to completion and judge it.
     fn prefill(
         self,
@@ -549,10 +600,37 @@ impl Leg {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Http;
+#[derive(Clone)]
+struct Http {
+    pull: Option<Arc<crate::state::work_pull::Assignment>>,
+    /// Only a held Pull response needs to read ahead while prefill is pending.
+    prefill_done: Option<CancellationToken>,
+}
 
 impl Transport for Http {
+    fn pulled(&self) -> bool {
+        self.pull.is_some()
+    }
+
+    async fn prepare_prefill(
+        &self,
+        leg: &Leg,
+        rid: Option<&str>,
+        path: &'static str,
+    ) -> Result<(), ApiError> {
+        if let Some(assignment) = &self.pull {
+            assignment
+                .publish_and_wait(
+                    rid.expect("pull requires PD request ID"),
+                    path,
+                    &leg.body,
+                    &leg.headers,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     type Response = Response<Body>;
     async fn respond(
         request: &mut PreparedRequest,
@@ -591,6 +669,9 @@ impl Transport for Http {
         stream_abort: CancellationToken,
         decode_slot: Option<DecodeSlot>,
     ) -> Result<Response<Body>, ApiError> {
+        // Pull's request lease owns the deadline through the client body's
+        // lifetime, which can outlast the upstream pump's buffered response.
+        let expiration = self.pull.as_ref().map_or(expiration, |a| a.expiration());
         forward_to_response_worker(
             ctx,
             worker,
@@ -603,6 +684,7 @@ impl Transport for Http {
             expiration,
             stream_abort,
             decode_slot,
+            self,
         )
         .await
     }
@@ -614,6 +696,10 @@ impl Transport for Http {
         path: &'static str,
         leg: Leg,
     ) -> PrefillFailure {
+        if let Some(assignment) = self.pull {
+            let _done = self.prefill_done.map(CancellationToken::drop_guard);
+            return prefill_failure(assignment.response().await).await;
+        }
         let result = proxy
             .forward_json_to(
                 &worker.url,
@@ -853,6 +939,9 @@ fn spawn_prefill_request<T: Transport>(
         };
         registry.record_worker_request(prefill_url, &model, WorkerModeLabel::Prefill, outcome);
         match &failure {
+            // D's SSE failure can cancel the assignment. Keep the original
+            // decode stream and error bytes instead of blaming P.
+            Some(Err(ApiError::PullAssignmentCancelled)) => return None,
             None => tracing::debug!(%prefill_url, bootstrap_room, "prefill side completed"),
             Some(Ok(response)) => tracing::debug!(
                 %prefill_url, bootstrap_room, status = T::status(response),
@@ -902,6 +991,7 @@ struct Blame {
 const PREFILL_REJECTION_GRACE: Duration = Duration::from_secs(1);
 
 struct PdWait<'a> {
+    pull: bool,
     stream_after_prefill: bool,
     slot: Option<&'a DecodeSlot>,
     model: &'a str,
@@ -952,6 +1042,13 @@ async fn forward_pd<T: Transport>(
                         slot.release();
                     }
                 }
+                // A failed pull decode cancels its prefill. Waiting for a
+                // rejection here can pin the reservation until bootstrap times out.
+                if wait.pull
+                    && !response.as_ref().is_ok_and(|r| (200..300).contains(&T::status(r)))
+                {
+                    return (response, None);
+                }
                 if wait.stream_after_prefill {
                     held = Some(response);
                     continue;
@@ -992,14 +1089,23 @@ async fn forward_to_response_worker(
     expiration: CancellationToken,
     stream_abort: CancellationToken,
     decode_slot: Option<DecodeSlot>,
+    http: Http,
 ) -> Result<Response<Body>, ApiError> {
+    let pull = match http.pull {
+        Some(assignment) => Some(CommittedPull {
+            decode_permit: assignment.take_decode_permit()?,
+            prefill_done: http.prefill_done,
+            cancel_prefill: Box::new(move || assignment.cancel()),
+        }),
+        None => None,
+    };
     if metrics.streaming {
         // Load and duration guards live until the SSE pump ends, not just until headers arrive.
         let stream_guards: Box<dyn Send + 'static> =
             Box::new((load_guards, metrics.stream_duration_guard()));
         let first_byte = release_on_first_byte(decode_slot, metrics.first_byte_callback());
         ctx.proxy
-            .forward_streaming_to(
+            .forward_streaming_with_failure(
                 &worker.url,
                 worker.protocol(),
                 &worker.breaker,
@@ -1012,13 +1118,14 @@ async fn forward_to_response_worker(
                 Some(metrics.stream_end_callback(worker.url.clone())),
                 Some(expiration),
                 Some(stream_abort),
+                pull,
             )
             .await
     } else {
         // JSON forwarding reads the full response body before releasing load guards.
         let _load_guards = load_guards;
         ctx.proxy
-            .forward_json_to(
+            .forward_json_with_failure(
                 &worker.url,
                 worker.protocol(),
                 &worker.breaker,
@@ -1026,6 +1133,7 @@ async fn forward_to_response_worker(
                 headers,
                 body,
                 engine_rid,
+                pull,
             )
             .await
     }
@@ -1140,7 +1248,9 @@ impl DispatchMetrics {
 fn dispatch_outcome<T: Transport>(result: &Result<T::Response, ApiError>) -> RequestOutcome {
     match result {
         Ok(response) => outcome_from_status(T::status(response)),
-        Err(ApiError::StaleRequestExpired { .. }) => RequestOutcome::Cancelled,
+        Err(ApiError::StaleRequestExpired { .. } | ApiError::PullAssignmentCancelled) => {
+            RequestOutcome::Cancelled
+        }
         // These 503s come from the router, not worker backpressure.
         Err(ApiError::BreakerOpen { .. } | ApiError::WorkerMisconfigured { .. }) => {
             RequestOutcome::Error
@@ -1181,6 +1291,7 @@ mod tests {
 
     fn pd_wait() -> PdWait<'static> {
         PdWait {
+            pull: false,
             stream_after_prefill: false,
             slot: None,
             model: "tiny",
@@ -1260,6 +1371,37 @@ mod tests {
                     .unwrap(),
                 "original failure"
             );
+            assert!(blame.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pull_transfer_failure_does_not_wait_for_cancelled_prefill() {
+        let prefill = Arc::new(Worker::new(crate::discovery::WorkerSpec {
+            mode: WorkerMode::Prefill,
+            ..Default::default()
+        }));
+        for stream_after_prefill in [false, true] {
+            let task = tokio::spawn(std::future::pending());
+            let decode = async {
+                Ok(Response::builder()
+                    .status(500)
+                    .extension(DecodeTransferFailure)
+                    .body(Body::empty())
+                    .unwrap())
+            };
+            let wait = PdWait {
+                pull: true,
+                stream_after_prefill,
+                ..pd_wait()
+            };
+            let (response, blame) = tokio::time::timeout(
+                Duration::from_millis(50),
+                forward_pd::<Http>(task, Arc::clone(&prefill), decode, wait),
+            )
+            .await
+            .expect("pull decode failure waited for a cancelled prefill");
+            assert_eq!(response.unwrap().status(), 500);
             assert!(blame.is_none());
         }
     }

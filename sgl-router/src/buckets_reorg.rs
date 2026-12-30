@@ -72,18 +72,20 @@ impl EngineGroup {
         workers
             .healthy_workers_for(model)
             .into_iter()
-            .filter(|engine| engine.mode() == stage)
-            .filter(|engine| {
-                self.worker_ids
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&engine.id))
-            })
-            .filter(|engine| {
-                self.worker_services
-                    .as_ref()
-                    .is_none_or(|services| engine.matches_services(services))
-            })
+            .filter(|engine| self.matches(engine, stage))
             .collect()
+    }
+
+    fn matches(&self, engine: &Worker, stage: Stage) -> bool {
+        engine.mode() == stage
+            && self
+                .worker_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&engine.id))
+            && self
+                .worker_services
+                .as_ref()
+                .is_none_or(|services| engine.matches_services(services))
     }
 
     /// Live members minus the engines this request already failed on.
@@ -216,16 +218,40 @@ impl Bucket {
                 .any(|group| group.policy.needs_request_tokens())
     }
 
+    fn groups(&self) -> Vec<&EngineGroup> {
+        match &self.groups {
+            BucketGroups::Plain(group) => vec![group],
+            BucketGroups::Pd { prefill, decode } => vec![prefill, decode],
+        }
+    }
+
+    /// Whether a dispatch routed through this bucket must be timestamped.
+    pub fn needs_dispatch_timestamps(&self) -> bool {
+        (self.groups().iter()).any(|group| group.policy.needs_dispatch_timestamps())
+    }
+
+    pub fn needs_token_count(&self) -> bool {
+        (self.groups().iter()).any(|group| group.policy.needs_token_count())
+    }
+
     /// Readiness uses this bucket's actual membership and pairing constraints.
     pub fn has_ready_workers(&self, workers: &WorkerRegistry, model: &ModelId) -> bool {
         match &self.groups {
             BucketGroups::Plain(group) => !group.members(workers, model, Stage::Plain).is_empty(),
-            BucketGroups::Pd { prefill, decode } => !paired_prefills(
-                prefill.members(workers, model, Stage::Prefill),
-                &decode.members(workers, model, Stage::Decode),
-            )
-            .is_empty(),
+            BucketGroups::Pd { .. } => !self.ready_prefills(workers, model).is_empty(),
         }
+    }
+
+    /// Healthy prefill members with a healthy decode peer of their version;
+    /// empty for a plain bucket.
+    pub fn ready_prefills(&self, workers: &WorkerRegistry, model: &ModelId) -> Vec<Arc<Worker>> {
+        let BucketGroups::Pd { prefill, decode } = &self.groups else {
+            return Vec::new();
+        };
+        paired_prefills(
+            prefill.members(workers, model, Stage::Prefill),
+            &decode.members(workers, model, Stage::Decode),
+        )
     }
 
     /// Select this bucket's plain engine or complete P/D pair, without dispatching.
@@ -235,6 +261,77 @@ impl Bucket {
         workers: &WorkerRegistry,
         request: &BucketRequest<'_>,
     ) -> Result<BucketPick, (Stage, PickError)> {
+        self.pick_for_push(workers, request, false).await
+    }
+
+    pub(crate) async fn pick_for_push(
+        &self,
+        workers: &WorkerRegistry,
+        request: &BucketRequest<'_>,
+        require_push_capable: bool,
+    ) -> Result<BucketPick, (Stage, PickError)> {
+        // Both policies can await a remote lookup. Refresh candidates once
+        // if discovery invalidated the result, before recording a cache route
+        // or dispatching either worker. Keep the original failure exclusions.
+        let mut refreshed = false;
+        loop {
+            let picks = self
+                .pick_snapshot(workers, request, require_push_capable)
+                .await?;
+            if !require_push_capable {
+                return Ok(picks);
+            }
+            let Some(stage) = self.stale_push_stage(workers, &picks) else {
+                return Ok(picks);
+            };
+            if refreshed {
+                return Err((stage, PickError::NoCandidates));
+            }
+            refreshed = true;
+        }
+    }
+
+    fn stale_push_stage(&self, workers: &WorkerRegistry, picks: &BucketPick) -> Option<Stage> {
+        let p = &picks.prefill.engine;
+        let valid = |group: &EngineGroup, engine: &Worker, stage| {
+            group.matches(engine, stage)
+                && !engine.awaiting_bootstrap_port()
+                && engine.breaker.would_allow()
+        };
+        match &self.groups {
+            BucketGroups::Plain(group) => workers
+                .with_registered_worker(p, || {
+                    (!valid(group, p, Stage::Plain)).then_some(Stage::Plain)
+                })
+                .unwrap_or(Some(Stage::Plain)),
+            BucketGroups::Pd { prefill, decode } => {
+                let d = &picks.decode.as_ref().expect("PD pick has a decode").engine;
+                // The registry lock also stabilizes D's identity and services.
+                workers
+                    .with_registered_worker(p, || {
+                        if p.refuses_push() || !valid(prefill, p, Stage::Prefill) {
+                            Some(Stage::Prefill)
+                        } else if !workers
+                            .get(&d.id)
+                            .is_some_and(|current| Arc::ptr_eq(&current, d))
+                            || !valid(decode, d, Stage::Decode)
+                        {
+                            Some(Stage::Decode)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(Some(Stage::Prefill))
+            }
+        }
+    }
+
+    async fn pick_snapshot(
+        &self,
+        workers: &WorkerRegistry,
+        request: &BucketRequest<'_>,
+        require_push_capable: bool,
+    ) -> Result<BucketPick, (Stage, PickError)> {
         let (prefill, decode) = match &self.groups {
             BucketGroups::Plain(group) => {
                 let engines = group.candidates(workers, request, Stage::Plain);
@@ -242,7 +339,11 @@ impl Bucket {
                 (plain.await?, None)
             }
             BucketGroups::Pd { prefill, decode } => {
-                let prefills = prefill.candidates(workers, request, Stage::Prefill);
+                let mut prefills = prefill.candidates(workers, request, Stage::Prefill);
+                // Discovery can replace a worker while an earlier bucket awaits its policy.
+                if require_push_capable {
+                    prefills.retain(|worker| !worker.refuses_push());
+                }
                 let decoders = decode.candidates(workers, request, Stage::Decode);
                 let stage = if prefills.is_empty() {
                     Stage::Prefill
@@ -284,6 +385,52 @@ impl Bucket {
             }
         };
         Ok(BucketPick { prefill, decode })
+    }
+
+    /// The scheduler grants capacity, but both groups still enforce their
+    /// admission limits. Only the exact prefill that made the claim can win.
+    pub async fn pick_for_prefill(
+        &self,
+        workers: &WorkerRegistry,
+        request: &BucketRequest<'_>,
+        claimed: &Arc<Worker>,
+    ) -> Result<BucketPick, (Stage, PickError)> {
+        let BucketGroups::Pd { prefill, decode } = &self.groups else {
+            return Err((Stage::Prefill, PickError::NoCandidates));
+        };
+        let mut candidates = prefill.candidates(workers, request, Stage::Prefill);
+        candidates.retain(|p| Arc::ptr_eq(p, claimed));
+        // The P is pinned. Run its policy on that singleton without looking
+        // up a prefix or rebinding a session before D can admit the request.
+        let prefill = self
+            .pick_from_group(
+                prefill,
+                Stage::Prefill,
+                candidates,
+                &BucketRequest {
+                    prefix: None,
+                    token_ids: None,
+                    session_key: None,
+                    routing_key: None,
+                    ..*request
+                },
+            )
+            .await?;
+        let peers: Vec<_> = decode
+            .candidates(workers, request, Stage::Decode)
+            .into_iter()
+            .filter(|d| d.version_group() == claimed.version_group())
+            .collect();
+        let decode = self
+            .pick_from_group(decode, Stage::Decode, peers, request)
+            .await?;
+        Ok(BucketPick {
+            prefill: Pick {
+                reason: "worker pull reservation",
+                ..prefill
+            },
+            decode: Some(decode),
+        })
     }
 
     /// Scope the request to this bucket and role, then ask the group for one engine.
@@ -370,6 +517,10 @@ impl BucketResolver {
     /// Whether any bucket reads request tokens; startup rejects this under `--no-tokenizer`.
     pub fn needs_request_tokens(&self) -> bool {
         self.buckets.iter().any(Bucket::needs_request_tokens)
+    }
+
+    pub fn needs_token_count(&self) -> bool {
+        self.buckets.iter().any(Bucket::needs_token_count)
     }
 
     /// Return all length-compatible buckets, ordered by unmet SLO preferences,

@@ -520,7 +520,11 @@ fn stream_response(s: &MockWorkerState, request: &Value) -> Option<Response<Body
 
 #[allow(dead_code)] // Used by `MockWorker::start`, only some test files need it.
 /// Same as `chat`, but marks the upstream path so tests can tell the endpoints apart.
-async fn responses(state: State<MockWorkerState>, headers: HeaderMap, body: Bytes) -> Response<Body> {
+async fn responses(
+    state: State<MockWorkerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
     let captured = state.captured.clone();
     let response = chat(state, headers, body).await;
     captured

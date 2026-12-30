@@ -287,6 +287,75 @@ async fn selected_pd_bucket_owns_both_memberships_and_policies() {
 }
 
 #[tokio::test]
+async fn pull_checks_admission_on_the_claimant_even_when_another_prefill_is_free() {
+    use sgl_router::policies_reorg::power_of_two::PowerOfTwoPolicy;
+    use sgl_router::policies_reorg::session_aware::SessionAwarePolicy;
+    use sgl_router::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
+    use sgl_router::state::AffinityStore;
+
+    let workers = registry();
+    workers.add(spec("spare", Stage::Prefill, "pd")).unwrap();
+    let claimed = workers.get(&WorkerId("p".into())).unwrap();
+    let decode = workers.get(&WorkerId("d".into())).unwrap();
+    let load = EngineReportedLoadTable::new();
+    let sessions = AffinityStore::new(std::time::Duration::from_secs(60));
+    let mut prefill_policy = SessionAwarePolicy::new(sessions.clone(), load.clone());
+    let mut decode_policy = PowerOfTwoPolicy::new(load);
+    let limits = Arc::new(AdmissionLimits {
+        max_inflight_requests: Some(1),
+        ..Default::default()
+    });
+    prefill_policy.admission = limits.clone();
+    decode_policy.admission = limits;
+    let bucket = Bucket::new(
+        "pd",
+        BucketGroups::Pd {
+            prefill: EngineGroup::new(Arc::new(prefill_policy)),
+            decode: EngineGroup::new(Arc::new(decode_policy)),
+        },
+    );
+    let mut request = BucketRequest {
+        model: &ModelId("pd".into()),
+        input_tokens: 10,
+        total_input_tokens: 10,
+        expected_peak_tokens: None,
+        prefix: None,
+        token_ids: None,
+        cache_namespace: CacheNamespace::NONE,
+        session_key: None,
+        routing_key: None,
+        excluded: &[],
+    };
+    // Pull previously bypassed the P limit even when the same bucket
+    // would send a push request to the spare worker.
+    let full = claimed.load_guard();
+    let pushed = bucket.pick_engines(&workers, &request).await.unwrap();
+    assert_eq!(pushed.prefill.engine.id.0, "spare");
+    request.session_key = Some("pull-session");
+    assert!(matches!(
+        bucket.pick_for_prefill(&workers, &request, &claimed).await,
+        Err((Stage::Prefill, PickError::NoAdmissibleEngine(_)))
+    ));
+    drop(full);
+    let full = decode.load_guard();
+    assert!(matches!(
+        bucket.pick_for_prefill(&workers, &request, &claimed).await,
+        Err((Stage::Decode, PickError::NoAdmissibleEngine(_)))
+    ));
+    drop(full);
+    let picked = bucket
+        .pick_for_prefill(&workers, &request, &claimed)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&picked.prefill.engine, &claimed));
+    assert!(Arc::ptr_eq(&picked.decode.unwrap().engine, &decode));
+    assert!(
+        sessions.is_empty(),
+        "a pull claim must not rewrite push affinity"
+    );
+}
+
+#[tokio::test]
 async fn excluded_engines_are_never_offered() {
     let workers = registry();
     workers.add(spec("d2", Stage::Decode, "pd")).unwrap();

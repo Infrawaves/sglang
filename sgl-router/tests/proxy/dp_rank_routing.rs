@@ -68,6 +68,7 @@ fn router(
             dp_ranks,
             openai: None,
             grpc_port: None,
+            accepts_push: None,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
     }

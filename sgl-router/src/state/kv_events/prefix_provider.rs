@@ -15,8 +15,8 @@ pub struct PrefixLookupResult {
     /// from KV events (empty when the confirmed tree decided the lookup).
     /// Routing to one of them is a "follow" of that stake.
     pub pending_winners: Vec<String>,
-    /// The query's block hashes when the local tree answered, so routing can
-    /// record the placement without rehashing.
+    /// The query's block hashes when pending placements are enabled and
+    /// consulted, so routing can record the placement without rehashing.
     pub block_hashes: Option<Arc<[i64]>>,
 }
 
@@ -52,10 +52,45 @@ impl RadixTreePrefixProvider {
         self
     }
 
+    /// Confirmed pull lookups contain only whole, reusable pages.
+    pub(crate) fn matched_positions(&self, blocks: usize) -> usize {
+        let page_size = self.block_size_oracle.get().unwrap_or_default() as usize;
+        blocks.saturating_mul(page_size)
+    }
+
     pub fn match_request_tokens(
         &self,
         tokens: &[u32],
         namespace: &CacheNamespace,
+    ) -> Option<PrefixLookupResult> {
+        self.match_tokens(tokens, namespace, true)
+    }
+
+    /// Pull can revisit a queued prompt without making a placement. Only
+    /// confirmed KV events can defer it; pending push placements have a
+    /// separate follower budget and must not accrue hits on queue refresh.
+    pub(crate) fn match_confirmed_request_tokens(
+        &self,
+        tokens: &[u32],
+        namespace: &CacheNamespace,
+    ) -> Option<PrefixLookupResult> {
+        // The request already limited the raw tokens. RadixKey then forms
+        // overlapping bigrams for EAGLE and rounds down to whole pages.
+        let page_size = self.block_size_oracle.get()? as usize;
+        let overlap = usize::from(self.block_size_oracle.is_bigram());
+        let positions = tokens.len().saturating_sub(overlap);
+        let aligned = positions / page_size * page_size;
+        if aligned == 0 {
+            return None;
+        }
+        self.match_tokens(&tokens[..aligned + overlap], namespace, false)
+    }
+
+    fn match_tokens(
+        &self,
+        tokens: &[u32],
+        namespace: &CacheNamespace,
+        include_pending: bool,
     ) -> Option<PrefixLookupResult> {
         let hashes = self.block_hashes(tokens, namespace)?;
 
@@ -64,42 +99,29 @@ impl RadixTreePrefixProvider {
             merge_depth(&mut depth_by_url, worker.url, depth);
         }
         let confirmed = depth_by_url.values().copied().max();
-        let confirmed_by_url = depth_by_url.clone();
-        // Stakes at their follower cap are already filtered out by
-        // `PendingPrefixes::depths`.
-        let (consult_pending, merge_pending) = match self.pending_consult_below {
-            // Original behavior: walk the pending store on every request and
-            // merge its depths with the confirmed ones by maximum.
-            None => (self.tree.pending().is_enabled(), true),
-            // Confirmed-first: pay for the pending tier only when the confirmed
-            // tree has not already placed this prompt (a first turn, or a turn
-            // racing its predecessor's KV events), and let a stake count only
-            // where it is strictly deeper than the best confirmed match, so a
-            // real match that is at least as good always decides.
-            Some(below) => {
+        let consult_pending = include_pending
+            && self.tree.pending().is_enabled()
+            && self.pending_consult_below.is_none_or(|below| {
                 let covered = confirmed.unwrap_or(0) as f64 / hashes.len() as f64;
-                (self.tree.pending().is_enabled() && covered < below, false)
+                covered < below
+            });
+        let mut pending_winners = Vec::new();
+        if consult_pending {
+            let confirmed_by_url = depth_by_url.clone();
+            // Capped stakes are already filtered out by PendingPrefixes::depths.
+            // In confirmed-first mode each stake must beat the best real hit.
+            for (url, depth) in self.tree.pending().depths(&hashes) {
+                let deeper = Some(u32::try_from(depth).unwrap_or(u32::MAX)) > confirmed;
+                if self.pending_consult_below.is_none() || deeper {
+                    merge_depth(&mut depth_by_url, url.to_string(), depth);
+                }
             }
-        };
-        let pending = if consult_pending {
-            self.tree.pending().depths(&hashes)
-        } else {
-            Vec::new()
-        };
-        // Confirmed-first merges a stake only where it is strictly deeper than
-        // the best confirmed match, each on its own: a stake no deeper than
-        // that match never becomes a candidate, even beside one that is.
-        for (url, depth) in pending {
-            let deeper = Some(u32::try_from(depth).unwrap_or(u32::MAX)) > confirmed;
-            if merge_pending || deeper {
-                merge_depth(&mut depth_by_url, url.to_string(), depth);
-            }
+            pending_winners = depth_by_url
+                .iter()
+                .filter(|(url, depth)| confirmed_by_url.get(*url) < Some(depth))
+                .map(|(url, _)| url.clone())
+                .collect();
         }
-        let pending_winners: Vec<String> = depth_by_url
-            .iter()
-            .filter(|(url, depth)| confirmed_by_url.get(*url) < Some(depth))
-            .map(|(url, _)| url.clone())
-            .collect();
         let outcome = match depth_by_url.values().copied().max() {
             None => PrefixOutcome::Empty,
             Some(best_prefix_blocks) => {
@@ -234,6 +256,59 @@ mod tests {
             }
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn confirmed_lookup_only_hashes_complete_reusable_pages() {
+        for bigram in [false, true] {
+            let p = provider(0, 0);
+            p.block_size_oracle.set_bigram(bigram);
+            let page = BLOCK as usize;
+            let prompt = tokens(3);
+            let lookup = |len| {
+                p.match_confirmed_request_tokens(&prompt[..len], CacheNamespace::NONE)
+                    .map(|result| p.matched_positions(result.query_blocks))
+            };
+            let full = page + usize::from(bigram);
+            assert_eq!(lookup(0), None);
+            assert_eq!(lookup(full - 1), None);
+            assert_eq!(lookup(full), Some(page));
+            assert_eq!(lookup(full + 1), Some(page));
+            assert_eq!(lookup(full + page), Some(2 * page));
+        }
+    }
+
+    #[test]
+    fn confirmed_lookup_preserves_the_push_follower_budget() {
+        let provider = provider(60_000, 1);
+        let prompt = tokens(4);
+        confirm(&provider, "http://a", &prompt, 2);
+        provider.record_route(&lookup(&provider, &prompt), "http://b");
+        let confirmed = || {
+            provider
+                .match_confirmed_request_tokens(&prompt, CacheNamespace::NONE)
+                .unwrap()
+        };
+
+        let pull = confirmed();
+        assert_eq!(depths(&pull), [("http://a".into(), 2)]);
+        assert!(pull.pending_winners.is_empty());
+        assert!(pull.block_hashes.is_none());
+        let pending = provider.tree.pending();
+        assert_eq!(pending.hits(), 0);
+        // Push can still follow once. A Pull refresh must not even count a
+        // capped lookup against the pending store.
+        let push = lookup(&provider, &prompt);
+        assert_eq!(push.pending_winners, ["http://b"]);
+        provider.record_route(&push, "http://b");
+        assert_eq!(pending.followed(), 1);
+        assert_eq!(depths(&confirmed()), [("http://a".into(), 2)]);
+        assert_eq!(pending.capped(), 0);
+        assert_eq!(
+            depths(&lookup(&provider, &prompt)),
+            [("http://a".into(), 2)]
+        );
+        assert_eq!(pending.capped(), 1);
     }
 
     #[test]
