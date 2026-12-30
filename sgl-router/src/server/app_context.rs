@@ -95,6 +95,12 @@ pub struct AppContext {
 }
 
 impl AppContext {
+    pub(crate) fn tool_policy(&self) -> crate::tokenizer::ToolPolicy {
+        self.tokenizers
+            .tool_policy()
+            .max(self.registry.tool_policy(&self.config.model.id))
+    }
+
     pub fn new(
         config: Config,
         tokenizers: Arc<TokenizerRegistry>,

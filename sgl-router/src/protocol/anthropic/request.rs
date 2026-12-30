@@ -3,6 +3,7 @@
 
 //! Messages request → chat request.
 
+use crate::tokenizer::ToolPolicy;
 use serde_json::{json, Map, Value};
 
 #[derive(Debug, Clone)]
@@ -29,7 +30,7 @@ const FORWARDED: &[&str] = &[
 ];
 
 /// `count_only`: `count_tokens` shape, no `max_tokens` required.
-pub fn to_chat(req: Value, count_only: bool) -> Result<Converted, String> {
+pub fn to_chat(req: Value, count_only: bool, policy: ToolPolicy) -> Result<Converted, String> {
     let Value::Object(req) = req else {
         return Err("request body must be a JSON object".into());
     };
@@ -64,7 +65,7 @@ pub fn to_chat(req: Value, count_only: bool) -> Result<Converted, String> {
     }
     for turn in merge_turns(turns)? {
         match turn.role {
-            "user" => convert_user(&turn.blocks, turn.at, &mut messages)?,
+            "user" => convert_user(&turn.blocks, turn.at, &mut messages, policy)?,
             _ => convert_assistant(&turn.blocks, turn.at, &mut messages)?,
         }
     }
@@ -293,7 +294,12 @@ fn merge_turns(turns: &[Value]) -> Result<Vec<Turn<'_>>, String> {
     Ok(out)
 }
 
-fn convert_user(blocks: &[Value], i: usize, messages: &mut Vec<Value>) -> Result<(), String> {
+fn convert_user(
+    blocks: &[Value],
+    i: usize,
+    messages: &mut Vec<Value>,
+    policy: ToolPolicy,
+) -> Result<(), String> {
     let mut parts: Vec<Value> = Vec::new();
     // Keeps order: user(pre) → tool → user(post).
     let flush = |parts: &mut Vec<Value>, messages: &mut Vec<Value>| {
@@ -308,14 +314,16 @@ fn convert_user(blocks: &[Value], i: usize, messages: &mut Vec<Value>) -> Result
                 flush(&mut parts, messages);
                 let id = block
                     .get("tool_use_id")
+                    .or_else(|| block.get("id"))
                     .and_then(Value::as_str)
-                    .or_else(|| block.get("id").and_then(Value::as_str))
                     .ok_or_else(|| {
                         format!("messages.{i}.content.{j}.tool_use_id: field required")
                     })?;
-                for content in
-                    tool_result_contents(block.get("content"), &format!("{i}.content.{j}.content"))?
-                {
+                for content in tool_result_contents(
+                    block.get("content"),
+                    &format!("{i}.content.{j}.content"),
+                    policy,
+                )? {
                     messages.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
                 }
             }
@@ -330,9 +338,12 @@ fn convert_user(blocks: &[Value], i: usize, messages: &mut Vec<Value>) -> Result
     Ok(())
 }
 
-/// One tool message per run of `tool_reference` parts and per run of other
-/// parts: chat templates expand references only at the start of a tool message.
-fn tool_result_contents(content: Option<&Value>, at: &str) -> Result<Vec<Value>, String> {
+/// Only GLM needs separate reference runs. Splitting otherwise duplicates the result ID.
+fn tool_result_contents(
+    content: Option<&Value>,
+    at: &str,
+    policy: ToolPolicy,
+) -> Result<Vec<Value>, String> {
     let blocks = match content {
         None | Some(Value::Null) => return Ok(vec![Value::String(String::new())]),
         Some(Value::String(s)) => return Ok(vec![Value::String(s.clone())]),
@@ -357,7 +368,12 @@ fn tool_result_contents(content: Option<&Value>, at: &str) -> Result<Vec<Value>,
         };
         let is_reference = part["type"] == "tool_reference";
         match groups.last_mut() {
-            Some(g) if (g[0]["type"] == "tool_reference") == is_reference => g.push(part),
+            Some(g)
+                if policy != ToolPolicy::Glm
+                    || (g[0]["type"] == "tool_reference") == is_reference =>
+            {
+                g.push(part)
+            }
             _ => groups.push(vec![part]),
         }
     }
@@ -639,7 +655,9 @@ mod tests {
     use super::*;
 
     fn chat(req: Value) -> Value {
-        to_chat(req, false).expect("converts").chat
+        to_chat(req, false, ToolPolicy::Standard)
+            .expect("converts")
+            .chat
     }
 
     #[test]
@@ -831,12 +849,14 @@ mod tests {
                 "video",
             ),
         ] {
-            let err = to_chat(req.clone(), false).expect_err(&req.to_string());
+            let err =
+                to_chat(req.clone(), false, ToolPolicy::Standard).expect_err(&req.to_string());
             assert!(err.contains(needle), "{req}: {err}");
         }
         assert!(to_chat(
             json!({"model": "m", "messages": [{"role": "user", "content": "x"}]}),
-            true
+            true,
+            ToolPolicy::Standard
         )
         .is_ok());
     }
@@ -883,6 +903,26 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k31_keeps_one_result_per_tool_use() {
+        let request = req(json!([
+            {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[
+                {"type":"text","text":"found"}, {"type":"tool_reference","tool_name":"f"},
+                {"type":"text","text":"done"}
+            ]}]}
+        ]));
+        let chat = to_chat(request, false, ToolPolicy::KimiK31).unwrap().chat;
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            chat["messages"][1],
+            json!({"role":"tool","tool_call_id":"a","content":[
+                {"type":"text","text":"found"}, {"type":"tool_reference","name":"f"},
+                {"type":"text","text":"done"}
+            ]})
+        );
+    }
+
+    #[test]
     fn tool_results() {
         let c = chat(req(json!([{"role": "user", "content": [{
             "type": "tool_result", "id": "t", "is_error": true,
@@ -893,12 +933,18 @@ mod tests {
                 {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]})
         );
 
-        let c = chat(req(json!([{"role": "user", "content": [{
+        let c = to_chat(
+            req(json!([{"role": "user", "content": [{
             "type": "tool_result", "tool_use_id": "t", "content": [
                 {"type": "text", "text": "found"},
                 {"type": "tool_reference", "tool_name": "f"},
                 {"type": "tool_reference", "tool_name": "g"},
-                {"type": "text", "text": "done"}]}]}])));
+                {"type": "text", "text": "done"}]}]}])),
+            false,
+            ToolPolicy::Glm,
+        )
+        .unwrap()
+        .chat;
         let contents: Vec<&Value> = c["messages"]
             .as_array()
             .unwrap()
@@ -938,7 +984,8 @@ mod tests {
         let with = |thinking: Value| {
             let mut r = req(json!([{"role": "user", "content": "q"}]));
             r["thinking"] = thinking;
-            to_chat(r, false).map(|c| c.chat["chat_template_kwargs"]["enable_thinking"].clone())
+            to_chat(r, false, ToolPolicy::Standard)
+                .map(|c| c.chat["chat_template_kwargs"]["enable_thinking"].clone())
         };
         assert_eq!(
             with(json!({"type": "adaptive", "display": "omitted"})),
@@ -993,7 +1040,7 @@ mod tests {
                 "redacted_thinking",
             ),
         ] {
-            let err = to_chat(req(messages.clone()), false).unwrap_err();
+            let err = to_chat(req(messages.clone()), false, ToolPolicy::Standard).unwrap_err();
             assert!(err.contains(needle), "{messages}: {err}");
         }
         // Clients also send `stop_sequences` as a bare string.

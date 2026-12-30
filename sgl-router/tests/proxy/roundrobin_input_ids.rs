@@ -20,7 +20,7 @@ use sgl_router::policies::{Policy, SelectionContext};
 use sgl_router::proxy::Proxy;
 use sgl_router::server::app::build_router;
 use sgl_router::server::app_context::AppContext;
-use sgl_router::tokenizer::TokenizerRegistry;
+use sgl_router::tokenizer::{adapter::decode_complete, TokenizerRegistry, ToolPolicy};
 use sgl_router::workers::{EngineProfile, WireProtocol, Worker, WorkerRegistry};
 use sglang_processor::openai::OpenAiSettings;
 use std::sync::Arc;
@@ -83,19 +83,30 @@ fn build_ctx_with_config(url: String, cfg: Config) -> Arc<AppContext> {
 
 /// [`build_ctx_with_config`] whose worker introspected as `profile`.
 fn build_ctx_with_profile(url: String, cfg: Config, profile: EngineProfile) -> Arc<AppContext> {
+    build_ctx_with_policy(url, cfg, profile, ToolPolicy::Standard)
+}
+
+fn build_ctx_with_policy(
+    url: String,
+    cfg: Config,
+    profile: EngineProfile,
+    policy: ToolPolicy,
+) -> Arc<AppContext> {
     // The handler tokenizes via the AppContext's registry (which carries the V4
     // encoder); the RoundRobin policy itself needs no tokenizer.
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
-    assert!(tokenizers.has_chat_formatter(MODEL));
+    assert!(cfg.model.tokenizer_path.is_none() || tokenizers.has_chat_formatter(&cfg.model.id));
     let registry = Arc::new(WorkerRegistry::default());
     let spec = WorkerSpec {
         id: WorkerId(url.clone()),
         url,
         mode: WorkerMode::Plain,
-        model_ids: vec![ModelId(MODEL.into())],
+        model_ids: vec![ModelId(cfg.model.id.clone())],
         ..Default::default()
     };
-    let _ = registry.add_with_cb(spec, None, profile);
+    registry
+        .add_with_policy(spec, None, profile, policy)
+        .unwrap();
     let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
     let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
     Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
@@ -509,6 +520,191 @@ async fn kimi_ids_forward_with_engine_rendering_fallback() {
         }
         assert_eq!(without_minted_rid(captured(&mock)), request);
     }
+}
+
+#[tokio::test]
+async fn kimi_k31_messages_without_tokenizer_use_worker_identity() {
+    let mock = MockWorker::start(vec![]).await;
+    let mut cfg = config();
+    cfg.model.id = "pro".into();
+    cfg.model.tokenizer_path = None;
+    let context = |policy| {
+        build_ctx_with_policy(
+            mock.url.clone(),
+            cfg.clone(),
+            WireProtocol::default().into(),
+            policy,
+        )
+    };
+    let call = |id: &str| json!({"role":"assistant", "content":[{"type":"tool_use","name":"f","id":id,"input":{}}]});
+    let a = json!({"type":"tool_result","tool_use_id":"a","content":[
+        {"type":"text","text":"before"}, {"type":"tool_reference","tool_name":"f"},
+        {"type":"text","text":"after"}
+    ]});
+    let b = json!({"type":"tool_result","tool_use_id":"b","content":"B"});
+    let submit = |ctx: Arc<AppContext>, messages: Value, stream: bool| async move {
+        let req = Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model":"pro","messages":messages,"max_tokens":8,"stream":stream})
+                    .to_string(),
+            ))
+            .unwrap();
+        build_router(ctx).oneshot(req).await.unwrap().status()
+    };
+    let ctx = context(ToolPolicy::KimiK31);
+    for stream in [false, true] {
+        for results in [
+            json!([b]),
+            json!([b, {"type":"text","text":"next"},a]),
+            json!([b, a, a]),
+        ] {
+            let history = json!([call("a"),call("b"),{"role":"user","content":results}]);
+            assert_eq!(
+                submit(ctx.clone(), history, stream).await,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    assert!(mock.captured.lock().unwrap().last_body.is_none());
+    let history = json!([call("a"),call("b"),{"role":"user","content":[b,a]}]);
+    assert_eq!(submit(ctx, history, false).await, StatusCode::OK);
+    let sent = captured(&mock);
+    let messages = sent["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[1]["tool_call_id"], "b");
+    assert_eq!(messages[2]["tool_call_id"], "a");
+    assert_eq!(messages[2]["content"].as_array().unwrap().len(), 3);
+    for (policy, count) in [(ToolPolicy::Standard, 2), (ToolPolicy::Glm, 4)] {
+        let history = json!([call("a"),{"role":"user","content":[a]}]);
+        assert_eq!(
+            submit(context(policy), history, false).await,
+            StatusCode::OK
+        );
+        assert_eq!(captured(&mock)["messages"].as_array().unwrap().len(), count);
+    }
+}
+
+#[tokio::test]
+async fn kimi_k31_dsa_pairing_with_and_without_router_rendering() {
+    let mock = MockWorker::start(vec![]).await;
+    let fixture = kimi_fixture::tokenizer();
+    let mut cfg = config();
+    cfg.model.tokenizer_path = Some(fixture.path().join("tiktoken.model").display().to_string());
+    for strict in [true, false] {
+        let topk = strict.then_some(2048);
+        let config = json!({"model_type":"kimi_k3", "architectures":["KimiK3LinearForCausalLM"], "index_topk":topk});
+        std::fs::write(fixture.path().join("config.json"), config.to_string()).unwrap();
+        for disabled in [true, false] {
+            cfg.model.disable_input_ids_forwarding = disabled;
+            let ctx = build_ctx_with_config(mock.url.clone(), cfg.clone());
+            for stream in [false, true] {
+                let body = json!({"model":MODEL,"stream":stream,"messages":[
+                    {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"f","arguments":"{}"}}]},
+                    {"role":"tool","tool_call_id":"x","content":"ok"}
+                ]});
+                let status = send(ctx.clone(), body).await;
+                if strict {
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert!(mock.captured.lock().unwrap().last_body.is_none());
+                } else {
+                    assert_eq!(status, StatusCode::OK);
+                    assert!(mock.captured.lock().unwrap().last_body.is_some());
+                }
+            }
+        }
+    }
+}
+
+/// A K3.1 checkpoint with a local served name can lower directly to /generate.
+/// Invalid Chat and Messages histories must fail before even a streaming 200.
+#[tokio::test]
+async fn kimi_k31_rejects_unpaired_tools_before_lowering() {
+    let mock = MockWorker::start(vec![]).await;
+    let fixture = kimi_fixture::tokenizer();
+    std::fs::write(
+        fixture.path().join("config.json"),
+        r#"{"model_type":"kimi_k3","architectures":["KimiK31ForConditionalGeneration"]}"#,
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.model.tokenizer_path = Some(fixture.path().join("tiktoken.model").display().to_string());
+    let profile = EngineProfile {
+        openai: Some(Arc::new(OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            context_length: Some(1 << 20),
+            ..Default::default()
+        })),
+        ..WireProtocol::default().into()
+    };
+    let ctx = build_ctx_with_profile(mock.url.clone(), cfg, profile);
+    let mut chat = json!([
+        {"role":"user", "content":"go"},
+        {"role":"assistant", "tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+        {"role":"tool", "tool_call_id":"wrong", "content":"ok"}
+    ]);
+    let messages = json!([
+        {"role":"user", "content":"go"},
+        {"role":"assistant", "content":[{"type":"tool_use","id":"a","name":"lookup","input":{}}]},
+        {"role":"user", "content":[{"type":"tool_result","tool_use_id":"wrong","content":"ok"}]}
+    ]);
+    for (path, history) in [("/v1/chat/completions", &chat), ("/v1/messages", &messages)] {
+        for stream in [false, true] {
+            let body = json!({"model":MODEL,"stream":stream,"messages":history,"max_tokens":8});
+            let req = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = build_router(ctx.clone()).oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let bytes = axum::body::to_bytes(response.into_body(), 2048)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("tool_call_id"));
+        }
+    }
+    assert!(mock.captured.lock().unwrap().last_body.is_none());
+    chat[1]["tool_calls"] = json!([
+        {"id":"a","type":"function","function":{"name":"weather","arguments":r#"{"city":"北京"}"#}},
+        {"id":"b","type":"function","function":{"name":"weather","arguments":r#"{"city":"上海"}"#}}
+    ]);
+    chat[2] = json!({"role":"tool", "tool_call_id":"b", "content":"30C"});
+    chat.as_array_mut()
+        .unwrap()
+        .push(json!({"role":"tool", "tool_call_id":"a", "content":"26C"}));
+    let tokenizer = ctx.tokenizers.get(MODEL).unwrap();
+    send(ctx, json!({"model": MODEL, "messages":chat,"max_tokens":8})).await;
+    let body = captured(&mock);
+    let ids: Vec<u32> = serde_json::from_value(body["input_ids"].clone()).unwrap();
+    let prompt = decode_complete(&tokenizer, &ids, false).unwrap();
+    for (index, city, temp) in [(1, "北京", "26C"), (2, "上海", "30C")] {
+        let call = format!(r#"call tool="weather" index="{index}""#);
+        let args = prompt
+            .split_once(&call)
+            .unwrap()
+            .1
+            .split("<|close|>call")
+            .next()
+            .unwrap();
+        assert!(args.contains(city), "{prompt}");
+        assert!(
+            prompt.contains(&format!(
+                r#"message role="tool" tool="weather" index="{index}"<|sep|>{temp}"#
+            )),
+            "{prompt}"
+        );
+    }
+    assert!(
+        body.get("messages").is_none(),
+        "valid chat should still lower"
+    );
 }
 
 /// With the workers' OpenAI settings and K3's parsers, a Kimi-K3 chat is

@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Set
 from contextlib import AsyncExitStack
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, Union
@@ -1004,6 +1005,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         except ValidationError as e:
             # The broad handler would log a traceback and echo the whole input.
             raise _InputValidationError(validation_error_message(e.errors())) from None
+        # Stored history and parallel calls are only complete after normalization.
+        if error := self._kimi_k31_tool_result_error(chat_request):
+            raise _InputValidationError(error)
         chat_request._template_tools = self._response_tools_to_template_tools(request)
 
         media_error = self._validate_media_content(chat_request)
@@ -1331,12 +1335,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                             else context.messages[2:]
                         )
                     else:
-                        self.msg_store[response.id] = self._response_input_history(
-                            request
-                        ) + [
-                            item.model_dump(exclude_none=True)
-                            for item in response.output
-                        ]
+                        self.msg_store[response.id] = self._response_replay_history(
+                            request, response.output
+                        )
 
         return response
 
@@ -2204,6 +2205,30 @@ class OpenAIServingResponses(OpenAIServingChat):
             merged.append(msg)
         return merged
 
+    def _response_replay_history(
+        self,
+        request: ResponsesRequest,
+        output: list,
+        *,
+        incomplete_custom_ids: Set[str] = frozenset(),
+    ) -> list:
+        history = self._response_input_history(request)
+        strict_ids = self.is_kimi_k31
+        for item in output:
+            # Only generated output is trusted. Keep the original item in response_store.
+            data = item.model_dump(exclude_none=True)
+            if (
+                strict_ids
+                and data.get("type") in ("function_call", "custom_tool_call")
+                and (
+                    data.get("status") == "incomplete"
+                    or data.get("id") in incomplete_custom_ids
+                )
+            ):
+                continue
+            history.append(data)
+        return history
+
     def _response_input_history(self, request: ResponsesRequest) -> list:
         history = (
             list(self.msg_store[request.previous_response_id])
@@ -2253,6 +2278,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 }
             )
 
+        strict_ids = self.is_kimi_k31
         for input_item in self._response_input_history(request):
             if tool_adapter is not None:
                 input_item = tool_adapter.input_item(input_item)
@@ -2269,6 +2295,14 @@ class OpenAIServingResponses(OpenAIServingChat):
                     }
                 )
                 continue
+            if (
+                strict_ids
+                and isinstance(input_item, dict)
+                and input_item.get("type") in ("function_call", "custom_tool_call")
+                and "call_id" in input_item
+                and not input_item["call_id"]
+            ):
+                raise _InputValidationError("call_id must be a non-empty string")
             normalized = self._normalize_response_message_for_chat(
                 input_item,
                 tool_call_parser=self.tool_call_parser,
@@ -2908,6 +2942,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         }
         call_id = self._response_call_ids(request, custom_names)
         tool_call_states: dict[int, dict[str, Any]] = {}
+        incomplete_custom_ids: set[str] = set()
         # Items closed during the stream, in wire order. Feeds the final
         # ``response.completed`` snapshot and the stored response.
         emitted_items: list = []
@@ -3098,6 +3133,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             arguments = state["arguments"]
             events: list = []
             if state["custom"]:
+                # Custom calls have no wire status. Keep the parser verdict for replay only.
+                if tool_index in _incomplete_tool_call_indices(tool_parser):
+                    incomplete_custom_ids.add(state["item_id"])
                 payload = decode_custom_tool_input(arguments)
                 # Deltas cannot be retracted, so a payload that no longer
                 # extends what was already streamed defers to the streamed text.
@@ -3589,12 +3627,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 stored = self.response_store.get(final_response.id)
                 if stored is None or stored.status != "cancelled":
                     self.response_store[final_response.id] = final_response
-                    self.msg_store[final_response.id] = self._response_input_history(
-                        request
-                    ) + [
-                        item.model_dump(exclude_none=True)
-                        for item in final_response.output
-                    ]
+                    self.msg_store[final_response.id] = self._response_replay_history(
+                        request,
+                        final_response.output,
+                        incomplete_custom_ids=incomplete_custom_ids,
+                    )
 
         yield _send_event(
             ResponsesLifecycleEvent(

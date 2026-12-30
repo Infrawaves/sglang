@@ -289,6 +289,40 @@ chats forward `input_ids`.
 `/v1/messages/count_tokens` is answered by the router from the chat template.
 See [Anthropic Messages](REFERENCE.md#anthropic-messages).
 
+### Kimi K3.1 tool result pairing
+
+Kimi K3.1 matches tool results by **call ID**, not by arrival order. Each
+assistant turn must use distinct, nonblank call IDs. Return exactly one result
+per call before starting the next turn. A later turn may reuse an ID once the
+previous batch is complete.
+
+For example, if the assistant calls `get_weather` for Beijing (`call_bj`) and
+then Shanghai (`call_sh`), the following Chat Completions messages are valid:
+
+```json
+[
+  {"role": "tool", "tool_call_id": "call_sh", "content": "30C"},
+  {"role": "tool", "tool_call_id": "call_bj", "content": "26C"}
+]
+```
+
+Beijing still gets `26C` and Shanghai gets `30C`. Replacing `call_bj` with an
+unknown ID, repeating `call_sh`, or omitting a result returns HTTP 400 with
+`error.type` set to `invalid_request_error`. This happens before generation,
+even when `stream` is `true`.
+
+| Endpoint | How the check works |
+| --- | --- |
+| `/v1/chat/completions` | The router checks `tool_calls[].id` against `tool_call_id` before converting messages to `/generate`. The Python engine also checks direct requests, including those with `input_ids`. |
+| `/v1/messages` | Adjacent messages with the same role form one turn. A `tool_result` answers one `tool_use` via `tool_use_id`, even if its content mixes text and tool references. |
+| `/v1/responses` | The Python engine checks `call_id` after restoring `previous_response_id` history and merging parallel calls. A stored `incomplete` call needs no result, but completed calls in the same response still do. A client-supplied `incomplete` status does not waive this check. |
+
+With a custom model name and `--no-tokenizer`, the router uses the worker's
+`/model_info` to identify K3.1. For a DSA checkpoint without an explicit K3.1
+model type or architecture, check that the worker reports `is_kimi_k31: true`.
+Ordinary K3 does not require strict pairing. `/v1/messages/count_tokens` can
+still estimate a partial history while calls are outstanding.
+
 ### Embeddings, classify and rerank
 
 Engine request and response bodies, routed on load. Not available on P/D fleets.

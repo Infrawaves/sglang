@@ -3,9 +3,10 @@
 
 use crate::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use crate::health::circuit_breaker::CircuitBreakerConfig;
+use crate::tokenizer::ToolPolicy;
 use crate::workers::worker::{EngineProfile, WireProtocol, Worker};
 use dashmap::DashMap;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Reason a [`WorkerRegistry::add`] call refused the spec.
@@ -33,9 +34,15 @@ pub enum AddWorkerError {
 }
 
 #[derive(Debug, Default)]
+struct ModelWorkers {
+    members: HashMap<WorkerId, ToolPolicy>,
+    policy: ToolPolicy,
+}
+
+#[derive(Debug, Default)]
 pub struct WorkerRegistry {
     by_id: DashMap<WorkerId, Arc<Worker>>,
-    by_model: DashMap<ModelId, HashSet<WorkerId>>,
+    by_model: DashMap<String, ModelWorkers>,
     /// Serializes the validate→insert section of `add_with_cb` so the
     /// `MixedPdAndPlain` check is atomic with the subsequent write. Two
     /// concurrent registrations from `manager::register_one` for the
@@ -86,6 +93,16 @@ impl WorkerRegistry {
         cb: Option<CircuitBreakerConfig>,
         profile: impl Into<EngineProfile>,
     ) -> Result<(), AddWorkerError> {
+        self.add_with_policy(spec, cb, profile, ToolPolicy::Standard)
+    }
+
+    pub fn add_with_policy(
+        &self,
+        spec: WorkerSpec,
+        cb: Option<CircuitBreakerConfig>,
+        profile: impl Into<EngineProfile>,
+        policy: ToolPolicy,
+    ) -> Result<(), AddWorkerError> {
         let incoming_mode = spec.mode;
         // Hold the write lock for the entire validate→insert sequence.
         // Without it, two concurrent callers for conflicting modes on
@@ -133,10 +150,9 @@ impl WorkerRegistry {
         let id = w.id.clone();
         self.remove_locked(&id);
         for m in &w.model_ids {
-            self.by_model
-                .entry(m.clone())
-                .or_default()
-                .insert(id.clone());
+            let mut pool = self.by_model.entry(m.0.clone()).or_default();
+            pool.members.insert(id.clone(), policy);
+            pool.policy = pool.policy.max(policy);
         }
         self.by_id.insert(id, w);
         Ok(())
@@ -156,18 +172,27 @@ impl WorkerRegistry {
     fn remove_locked(&self, id: &WorkerId) {
         if let Some((_, w)) = self.by_id.remove(id) {
             for m in &w.model_ids {
-                if let Some(mut set) = self.by_model.get_mut(m) {
-                    set.remove(id);
+                if let Some(mut pool) = self.by_model.get_mut(&m.0) {
+                    pool.members.remove(id);
+                    pool.policy = pool.members.values().copied().max().unwrap_or_default();
                 }
             }
         }
     }
 
-    pub fn workers_for(&self, model: &ModelId) -> Vec<Arc<Worker>> {
+    pub(crate) fn tool_policy(&self, model: &str) -> ToolPolicy {
         self.by_model
             .get(model)
-            .map(|ids| {
-                ids.iter()
+            .map(|pool| pool.policy)
+            .unwrap_or_default()
+    }
+
+    pub fn workers_for(&self, model: &ModelId) -> Vec<Arc<Worker>> {
+        self.by_model
+            .get(&model.0)
+            .map(|pool| {
+                pool.members
+                    .keys()
                     .filter_map(|i| self.by_id.get(i).map(|w| Arc::clone(&w)))
                     .collect()
             })
@@ -288,6 +313,28 @@ mod tests {
             model_ids: models.iter().map(|m| ModelId((*m).into())).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn kimi_k31_capability_tracks_upserts_and_removal() {
+        let r = WorkerRegistry::default();
+        let model = spec("one", WorkerMode::Plain, &["pro"]);
+        let add = || {
+            r.add_with_policy(
+                model.clone(),
+                None,
+                WireProtocol::default(),
+                ToolPolicy::KimiK31,
+            )
+            .unwrap()
+        };
+        add();
+        assert_eq!(r.tool_policy("pro"), ToolPolicy::KimiK31);
+        r.add(model.clone()).unwrap();
+        assert_eq!(r.tool_policy("pro"), ToolPolicy::Standard);
+        add();
+        r.remove(&model.id);
+        assert_eq!(r.tool_policy("pro"), ToolPolicy::Standard);
     }
 
     #[test]
