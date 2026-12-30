@@ -4975,6 +4975,7 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        pp_guard = getattr(self, "_pp_prefill_guard", None)
         round_robin_enabled = self.enable_chunked_prefill_round_robin
         round_robin_chunked_req = None
         resume_ids = (
@@ -5087,7 +5088,10 @@ class Scheduler(
                 if kv_end is not None:
                     req.storage_kv_end_hint = kv_end
 
-            req.init_next_round_input(self.tree_cache)
+            if pp_guard is None:
+                req.init_next_round_input(self.tree_cache)
+            else:
+                pp_guard.init_fresh_request(req, self.tree_cache)
             if adder.should_defer(req):
                 break
             if pp_full_chunk is not None:
@@ -5207,6 +5211,8 @@ class Scheduler(
                 self.tree_cache.ready_to_load_host_cache()
             )
 
+        if pp_guard is not None:
+            pp_guard.align_checkpoints(can_run_list)
         new_batch.prepare_for_extend()
 
         if self.tp_worker.model_runner.prefill_aware_swa:

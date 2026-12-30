@@ -1144,6 +1144,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
         logical_num_tokens = self.forward_metadata.logical_num_tokens
         if logical_num_tokens is None:
             logical_num_tokens = int(query_start_loc[-1])
+        # Track indices are bounded by the logical sequence ends. Reject a
+        # short activation before indexing it on the device.
+        if logical_num_tokens > physical_num_tokens:
+            raise RuntimeError(
+                f"KDA prefill missing QKV rows: logical={logical_num_tokens} "
+                f"physical={physical_num_tokens} layer={layer.layer_id}"
+            )
         if logical_num_tokens < physical_num_tokens:
             mixed_qkv = mixed_qkv[:logical_num_tokens]
             a = a[:, :logical_num_tokens]

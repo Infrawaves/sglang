@@ -18,6 +18,7 @@ from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_next_stage
 from sglang.srt.managers.overlap_utils import RelayPayload
+from sglang.srt.managers.pp_prefill_layout import PrefillLayout, PrefillLayoutGuard
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.utils import (
@@ -109,6 +110,7 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_prefill_guard: Optional[PrefillLayoutGuard] = None
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -259,6 +261,13 @@ class SchedulerPPMixin:
         """
         self.init_pp_loop_state()
 
+        # Piggyback on the transfer poll, which PP1 receives before building
+        # the corresponding batch. Keep the release consensus RID-only.
+        validate = get_parallel().pp_size == 2 and envs.SGLANG_PP_PREFILL_VALIDATE.get()
+        self._pp_prefill_guard = (
+            PrefillLayoutGuard() if validate and self.pp_group.is_last_rank else None
+        )
+
         # PD additional state initialization
         tmbs = [None] * self.pp_loop_size
         transferred_rids: Dict[str, bool] = {}
@@ -309,9 +318,19 @@ class SchedulerPPMixin:
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                if validate:
+                    layout = (
+                        PrefillLayout.capture(mb_id, cur_batch) if cur_batch else None
+                    )
+                    if self._pp_prefill_guard is not None:
+                        self._pp_prefill_guard.check_batch(mb_id, layout)
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                    if self._pp_prefill_guard is not None:
+                        layout.check_proxy(
+                            pp_proxy_tensors, self._pp_prefill_guard.sent_rows
+                        )
 
                 if get_parallel().pp_async_batch_depth > 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -365,8 +384,14 @@ class SchedulerPPMixin:
                     self.send_req_work = self._pp_send_reqs_to_next_stage(
                         recv_reqs, async_send=True
                     )
+                    control = transferred_rids
+                    if validate and cur_batch:
+                        sent_rows = layout.check_proxy(
+                            result.pp_hidden_states_proxy_tensors
+                        )
+                        control = (transferred_rids, layout, sent_rows)
                     send_transfer_work = self._pp_send_pyobj_to_next_stage(
-                        transferred_rids, async_send=True
+                        control, async_send=True
                     )
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
@@ -665,6 +690,11 @@ class SchedulerPPMixin:
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
+        guard = getattr(self, "_pp_prefill_guard", None)
+        if guard is not None:
+            prev_transferred = guard.receive(prev_transferred)
+        elif isinstance(prev_transferred, tuple):
+            raise RuntimeError("PP stages disagree on SGLANG_PP_PREFILL_VALIDATE")
         return {
             rid: prev_transferred[rid] or rid_failed
             for rid, rid_failed in curr_transferred.items()

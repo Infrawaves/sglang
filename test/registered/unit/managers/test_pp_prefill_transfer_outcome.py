@@ -23,6 +23,7 @@ def _stage(first_rank: bool, succeeded, failed, prev=None):
     # a concluded transfer as Success / Failed and anything else as in flight.
     reqs = [SimpleNamespace(rid=rid) for rid in [*succeeded, *failed]]
     return SimpleNamespace(
+        scheduler_stage_metrics=None,
         pp_group=SimpleNamespace(is_first_rank=first_rank),
         disagg_prefill_transfer_queue=reqs,
         poll_prefill_transfer_releasable=lambda queue: [
