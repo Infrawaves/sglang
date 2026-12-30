@@ -1381,7 +1381,8 @@ def _live_verify_top_p(
         scaled_logits[:rows].div_(temperatures)
     probs = torch.empty_like(scaled_logits)[:rows]
     torch.softmax(scaled_logits[:rows], dim=-1, out=probs)
-    return _dflash_top_p_renorm_prob(probs, top_ps.reshape(-1), out=scaled_logits)
+    _dflash_top_p_renorm_prob(probs, top_ps.reshape(-1), out=scaled_logits)
+    return scaled_logits
 
 
 def build_speculative_verify_target_probs(
@@ -1422,23 +1423,42 @@ def build_speculative_verify_target_probs(
 
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
+    # Filtering can leave need_top_k set even when every remaining K covers
+    # the vocabulary. Keep the dense top-k renormalization in that case.
+    vocab_size = next_token_logits.shape[-1]
+    top_ks = expand(sampling_info.top_ks, 1) if need_top_k else None
+    sparse_topk = False
+    if use_sparse_topk and need_top_k:
+        if max_top_k is None:
+            max_top_k = int(top_ks.max().item())
+        max_top_k = max(1, int(max_top_k))
+        sparse_topk = max_top_k < vocab_size
+
     if (
         pad_rows > 0
         and need_top_p
-        and not need_top_k
+        and not sparse_topk
         and next_token_logits.is_cuda
         and next_token_logits.dtype == torch.float32
         and sampling_info.temperatures.dtype == torch.float32
         and sampling_info.top_ps.dtype == torch.float32
         and supports_top_p_renorm_into()
     ):
-        return _live_verify_top_p(
+        target_probs = _live_verify_top_p(
             logits=next_token_logits,
             temperatures=expand(sampling_info.temperatures),
             top_ps=expand(sampling_info.top_ps),
             logit_rows=logit_rows,
             padded_rows=padded_rows,
-        ).view(bs, draft_token_num, -1)
+        )
+        if need_top_k:
+            # Public top-k allocates like its input. Give it a full bucket of
+            # valid rows and skip radix selection on the padding with K >= V.
+            target_probs[rows:].zero_()
+            target_probs[rows:, 0].fill_(1)
+            top_ks[rows:].fill_(vocab_size)
+            target_probs = _dflash_top_k_renorm_prob(target_probs, top_ks)
+        return target_probs[:rows].view(bs, draft_token_num, -1)
 
     temperatures = expand(sampling_info.temperatures, 1.0)
     if logit_rows is None:
@@ -1466,58 +1486,41 @@ def build_speculative_verify_target_probs(
             scaled_logits.div_(temperatures)
         else:
             scaled_logits = scaled_logits / temperatures
-    sparse_topk_applied = False
 
-    if use_sparse_topk and need_top_k:
-        repeated_top_ks = expand(sampling_info.top_ks, 1).to(dtype=torch.int64)
-        vocab_size = int(scaled_logits.shape[-1])
-        repeated_top_ks.clamp_(min=1, max=vocab_size)
-        if max_top_k is None:
-            max_top_k = int(repeated_top_ks.max().item())
-        else:
-            max_top_k = int(max_top_k)
-        if max_top_k < 1:
-            max_top_k = 1
-        elif max_top_k > vocab_size:
-            max_top_k = vocab_size
-
+    if sparse_topk:
+        repeated_top_ks = top_ks.to(dtype=torch.int64).clamp_(min=1, max=vocab_size)
         # Sparse exact path for joint top-k/top-p filtering, then scatter to dense.
-        if 0 < max_top_k < vocab_size:
-            topk_logits, topk_indices = torch.topk(scaled_logits, k=max_top_k, dim=-1)
-            if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
-                ranks = torch.arange(max_top_k, device=device, dtype=torch.int64)[
-                    None, :
-                ]
-                valid = ranks < repeated_top_ks.unsqueeze(1)
-                topk_logits = topk_logits.masked_fill(~valid, float("-inf"))
+        topk_logits, topk_indices = torch.topk(scaled_logits, k=max_top_k, dim=-1)
+        if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
+            ranks = torch.arange(max_top_k, device=device, dtype=torch.int64)[None, :]
+            valid = ranks < repeated_top_ks.unsqueeze(1)
+            topk_logits = topk_logits.masked_fill(~valid, float("-inf"))
 
-            topk_probs = F.softmax(topk_logits, dim=-1)
-            if need_top_p:
-                repeated_top_ps = expand(sampling_info.top_ps, 1.0)
-                if is_cuda() and getattr(sampling_info, "sampling_seed", None) is None:
-                    adjusted_top_ps = _adjust_top_p_for_top_k(
-                        topk_logits, scaled_logits, repeated_top_ps[:, None]
-                    ).squeeze(-1)
-                else:
-                    # Preserve the existing rounding for seeded sampling and other backends.
-                    topk_mass = torch.exp(
-                        torch.logsumexp(topk_logits, dim=-1)
-                        - torch.logsumexp(scaled_logits, dim=-1)
-                    )
-                    adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
-                topk_probs = _dflash_top_p_renorm_prob(
-                    topk_probs[:rows], adjusted_top_ps[:rows]
+        topk_probs = F.softmax(topk_logits, dim=-1)
+        if need_top_p:
+            repeated_top_ps = expand(sampling_info.top_ps, 1.0)
+            if is_cuda() and getattr(sampling_info, "sampling_seed", None) is None:
+                adjusted_top_ps = _adjust_top_p_for_top_k(
+                    topk_logits, scaled_logits, repeated_top_ps[:, None]
+                ).squeeze(-1)
+            else:
+                # Preserve the existing rounding for seeded sampling and other backends.
+                topk_mass = torch.exp(
+                    torch.logsumexp(topk_logits, dim=-1)
+                    - torch.logsumexp(scaled_logits, dim=-1)
                 )
-                topk_indices = topk_indices[:rows]
+                adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
+            topk_probs = _dflash_top_p_renorm_prob(
+                topk_probs[:rows], adjusted_top_ps[:rows]
+            )
+            topk_indices = topk_indices[:rows]
 
-            target_shape = scaled_logits.shape
-            target_dtype = topk_probs.dtype
-            del scaled_logits
-            target_probs = torch.zeros(target_shape, dtype=target_dtype, device=device)
-            target_probs.scatter_(1, topk_indices, topk_probs)
-            sparse_topk_applied = True
-
-    if not sparse_topk_applied:
+        target_shape = scaled_logits.shape
+        target_dtype = topk_probs.dtype
+        del scaled_logits
+        target_probs = torch.zeros(target_shape, dtype=target_dtype, device=device)
+        target_probs.scatter_(1, topk_indices, topk_probs)
+    else:
         target_probs = F.softmax(scaled_logits, dim=-1)
         # Release the scaled logits before top-p / top-k allocate their output so
         # at most two full-vocabulary tensors are live at once.
@@ -1528,10 +1531,7 @@ def build_speculative_verify_target_probs(
                 expand(sampling_info.top_ps, 1.0),
             )
         if need_top_k:
-            target_probs = _dflash_top_k_renorm_prob(
-                target_probs,
-                expand(sampling_info.top_ks, 1),
-            )
+            target_probs = _dflash_top_k_renorm_prob(target_probs, top_ks)
     return target_probs[:rows].view(bs, draft_token_num, -1).contiguous()
 
 
