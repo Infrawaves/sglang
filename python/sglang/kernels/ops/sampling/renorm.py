@@ -62,6 +62,26 @@ def supports_top_p_renorm_into() -> bool:
     return _flashinfer_top_p_op() is not None
 
 
+def _air_top_p_workspace_bytes(
+    *, capacity: int, vocab_size: int, deterministic: bool
+) -> int:
+    # FlashInfer v0.7.2 sampling.py:top_p_renorm_probs / air_top_p.cuh:
+    # align the radix length in FP32 elements, then each workspace region in bytes.
+    def align256(n: int) -> int:
+        return (n + 255) // 256 * 256
+
+    counter_bytes = 384  # sizeof(Counter<float>)
+    histogram_bins = 2048
+    buf_len = max(256, align256(vocab_size // 32))
+    hist_entry_size = 8 if deterministic else 4
+    return (
+        align256(counter_bytes * capacity)
+        + align256(hist_entry_size * histogram_bins * capacity)
+        + align256(4 * histogram_bins * capacity)  # count histogram
+        + 2 * align256(4 * buf_len * capacity)
+    )
+
+
 def top_p_renorm_into(
     probs: torch.Tensor,
     top_ps: torch.Tensor,
@@ -89,14 +109,9 @@ def top_p_renorm_into(
     ):
         raise ValueError("Expected matching contiguous CUDA FP32 top-p buffers")
 
-    # FlashInfer v0.7.2 sampling.py:top_p_renorm_probs / air_top_p.cuh:
-    # align counters in bytes, the two radix buffers in float elements.
-    def align256(n):
-        return (n + 255) // 256 * 256
-
-    buf_len = max(256, align256(vocab_size // 32))
-    hist_bytes = (8 if deterministic else 4) + 4  # weights + counts
-    nbytes = align256(384 * capacity) + capacity * (hist_bytes * 2048 + 8 * buf_len)
+    nbytes = _air_top_p_workspace_bytes(
+        capacity=capacity, vocab_size=vocab_size, deterministic=deterministic
+    )
     workspace = torch.empty(nbytes, dtype=torch.uint8, device=probs.device)
     live_out = out[:rows]
     op(probs, live_out, top_ps, 0.0, deterministic, workspace)

@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative import dflash_utils
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
 from sglang.srt.speculative.eagle_utils import _apply_joint_top_k_top_p
@@ -233,51 +234,152 @@ def test_target_only_sampling_cdf_boundaries(
     assert accept_token_num.item() == expected_accept_token_num
 
 
-@pytest.mark.skipif(torch.version.cuda is None, reason="FlashInfer AIR requires CUDA")
-@pytest.mark.parametrize("tp_size,force", [(1, False), (1, True), (2, False)])
-def test_verify_top_p_skips_uniform_padding(tp_size, force):
-    """Uniform padding stalls AIR. Only real rows may reach it, even in a larger bucket."""
-    bs, width, vocab = 3, 5, 8224
-    generator = torch.Generator(device="cuda").manual_seed(233)
-    logits = torch.randn(bs * width, vocab, device="cuda", generator=generator)
-    sampling = SimpleNamespace(
-        temperatures=torch.tensor([[0.5], [1.0], [1.5]], device="cuda"),
-        top_ps=torch.tensor([0.6, 1.0, 0.95], device="cuda"),
-        need_top_k_sampling=False,
-        need_top_p_sampling=True,
-    )
-    deterministic = tp_size > 1 or force
-    expected = top_p_renorm_probs(
-        (logits / sampling.temperatures.repeat_interleave(width, 0)).softmax(-1),
-        sampling.top_ps.repeat_interleave(width),
-        is_deterministic=deterministic,
-    )
-    renorm = dflash_utils._dflash_top_p_renorm_prob
+def _sampling_after_top_k_exit(*, temperatures, top_ps, vocab_size, device):
+    from array import array
 
-    def check_live_rows(probs, top_ps, **kwargs):
-        assert probs.shape == logits.shape
-        return renorm(probs, top_ps, **kwargs)
+    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    def req(rid, temperature, top_p, top_k=-1):
+        params = SamplingParams(temperature=temperature, top_p=top_p, top_k=top_k)
+        return Req(
+            rid=rid,
+            origin_input_text="",
+            origin_input_ids=array("q", [1]),
+            sampling_params=params,
+            vocab_size=vocab_size,
+        )
+
+    reqs = [
+        req(str(i), temp, p)
+        for i, (temp, p) in enumerate(zip(temperatures, top_ps, strict=True))
+    ]
+    running = ScheduleBatch(reqs=reqs, device=device)
+    joining = ScheduleBatch(reqs=[req("joining", 1.0, 0.95, top_k=20)], device=device)
+    info = SamplingBatchInfo.from_schedule_batch(running, vocab_size)
+    info.merge_batch(SamplingBatchInfo.from_schedule_batch(joining, vocab_size))
+    assert info.need_top_k_sampling
+    assert info.top_ks.tolist() == [TOP_K_ALL] * len(reqs) + [20]
+    keep = list(range(len(reqs)))
+    info.filter_batch(keep, torch.tensor(keep, device=device))
+    return info.copy_for_forward()
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="FlashInfer AIR requires CUDA")
+@pytest.mark.parametrize(
+    "tp_size,force,top_ks,max_top_k,use_sparse_topk,disable_fast_path",
+    [
+        (1, False, None, None, True, False),
+        (1, True, None, None, True, False),
+        (2, False, None, None, True, False),
+        (2, False, [TOP_K_ALL, 20, 1], TOP_K_ALL, True, False),
+        (2, False, [TOP_K_ALL] * 3, TOP_K_ALL, True, False),
+        (2, False, [TOP_K_ALL, 20, 1], None, True, False),
+        (2, False, [1, 20, 40], 40, False, False),
+        (1, False, None, None, True, True),
+        (1, False, [TOP_K_ALL, 20, 1], TOP_K_ALL, True, True),
+    ],
+    ids=[
+        "fast",
+        "forced",
+        "tp",
+        "mixed",
+        "sticky",
+        "infer-k",
+        "dense",
+        "fallback",
+        "mixed-fallback",
+    ],
+)
+def test_verify_top_p_skips_uniform_padding(
+    tp_size, force, top_ks, max_top_k, use_sparse_topk, disable_fast_path, monkeypatch
+):
+    """Dense AIR must skip padding even after the last finite K exits."""
+    import flashinfer
+
+    if disable_fast_path:
+        monkeypatch.setattr(dflash_utils, "supports_top_p_renorm_into", lambda: False)
+    elif flashinfer.__version__ != "0.7.2":
+        pytest.skip("Bucket-output ABI is specific to FlashInfer 0.7.2")
+    else:
+        assert dflash_utils.supports_top_p_renorm_into()
+
+    bs, width, vocab = 3, 5, 8224
+    rows, capacity = bs * width, 4 * width
+    generator = torch.Generator(device="cuda").manual_seed(233)
+    logits = torch.randn(rows, vocab, device="cuda", generator=generator)
+    temperatures, top_ps = [0.5, 1.0, 1.5], [0.6, 1.0, 0.95]
+    temperatures_t = torch.tensor(temperatures, device="cuda")[:, None]
+    top_ps_t = torch.tensor(top_ps, device="cuda")
+    deterministic = tp_size > 1 or force
+    kwargs = {"is_deterministic": True} if deterministic else {}
+    scaled = logits / temperatures_t.repeat_interleave(width, 0)
+    expected = top_p_renorm_probs(
+        F.pad(scaled, (0, 0, 0, width)).softmax(-1),
+        F.pad(top_ps_t.repeat_interleave(width), (0, width), value=1.0),
+        **kwargs,
+    )
 
     with (
         get_context().override_server_args(
             tp_size=tp_size, enable_deterministic_inference=force
         ),
         patch.object(
-            dflash_utils, "_dflash_top_p_renorm_prob", side_effect=check_live_rows
-        ) as top_p,
+            dflash_utils, "top_p_renorm_into", wraps=dflash_utils.top_p_renorm_into
+        ) as live_top_p,
+        patch.object(
+            dflash_utils, "top_k_renorm_prob", wraps=dflash_utils.top_k_renorm_prob
+        ) as top_k,
     ):
+        if top_ks == [TOP_K_ALL] * bs:
+            sampling = _sampling_after_top_k_exit(
+                temperatures=temperatures,
+                top_ps=top_ps,
+                vocab_size=vocab,
+                device=str(logits.device),
+            )
+            assert sampling.top_ks.tolist() == top_ks
+        else:
+            sampling = SimpleNamespace(
+                temperatures=temperatures_t,
+                top_ps=top_ps_t,
+                need_top_k_sampling=top_ks is not None,
+                need_top_p_sampling=True,
+            )
+            if top_ks is not None:
+                sampling.top_ks = torch.tensor(top_ks, dtype=torch.int32, device="cuda")
+        if sampling.need_top_k_sampling:
+            expected = top_k_renorm_probs(
+                expected,
+                F.pad(sampling.top_ks.repeat_interleave(width), (0, width), value=1),
+                **kwargs,
+            )
         out = build_speculative_verify_target_probs(
             next_token_logits=logits,
             sampling_info=sampling,
             draft_token_num=width,
             bs=bs,
+            max_top_k=max_top_k,
+            use_sparse_topk=use_sparse_topk,
         )
-    top_p.assert_called_once()
-    assert out.untyped_storage().nbytes() == 4 * width * vocab * out.element_size()
-    if deterministic:
-        assert torch.equal(out.flatten(0, 1), expected)
+    if disable_fast_path:
+        live_top_p.assert_not_called()
     else:
-        torch.testing.assert_close(out.flatten(0, 1), expected)
+        live_top_p.assert_called_once()
+        assert live_top_p.call_args.args[0].shape == logits.shape
+        assert live_top_p.call_args.kwargs["deterministic"] == deterministic
+    if sampling.need_top_k_sampling:
+        top_k.assert_called_once()
+        probs, ks = top_k.call_args.args
+        torch.testing.assert_close(ks[rows:], ks.new_ones(width))
+        torch.testing.assert_close(probs[rows:].sum(-1), logits.new_ones(width))
+    assert out.shape == (bs, width, vocab)
+    assert out.untyped_storage().nbytes() == capacity * vocab * out.element_size()
+    if deterministic:
+        assert torch.equal(out.flatten(0, 1), expected[:rows])
+    else:
+        torch.testing.assert_close(out.flatten(0, 1), expected[:rows])
 
 
 @pytest.fixture
