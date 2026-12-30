@@ -92,7 +92,7 @@ def _mooncake_private_threads() -> int:
     # config, explicit huge pages or SPDK may impose other mapping contracts.
     if (
         platform.system() != "Linux"
-        or platform.machine() != "x86_64"
+        or platform.machine().lower() not in ("x86_64", "aarch64", "arm64")
         or not torch.version.cuda
         or envs.MOONCAKE_STANDALONE_STORAGE.get()
         or envs.MOONCAKE_CLIENT.is_set()
@@ -140,7 +140,11 @@ def _mooncake_private_threads() -> int:
             return 0
     # New threads inherit the scheduler rank's CPU affinity and memory
     # policy. Do not change the calling thread's policy or bind the process.
-    return min(threads, len(os.sched_getaffinity(0)), 8)
+    try:
+        return min(threads, len(os.sched_getaffinity(0)), 8)
+    except OSError as exc:
+        logger.warning("Skipping private allocation: CPU affinity unavailable: %s", exc)
+        return 0
 
 
 def get_allocator_from_storage(allocator_type):

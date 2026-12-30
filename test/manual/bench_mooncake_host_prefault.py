@@ -20,7 +20,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_mooncake_host_prefault import THREADS, HostModules  # noqa: E402
+from test_mooncake_host_prefault import HostModules  # noqa: E402
 
 # Example K3.1 host pools, scaled down along the outer dimension only.
 SHAPES = (
@@ -95,9 +95,8 @@ def run(host, threads, shapes):
     buffers = []
     initial = locked_kib()
     if threads:
-        os.environ[THREADS] = str(threads)
-        allocator = host.allocator()
-        assert allocator.private_threads == threads
+        # This benchmark measures allocation, not the CUDA eligibility gate.
+        allocator = host.common.HostTensorAllocator(private_threads=threads)
     total_alloc = total_lock = 0.0
     for dims, dtype in shapes:
         start = time.perf_counter_ns()

@@ -39,9 +39,13 @@ def _run_control_message(manager, start_listener, *messages):
 
     manager.server_socket = MagicMock(spec=["recv_multipart"])
     manager.server_socket.recv_multipart.side_effect = [*messages, SystemExit]
-    with patch(
-        "sglang.srt.disaggregation.mooncake.conn.threading.Thread", autospec=True
-    ) as thread:
+    with (
+        patch("sglang.srt.disaggregation.common.conn.zmq.Poller") as poller,
+        patch(
+            "sglang.srt.disaggregation.mooncake.conn.threading.Thread", autospec=True
+        ) as thread,
+    ):
+        poller.return_value.poll.return_value = [(manager.server_socket, 1)]
         start_listener()
         try:
             thread.call_args.kwargs["target"]()
@@ -108,6 +112,8 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
         server.pp_size = 1
         server.page_size = 16
         server.kv_cache_dtype = "auto"
+        server.kv_layout = server.dcp_size = server.stores_to_linker = None
+        server.enable_kv_cache_sharding = None
         server.supports_dcp_page = None
         server.follow_bootstrap_room = True
         server.enable_dsa_cache_layer_split = False
@@ -148,6 +154,19 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             "target_pp_rank": "-1",
         }
 
+    def test_retry_replaces_endpoint_without_advancing_readiness(self):
+        server = self._make_server(tp_size=2)
+        for port in (31000, 32000):
+            data = self._registration(tp_rank=0)
+            data["rank_port"] = port
+            asyncio.run(server._handle_route_put(_RouteRequest(data=data)))
+            self.assertFalse(server._is_ready())
+        self.assertEqual(int(server.prefill_port_table[0][0][0][0].rank_port), 32000)
+        asyncio.run(
+            server._handle_route_put(_RouteRequest(data=self._registration(tp_rank=1)))
+        )
+        self.assertTrue(server._is_ready())
+
     def test_route_only_returns_page_support_when_requested(self):
         """Preserve the legacy response schema unless page support is requested."""
         legacy_info = {
@@ -159,6 +178,8 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             "kv_cache_dtype": "auto",
             "follow_bootstrap_room": True,
             "enable_dsa_cache_layer_split": False,
+            "enable_kv_cache_sharding": False,
+            "stores_to_linker": False,
             "prefill_http_port": None,
             "decode_allocation_policy": "early",
             "target_tp_rank": None,

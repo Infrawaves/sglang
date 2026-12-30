@@ -144,7 +144,7 @@ def available_host_memory_bytes(*, allow_cgroup_fallback: bool = False) -> int:
     available = psutil.virtual_memory().available
     try:
         cgroup_headroom = _cgroup_memory_headroom()
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
         if not allow_cgroup_fallback:
             raise RuntimeError(
                 "Cannot automatically size HiCache host memory; "

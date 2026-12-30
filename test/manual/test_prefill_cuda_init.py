@@ -7,6 +7,7 @@ import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -47,6 +48,13 @@ class TestEarlyDriverInit(unittest.TestCase):
         )
         spec.loader.exec_module(self.cli)
         self.load = stack.enter_context(patch("ctypes.CDLL", return_value=self.driver))
+        # A discoverable package whose native extension must never be imported.
+        root = Path(stack.enter_context(TemporaryDirectory()))
+        package = root / "mooncake"
+        package.mkdir()
+        (package / "__init__.py").write_text("raise AssertionError('early import')")
+        (package / "engine.py").touch()
+        stack.enter_context(patch.object(sys, "path", [str(root), *sys.path]))
         self.args = ["--model-type", "llm", "--load-format", "dummy"]
 
     def test_ineligible_launches_do_not_open_driver(self):
@@ -76,6 +84,8 @@ class TestEarlyDriverInit(unittest.TestCase):
             "--pp-size=2",
             "--nnodes=2",
             "--tp-size=8",
+            "--remote-instance-weight-loader-seed-instance-ip=seed.test",
+            "--remote-instance-weight-loader-seed-instance-service-port=31000",
         ]
         self.cli._load_serve(args)
         self.load.assert_not_called()
@@ -84,6 +94,53 @@ class TestEarlyDriverInit(unittest.TestCase):
             self.cli.envs.SGLANG_K31_CUDA_INIT_OVERLAP.override(True),
         ):
             self.assertIs(self.cli._load_serve(args), self.serve)
+        self.driver.cuInit.assert_called_once_with(0)
+
+    def test_gb300_pp1_seed_reader(self):
+        args = [
+            "--model-type=llm",
+            "--load-format=remote_instance",
+            "--remote-instance-weight-loader-backend=transfer_engine",
+            "--disaggregation-mode=prefill",
+            "--pp-size=1",
+            "--nnodes=2",
+            "--tp-size=8",
+            "--remote-instance-weight-loader-seed-instance-ip=seed.test",
+            "--remote-instance-weight-loader-seed-instance-service-port=31000",
+        ]
+        os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2,3"
+        for i in range(len(args)):
+            self.cli._load_serve(args[:i] + args[i + 1 :])
+        for override in (
+            "--disaggregation-mode=decode",
+            "--device=cpu",
+            "--config=server.yaml",
+            "--nnodes=1",
+            "--tp-size=4",
+            "--tensor-parallel-size=4",
+            "--pipeline-parallel-size=2",
+            "--enable-memory-saver",
+            "--enable-memory-save",
+            "--load-form=auto",
+            "--remote-instance-weight-loader-seed-instance-ip=",
+            "--remote-instance-weight-loader-seed-instance-service-port=65536",
+            "--remote-instance-weight-loader-seed-instance-service-port=bad",
+            "--load-format=auto",
+        ):
+            self.cli._load_serve(args + [override])
+        with self.cli.envs.SGLANG_K31_SEED_PP2.override(True):
+            self.cli._load_serve(args)
+        with patch("importlib.machinery.PathFinder.find_spec", return_value=None):
+            self.cli._load_serve(args)
+        self.load.assert_not_called()
+        aliases = [
+            arg.replace("--tp-size", "--tensor-parallel-size").replace(
+                "--pp-size", "--pipeline-parallel-size"
+            )
+            for arg in args
+        ]
+        self.assertTrue(self.cli._should_overlap_cuda_init(aliases))
+        self.assertIs(self.cli._load_serve(args), self.serve)
         self.driver.cuInit.assert_called_once_with(0)
 
     def test_driver_completion_before_serve(self):

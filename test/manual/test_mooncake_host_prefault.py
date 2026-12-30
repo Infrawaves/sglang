@@ -115,6 +115,36 @@ def _check_prefault_ranks(rank, rendezvous):
                         size = page if rank else 2 * page
                         with host.prefault.take_mapping(size) as mapping:
                             assert len(mapping) == size
+            for error in (
+                KeyError("active_file"),
+                ValueError("cgroup"),
+                OSError("affinity"),
+            ):
+                probe = Mock(side_effect=error) if rank else sample
+                with (
+                    patch.object(
+                        host.modules["sglang.srt.mem_cache.pool_host.base"],
+                        "host_memory_budget_bytes",
+                        probe,
+                    ),
+                    ExitStack() as startup,
+                ):
+                    assert not host.prefault.maybe_start_prefault(
+                        startup=startup,
+                        plan=[page],
+                        memory=host.memory,
+                    )
+            with ExitStack() as startup:
+                try:
+                    host.prefault.maybe_start_prefault(
+                        startup=startup,
+                        plan=["invalid"] if rank else [page],
+                        memory=host.memory,
+                    )
+                except ValueError as exc:
+                    assert "positive integers" in str(exc)
+                else:
+                    raise AssertionError("All ranks must reject a malformed plan")
             assert snapshots == [4 * page]
     finally:
         dist.destroy_process_group()
@@ -246,8 +276,89 @@ class TestHostPrefault(unittest.TestCase):
         )
         with patch.object(torch.version, "cuda", None):
             self.assertIs(self.host.allocator(), self.host.original)
-        with patch.object(platform, "machine", return_value="aarch64"):
+        with patch.object(platform, "machine", return_value="riscv64"):
             self.assertIs(self.host.allocator(), self.host.original)
+
+    def test_arm64_private_pool_with_kda_aggregation(self):
+        self.host.memory.enable_kda_hicache_node_aggregate = True
+        for arch in ("aarch64", "arm64"):
+            with patch.object(platform, "machine", return_value=arch):
+                self.assertEqual(self.host.allocator().private_threads, 2)
+                with patch.dict(os.environ, {"MOONCAKE_STANDALONE_STORAGE": "1"}):
+                    self.assertIs(self.host.allocator(), self.host.original)
+
+    def test_thp_alignment_from_kernel(self):
+        mm = self.host.mm
+        for value, expected in (
+            ("536870912\n", 512 << 20),
+            ("0", mmap.PAGESIZE**2 // 8),
+        ):
+            mm._thp_size.cache_clear()
+            with patch.object(Path, "read_text", return_value=value):
+                self.assertEqual(mm._thp_size(), expected)
+
+    def test_prefault_ranges_align_virtual_addresses(self):
+        self.assertEqual(
+            self.host.mm._prefault_ranges(256 << 20, 768 << 20, 2, 512 << 20),
+            [(0, 256 << 20), (256 << 20, 512 << 20)],
+        )
+        for page, pmd in ((4096, 2 << 20), (16384, 32 << 20), (65536, 512 << 20)):
+            for base in (pmd, pmd + page, 2 * pmd - page):
+                for size in (page, pmd, 3 * pmd + page, 16 * pmd):
+                    ranges = self.host.mm._prefault_ranges(base, size, 4, pmd)
+                    self.assertLessEqual(len(ranges), 4)
+                    if size == 16 * pmd:
+                        self.assertEqual(len(ranges), 4)
+                    pos = 0
+                    for offset, length in ranges:
+                        self.assertEqual(offset, pos)
+                        self.assertGreater(length, 0)
+                        if offset:
+                            self.assertEqual((base + offset) % pmd, 0)
+                        pos += length
+                    self.assertEqual(pos, size)
+
+    def test_rejected_base_page_hint_warns_and_continues(self):
+        mm = self.host.mm
+        libc = Mock()
+        libc.madvise.side_effect = [0, -1]
+        with (
+            patch.object(mm, "_libc", libc),
+            patch.dict(os.environ, {"SGLANG_HICACHE_MOONCAKE_DISABLE_THP": "1"}),
+            self.assertLogs(mm.logger, "WARNING") as logs,
+            mm._mmap_private_parallel_prefaulted(
+                mmap.PAGESIZE, 1, touch_pages=True
+            ) as mapping,
+        ):
+            self.assertEqual(mapping[0], 0)
+        self.assertIn("Continuing with kernel page policy", logs.output[0])
+
+    def test_arm64_base_page_stride_and_tail(self):
+        mm = self.host.mm
+        libc = Mock()
+        libc.madvise.return_value = 0
+        with (
+            patch.object(mm, "_libc", libc),
+            patch.dict(os.environ, {"SGLANG_HICACHE_MOONCAKE_DISABLE_THP": "1"}),
+            patch.object(mm, "_thp_size", side_effect=AssertionError),
+        ):
+            for page in (4096, 16384, 65536):
+                size = 5 * page
+                raw = mmap.mmap(-1, size + page)
+                offset = (-ctypes.addressof(ctypes.c_char.from_buffer(raw))) % page
+                with (
+                    raw,
+                    memoryview(raw)[offset : offset + size] as mapping,
+                    patch.object(mmap, "PAGESIZE", page),
+                    patch.object(mmap, "mmap", return_value=mapping),
+                ):
+                    mapping[:] = b"X" * size
+                    mm._mmap_private_parallel_prefaulted(size, 2, touch_pages=True)
+                    self.assertEqual(mapping[::page], bytes(5))
+                    self.assertEqual(mapping[1::page], b"X" * 5)
+                    self.assertEqual(
+                        libc.madvise.call_args.args[2], mm._MADV_NOHUGEPAGE
+                    )
 
     def test_incompatible_environments(self):
         for name, val in (

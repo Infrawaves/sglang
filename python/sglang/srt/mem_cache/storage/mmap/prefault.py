@@ -1,6 +1,7 @@
 """Ephemeral, rank-local CPU reservations. No CUDA calls in the worker."""
 
 import logging
+import mmap
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -33,8 +34,9 @@ class _Reservations:
             logger.warning("Prefault failed; retrying synchronously", exc_info=True)
             return None
         logger.info(
-            "[startup-timing] hicache_prefault_take bytes=%d wait_s=%.4f",
+            "[startup-timing] hicache_prefault_take bytes=%d page_size_bytes=%d wait_s=%.4f",
             size,
+            mmap.PAGESIZE,
             time.perf_counter() - start,
         )
         return mapping
@@ -78,6 +80,10 @@ def prefault_scope(sizes, budget, allocate):
             reservations.close()
 
 
+class _InvalidPlan(ValueError):
+    pass
+
+
 def _prepare_prefault(plan, memory):
     """Sample rank-local headroom without starting any allocations."""
     if not plan:
@@ -92,24 +98,20 @@ def _prepare_prefault(plan, memory):
         logger.warning("Skipping HiCache prefault for node-shared host pools")
         return None
 
-    from mmap import PAGESIZE
-
     from sglang.srt.mem_cache.pool_host.base import host_memory_budget_bytes
     from sglang.srt.mem_cache.pool_host.common import _mooncake_private_threads
 
     threads = _mooncake_private_threads()
     if not threads:
         return None
-    sizes = [int(s) for s in plan]
-    if any(s <= 0 for s in sizes):
-        raise ValueError("HiCache prefault sizes must be positive")
-    sizes = [(s + PAGESIZE - 1) // PAGESIZE * PAGESIZE for s in sizes]
     try:
-        budget = host_memory_budget_bytes(auto_size=True)
-    except RuntimeError as exc:
-        # The real pools still enforce their explicit-size or auto-size policy.
-        logger.warning("Skipping HiCache prefault: %s", exc)
-        return None
+        sizes = [int(s) for s in plan]
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise _InvalidPlan("Invalid prefault size") from exc
+    if any(s <= 0 for s in sizes):
+        raise _InvalidPlan("HiCache prefault sizes must be positive")
+    sizes = [(s + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE for s in sizes]
+    budget = host_memory_budget_bytes(auto_size=True)
     fraction = memory.hicache_host_memory_fraction
     limit = budget if fraction is None else int(budget * fraction)
     if sum(sizes) > limit:
@@ -121,6 +123,7 @@ def _prepare_prefault(plan, memory):
 def maybe_start_prefault(*, startup, plan, memory) -> bool:
     """Start prefault only after all ranks have accepted their own snapshots."""
     import torch
+
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
@@ -131,12 +134,18 @@ def maybe_start_prefault(*, startup, plan, memory) -> bool:
             logger.warning("Skipping HiCache prefault for independent DP replicas")
         return False
 
+    prepared = None
     try:
         prepared = _prepare_prefault(plan, memory)
         vote = int(prepared is not None)
-    except ValueError:
-        # Propagate a malformed plan to all ranks before any peer starts.
+    except _InvalidPlan:
         vote = -1
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        logger.warning("Skipping HiCache prefault: local probe failed: %s", exc)
+        vote = 0
+    except Exception:
+        logger.exception("Unexpected HiCache prefault preparation error")
+        vote = -2
 
     if torch.distributed.is_initialized():
         world = parallel.world_group
@@ -148,6 +157,8 @@ def maybe_start_prefault(*, startup, plan, memory) -> bool:
                 status, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group
             )
             vote = status.item()
+    if vote == -2:
+        raise RuntimeError("HiCache prefault preparation failed on a worker")
     if vote < 0:
         raise ValueError("HiCache prefault sizes must be positive integers")
     if not vote:

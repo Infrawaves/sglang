@@ -52,8 +52,20 @@ _MADV_DONTFORK = getattr(mmap, "MADV_DONTFORK", 10)
 _MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
 _MADV_NOHUGEPAGE = getattr(mmap, "MADV_NOHUGEPAGE", 15)
 _PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
-# Prefault chunks are THP-aligned so no huge page straddles two threads.
-_THP_SIZE = 2 * 1024 * 1024
+
+
+@functools.cache
+def _thp_size() -> int:
+    # ARM64 kernels with 16/64 KiB base pages can have much larger PMDs.
+    try:
+        path = Path("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
+        size = int(path.read_text())
+        if size >= mmap.PAGESIZE and size & (size - 1) == 0:
+            return size
+    except (OSError, ValueError):
+        pass
+    # On x86-64 and arm64 one page table contains PAGESIZE / 8 entries.
+    return mmap.PAGESIZE * (mmap.PAGESIZE // 8)
 
 
 @functools.cache
@@ -126,6 +138,29 @@ def _local_thp_headroom(alloc_bytes: int) -> bool:
     return False
 
 
+def _prefault_ranges(
+    base: int, size: int, threads: int, alignment: int
+) -> list[tuple[int, int]]:
+    """Split at absolute page boundaries, allowing short first and last pages."""
+    # Only strictly interior boundaries can separate two workers. Clamp the
+    # nearest split so there is still a boundary for each remaining worker.
+    first = base // alignment + 1
+    last = (base + size - 1) // alignment
+    count = max(1, min(threads, last - first + 2))
+    start = 0
+    ranges = []
+    for i in range(1, count):
+        target = base + size * i // count
+        nearest = (target + alignment // 2) // alignment
+        split = max(first, min(nearest, last - (count - i - 1)))
+        end = split * alignment - base
+        ranges.append((start, end - start))
+        start = end
+        first = split + 1
+    ranges.append((start, size - start))
+    return ranges
+
+
 def _mmap_private_parallel_prefaulted(
     alloc_bytes: int, num_threads: int, *, touch_pages: bool = False
 ) -> mmap.mmap:
@@ -157,17 +192,24 @@ def _mmap_private_parallel_prefaulted(
         or not _local_thp_headroom(alloc_bytes)
     ):
         hint = _MADV_NOHUGEPAGE
+    if _libc.madvise(base, alloc_bytes, hint) != 0:
+        errno = ctypes.get_errno()
+        logger.warning(
+            "HiCache madvise(%d) failed: %s. Continuing with kernel page policy.",
+            hint,
+            os.strerror(errno),
+        )
+        # The kernel may still use THP when NOHUGEPAGE was rejected.
+        hint = _MADV_HUGEPAGE
+    elif hint == _MADV_NOHUGEPAGE:
         logger.info(
-            "HiCache private prefault: base pages for %.2f GiB",
+            "HiCache private prefault: base pages (%d bytes) for %.2f GiB",
+            mmap.PAGESIZE,
             alloc_bytes / 2**30,
         )
-    _libc.madvise(base, alloc_bytes, hint)
 
-    chunk = max(_THP_SIZE, -(-alloc_bytes // max(num_threads, 1)))
-    chunk = -(-chunk // _THP_SIZE) * _THP_SIZE
-    ranges = [
-        (off, min(chunk, alloc_bytes - off)) for off in range(0, alloc_bytes, chunk)
-    ]
+    alignment = mmap.PAGESIZE if hint == _MADV_NOHUGEPAGE else _thp_size()
+    ranges = _prefault_ranges(base, alloc_bytes, num_threads, alignment)
 
     def _fault(rng):
         off, size = rng

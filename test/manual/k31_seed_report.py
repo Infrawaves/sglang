@@ -37,6 +37,7 @@ def collect(streams, mode):
     ]
     ready = 0
     for stage, stream in enumerate(streams):
+        stage_page = None
         for line in stream:
             if "server_args=" in line or "request.received" in line:
                 continue
@@ -64,6 +65,11 @@ def collect(streams, mode):
                 "seed_pp2_scheduler_ready",
             ):
                 require(int(fields["rank"]) == rank, "global rank mismatch")
+            if event in ("seed_pp2", "pd_sync"):
+                require(
+                    (int(fields["pp"]), int(fields["tp"])) == (pp, tp),
+                    "PP/TP rank mismatch",
+                )
             if event == "seed_pp2":
                 require("plan" not in row, "combined or repeated startup attempts")
                 row["plan"] = int(fields["planned_pools"])
@@ -86,6 +92,15 @@ def collect(streams, mode):
                 )
                 row["mapping"] = mapping
             elif event == "hicache_prefault_take":
+                # Old x86 calibration logs predate the page-size field.
+                page = int(fields.get("page_size_bytes", 4096))
+                require(page in (4096, 16384, 65536), "invalid target page size")
+                if stage_page is None:
+                    stage_page = page
+                require(
+                    page == stage_page, f"stage {stage}: inconsistent target page size"
+                )
+                row["page_size_bytes"] = page
                 row["takes"].append(int(fields["bytes"]))
             elif event == "seed_pp2_scheduler_ready":
                 require("scheduler_s" not in row, "multiple ready events")
@@ -98,9 +113,17 @@ def collect(streams, mode):
                     row["regions"] = int(fields["regions"])
                     row["pd_s"] = float(fields["elapsed"])
                 else:
-                    row["regions"] = int(fields["gpu_regions"]) + int(
-                        fields["remaining"]
+                    require(
+                        int(fields["tp_rank"]) == tp, "registration TP rank mismatch"
                     )
+                    gpu, remaining = (
+                        int(fields["gpu_regions"]),
+                        int(fields["remaining"]),
+                    )
+                    require(
+                        gpu > 0 and remaining >= 0, "invalid registration region counts"
+                    )
+                    row["regions"] = gpu + remaining
                     for key in (
                         "gpu_s",
                         "remaining_s",
@@ -145,9 +168,12 @@ def collect(streams, mode):
             f"rank {rank}: unexpected PD path",
         )
         if mode == "planned":
+            require("page_size_bytes" in row, f"rank {rank}: incomplete prefault")
+            page = row["page_size_bytes"]
             require(
                 row["plan"] == len(row["sizes"])
-                and row["takes"] == [(x + 4095) // 4096 * 4096 for x in row["sizes"]],
+                and row["takes"]
+                == [(x + page - 1) // page * page for x in row["sizes"]],
                 f"rank {rank}: incomplete prefault",
             )
         else:

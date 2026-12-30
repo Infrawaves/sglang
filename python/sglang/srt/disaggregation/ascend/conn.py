@@ -10,6 +10,7 @@ from sglang.srt.disaggregation.ascend.transfer_engine import AscendTransferEngin
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous
 from sglang.srt.disaggregation.mooncake.conn import (
+    KVRegistrationState,
     MooncakeKVBootstrapServer,
     MooncakeKVManager,
     MooncakeKVReceiver,
@@ -150,6 +151,11 @@ class AscendKVManager(MooncakeKVManager):
             lens.extend(component_lens)
         if ptrs:
             self.engine.batch_register(ptrs, lens)
+            self._kv_state = KVRegistrationState.REGISTERED
+
+    def _deregister_kv_regions(self, ptrs):
+        # Preserve MemFabric's existing best-effort deregistration contract.
+        self.engine.batch_deregister(ptrs)
 
     def requires_dcp_relayout(self, dst_dcp_size: int, dst_dcp_rank: int) -> bool:
         if self._uses_page_interleaved_dcp() and self.dcp_size != dst_dcp_size:

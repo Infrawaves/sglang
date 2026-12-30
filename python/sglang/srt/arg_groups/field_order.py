@@ -582,5 +582,6 @@ POSITIONAL_FIELD_ORDER = (
     "epd_enable_local_fallback",
     # EPD control-plane encoder router addition preserves all existing positional slots.
     "encoder_router_url",
+    "enable_hicache_host_prefault",
 )
 # fmt: on

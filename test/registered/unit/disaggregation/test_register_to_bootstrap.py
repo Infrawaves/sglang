@@ -179,7 +179,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         self.assertIn("127.0.0.1", url_used)
 
     @contextmanager
-    def _mooncake_startup(self, events, *, staging=False):
+    def _mooncake_startup(self, events, *, staging=False, real_receiver=False):
         from sglang.srt.disaggregation.common import conn as common
         from sglang.srt.disaggregation.mooncake import conn as mooncake
 
@@ -216,7 +216,9 @@ class TestRegisterToBootstrap(CustomTestCase):
             envs.SGLANG_DISAGG_STAGING_BUFFER.override(staging),
             envs.SGLANG_K31_SEED_PP2.override(False),
             envs.SGLANG_K31_DUMMY_PP2.override(False),
-            nullcontext() if staging else patch.object(common.zmq, "Context"),
+            nullcontext()
+            if staging or real_receiver
+            else patch.object(common.zmq, "Context"),
             patch.object(common, "get_local_ip_auto", return_value="127.0.0.1"),
             patch.object(
                 common,
@@ -226,7 +228,7 @@ class TestRegisterToBootstrap(CustomTestCase):
             patch.object(mooncake, "get_mooncake_transfer_engine") as get_engine,
             # Use an idle real receiver to exercise teardown after route failure.
             nullcontext()
-            if staging
+            if staging or real_receiver
             else patch.object(
                 mgr,
                 "start_prefill_thread",
@@ -293,6 +295,179 @@ class TestRegisterToBootstrap(CustomTestCase):
                         batches[: len(results)]
                         + ([] if failed else ["receive", "publish"]),
                     )
+
+    def test_kv_deregistration_failure_blocks_pause_and_reuse(self):
+        from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler_components.weight_updater import (
+            SchedulerWeightUpdaterManager,
+        )
+
+        with self._mooncake_startup([]) as (args, mgr, get_engine, put):
+            put.return_value.status_code = 200
+            for failure in (-1, OSError("transport failed")):
+                with self.subTest(failure=failure):
+                    engine = MagicMock(pd_registration_failed=False)
+                    engine.batch_register.return_value = 0
+                    engine.batch_deregister.side_effect = [failure]
+                    get_engine.return_value = engine
+                    manager = mgr(args, DisaggregationMode.PREFILL, None)
+                    scheduler = SimpleNamespace(
+                        _engine_paused=False,
+                        disaggregation_mode=DisaggregationMode.PREFILL,
+                        disagg_prefill_bootstrap_queue=SimpleNamespace(
+                            release_memory_occupation=manager.deregister_buffer_to_engine
+                        ),
+                    )
+                    with get_parallel().override(tp_group=MagicMock()):
+                        updater = SchedulerWeightUpdaterManager(
+                            tp_worker=None,
+                            draft_worker=None,
+                            scheduler=scheduler,
+                            memory_saver_adapter=MagicMock(),
+                            flush_cache=MagicMock(),
+                            is_fully_idle=lambda **kw: True,
+                        )
+                    with self.assertRaises((RuntimeError, OSError)):
+                        updater.release_memory_occupation(
+                            SimpleNamespace(tags=[GPU_MEMORY_TYPE_KV_CACHE])
+                        )
+                    self.assertEqual(updater.offload_tags, set())
+                    updater.memory_saver_adapter.pause.assert_not_called()
+                    self.assertTrue(engine.pd_registration_failed)
+                    with self.assertRaisesRegex(RuntimeError, "restart required"):
+                        manager.teardown()
+                    engine.batch_deregister.assert_called_once_with([10, 20])
+                    with self.assertRaisesRegex(RuntimeError, "restart required"):
+                        manager.register_buffer_to_engine()
+
+    def test_partial_resume_cannot_discard_kv_or_retry(self):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler_components.weight_updater import (
+            SchedulerWeightUpdaterManager,
+        )
+
+        with self._mooncake_startup([]) as (args, mgr, get_engine, put):
+            put.return_value.status_code = 200
+            engine = MagicMock(pd_registration_failed=False)
+            get_engine.return_value = engine
+            engine.batch_register.side_effect = [0, -1]
+            engine.batch_deregister.return_value = 0
+            manager = mgr(args, DisaggregationMode.PREFILL, None)
+            scheduler = SimpleNamespace(
+                _engine_paused=False,
+                disaggregation_mode=DisaggregationMode.PREFILL,
+                disagg_prefill_bootstrap_queue=SimpleNamespace(
+                    release_memory_occupation=manager.deregister_buffer_to_engine,
+                    resume_memory_occupation=manager.register_buffer_to_engine,
+                ),
+            )
+            with get_parallel().override(tp_group=MagicMock()):
+                updater = SchedulerWeightUpdaterManager(
+                    tp_worker=None,
+                    draft_worker=None,
+                    scheduler=scheduler,
+                    memory_saver_adapter=MagicMock(),
+                    flush_cache=MagicMock(),
+                    is_fully_idle=lambda **kw: True,
+                )
+            with self.assertRaises(ValueError):
+                updater.release_memory_occupation(
+                    SimpleNamespace(tags=["kv_cache", "unknown"])
+                )
+            engine.batch_deregister.assert_not_called()
+            req = SimpleNamespace(tags=["kv_cache", "kv_cache"])
+            with patch("torch.get_device_module"):
+                updater.release_memory_occupation(req)
+            with self.assertRaisesRegex(RuntimeError, "registration failed"):
+                updater.resume_memory_occupation(req)
+            self.assertEqual(updater.offload_tags, {"kv_cache"})
+            self.assertTrue(updater.memory_transition_failed)
+            with self.assertRaisesRegex(RuntimeError, "restart required"):
+                updater.resume_memory_occupation(req)
+            with self.assertRaisesRegex(RuntimeError, "restart required"):
+                manager.teardown()
+            engine.batch_deregister.assert_called_once_with([10, 20])
+
+    def test_pause_failure_after_deregistration_requires_restart(self):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler_components.weight_updater import (
+            SchedulerWeightUpdaterManager,
+        )
+
+        queue = MagicMock()
+        with get_parallel().override(tp_group=MagicMock()):
+            updater = SchedulerWeightUpdaterManager(
+                tp_worker=None,
+                draft_worker=None,
+                scheduler=SimpleNamespace(
+                    _engine_paused=False,
+                    disaggregation_mode=DisaggregationMode.PREFILL,
+                    disagg_prefill_bootstrap_queue=queue,
+                ),
+                memory_saver_adapter=MagicMock(),
+                flush_cache=MagicMock(),
+                is_fully_idle=lambda **kw: True,
+            )
+        updater.memory_saver_adapter.pause.side_effect = RuntimeError(
+            "VMM pause failed"
+        )
+        req = SimpleNamespace(tags=["kv_cache"])
+        with self.assertRaisesRegex(RuntimeError, "VMM pause failed"):
+            updater.release_memory_occupation(req)
+        self.assertFalse(updater.offload_tags)
+        with self.assertRaisesRegex(RuntimeError, "restart required"):
+            updater.release_memory_occupation(req)
+        queue.release_memory_occupation.assert_called_once()
+
+    def test_kv_teardown_after_pause_and_resume(self):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+
+        with self._mooncake_startup([]) as (args, mgr, get_engine, put):
+            put.return_value.status_code = 200
+            engine = MagicMock(pd_registration_failed=False)
+            get_engine.return_value = engine
+            engine.batch_register.return_value = 0
+            engine.batch_deregister.side_effect = [0, -1]
+            manager = mgr(args, DisaggregationMode.PREFILL, None)
+            manager.deregister_buffer_to_engine()
+            manager.deregister_buffer_to_engine()
+            manager.register_buffer_to_engine()
+            with self.assertRaisesRegex(RuntimeError, "KV deregistration failed"):
+                manager.teardown()
+            self.assertTrue(engine.pd_registration_failed)
+
+    def test_non_staging_bootstrap_failure_stops_idle_receiver(self):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+
+        with self._mooncake_startup([], real_receiver=True) as (
+            args,
+            mgr,
+            get_engine,
+            _,
+        ):
+            engine = MagicMock(pd_registration_failed=False)
+            engine.batch_register.return_value = 0
+            engine.batch_deregister.return_value = 0
+            get_engine.return_value = engine
+            workers = []
+
+            def fail_route(manager):
+                workers.extend(manager._worker_threads)
+                raise RuntimeError("route failed")
+
+            with (
+                patch.object(mgr, "register_to_bootstrap", fail_route),
+                self.assertRaisesRegex(RuntimeError, "route failed"),
+            ):
+                mgr(
+                    args,
+                    DisaggregationMode.PREFILL,
+                    SimpleNamespace(enable_pd_role_switch=False),
+                )
+            self.assertTrue(workers)
+            self.assertFalse(any(t.is_alive() for t in workers))
+            engine.batch_deregister.assert_called_once_with([10, 20])
 
     def test_mooncake_staging_rollback(self):
         """Only confirmed buffers may be unregistered after a partial startup."""

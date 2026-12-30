@@ -10,10 +10,12 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
+import torch
+
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
-from sglang.srt.runtime_context import get_context, get_device, get_disagg
+from sglang.srt.runtime_context import get_context, get_device, get_disagg, get_parallel
 from sglang.srt.utils import get_available_gpu_memory
 
 if TYPE_CHECKING:
@@ -60,9 +62,28 @@ def handle_pd_role_switch(
             safe_to_restore=safe_to_restore,
         )
 
-    rejection = _reject_reason(scheduler, new_role)
-    if rejection is not None:
-        return _fail(*rejection)
+    # Disabled instances need not have a TP-wide control broadcast.
+    if not get_disagg().enable_pd_role_switch:
+        return _fail("--enable-pd-role-switch is not set on this instance", True)
+
+    # All TP ranks must either enter teardown or stay in the old role. A
+    # local refusal (e.g. low graph headroom) must not strand the others.
+    try:
+        rejection = _reject_reason(scheduler, new_role)
+        if rejection is None and new_role != old_role:
+            rejection = _resource_rejection(scheduler, recv_req, new_role)
+    except Exception as exc:
+        rejection = (f"role-switch preflight failed: {exc}", False)
+    request_key = (old_role, new_role, recv_req.prepare_only)
+    votes = _rank_votes((request_key, rejection))
+    if any(key != request_key for key, _ in votes):
+        scheduler._pd_role_switch_unhealthy = True
+        return _fail(
+            "inconsistent PD role-switch requests across ranks; restart required"
+        )
+    failures = [reason for _, reason in votes if reason is not None]
+    if failures:
+        return _fail(failures[0][0], all(safe for _, safe in failures))
     if new_role == old_role:
         return PdRoleSwitchReqOutput(
             success=True,
@@ -70,46 +91,6 @@ def handle_pd_role_switch(
             old_role=old_role,
             new_role=new_role,
         )
-    if not scheduler.is_fully_idle():
-        return _fail(
-            "instance is not idle; drain all requests before switching",
-            safe_to_restore=True,
-        )
-
-    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
-    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
-    # bypassed while the capture still runs.
-    will_capture_graphs = (
-        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
-    )
-    if will_capture_graphs and required_graph_gb is None:
-        return _fail(
-            "decode_cuda_graph_memory_gb is required before capturing decode graphs",
-            safe_to_restore=True,
-        )
-    if will_capture_graphs and required_graph_gb is not None:
-        if required_graph_gb < 0:
-            return _fail(
-                "decode_cuda_graph_memory_gb must be non-negative",
-                safe_to_restore=True,
-            )
-        try:
-            available_graph_gb = get_available_gpu_memory(
-                scheduler.device, get_device().gpu_id
-            )
-        except Exception as e:
-            return _fail(
-                f"failed to check decode CUDA graph headroom: {e}",
-                safe_to_restore=True,
-            )
-        if available_graph_gb < required_graph_gb:
-            return _fail(
-                "insufficient decode CUDA graph headroom: "
-                f"required={required_graph_gb:.3f} GB, "
-                f"available={available_graph_gb:.3f} GB",
-                safe_to_restore=True,
-            )
-
     if recv_req.prepare_only:
         # The tokenizer checks every DP worker before allowing any teardown.
         return PdRoleSwitchReqOutput(
@@ -127,10 +108,14 @@ def handle_pd_role_switch(
         # new role not up) and isn't safe to serve, so mark it unhealthy. There
         # is no in-place rollback.
         try:
-            teardown_disaggregation(scheduler)
-            get_context().override("role_switch.flip", disaggregation_mode=new_role)
-            scheduler.init_disaggregation()
-            scheduler._sync_disaggregation_mode_to_subcomponents()
+            _run_switch_phase("teardown", lambda: teardown_disaggregation(scheduler))
+
+            def rebuild():
+                get_context().override("role_switch.flip", disaggregation_mode=new_role)
+                scheduler.init_disaggregation()
+                scheduler._sync_disaggregation_mode_to_subcomponents()
+
+            _run_switch_phase("rebuild", rebuild)
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
             logger.critical(
@@ -166,20 +151,84 @@ def handle_pd_role_switch(
         scheduler._pd_role_switch_in_progress = False
 
 
+def _rank_votes(local):
+    parallel = get_parallel()
+    if parallel.tp_size == 1:
+        return [local]
+    # PP is excluded by role-switch validation. Independent DP worlds are
+    # coordinated separately by the tokenizer's prepare/commit protocol.
+    with torch.inference_mode(False):
+        return parallel.tp_group.all_gather_object(local)
+
+
+def _run_switch_phase(name: str, operation: Callable[[], None]) -> None:
+    error = None
+    try:
+        operation()
+    except Exception as exc:
+        logger.exception("PD %s failed locally", name)
+        error = str(exc)
+    for rank, failure in enumerate(_rank_votes(error)):
+        if failure is not None:
+            raise RuntimeError(f"{name} failed on TP rank {rank}: {failure}")
+
+
+def _resource_rejection(scheduler, recv_req, new_role):
+    if scheduler.weight_updater.memory_transition_failed:
+        return "GPU memory transition failed; restart required", False
+    if scheduler.weight_updater.offload_tags:
+        return "Resume offloaded GPU memory before switching PD roles", True
+    if not scheduler.is_fully_idle():
+        return (
+            "instance is not idle; drain all requests before switching",
+            True,
+        )
+
+    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
+    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
+    # bypassed while the capture still runs.
+    will_capture_graphs = (
+        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
+    )
+    if will_capture_graphs and required_graph_gb is None:
+        return (
+            "decode_cuda_graph_memory_gb is required before capturing decode graphs",
+            True,
+        )
+    if will_capture_graphs and required_graph_gb is not None:
+        if required_graph_gb < 0:
+            return (
+                "decode_cuda_graph_memory_gb must be non-negative",
+                True,
+            )
+        try:
+            available_graph_gb = get_available_gpu_memory(
+                scheduler.device, get_device().gpu_id
+            )
+        except Exception as e:
+            return (
+                f"failed to check decode CUDA graph headroom: {e}",
+                True,
+            )
+        if available_graph_gb < required_graph_gb:
+            return (
+                "insufficient decode CUDA graph headroom: "
+                f"required={required_graph_gb:.3f} GB, "
+                f"available={available_graph_gb:.3f} GB",
+                True,
+            )
+
+    return None
+
+
 def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, bool]]:
     """Why the switch must be rejected before draining, or None to proceed.
 
     Table-driven: the first failing precondition's message is returned.
     """
-    sa = scheduler.server_args
     km = _current_kv_manager(scheduler)
     # (failed?, safe to restore routing?, lazy message)
     checks = (
-        (
-            not sa.enable_pd_role_switch,
-            True,
-            lambda: "--enable-pd-role-switch is not set on this instance",
-        ),
         (
             scheduler._pd_role_switch_unhealthy,
             False,

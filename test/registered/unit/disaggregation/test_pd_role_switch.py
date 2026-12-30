@@ -51,6 +51,9 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s._pd_role_switch_in_progress = False
         s._pd_role_switch_unhealthy = False
         s.tp_worker = MagicMock()
+        s.weight_updater = SimpleNamespace(
+            offload_tags=set(), memory_transition_failed=False
+        )
         return s
 
     def test_preflight_checks_graph_headroom_without_releasing_resources(self):
@@ -283,6 +286,37 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertFalse(out2.success)
         self.assertIn("unhealthy", out2.message)
 
+    def test_offloaded_kv_blocks_switch_before_teardown(self):
+        s = self._scheduler(DisaggregationMode.DECODE)
+        s.weight_updater.offload_tags.add("kv_cache")
+        for prepare in (True, False):
+            out = Scheduler.handle_pd_role_switch(
+                s, PdRoleSwitchReqInput(new_role="prefill", prepare_only=prepare)
+            )
+            self.assertFalse(out.success)
+            self.assertIn("offloaded", out.message)
+            self.assertEqual(rc.get_disagg().disaggregation_mode, "decode")
+            s.teardown_disaggregation.assert_not_called()
+
+    def test_remote_teardown_failure_prevents_local_rebuild(self):
+        s = self._scheduler(DisaggregationMode.DECODE)
+        with patch.object(
+            role_switch,
+            "_rank_votes",
+            side_effect=[
+                [(("decode", "prefill", False), None)] * 2,
+                [None, "deregistration failed"],
+            ],
+        ):
+            out = Scheduler.handle_pd_role_switch(
+                s, PdRoleSwitchReqInput(new_role="prefill")
+            )
+        self.assertFalse(out.success)
+        self.assertTrue(s._pd_role_switch_unhealthy)
+        self.assertIn("TP rank 1", out.message)
+        self.assertEqual(rc.get_disagg().disaggregation_mode, "decode")
+        s.init_disaggregation.assert_not_called()
+
     def test_teardown_failure_marks_unhealthy(self):
         """Teardown, the role flip and rebuild are one atomic step: a failure
         during teardown (not only rebuild) must also mark the instance unhealthy
@@ -433,9 +467,7 @@ import time  # noqa: E402
 import zmq  # noqa: E402
 
 try:
-    from sglang.srt.disaggregation.common.utils import (  # noqa: E402,F811
-        FastQueue as _FQ,
-    )
+    from sglang.srt.disaggregation.common.utils import FastQueue as _FQ  # noqa: E402,F811
     from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager  # noqa: E402
 
     _HAS_MOONCAKE = True
@@ -462,6 +494,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m = MooncakeKVManager.__new__(MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL
         m._stopped = False
+        m.request_status = {}
         m.enable_trace = False
         m._worker_threads = []
         m.transfer_queues = [_FQ() for _ in range(3)]

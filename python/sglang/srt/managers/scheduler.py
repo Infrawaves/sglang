@@ -631,23 +631,33 @@ class Scheduler(
         self._pp2_host_plan = ()
         seed_pp2 = envs.SGLANG_K31_SEED_PP2.get()
         dummy_pp2 = envs.SGLANG_K31_DUMMY_PP2.get()
-        if seed_pp2 or dummy_pp2:
-            from sglang.srt.seed_pp2 import rank_plan, validate_reader
-
-            if seed_pp2 and dummy_pp2:
-                raise ValueError("Select only one of Seed or Dummy PP2 startup")
-            if envs.SGLANG_HICACHE_PREFETCH_BYTES.get():
-                raise ValueError("Use a per-rank allocation plan for PP2")
-            self._pp2_startup_rank = validate_reader(
-                get_model(),
-                get_parallel(),
-                get_disagg(),
-                torch.cuda.get_device_capability(),
-                dummy=dummy_pp2,
-            )
-            self._pp2_host_plan = rank_plan(
-                envs.SGLANG_K31_SEED_RANK_BYTES.get(), self._pp2_startup_rank
-            )
+        parallel = get_parallel()
+        if (
+            parallel.pp_size == 2
+            and get_memory().enable_hicache_host_prefault
+            and get_exec().moe.elastic_ep_backend is None
+        ):
+            # A malformed node-local JSON plan must not strand the other
+            # stage in model-load collectives before the budget vote.
+            error = None
+            try:
+                self._validate_pp2_startup(seed_pp2, dummy_pp2)
+            except Exception as exc:
+                error = str(exc)
+            with torch.inference_mode(False):
+                modes = parallel.world_group.all_gather_object(
+                    (seed_pp2, dummy_pp2, error)
+                )
+            for rank, (seed, dummy, failure) in enumerate(modes):
+                if failure is not None:
+                    raise ValueError(f"Invalid PP2 startup on rank {rank}: {failure}")
+                if (seed, dummy) != (seed_pp2, dummy_pp2):
+                    raise ValueError(
+                        "Inconsistent Seed/Dummy startup modes across PP2 ranks"
+                    )
+        else:
+            self._validate_pp2_startup(seed_pp2, dummy_pp2)
+        if self._pp2_startup_rank is not None:
             logger.info(
                 "[startup-timing] seed_pp2 rank=%d pp=%d tp=%d planned_pools=%d load_format=%s",
                 self._pp2_startup_rank,
@@ -655,6 +665,30 @@ class Scheduler(
                 get_parallel().tp_rank,
                 len(self._pp2_host_plan),
                 get_model().load_format,
+            )
+
+    def _validate_pp2_startup(self, seed_pp2, dummy_pp2):
+        if not (seed_pp2 or dummy_pp2):
+            return
+        from sglang.srt.seed_pp2 import rank_plan, validate_reader
+
+        if seed_pp2 and dummy_pp2:
+            raise ValueError("Select only one of Seed or Dummy PP2 startup")
+        if envs.SGLANG_HICACHE_PREFETCH_BYTES.get():
+            raise ValueError("Use a per-rank allocation plan for PP2")
+        self._pp2_startup_rank = validate_reader(
+            get_model(),
+            get_parallel(),
+            get_disagg(),
+            torch.cuda.get_device_capability(),
+            dummy=dummy_pp2,
+        )
+        if (
+            get_memory().enable_hicache_host_prefault
+            and get_exec().moe.elastic_ep_backend is None
+        ):
+            self._pp2_host_plan = rank_plan(
+                envs.SGLANG_K31_SEED_RANK_BYTES.get(), self._pp2_startup_rank
             )
 
     def init_worker_and_cache(self, port_args):
@@ -692,6 +726,7 @@ class Scheduler(
             and (get_parallel().pp_size == 1 or self._pp2_startup_rank is not None)
             and is_cuda()
             and envs.MOONCAKE_PROTOCOL.get() == "rdma"
+            and os.getenv("MC_FORCE_TCP") != "1"
             and not envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
         ):
             return prefill_preregistration(self, self._pd_draft_kv_pool())
@@ -1298,6 +1333,11 @@ class Scheduler(
             or get_disagg().disaggregation_mode != "prefill"
             or memory.hicache_storage_backend != "mooncake"
             or memory.hicache_host_memory_mode != "buffer_only"
+            or get_exec().moe.elastic_ep_backend is not None
+            or (
+                get_parallel().launch_world_size > 1
+                and not memory.enable_hicache_host_prefault
+            )
         ):
             return
         plan = (

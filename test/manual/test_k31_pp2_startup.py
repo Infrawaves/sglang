@@ -23,7 +23,7 @@ report = load_module("k31_seed_report", "test/manual/k31_seed_report.py")
 compare, collect = report.compare, report.collect
 
 
-def fake(mode="control"):
+def fake(mode="control", page=4096):
     stages = []
     for pp in (0, 1):
         log = []
@@ -37,8 +37,9 @@ def fake(mode="control"):
                 f"[startup-timing] seed_pp2_scheduler_ready rank={rank} tokens=250 elapsed=93.1s",
             ]
             if mode == "planned":
+                size = 4096 * (pp + 1) + tp
                 messages.append(
-                    f"[startup-timing] hicache_prefault_take bytes={4096 * (pp + 1 + int(tp > 0))} wait_s=0"
+                    f"[startup-timing] hicache_prefault_take bytes={-(-size // page) * page} page_size_bytes={page} wait_s=0"
                 )
             if mode == "control":
                 messages.append(
@@ -159,8 +160,31 @@ class SeedTest(unittest.TestCase):
             self.assertEqual(row["before_pin_wait_s"], 0.75)
             self.assertEqual(row["join_s"], 0.1)
 
+    def test_planned_uses_target_pages(self):
+        for page in (4096, 16384, 65536):
+            logs = fake("planned", page)
+            row = read(logs, "planned")["ranks"][0]
+            self.assertEqual(row["takes"], [page])
+            self.assertEqual(row["page_size_bytes"], page)
+        mixed = fake("planned", 4096)
+        mixed[0] = mixed[0].replace(
+            "bytes=4096 page_size_bytes=4096", "bytes=65536 page_size_bytes=65536", 1
+        )
+        with self.assertRaisesRegex(ValueError, "inconsistent target page size"):
+            read(mixed, "planned")
+        legacy = [s.replace(" page_size_bytes=4096", "") for s in fake("planned")]
+        self.assertEqual(read(legacy, "planned")["ranks"][1]["takes"], [8192])
+        for invalid in (0, 123, 4096):
+            bad = [
+                s.replace("page_size_bytes=65536", f"page_size_bytes={invalid}")
+                for s in logs
+            ]
+            with self.assertRaises(ValueError):
+                read(bad, "planned")
+
     def test_invalid_log(self):
         for old, new in (
+            ("pd_sync pp=1 tp=0", "pd_sync pp=1 tp=7"),
             ("target_loaded rank=8", "invalid rank=8"),
             ("locked=1", "locked=0"),
             ("PP1 ATTN_CP0 TP0", "PP0 ATTN_CP0 TP0"),
@@ -170,6 +194,15 @@ class SeedTest(unittest.TestCase):
             s[1] = s[1].replace(old, new, 1)
             with self.assertRaises(ValueError):
                 read(s)
+        for old, new in (
+            ("tp_rank=0", "tp_rank=7"),
+            ("gpu_regions=95 remaining=10", "gpu_regions=106 remaining=-1"),
+            ("gpu_regions=95 remaining=10", "gpu_regions=0 remaining=105"),
+        ):
+            logs = fake("candidate")
+            logs[0] = logs[0].replace(old, new, 1)
+            with self.assertRaises(ValueError):
+                read(logs, "candidate")
         for extra in (
             "Falling back to loading weights from disk",
             "Parallel private host allocation failed",

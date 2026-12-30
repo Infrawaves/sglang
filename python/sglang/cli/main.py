@@ -34,26 +34,61 @@ def _should_overlap_cuda_init(argv):
         "device",
         "load-format",
         "disaggregation-mode",
-        "pp-size",
         "nnodes",
-        "tp-size",
         "remote-instance-weight-loader-backend",
+        "remote-instance-weight-loader-seed-instance-ip",
         "config",
     ):
         parser.add_argument(f"--{name}")
+    parser.add_argument("--pp-size", "--pipeline-parallel-size")
+    parser.add_argument("--tp-size", "--tensor-parallel-size")
+    parser.add_argument("--enable-memory-saver", action="store_true")
+    parser.add_argument(
+        "--remote-instance-weight-loader-seed-instance-service-port", type=int
+    )
     try:
-        options, _ = parser.parse_known_args(argv)
+        options, extras = parser.parse_known_args(argv)
     except argparse.ArgumentError:
         return False
 
+    # The full server parser accepts unambiguous abbreviations. An ignored
+    # prefix may override a selector; leave device setup to the backend then.
+    for arg in extras:
+        option = arg.partition("=")[0]
+        if option.startswith("--") and any(
+            name.startswith(option) for name in parser._option_string_actions
+        ):
+            return False
+
+    port = options.remote_instance_weight_loader_seed_instance_service_port
     seed_reader = (
-        envs.SGLANG_K31_SEED_PP2.get()
-        and options.load_format == "remote_instance"
+        options.load_format == "remote_instance"
         and options.remote_instance_weight_loader_backend == "transfer_engine"
+        and not options.enable_memory_saver
+        and bool((options.remote_instance_weight_loader_seed_instance_ip or "").strip())
+        and port is not None
+        and 0 < port <= 65535
         and options.disaggregation_mode == "prefill"
-        and options.pp_size == options.nnodes == "2"
+        and options.nnodes == "2"
         and options.tp_size == "8"
+        # GB300 uses a single pipeline stage across two four-GPU nodes.
+        # Keep the PP2 seed protocol exclusive to the two-stage reader.
+        and options.pp_size == ("2" if envs.SGLANG_K31_SEED_PP2.get() else "1")
     )
+    if seed_reader:
+        # Check the installed backend without importing its native extension
+        # before the launcher's device selection.
+        from importlib.machinery import PathFinder
+
+        package = PathFinder.find_spec("mooncake")
+        if (
+            not package
+            or not package.submodule_search_locations
+            or not PathFinder.find_spec(
+                "mooncake.engine", package.submodule_search_locations
+            )
+        ):
+            return False
     return (
         options.config is None
         and options.device in (None, "cuda")
