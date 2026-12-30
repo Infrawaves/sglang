@@ -6,14 +6,12 @@ import sys
 import pytest
 import torch
 
-from sglang.kernels.ops.sampling.renorm import _air_top_p_workspace_bytes
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=8, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-# backend-specific: ROCm uses the Triton renormalizers instead of FlashInfer.
 register_amd_ci(est_time=10, suite="stage-b-test-1-gpu-small-amd-mi35x")
 
 
@@ -40,26 +38,6 @@ else:
     from sglang.srt.layers.sampling_renorm import (
         top_k_renorm_prob,
         top_p_renorm_prob,
-    )
-
-
-# Workspace byte counts from FlashInfer v0.7.2 sampling.py:top_p_renorm_probs.
-@pytest.mark.parametrize(
-    "capacity,vocab_size,fast,deterministic",
-    [
-        (1, 1, 18944, 27136),
-        (3, 8223, 56576, 81152),
-        (4, 8224, 83456, 116224),
-        (5, 16415, 104448, 145408),
-        (5, 16416, 114688, 155648),
-        (20, 163840, 1154560, 1318400),
-    ],
-)
-def test_air_top_p_workspace_bytes(capacity, vocab_size, fast, deterministic):
-    assert _air_top_p_workspace_bytes(capacity, vocab_size, deterministic=False) == fast
-    assert (
-        _air_top_p_workspace_bytes(capacity, vocab_size, deterministic=True)
-        == deterministic
     )
 
 

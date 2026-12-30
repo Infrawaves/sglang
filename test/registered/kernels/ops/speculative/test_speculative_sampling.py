@@ -263,8 +263,7 @@ def test_target_only_sampling_cdf_boundaries(
 def test_verify_top_p_skips_uniform_padding(
     tp_size, force, top_ks, max_top_k, use_sparse_topk, disable_fast_path, monkeypatch
 ):
-    """A finite K can leave the batch flag set even after it exits. Dense AIR
-    must still see only live rows when the bucket-output ABI is available."""
+    """Dense AIR must skip padding even after the last finite K exits."""
     import flashinfer
 
     if disable_fast_path:
@@ -327,8 +326,9 @@ def test_verify_top_p_skips_uniform_padding(
         assert live_top_p.call_args.kwargs["deterministic"] == deterministic
     if top_ks is not None:
         top_k.assert_called_once()
-        padding = top_k.call_args.args[0][rows:]
-        torch.testing.assert_close(padding.sum(-1), logits.new_ones(width))
+        probs, ks = top_k.call_args.args
+        torch.testing.assert_close(ks[rows:], ks.new_ones(width))
+        torch.testing.assert_close(probs[rows:].sum(-1), logits.new_ones(width))
     assert out.shape == (bs, width, vocab)
     assert out.untyped_storage().nbytes() == capacity * vocab * out.element_size()
     if deterministic:

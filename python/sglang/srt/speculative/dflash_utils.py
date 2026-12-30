@@ -1423,8 +1423,8 @@ def build_speculative_verify_target_probs(
 
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
-    # Filtering can leave need_top_k set even when every remaining K covers
-    # the vocabulary. Keep the dense top-k renormalization in that case.
+    # Filtering can leave need_top_k set after the last finite K exits.
+    # The dense path must still renormalize those rows.
     vocab_size = next_token_logits.shape[-1]
     top_ks = expand(sampling_info.top_ks, 1) if need_top_k else None
     sparse_topk = False
@@ -1452,11 +1452,10 @@ def build_speculative_verify_target_probs(
             padded_rows=padded_rows,
         )
         if need_top_k:
-            # Public top-k allocates like its input. Give it a full bucket of
-            # valid rows and skip radix selection on the padding with K >= V.
+            # Public top-k needs a full bucket of valid distributions.
+            # Keep padding K=1: FlashInfer 0.7.2 skips a group barrier for K >= V.
             target_probs[rows:].zero_()
             target_probs[rows:, 0].fill_(1)
-            top_ks[rows:].fill_(vocab_size)
             target_probs = _dflash_top_k_renorm_prob(target_probs, top_ks)
         return target_probs[:rows].view(bs, draft_token_num, -1)
 

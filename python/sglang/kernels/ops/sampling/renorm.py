@@ -63,7 +63,7 @@ def supports_top_p_renorm_into() -> bool:
 
 
 def _air_top_p_workspace_bytes(
-    capacity: int, vocab_size: int, *, deterministic: bool
+    *, capacity: int, vocab_size: int, deterministic: bool
 ) -> int:
     # FlashInfer v0.7.2 sampling.py:top_p_renorm_probs / air_top_p.cuh:
     # align the radix length in FP32 elements, then each workspace region in bytes.
@@ -110,7 +110,7 @@ def top_p_renorm_into(
         raise ValueError("Expected matching contiguous CUDA FP32 top-p buffers")
 
     nbytes = _air_top_p_workspace_bytes(
-        capacity, vocab_size, deterministic=deterministic
+        capacity=capacity, vocab_size=vocab_size, deterministic=deterministic
     )
     workspace = torch.empty(nbytes, dtype=torch.uint8, device=probs.device)
     live_out = out[:rows]
