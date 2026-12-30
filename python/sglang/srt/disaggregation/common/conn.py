@@ -339,6 +339,8 @@ class DeferredAbortAckState(msgspec.Struct):
 
 
 class CommonKVManager(BaseKVManager):
+    # Backends that finish registration asynchronously publish their own route.
+    defer_bootstrap_registration = False
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -507,7 +509,8 @@ class CommonKVManager(BaseKVManager):
             self.bootstrap_port = self._sync_bootstrap_port_across_nodes(
                 self.bootstrap_port
             )
-            self.register_to_bootstrap()
+            if not self.defer_bootstrap_registration:
+                self.register_to_bootstrap()
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
             self.decode_kv_args_table = {}
@@ -645,7 +648,7 @@ class CommonKVManager(BaseKVManager):
                 )
         return src_token_lens
 
-    def _register_staging_memory(self, ptr: int, size: int) -> None:
+    def _register_staging_memory(self, ptr: int, size: int, *, owner=None) -> None:
         raise NotImplementedError(
             f"{type(self).__name__} does not support staging memory registration"
         )
@@ -1266,31 +1269,23 @@ class CommonKVManager(BaseKVManager):
             return
         self._kv_replica_factor = info.required_dst_info_num
 
-    def _make_worker_recv(self, socket, timeout_ms: int = 500):
-        """Build the blocking multipart recv used by a worker thread.
-
-        Plain blocking recv unless role switching is enabled: teardown flips a
-        stop flag that a blocked recv can never observe, so in that mode poll
-        with a timeout and return None when it expires. Deployments without
-        --enable-pd-role-switch keep the original blocking recv and pay nothing.
-        Deferred allocation consumes endpoint registration here, before backend
-        metadata handling; ABORT still reaches the backend's drain/ACK handler.
-        """
-        if self.deferred_bootstrap is not None:
-
-            def recv_bootstrap():
-                msg = socket.recv_multipart()
-                return None if self._handle_bootstrap_message(msg) else msg
-
-            return recv_bootstrap
-        if not self.server_args.enable_pd_role_switch:
+    def _make_worker_recv(self, socket, timeout_ms: int = 500, *, interruptible=False):
+        """Poll when teardown must join an idle receiver before releasing memory."""
+        deferred = self.deferred_bootstrap is not None
+        poller = None
+        if interruptible or (not deferred and self.server_args.enable_pd_role_switch):
+            poller = zmq.Poller()
+            poller.register(socket, zmq.POLLIN)
+        elif not deferred:
             return socket.recv_multipart
 
-        poller = zmq.Poller()
-        poller.register(socket, zmq.POLLIN)
-
         def recv():
-            return socket.recv_multipart() if poller.poll(timeout_ms) else None
+            if poller is not None and not poller.poll(timeout_ms):
+                return None
+            msg = socket.recv_multipart()
+            if deferred and self._handle_bootstrap_message(msg):
+                return None
+            return msg
 
         return recv
 
@@ -2041,9 +2036,10 @@ class CommonKVManager(BaseKVManager):
                 0.75 + 0.25 * (time.monotonic() % 1)
             )
             time.sleep(delay)
-        logger.error(
-            f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
-        )
+        message = f"Prefill instance failed to register to bootstrap server after {max_retries} attempts"
+        if self.defer_bootstrap_registration:
+            raise RuntimeError(message)
+        logger.error(message)
 
     def _connect(self, endpoint: str, is_ipv6: bool = False):
         with self._socket_lock:
@@ -3867,12 +3863,15 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             cp_group_table = dp_group_table.setdefault(attn_cp_rank, {})
             tp_group_table = cp_group_table.setdefault(attn_tp_rank, {})
 
+            # A PUT retried after a lost response replaces the endpoint only.
+            is_new = pp_rank not in tp_group_table
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
             )
 
-            self._registered_count += 1
+            if is_new:
+                self._registered_count += 1
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
         logger.debug(

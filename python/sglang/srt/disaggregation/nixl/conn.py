@@ -990,7 +990,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             device_type=get_device().device,
         )
 
-    def _register_staging_memory(self, ptr: int, size: int):
+    def _register_staging_memory(self, ptr: int, size: int, *, owner=None):
         """Register a staging buffer with the NIXL agent."""
         addrs = [(ptr, size, self.kv_args.gpu_id, "")]
         descs = self.agent.register_memory(addrs, "VRAM")

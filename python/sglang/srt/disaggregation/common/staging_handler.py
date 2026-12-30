@@ -879,7 +879,7 @@ def init_staging_buffers(
     buffers = []
     for _ in range(count):
         buf = StagingBuffer(size_bytes, device, gpu_id, custom_mem_pool=custom_mem_pool)
-        register_fn(buf.get_ptr(), buf.get_size())
+        register_fn(buf.get_ptr(), buf.get_size(), owner=buf)
         buffers.append(buf)
     return buffers
 
@@ -887,7 +887,7 @@ def init_staging_buffers(
 def init_staging_allocator(register_fn, kv_args, *, device_type: str):
     """Create decode-side staging ring-buffer allocator and register with transport.
 
-    ``register_fn`` is called as ``register_fn(ptr, size)`` to hand the region to
+    ``register_fn`` is called as ``register_fn(ptr, size, owner=allocator)`` to hand the region to
     the transport backend. Returns a StagingAllocator.
     """
     from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
@@ -900,7 +900,7 @@ def init_staging_allocator(register_fn, kv_args, *, device_type: str):
 
     custom_mem_pool, _ = _get_custom_mem_pool(device)
     allocator = StagingAllocator(pool_size_bytes, device, gpu_id, custom_mem_pool)
-    register_fn(allocator.get_base_ptr(), allocator.get_total_size())
+    register_fn(allocator.get_base_ptr(), allocator.get_total_size(), owner=allocator)
     return allocator
 
 

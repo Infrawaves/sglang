@@ -9,6 +9,16 @@ GPU_MEMORY_ALL_TYPES = [
     GPU_MEMORY_TYPE_CUDA_GRAPH,
 ]
 
+
+def gpu_memory_tags(tags):
+    """Validate before dispatch and before changing any device state."""
+    selected = set(tags or GPU_MEMORY_ALL_TYPES)
+    unknown = selected.difference(GPU_MEMORY_ALL_TYPES)
+    if unknown:
+        raise ValueError(f"Unsupported GPU memory tags: {sorted(unknown)}")
+    return selected
+
+
 HEALTH_CHECK_RID_PREFIX = "HEALTH_CHECK"
 
 # Placeholder token inserted between items in Multi-Item Scoring sequences:

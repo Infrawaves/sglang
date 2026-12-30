@@ -230,7 +230,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
                 rank_port: body.rank_port,
             },
         );
-        topo.registered_count += 1;
+        topo.registered_count = topo.prefill_ranks.len() as i64;
         topo
     });
 
@@ -600,6 +600,9 @@ mod tests {
         let (status, _) = request(addr, "PUT", "/route", Some(&rank0));
         assert_eq!(status, 200);
 
+        // A lost PUT response may cause the same rank to register twice.
+        let (status, _) = request(addr, "PUT", "/route", Some(&rank0));
+        assert_eq!(status, 200);
         // dp_size resolved to system_dp_size=2 → one registration isn't ready.
         let (status, _) = request(addr, "GET", SENTINEL, None);
         assert_eq!(status, 503);

@@ -11,10 +11,10 @@ import msgspec
 import torch
 
 from sglang.srt.constants import (
-    GPU_MEMORY_ALL_TYPES,
     GPU_MEMORY_TYPE_CUDA_GRAPH,
     GPU_MEMORY_TYPE_KV_CACHE,
     GPU_MEMORY_TYPE_WEIGHTS,
+    gpu_memory_tags,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
@@ -94,6 +94,7 @@ class SchedulerWeightUpdaterManager:
     scheduler: Optional[Any] = None
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
+    memory_transition_failed: bool = False
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
@@ -354,86 +355,93 @@ class SchedulerWeightUpdaterManager:
             ignore_waiting=scheduler is not None and scheduler._engine_paused
         ), "release_memory_occupation should be called only when server is idle."
 
-        tags = recv_req.tags
+        tags = self._validate_memory_transition(recv_req.tags, resume=False)
+        with self._memory_transition():
+            if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                for queue in self._pd_memory_queues():
+                    queue.release_memory_occupation()
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+                self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+                self.flush_cache()
 
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
+            if GPU_MEMORY_TYPE_WEIGHTS in tags:
+                self.stashed_model_static_state = _export_static_state(
+                    self.tp_worker.model_runner.model
+                )
+                torch.distributed.barrier(self.tp_cpu_group)
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+                self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
-        for tag in tags:
-            self.offload_tags.add(tag)
+            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            if scheduler is not None:
-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    for queue_name in (
-                        "disagg_decode_transfer_queue",
-                        "disagg_decode_prealloc_queue",
-                    ):
-                        queue = getattr(scheduler, queue_name, None)
-                        if queue is not None:
-                            queue.release_memory_occupation()
-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                    if queue is not None:
-                        queue.release_memory_occupation()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-            self.flush_cache()
-
-        if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            self._assert_weight_cache_inactive("release_memory_occupation")
-            self.stashed_model_static_state = _export_static_state(
-                self.tp_worker.model_runner.model
-            )
-            torch.distributed.barrier(self.tp_cpu_group)
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
-
-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
-
-        torch.get_device_module().synchronize()
-
+            torch.get_device_module().synchronize()
         return ReleaseMemoryOccupationReqOutput()
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
-        tags = recv_req.tags
+        tags = self._validate_memory_transition(recv_req.tags, resume=True)
+        with self._memory_transition():
+            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                self.offload_tags.remove(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
+            if GPU_MEMORY_TYPE_WEIGHTS in tags:
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+                torch.distributed.barrier(self.tp_cpu_group)
+                _import_static_state(
+                    self.tp_worker.model_runner.model, self.stashed_model_static_state
+                )
+                self.stashed_model_static_state = None
+                self.offload_tags.remove(GPU_MEMORY_TYPE_WEIGHTS)
 
-        for tag in tags:
-            self.offload_tags.remove(tag)
-
-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-
-        if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            self._assert_weight_cache_inactive("resume_memory_occupation")
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
-            torch.distributed.barrier(self.tp_cpu_group)
-            _import_static_state(
-                self.tp_worker.model_runner.model,
-                self.stashed_model_static_state,
-            )
-            del self.stashed_model_static_state
-
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
-            scheduler = self.scheduler
-            if scheduler is not None:
-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    for queue_name in (
-                        "disagg_decode_transfer_queue",
-                        "disagg_decode_prealloc_queue",
-                    ):
-                        queue = getattr(scheduler, queue_name, None)
-                        if queue is not None:
-                            queue.resume_memory_occupation()
-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                    if queue is not None:
-                        queue.resume_memory_occupation()
-
+            if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+                for queue in self._pd_memory_queues():
+                    queue.resume_memory_occupation()
+                self.offload_tags.remove(GPU_MEMORY_TYPE_KV_CACHE)
         return ResumeMemoryOccupationReqOutput()
+
+    def _validate_memory_transition(self, requested, *, resume: bool):
+        if self.memory_transition_failed:
+            raise RuntimeError(
+                "GPU memory transition previously failed; restart required"
+            )
+        tags = gpu_memory_tags(requested)
+        invalid = tags - self.offload_tags if resume else tags & self.offload_tags
+        if invalid:
+            state = "not paused" if resume else "already paused"
+            raise ValueError(f"GPU memory {state}: {sorted(invalid)}")
+        if GPU_MEMORY_TYPE_WEIGHTS in tags:
+            self._assert_weight_cache_inactive(
+                "resume_memory_occupation" if resume else "release_memory_occupation"
+            )
+        return tags
+
+    @contextmanager
+    def _memory_transition(self):
+        try:
+            yield
+        except Exception:
+            # A failed VMM operation may already have changed physical backing.
+            # Do not retry registration or resume a partially restored pool.
+            self.memory_transition_failed = True
+            raise
+
+    def _pd_memory_queues(self):
+        scheduler = self.scheduler
+        if scheduler is None:
+            return
+        if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+            queues = (
+                scheduler.disagg_decode_transfer_queue,
+                scheduler.disagg_decode_prealloc_queue,
+            )
+        elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+            queues = (scheduler.disagg_prefill_bootstrap_queue,)
+        else:
+            return
+        yield from (queue for queue in queues if queue is not None)
 
     def check_weights(self, recv_req: CheckWeightsReqInput):
         try:

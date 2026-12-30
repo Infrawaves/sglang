@@ -70,6 +70,18 @@ RUN python3 /opt/k31-image/overlay_flashinfer_prims_ts.py \
     && python3 /opt/k31-image/build_deepgemm.py \
     && python3 /opt/k31-image/build_dynamo.py
 
+# Optional persistent cache for FlashInfer KDA in the pinned K3.1 image.
+# Runtime use also requires FLASHINFER_KDA_SGLANG_CACHE=1 and a trusted private
+# SGLANG_CUTE_AOT_CACHE_DIR. Fail closed on a different FlashInfer source.
+ARG K31_PATCH_FLASHINFER_KDA=0
+COPY docker/k31-image/flashinfer-kda-cache.patch /opt/k31-image/
+RUN if [ "$K31_PATCH_FLASHINFER_KDA" = 1 ]; then \
+        cd "$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" \
+        && echo '1eb28fc76ad32bea96a20e25c8f3190de21c1f0c0de3d072d7d9a023df17dccc  flashinfer/kda_kernels/kda_chunked_bt16.py' | sha256sum -c - \
+        && git apply /opt/k31-image/flashinfer-kda-cache.patch \
+        && python3 -m py_compile flashinfer/kda_kernels/kda_chunked_bt16.py; \
+    fi
+
 # Fails the build if flashmla_ops lacks an op of this tree, a DynBlock module was not rebuilt, the
 # Prims-TS overlay, the DeepGEMM build or the patched Dynamo runtime is missing, or the Rust
 # TreeCore does not load.

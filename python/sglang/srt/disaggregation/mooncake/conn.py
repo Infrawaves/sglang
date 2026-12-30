@@ -9,6 +9,7 @@ import struct
 import threading
 import time
 from collections import defaultdict
+from enum import Enum, auto
 from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
@@ -60,10 +61,16 @@ from sglang.srt.disaggregation.mooncake.draft_peer_gather import (
     gather_draft_rows_into_pack,
     init_draft_peer_gather,
 )
+from sglang.srt.disaggregation.mooncake.preregister import (
+    StagingRegistrations,
+    register_pd_regions,
+    registerable_regions,
+)
 from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
     check_mooncake_custom_mem_pool_enabled,
 )
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
@@ -285,8 +292,15 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
+class KVRegistrationState(Enum):
+    UNREGISTERED = auto()
+    REGISTERED = auto()
+    FAILED = auto()
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
+    defer_bootstrap_registration = True
 
     AUX_DATA_HEADER = b"AUX_DATA"
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -297,6 +311,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Set only on prefill ranks that may serve page-layout DCP draft gathers.
     _draft_peer_gather: Optional[DraftPeerGather] = None
     _draft_pack_buffers: Optional[list] = None
+    _staging_registrations: StagingRegistrations | None = None
+    _kv_state = KVRegistrationState.UNREGISTERED
 
     def __init__(
         self,
@@ -304,6 +320,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         disaggregation_mode: DisaggregationMode,
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
+        *,
+        preregistration=None,
     ):
         enable_custom_mem_pool, custom_mem_pool_type = (
             check_mooncake_custom_mem_pool_enabled()
@@ -319,16 +337,32 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._transfer_lifetime = TransferLifetimeTracker()
         # Orders the drained-abort check against admission; held only briefly.
         self._abort_drain_lock = threading.RLock()
-        self.init_engine()
-        self.register_buffer_to_engine()
-        self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
-        self.max_transfer_batch_indices = (
-            envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
-        )
-        self.enable_trace = get_observability().enable_trace
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
+        try:
+            self.init_engine()
+            if preregistration is None:
+                self.register_buffer_to_engine()
+            else:
+                preregistration.finish(self.engine, self.kv_args)
+                self._kv_state = KVRegistrationState.REGISTERED
+            self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            self.max_transfer_batch_indices = (
+                envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
+            )
+            self.enable_trace = get_observability().enable_trace
+            self._start_workers()
+        except Exception:
+            # This covers partial staging allocation, worker startup and
+            # route publication. Preserve the original startup failure.
+            try:
+                self.teardown()
+            except Exception:
+                logger.exception("Mooncake startup cleanup failed")
+            raise
+
+    def _start_workers(self):
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
         self.enable_failed_session_probe = envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.get()
@@ -448,6 +482,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 t.start()
                 self._worker_threads.append(t)
+            if self.defer_bootstrap_registration:
+                # Decode can use a route as soon as it is published. All ranks
+                # reach the registry collective after the receive path is live.
+                self.register_to_bootstrap()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
             if self.enable_staging:
@@ -464,42 +502,59 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         its KV and its mamba state component, and double registration fails in
         the engine.
         """
-        regions: List[Tuple[int, int]] = []
-        seen: Set[Tuple[int, int]] = set()
-
-        def add(ptrs: List[int], lens: List[int]) -> None:
-            for ptr, length in zip(ptrs or [], lens or []):
-                if length == 0:
-                    # DSA index-K elision gives every shared-topk layer a 0-row
-                    # buffer so the per-layer list stays layer-aligned. There is
-                    # nothing to register, and Mooncake rejects it outright:
-                    #   transfer_engine_impl.cpp: Transfer Engine does not
-                    #   support zero length memory region
-                    # kv_args keeps the entry, so peers still pair positionally.
-                    continue
-                if (ptr, length) not in seen:
-                    seen.add((ptr, length))
-                    regions.append((ptr, length))
-
-        add(self.kv_args.kv_data_ptrs, self.kv_args.kv_data_lens)
-        add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
-        for ptrs, lens in zip(
-            self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
-        ):
-            add(ptrs, lens)
-        return regions
+        return registerable_regions(self.kv_args)
 
     def register_buffer_to_engine(self):
+        if self._kv_state is KVRegistrationState.FAILED:
+            raise RuntimeError(
+                "Mooncake KV registration state unknown; restart required"
+            )
+        if self._kv_state is KVRegistrationState.REGISTERED:
+            raise RuntimeError("Mooncake KV buffers are already registered")
         regions = self._registerable_regions()
         if regions:
-            ptrs, lens = zip(*regions)
-            self.engine.batch_register(list(ptrs), list(lens))
+            started = time.perf_counter()
+            try:
+                register_pd_regions(self.engine, regions)
+            except Exception:
+                # A failed resume may already have registered part of the pool.
+                self._kv_state = KVRegistrationState.FAILED
+                raise
+            self._kv_state = KVRegistrationState.REGISTERED
+            if envs.SGLANG_K31_SEED_PP2.get() or envs.SGLANG_K31_DUMMY_PP2.get():
+                logger.info(
+                    "[seed-pp2] pd_sync pp=%d tp=%d regions=%d elapsed=%.4f",
+                    self.pp_rank,
+                    self.kv_args.engine_rank,
+                    len(regions),
+                    time.perf_counter() - started,
+                )
+
+    def _deregister_kv_regions(self, ptrs):
+        # A partial failure leaves an unknown subset registered. Retrying the
+        # batch or releasing the backing memory would both be unsafe.
+        try:
+            rc = self.engine.batch_deregister(ptrs)
+            if rc != 0:
+                raise RuntimeError(
+                    f"Mooncake KV deregistration failed ({rc=}); restart required"
+                )
+        except Exception:
+            self._kv_state = KVRegistrationState.FAILED
+            self.engine.pd_registration_failed = True
+            raise
 
     def deregister_buffer_to_engine(self):
-        regions = self._registerable_regions()
-        if regions:
-            ptrs, _ = zip(*regions)
-            self.engine.batch_deregister(list(ptrs))
+        # Teardown may follow a successful memory-saver pause.
+        if self._kv_state is KVRegistrationState.FAILED:
+            raise RuntimeError(
+                "Mooncake KV registration state unknown; restart required"
+            )
+        if self._kv_state is KVRegistrationState.REGISTERED:
+            self._deregister_kv_regions(
+                [ptr for ptr, _ in self._registerable_regions()]
+            )
+            self._kv_state = KVRegistrationState.UNREGISTERED
 
         if hasattr(self, "connection_pool"):
             with self.connection_lock:
@@ -551,13 +606,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         for t in self._worker_threads:
             t.join(timeout=3.0)
         pack_buffers = getattr(self, "_registered_pack_buffers", {})
-        if (pack_buffers or self._draft_peer_gather is not None) and any(
-            thread.is_alive() for thread in self._worker_threads
-        ):
+        staging = self._staging_registrations
+        workers_alive = any(t.is_alive() for t in self._worker_threads)
+        if staging is not None:
+            allocator = getattr(self._staging_ctx, "allocator", None)
+            if (
+                workers_alive
+                or self._deferred_ack_poisoned_rooms
+                or any(self._staging_outstanding.values())
+                or (allocator is not None and allocator.allocations)
+            ):
+                self.engine.pd_registration_failed = True
+                raise RuntimeError(
+                    "Cannot unmap Mooncake staging with unsettled transfers"
+                )
+        if workers_alive:
             raise RuntimeError(
-                "Cannot unmap DCP buffers while Mooncake workers are running"
+                "Cannot close sockets or unmap buffers while Mooncake workers are running"
             )
         self._worker_threads = []
+        if isinstance(self.request_status, PPConsensusStore):
+            self.request_status.close()
+            self.request_status = {}
         if self._draft_peer_gather is not None:
             self._draft_peer_gather.close()
             self._draft_peer_gather = None
@@ -592,17 +662,27 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         except Exception:
             logger.exception("Failed to destroy mooncake zmq context during teardown")
 
+        if staging is not None:
+            # Only teardown releases staging. The KV suspend/resume path
+            # keeps these same staging buffers and their registrations.
+            try:
+                if allocator is not None and allocator._scatter_stream is not None:
+                    allocator._scatter_stream.synchronize()
+                staging.release()
+            except Exception:
+                self.engine.pd_registration_failed = True
+                raise
+            self._staging_ctx = None
+            self._staging_registrations = None
+
         self._release_pack_buffers(list(pack_buffers))
         if pack_buffers:
             raise RuntimeError(
                 "Cannot tear down Mooncake with registered DCP pack buffers"
             )
 
-        # Deregister memory from the transfer engine.
-        try:
-            self.deregister_buffer_to_engine()
-        except Exception:
-            logger.exception("Failed to deregister buffers during teardown")
+        # Propagate failure so role switching cannot drop the old pools.
+        self.deregister_buffer_to_engine()
 
         logger.info(
             "MooncakeKVManager torn down (was role=%s)",
@@ -633,8 +713,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "slot_layer_ids": list(slot_layer_ids or []),
         }
 
-    def _register_staging_memory(self, ptr: int, size: int) -> None:
-        self.engine.batch_register([ptr], [size])
+    def _register_staging_memory(self, ptr: int, size: int, *, owner) -> None:
+        if self._staging_registrations is None:
+            self._staging_registrations = StagingRegistrations(self.engine)
+        self._staging_registrations.register(ptr, size, owner)
 
     def _register_pack_buffers(self, buffers) -> None:
         registered = []
@@ -3706,7 +3788,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def start_prefill_thread(self):
         rejected_sessions: Dict[str, str] = {}
-        recv = self._make_worker_recv(self.server_socket)
+        recv = self._make_worker_recv(self.server_socket, interruptible=True)
 
         def bootstrap_thread():
             """This thread recvs pre-alloc notification from the decode engine"""
@@ -3815,7 +3897,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._worker_threads.append(t)
 
     def start_decode_thread(self):
-        recv = self._make_worker_recv(self.server_socket)
+        recv = self._make_worker_recv(self.server_socket, interruptible=True)
 
         def decode_thread():
             while not self._stopped:

@@ -206,6 +206,91 @@ def all_reduce_prefill_release_safe(
     return safe.tolist()
 
 
+def _prepare_prefill_regions(kv_args, req_pool, allocator, pool, draft, model_config):
+    """Describe the same target, draft and state regions before and after HiCache."""
+    layer_shard_enabled = getattr(pool, "layer_shard_enabled", False)
+    layer_shard_rank = getattr(pool, "layer_shard_rank", None)
+    layer_shard_size = getattr(pool, "layer_shard_size", 1)
+    transfer_draft_cache = (
+        not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1
+    )
+    kv_args.prefill_start_layer = (
+        getattr(
+            pool,
+            "layer_shard_start",
+            pool.start_layer,
+        )
+        if layer_shard_enabled
+        else _transfer_start_layer(
+            pool=pool,
+            hf_text_config=model_config.hf_text_config,
+        )
+    )
+    storage = kv_storage_of(
+        req_pool,
+        allocator,
+        draft_token_to_kv_pool=(draft if transfer_draft_cache else None),
+        num_hidden_layers=model_config.num_hidden_layers,
+    )
+    kv_data_ptrs, kv_data_lens, kv_item_lens = get_kv_transfer_buf_infos(storage)
+    kv_args.prefill_end_layer = (
+        kv_args.prefill_start_layer + len(kv_data_ptrs)
+        if layer_shard_enabled
+        else getattr(pool, "end_layer", None)
+    )
+
+    draft_kv_pool = (
+        draft
+        if transfer_draft_cache
+        and (not _is_npu or get_parallel().pp_group.is_last_rank)
+        else None
+    )
+    num_draft_entries = 0
+    if draft_kv_pool is not None:
+        # Draft KV shares target virtual ids. Unified target KV is transferred
+        # with physical ids, so it needs a separate draft index vector.
+        draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
+            draft_kv_pool.get_contiguous_buf_infos()
+        )
+        kv_data_ptrs += draft_kv_data_ptrs
+        kv_data_lens += draft_kv_data_lens
+        kv_item_lens += draft_kv_item_lens
+        num_draft_entries = len(draft_kv_data_ptrs)
+
+    kv_args.kv_data_ptrs = kv_data_ptrs
+    kv_args.kv_data_lens = kv_data_lens
+    kv_args.kv_item_lens = kv_item_lens
+    kv_args.num_draft_entries = num_draft_entries
+    setup_state_kv_args(
+        kv_args,
+        storage,
+        draft if transfer_draft_cache else None,
+        model_config.num_hidden_layers,
+    )
+
+    return storage, draft_kv_pool
+
+
+def prefill_preregistration(scheduler, draft):
+    from sglang.srt.disaggregation.common.utils import bind_thread_to_device
+    from sglang.srt.disaggregation.mooncake.preregister import preregister
+    from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
+
+    req_pool, allocator = scheduler.tp_worker.get_memory_pool()
+    args = get_kv_class(TransferBackend.MOONCAKE, KVClassType.KVARGS)()
+    _prepare_prefill_regions(
+        args,
+        req_pool,
+        allocator,
+        allocator.get_kvcache(),
+        draft,
+        scheduler.model_config,
+    )
+    return preregister(
+        get_mooncake_transfer_engine(), args, get_device().gpu_id, bind_thread_to_device
+    )
+
+
 class PrefillBootstrapQueue:
     """
     Store the requests in bootstrapping
@@ -223,6 +308,7 @@ class PrefillBootstrapQueue:
         scheduler: Scheduler,
         scheduler_stage_metrics: SchedulerStageMetricsRecorder,
         transfer_backend: TransferBackend,
+        preregistration=None,
     ):
         parallel = get_parallel()
         self.token_to_kv_pool = token_to_kv_pool
@@ -274,7 +360,7 @@ class PrefillBootstrapQueue:
                     "SGLANG_DISAGG_STAGING_BUFFER with pp_size > 1 is only "
                     "supported by Mooncake."
                 )
-        self.kv_manager = self._init_kv_manager()
+        self.kv_manager = self._init_kv_manager(preregistration)
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
@@ -289,7 +375,7 @@ class PrefillBootstrapQueue:
         else:
             self.scheduler.kv_checksum_computer = None
 
-    def _init_kv_manager(self) -> CommonKVManager:
+    def _init_kv_manager(self, preregistration=None) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
         kv_args.engine_rank = self.tp_rank
@@ -304,58 +390,14 @@ class PrefillBootstrapQueue:
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
-        layer_shard_enabled = getattr(
-            self.token_to_kv_pool, "layer_shard_enabled", False
-        )
-        layer_shard_rank = getattr(self.token_to_kv_pool, "layer_shard_rank", None)
-        layer_shard_size = getattr(self.token_to_kv_pool, "layer_shard_size", 1)
-        transfer_draft_cache = (
-            not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1
-        )
-        kv_args.prefill_start_layer = (
-            getattr(
-                self.token_to_kv_pool,
-                "layer_shard_start",
-                self.token_to_kv_pool.start_layer,
-            )
-            if layer_shard_enabled
-            else _transfer_start_layer(
-                pool=self.token_to_kv_pool,
-                hf_text_config=self.scheduler.model_config.hf_text_config,
-            )
-        )
-        storage = kv_storage_of(
+        storage, draft_kv_pool = _prepare_prefill_regions(
+            kv_args,
             self.scheduler.req_to_token_pool,
             self.scheduler.token_to_kv_pool_allocator,
-            draft_token_to_kv_pool=(
-                self.draft_token_to_kv_pool if transfer_draft_cache else None
-            ),
-            num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
+            self.token_to_kv_pool,
+            self.draft_token_to_kv_pool,
+            self.scheduler.model_config,
         )
-        kv_data_ptrs, kv_data_lens, kv_item_lens = get_kv_transfer_buf_infos(storage)
-        kv_args.prefill_end_layer = (
-            kv_args.prefill_start_layer + len(kv_data_ptrs)
-            if layer_shard_enabled
-            else getattr(self.token_to_kv_pool, "end_layer", None)
-        )
-
-        draft_kv_pool = (
-            self.draft_token_to_kv_pool
-            if transfer_draft_cache
-            and (not _is_npu or get_parallel().pp_group.is_last_rank)
-            else None
-        )
-        num_draft_entries = 0
-        if draft_kv_pool is not None:
-            # Draft KV shares target virtual ids. Unified target KV is transferred
-            # with physical ids, so it needs a separate draft index vector.
-            draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
-                draft_kv_pool.get_contiguous_buf_infos()
-            )
-            kv_data_ptrs += draft_kv_data_ptrs
-            kv_data_lens += draft_kv_data_lens
-            kv_item_lens += draft_kv_item_lens
-            num_draft_entries = len(draft_kv_data_ptrs)
 
         dcp_remote_decode_layout = []
         if self.transfer_backend == TransferBackend.ASCEND:
@@ -364,10 +406,6 @@ class PrefillBootstrapQueue:
                 if get_layout is not None:
                     dcp_remote_decode_layout.extend(get_layout())
 
-        kv_args.kv_data_ptrs = kv_data_ptrs
-        kv_args.kv_data_lens = kv_data_lens
-        kv_args.kv_item_lens = kv_item_lens
-        kv_args.num_draft_entries = num_draft_entries
         # Same-DCP PD checks this against the decode's draft layout.
         kv_args.draft_rows_dcp_collapsed = (
             draft_kv_pool is not None and draft_kv_pool.rows_are_dcp_collapsed
@@ -375,7 +413,7 @@ class PrefillBootstrapQueue:
         kv_args.kv_layer_ids = build_kv_layer_ids(
             token_to_kv_pool=self.token_to_kv_pool,
             draft_token_to_kv_pool=draft_kv_pool,
-            num_draft_entries=num_draft_entries,
+            num_draft_entries=kv_args.num_draft_entries,
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
             storage=storage,
         )
@@ -392,19 +430,14 @@ class PrefillBootstrapQueue:
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
 
-        setup_state_kv_args(
-            kv_args,
-            storage,
-            self.draft_token_to_kv_pool if transfer_draft_cache else None,
-            self.scheduler.model_config.num_hidden_layers,
-        )
-
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager_kwargs = (
             {"dcp_remote_decode_layout": dcp_remote_decode_layout}
             if self.transfer_backend == TransferBackend.ASCEND
             else {}
         )
+        if preregistration is not None:
+            kv_manager_kwargs["preregistration"] = preregistration
         kv_manager = kv_manager_class(
             kv_args,
             DisaggregationMode.PREFILL,
@@ -421,7 +454,7 @@ class PrefillBootstrapQueue:
             kv_pool = self.token_to_kv_pool.layer_router.view(IdSpaceKind.FULL)
             staging_slots = build_staging_slot_metadata(
                 kv_layer_ids=kv_args.kv_layer_ids,
-                num_draft_entries=num_draft_entries,
+                num_draft_entries=kv_args.num_draft_entries,
                 kv_pool=kv_pool,
                 draft_kv_pool=draft_kv_pool,
             )
@@ -1807,7 +1840,9 @@ class SchedulerDisaggregationPrefillMixin:
                         self, req, end_idx, start_idx=start_idx
                     )
                     digest = computer.compute(page_indices_gpu, state_indices)
-                    signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
+                    signature = (
+                        self.disagg_prefill_bootstrap_queue.kv_checksum_signature
+                    )
                 self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
             self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
         except InvalidDisaggregationMetadata as exc:

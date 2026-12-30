@@ -10,6 +10,7 @@ from sglang.srt.disaggregation.ascend.transfer_engine import AscendTransferEngin
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous
 from sglang.srt.disaggregation.mooncake.conn import (
+    KVRegistrationState,
     MooncakeKVBootstrapServer,
     MooncakeKVManager,
     MooncakeKVReceiver,
@@ -94,6 +95,8 @@ def _build_page_interleaved_dcp_plan(
 
 
 class AscendKVManager(MooncakeKVManager):
+    defer_bootstrap_registration = False
+
     def __init__(
         self,
         args,
@@ -128,6 +131,10 @@ class AscendKVManager(MooncakeKVManager):
             disaggregation_mode=self.disaggregation_mode,
         )
 
+    def _register_staging_memory(self, ptr: int, size: int, *, owner=None) -> None:
+        # Ascend's transfer engine does not return Mooncake status codes.
+        self.engine.batch_register([ptr], [size])
+
     def register_buffer_to_engine(self):
         # MemFabric aligns registered buffers to 2 MiB. Register everything in
         # one batch so overlapping aligned ranges from small tensors are merged
@@ -144,6 +151,11 @@ class AscendKVManager(MooncakeKVManager):
             lens.extend(component_lens)
         if ptrs:
             self.engine.batch_register(ptrs, lens)
+            self._kv_state = KVRegistrationState.REGISTERED
+
+    def _deregister_kv_regions(self, ptrs):
+        # Preserve MemFabric's existing best-effort deregistration contract.
+        self.engine.batch_deregister(ptrs)
 
     def requires_dcp_relayout(self, dst_dcp_size: int, dst_dcp_rank: int) -> bool:
         if self._uses_page_interleaved_dcp() and self.dcp_size != dst_dcp_size:

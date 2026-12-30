@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import fastapi
 
+from sglang.srt.constants import gpu_memory_tags
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
@@ -879,6 +880,7 @@ class TokenizerControlMixin:
         obj: ReleaseMemoryOccupationReqInput,
         request: Optional[fastapi.Request] = None,
     ):
+        gpu_memory_tags(obj.tags)
         self.auto_create_handle_loop()
         await self.release_memory_occupation_communicator(obj)
 
@@ -887,6 +889,7 @@ class TokenizerControlMixin:
         obj: ResumeMemoryOccupationReqInput,
         request: Optional[fastapi.Request] = None,
     ):
+        gpu_memory_tags(obj.tags)
         self.auto_create_handle_loop()
         await self.resume_memory_occupation_communicator(obj)
 
