@@ -1,11 +1,13 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative import dflash_utils
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
 from sglang.srt.speculative.eagle_utils import _apply_joint_top_k_top_p
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -229,6 +231,53 @@ def test_target_only_sampling_cdf_boundaries(
 
     assert predicts[0].item() == expected_token
     assert accept_token_num.item() == expected_accept_token_num
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="FlashInfer AIR requires CUDA")
+@pytest.mark.parametrize("tp_size,force", [(1, False), (1, True), (2, False)])
+def test_verify_top_p_skips_uniform_padding(tp_size, force):
+    """Uniform padding stalls AIR. Only real rows may reach it, even in a larger bucket."""
+    bs, width, vocab = 3, 5, 8224
+    generator = torch.Generator(device="cuda").manual_seed(233)
+    logits = torch.randn(bs * width, vocab, device="cuda", generator=generator)
+    sampling = SimpleNamespace(
+        temperatures=torch.tensor([[0.5], [1.0], [1.5]], device="cuda"),
+        top_ps=torch.tensor([0.6, 1.0, 0.95], device="cuda"),
+        need_top_k_sampling=False,
+        need_top_p_sampling=True,
+    )
+    deterministic = tp_size > 1 or force
+    expected = top_p_renorm_probs(
+        (logits / sampling.temperatures.repeat_interleave(width, 0)).softmax(-1),
+        sampling.top_ps.repeat_interleave(width),
+        is_deterministic=deterministic,
+    )
+    renorm = dflash_utils._dflash_top_p_renorm_prob
+
+    def check_live_rows(probs, top_ps, **kwargs):
+        assert probs.shape == logits.shape
+        return renorm(probs, top_ps, **kwargs)
+
+    with (
+        get_context().override_server_args(
+            tp_size=tp_size, enable_deterministic_inference=force
+        ),
+        patch.object(
+            dflash_utils, "_dflash_top_p_renorm_prob", side_effect=check_live_rows
+        ) as top_p,
+    ):
+        out = build_speculative_verify_target_probs(
+            next_token_logits=logits,
+            sampling_info=sampling,
+            draft_token_num=width,
+            bs=bs,
+        )
+    top_p.assert_called_once()
+    assert out.untyped_storage().nbytes() == 4 * width * vocab * out.element_size()
+    if deterministic:
+        assert torch.equal(out.flatten(0, 1), expected)
+    else:
+        torch.testing.assert_close(out.flatten(0, 1), expected)
 
 
 @pytest.fixture

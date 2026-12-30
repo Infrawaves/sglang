@@ -51,6 +51,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="sampling.top_p_renorm_into",
+        backend=KernelBackend.FLASHINFER,
+        target="sglang.kernels.ops.sampling.renorm:top_p_renorm_into",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="sampling.argmax",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.sampling.argmax_jit:argmax",
