@@ -1090,6 +1090,8 @@ class ChatCompletionRequest(PDRoutingFields):
     _response_parser_prefix: str = PrivateAttr(default="")
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
+    # (inside string, escape pending) at the end of a partial JSON answer.
+    _kimi_k3_json_prefix_state: Optional[tuple[bool, bool]] = PrivateAttr(default=None)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)

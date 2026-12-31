@@ -368,6 +368,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     stop_regex_max_len: int = 0  # set by normalize()
     is_normalized: bool = False  # set by normalize()
     ebnf_full_assistant: bool = False
+    json_schema_prefix: Optional[str] = None
 
     def __post_init__(self):
         # For non-optional params, treat None as "use default" so that callers
@@ -502,6 +503,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             vocab_size=vocab_size,
             strict=True,
         )
+
+        if self.json_schema_prefix is not None and (
+            not isinstance(self.json_schema_prefix, str) or self.structural_tag is None
+        ):
+            raise ValueError(
+                "json_schema_prefix requires a string and a structural_tag grammar."
+            )
 
         grammars = [
             self.json_schema,

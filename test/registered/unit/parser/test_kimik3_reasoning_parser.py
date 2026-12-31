@@ -11,7 +11,11 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
-from sglang.srt.parser.reasoning_parser import KimiK3Detector, ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    KimiK3Detector,
+    ReasoningParser,
+    scan_kimi_k3_json_text,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
@@ -317,6 +321,21 @@ def _stream_with_finish(detector: KimiK3Detector, chunks: list[str]) -> tuple[st
     reasoning, content = _stream(detector, chunks)
     result = detector.finish()
     return reasoning + result.reasoning_text, content + result.normal_text
+
+
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    [
+        ('{"x":"', '<tag>"}'),
+        ('{"x":"abc\\', '"<tag>"}'),
+        ('{"x":"q', RESPONSE_CLOSE + '"}'),
+    ],
+)
+def test_partial_json_string_preserves_literal_markers(prefix, suffix):
+    end, in_string, escaped = scan_kimi_k3_json_text(prefix)
+    assert end == len(prefix)
+    detector = KimiK3Detector(json_answer=True, json_prefix_state=(in_string, escaped))
+    assert _stream_with_finish(detector, list(suffix + RESPONSE_CLOSE)) == ("", suffix)
 
 
 @pytest.mark.parametrize("stream_reasoning", [False, True])

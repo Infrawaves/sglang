@@ -66,6 +66,10 @@ class BaseGrammarObject:
     def maybe_init_reasoning(self, reasoning: bool):
         pass
 
+    def accept_prefix(self, prefix: str) -> bool:
+        """Consume prompt text without counting it as generated tokens."""
+        return False
+
     def accept_token(self, token: int) -> None:
         """
         Accept a token in the grammar.

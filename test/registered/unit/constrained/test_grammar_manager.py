@@ -35,6 +35,10 @@ from sglang.srt.constrained.reasoner_grammar_backend import (
 )
 from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.function_call.kimik3_format import RESPONSE_CLOSE
+from sglang.srt.function_call.kimik3_structural_tag import (
+    get_kimik3_json_response_structural_tag,
+)
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_MODEL_END_SAMPLING,
@@ -114,6 +118,7 @@ def _make_req(
     req.sampling_params.ebnf = ebnf
     req.sampling_params.ebnf_full_assistant = False
     req.sampling_params.structural_tag = structural_tag
+    req.sampling_params.json_schema_prefix = None
     req.sampling_params.custom_params = custom_params
     req.require_reasoning = False
     req.grammar = None
@@ -557,6 +562,73 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
         mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.01
         mgr.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = 3
         return mgr
+
+    def test_kimi_json_prefix_cache_isolation(self):
+        mgr = self._make_mgr()
+        info = TokenizerInfo(
+            [chr(i) for i in range(128)] + ["<eos>"], stop_token_ids=[128]
+        )
+        tokenizer = SimpleNamespace(init_xgrammar=lambda: (info, None))
+        backend = XGrammarGrammarBackend(tokenizer, 129)
+        self.addCleanup(backend.executor.shutdown)
+        mgr.grammar_backend = backend
+        backend.max_cache_size = 1
+        tag = get_kimik3_json_response_structural_tag(
+            {
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "required": ["count"],
+                "additionalProperties": False,
+            }
+        ).model_dump_json(by_alias=True)
+
+        def start(prefix):
+            req = _make_req(structural_tag=tag)
+            req.sampling_params.json_schema_prefix = prefix
+            cold = not backend.cache
+            self.assertEqual(mgr.process_req_with_grammar(req), cold)
+            if cold:
+                req.grammar.result(timeout=10)
+                self.assertEqual(mgr.get_ready_grammar_requests(), [req])
+            return req
+
+        for prefix, suffix in (
+            ('{"count":', "3}"),
+            ('{"bad":', None),
+            ('{"co', 'unt":3}'),
+            (None, '{"count":3}'),
+        ):
+            with self.subTest(prefix=prefix):
+                req = start(prefix)
+                if suffix is None:
+                    req.set_finish_with_abort.assert_called_once()
+                    continue
+                req.set_finish_with_abort.assert_not_called()
+                grammar = req.grammar
+                self.assertIsNone(grammar.current_token)
+                self.assertEqual(grammar.accepted_tokens, [])
+                grammar.accept_token(ord(suffix[0]))
+                grammar.rollback(1)
+                for char in suffix + RESPONSE_CLOSE:
+                    grammar.accept_token(ord(char))
+                grammar.accept_token(128)
+                self.assertTrue(grammar.is_terminated())
+
+        for invalid in ('"3"}', '3,"x":1}', '{"count":3}'):
+            grammar = start('{"count":').grammar
+            self.assertFalse(grammar.matcher.accept_string(invalid))
+
+    def test_prefix_with_reasoner_wrapper(self):
+        mgr = self._make_mgr()
+        inner = MagicMock(spec=BaseGrammarObject)
+        wrapper = ReasonerGrammarObject(grammar=inner, think_end_ids=[7])
+        wrapper.maybe_init_reasoning(False)
+        req = _make_req(structural_tag="tag")
+        req.sampling_params.json_schema_prefix = '{"count":'
+        req.grammar = wrapper
+        mgr._configure_request_grammar(req)
+        inner.accept_prefix.assert_called_once_with('{"count":')
+        req.set_finish_with_abort.assert_not_called()
 
     def test_ready_future_returns_req(self):
         mgr = self._make_mgr()

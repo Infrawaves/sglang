@@ -181,6 +181,13 @@ class ReasonerGrammarObject(BaseGrammarObject):
             elif self.tokens_after_end > 0:
                 self.tokens_after_end -= 1
 
+    def accept_prefix(self, prefix: str) -> bool:
+        return (
+            self._is_generation()
+            and self.grammar is not None
+            and self.grammar.accept_prefix(prefix)
+        )
+
     def accept_token(self, token: int):
         # Track the last accepted token on the wrapper itself (mirroring
         # XGrammarGrammar.accept_token). Disaggregation's process_prebuilt uses

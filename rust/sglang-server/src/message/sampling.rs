@@ -262,6 +262,9 @@ pub struct SamplingParams {
     /// strip that wrapper from its own grammar, so it is a pipeline output only.
     #[serde(skip_deserializing)]
     pub ebnf_full_assistant: bool,
+    /// Answer text already present in a continued K3 JSON response.
+    #[serde(skip_deserializing)]
+    pub json_schema_prefix: Option<String>,
 }
 
 impl Default for SamplingParams {
@@ -304,6 +307,7 @@ impl Default for SamplingParams {
             stop_regex_max_len: 0,
             is_normalized: false,
             ebnf_full_assistant: false,
+            json_schema_prefix: None,
         }
     }
 }
@@ -762,6 +766,7 @@ mod tests {
         "stop_regex_max_len",
         "is_normalized",
         "ebnf_full_assistant",
+        "json_schema_prefix",
     ];
 
     /// Every field reaches the wire, at the position Python expects.
@@ -840,6 +845,7 @@ mod tests {
         assert!(arr[at("stop_strs")].is_array());
         assert_eq!(arr[at("is_normalized")].as_bool(), Some(false));
         assert_eq!(arr[at("ebnf_full_assistant")].as_bool(), Some(false));
+        assert!(arr[at("json_schema_prefix")].is_nil());
     }
 
     #[test]

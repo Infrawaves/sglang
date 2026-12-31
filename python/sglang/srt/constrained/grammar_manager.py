@@ -132,7 +132,15 @@ class GrammarManager:
         thinking_budget = custom_params.get("thinking_budget")
         return thinking_budget if isinstance(thinking_budget, int) else None
 
-    def _apply_request_reasoning_config(self, req: Req) -> None:
+    def _configure_request_grammar(self, req: Req) -> None:
+        # Both cache paths reach here with a private matcher. Keep the cached
+        # grammar pristine even when a request has an incompatible prefix.
+        prefix = req.sampling_params.json_schema_prefix
+        if prefix and not req.grammar.accept_prefix(prefix):
+            req.set_finish_with_abort(
+                "Assistant prefix is incompatible with the strict JSON schema."
+            )
+            return
         if not isinstance(req.grammar, ReasonerGrammarObject):
             return
         think_end_ids = get_request_reasoning_end_token_ids(
@@ -200,14 +208,14 @@ class GrammarManager:
                         )
                         req.set_finish_with_abort(error_msg)
                     else:
-                        self._apply_request_reasoning_config(req)
+                        self._configure_request_grammar(req)
         elif self._enable_strict_thinking:
             grammar_obj = self.grammar_backend.init_strict_reasoning_grammar(
                 req.require_reasoning
             )
             if grammar_obj is not None:
                 req.grammar = grammar_obj
-                self._apply_request_reasoning_config(req)
+                self._configure_request_grammar(req)
 
         if add_to_grammar_queue:
             self.grammar_queue.join([req])
@@ -320,10 +328,11 @@ class GrammarManager:
                 req.grammar = InvalidGrammarObject(f"Grammar compilation failed: {e}")
             if self.grammar_backend.max_cache_size != 0:
                 self.grammar_backend.set_cache(req.grammar_key, req.grammar.copy())
-            self._apply_request_reasoning_config(req)
             if isinstance(req.grammar, InvalidGrammarObject):
                 error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
                 req.set_finish_with_abort(error_msg)
+            else:
+                self._configure_request_grammar(req)
 
         # Return failed requests
         for i in sorted(synced_failed_req_idxs):

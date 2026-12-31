@@ -95,6 +95,9 @@ class XGrammarGrammar(BaseGrammarObject):
         self.key_string = key_string
         self.grammar_stats = grammar_stats
 
+    def accept_prefix(self, prefix: str) -> bool:
+        return self.matcher.accept_string(prefix)
+
     def accept_token(self, token: int):
         if not self.is_terminated():
             self.current_token = token
