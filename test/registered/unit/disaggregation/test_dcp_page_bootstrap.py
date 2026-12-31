@@ -101,7 +101,8 @@ class _RouteRequest:
 
 class TestBootstrapDcpPageSupport(CustomTestCase):
     def _make_server(self, *, dp_size=1, tp_size=1):
-        server = object.__new__(CommonKVBootstrapServer)
+        with patch.object(CommonKVBootstrapServer, "run"):
+            server = CommonKVBootstrapServer("127.0.0.1", 0)
         server.attn_tp_size = tp_size
         server.attn_cp_size = 1
         server.dp_size = dp_size
@@ -148,6 +149,27 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             "target_pp_rank": "-1",
         }
 
+    def test_hicache_write_namespace_requires_consensus_and_opt_in(self):
+        for peer in ("same", "different", None):
+            with self.subTest(peer=peer):
+                server = self._make_server(tp_size=2)
+                for rank, namespace in enumerate(("same", peer)):
+                    data = self._registration(tp_rank=rank)
+                    if namespace:
+                        data["hicache_write_namespace"] = namespace
+                    asyncio.run(server._handle_route_put(_RouteRequest(data=data)))
+                query = self._static_query()
+                legacy = asyncio.run(
+                    server._handle_route_get(_RouteRequest(query=query))
+                )
+                self.assertNotIn("hicache_write_namespace", json.loads(legacy.text))
+                query["include_hicache_write_namespace"] = "1"
+                info = asyncio.run(server._handle_route_get(_RouteRequest(query=query)))
+                self.assertEqual(
+                    json.loads(info.text)["hicache_write_namespace"],
+                    "same" if peer == "same" else None,
+                )
+
     def test_route_only_returns_page_support_when_requested(self):
         """Preserve the legacy response schema unless page support is requested."""
         legacy_info = {
@@ -159,6 +181,8 @@ class TestBootstrapDcpPageSupport(CustomTestCase):
             "kv_cache_dtype": "auto",
             "follow_bootstrap_room": True,
             "enable_dsa_cache_layer_split": False,
+            "enable_kv_cache_sharding": False,
+            "stores_to_linker": False,
             "prefill_http_port": None,
             "decode_allocation_policy": "early",
             "target_tp_rank": None,

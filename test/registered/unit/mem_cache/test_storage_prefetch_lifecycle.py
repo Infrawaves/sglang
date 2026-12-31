@@ -1649,7 +1649,7 @@ class TestBufferOnlyKDANodeAggregation(CustomTestCase):
         cache.buffer_pipeline = SimpleNamespace(
             release_staged_hold=lambda req: False,
             pop_prefix_ctx=lambda req: None,
-            release_anchor_lock=lambda req: None,
+            release_prefetch_anchor=lambda req: None,
             pending_hit_allocs=[],
         )
         cache._storage_prefetch_wait = {}

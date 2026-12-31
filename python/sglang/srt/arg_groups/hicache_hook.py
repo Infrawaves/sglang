@@ -605,10 +605,17 @@ def validate_hicache_host_memory_mode(server_args: Any):
             "--hicache-write-policy write_back to write_through"
         )
     if cfg.disaggregation_mode == "decode":
-        raise ValueError(
-            "--hicache-host-memory-mode buffer_only is not supported on "
-            "decode instances: the decode-side prefetch and offload paths "
-            "bypass the buffer-mode pipeline, fetching without its prefix "
-            "context and never consuming its staged holds. Prefill "
-            "instances share the standard scheduler path and are supported."
-        )
+        if not (
+            cfg.enable_hierarchical_cache
+            and cfg.disaggregation_decode_enable_radix_cache
+            and not cfg.disable_radix_cache
+        ):
+            raise ValueError(
+                "Decode buffer_only requires --enable-hierarchical-cache "
+                "and --disaggregation-decode-enable-radix-cache."
+            )
+        if cfg.pp_size > 1 or cfg.disaggregation_decode_enable_offload_kvcache:
+            raise ValueError(
+                "Decode buffer_only requires --pp-size 1 and cannot share "
+                "the separate decode KV offload path."
+            )

@@ -104,7 +104,14 @@ class Memory(msgspec.Struct):
     hicache_host_memory_mode: A[
         str,
         Arg(
-            help="Whether host memory is a persistent HiCache tier (cache) or a transient staging buffer between GPU and the storage backend (buffer_only). buffer_only requires --hicache-storage-backend.",
+            help=(
+                "Use host memory as a persistent HiCache tier (cache) or as "
+                "transient GPU/storage staging (buffer_only). Buffer-only mode "
+                "requires --hicache-storage-backend. On PD Decode, enable the "
+                "decode radix cache and use a FULL-only tree. Matching Mooncake "
+                "writers with MC_STORE_CLUSTER_ID set delegate complete prompt "
+                "pages to write-through Prefill."
+            ),
             choices=["cache", "buffer_only"],
         ),
     ] = "cache"

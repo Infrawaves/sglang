@@ -3115,6 +3115,26 @@ class TestHiCacheArgs(CustomTestCase):
             with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override(backend):
                 handle_hicache(args)
 
+    def test_decode_buffer_only_requires_decode_radix(self):
+        common = dict(
+            enable_hierarchical_cache=True,
+            hicache_host_memory_mode="buffer_only",
+            hicache_storage_backend="mooncake",
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+        )
+        handle_hicache(self._make_args(**common))
+        for override in (
+            dict(disaggregation_decode_enable_radix_cache=False),
+            dict(disaggregation_decode_enable_offload_kvcache=True),
+            dict(pp_size=2),
+        ):
+            with (
+                self.subTest(override=override),
+                self.assertRaisesRegex(ValueError, "Decode buffer_only"),
+            ):
+                handle_hicache(self._make_args(**(common | override)))
+
     def test_dcp_storage_accepts_buffer_only(self):
         """buffer_only staging budgets logical tokens, so DCP L3 must launch."""
         for dcp_size in (2, 8):

@@ -47,6 +47,8 @@ struct PrefillServerInfo {
     follow_bootstrap_room: bool,
     enable_dsa_cache_layer_split: bool,
     stores_to_linker: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hicache_write_namespace: Option<String>,
     prefill_http_port: Option<i64>,
 }
 
@@ -116,6 +118,7 @@ struct Topology {
     follow_bootstrap_room: Option<bool>,
     enable_dsa_cache_layer_split: Option<bool>,
     stores_to_linker: Option<bool>,
+    hicache_write_namespace: Option<String>,
     prefill_http_port: Option<i64>,
     /// Keyed `(dp_group, attn_cp_rank, attn_tp_rank, pp_rank)` — the flat form
     /// of Python's nested `prefill_port_table` dicts.
@@ -173,6 +176,8 @@ struct Route {
     enable_dsa_cache_layer_split: Option<bool>,
     #[serde(default)]
     stores_to_linker: Option<bool>,
+    #[serde(default)]
+    hicache_write_namespace: Option<String>,
 }
 
 async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
@@ -223,6 +228,11 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             .get_or_insert(body.enable_dsa_cache_layer_split.unwrap_or(false));
         topo.stores_to_linker
             .get_or_insert(body.stores_to_linker.unwrap_or(false));
+        if topo.registered_count == 0 {
+            topo.hicache_write_namespace = body.hicache_write_namespace.clone();
+        } else if topo.hicache_write_namespace != body.hicache_write_namespace {
+            topo.hicache_write_namespace = None;
+        }
         topo.prefill_ranks.insert(
             (dp_group, body.attn_cp_rank, body.attn_tp_rank, body.pp_rank),
             PrefillRankInfo {
@@ -300,6 +310,10 @@ async fn route_get(
             follow_bootstrap_room: topo.follow_bootstrap_room.unwrap_or(true),
             enable_dsa_cache_layer_split: topo.enable_dsa_cache_layer_split.unwrap_or(false),
             stores_to_linker: topo.stores_to_linker.unwrap_or(false),
+            hicache_write_namespace: query
+                .get("include_hicache_write_namespace")
+                .filter(|v| v.as_str() == "1")
+                .and(topo.hicache_write_namespace.clone()),
             prefill_http_port: topo.prefill_http_port,
         })
         .into_response();
@@ -522,7 +536,10 @@ mod tests {
 
         // Register the single rank; rank_port as a STRING (Python coerces
         // with `int(data["rank_port"])`, so the wire tolerates it).
-        let body = put_route(serde_json::json!({"rank_port": "17000"}));
+        let body = put_route(serde_json::json!({
+            "rank_port": "17000",
+            "hicache_write_namespace": "shared"
+        }));
         let (status, text) = request(addr, "PUT", "/route", Some(&body));
         assert_eq!((status, text.as_str()), (200, "OK"));
 
@@ -542,6 +559,12 @@ mod tests {
                 "prefill_http_port": 30000,
             })
         );
+
+        let query = format!("{SENTINEL}&include_hicache_write_namespace=1");
+        let (status, body) = request(addr, "GET", &query, None);
+        assert_eq!(status, 200);
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["hicache_write_namespace"], "shared");
 
         // Per-rank lookup: `PrefillRankInfo` shape, rank_port back as an int.
         let (status, body) = request(

@@ -44,6 +44,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     InsertResult,
     MatchPrefixParams,
+    MatchResult,
+    TreeLock,
 )
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -109,6 +111,8 @@ class _UnifiedBackupIntent(msgspec.Struct):
     snapshot: BufferBackupSnapshot
     pool: PoolName
     keys: list[str]
+    # None requires a stored parent. Zero starts exactly at the PD handoff.
+    delegated_pages: Optional[int] = None
 
 
 class _UnifiedBufferBackupEntry(msgspec.Struct):
@@ -166,6 +170,7 @@ class _OngoingBufferLoadBack(msgspec.Struct):
     device_indices: torch.Tensor
     load_transfers: list[PoolTransfer]
     load_contexts: list[BufferLoadBackContext]
+    decode_lock: TreeLock | None = None
 
 
 class _AnchorLock(msgspec.Struct):
@@ -173,6 +178,7 @@ class _AnchorLock(msgspec.Struct):
 
     node_id: NodeId
     tokens: int
+    decode_owned: bool = False
 
 
 def validate_buffer_only_stack(
@@ -328,6 +334,7 @@ class BufferModePipeline:
     _mamba_request_end_only: bool = False
     _insert_is_request_end: Optional[bool] = None
     _insert_key_len: int = 0
+    _skip_prefix_len: int = 0
 
     def _should_backup_mamba(self, node_id: NodeId) -> bool:
         if self._insert_is_request_end is None:
@@ -629,7 +636,7 @@ class BufferModePipeline:
         return (pool != PoolName.KV, pool.value)
 
     def _write_intents(
-        self, snapshot: BufferBackupSnapshot
+        self, snapshot: BufferBackupSnapshot, delegated_pages: Optional[int] = None
     ) -> list[tuple[PoolName, list[str]]]:
         """(pool, keys) of the pools not believed stored or in flight; a
         sidecar riding a covered pool drives that pool too."""
@@ -638,6 +645,10 @@ class BufferModePipeline:
             spec.pool_name: spec.indices_from_pool
             for spec in self._cache.sidecar_pool_specs
         }
+        if delegated_pages:
+            for pool in pool_keys:
+                if sidecars.get(pool, pool) == PoolName.KV:
+                    pool_keys[pool] = pool_keys[pool][delegated_pages:]
         intents: list[tuple[PoolName, list[str]]] = []
         for pool in sorted(pool_keys, key=self._pool_order):
             keys = pool_keys[pool]
@@ -694,18 +705,24 @@ class BufferModePipeline:
             self._queued_span_refs[span] = refs - 1
 
     def begin_insert_walk(
-        self, *, is_request_end: Optional[bool] = None, key_len: int = 0
+        self,
+        *,
+        is_request_end: Optional[bool] = None,
+        key_len: int = 0,
+        skip_prefix_len: int = 0,
     ) -> None:
         """Admit each node once per insert walk: the trigger chains every
         unbacked ancestor, so a depth-d path is presented d(d+1)/2 times."""
         self._walk_admitted = set()
         self._insert_is_request_end = is_request_end
         self._insert_key_len = key_len
+        self._skip_prefix_len = skip_prefix_len
 
     def on_insert_complete(self, result: InsertResult) -> None:
         """Retry a formerly intermediate checkpoint when it becomes an endpoint."""
         if (
             not self._mamba_request_end_only
+            or self._skip_prefix_len
             or self._insert_is_request_end is not True
             or result.rotation_tail_declined
         ):
@@ -719,14 +736,43 @@ class BufferModePipeline:
             self.enqueue_backup_intent(node_id)
 
     def end_insert_walk(self) -> None:
+        self._skip_prefix_len = 0
         self._walk_admitted = None
         self._insert_is_request_end = None
         self._insert_key_len = 0
 
-    def enqueue_backup_intent(self, node_id: NodeId) -> None:
+    def enqueue_backup_chain(self, node_ids: list[NodeId]) -> None:
+        if not self._skip_prefix_len or not node_ids:
+            for node_id in node_ids:
+                self.enqueue_backup_intent(node_id)
+            return
+
+        # BackupKV lists consecutive ancestors, parent first. Walk once before
+        # copying any token ids, including on a cold Decode with a long prompt.
+        (path,) = self._cache.tree_core.collect_path_info([node_ids[-1]])
+        for node_id, span in zip(node_ids, path[-len(node_ids) :], strict=True):
+            assert span.node_id == node_id
+            if span.path_end <= self._skip_prefix_len:
+                continue
+            delegated_pages = None
+            if span.path_start <= self._skip_prefix_len:
+                delegated_pages = (
+                    self._skip_prefix_len - span.path_start
+                ) // self._cache.page_size
+            self.enqueue_backup_intent(node_id, delegated_pages)
+
+    def enqueue_backup_intent(
+        self, node_id: NodeId, delegated_pages: Optional[int] = None
+    ) -> None:
         """Queue one intent per pool with something to write; rejected intents
         are counted and the node re-triggers on a later hit."""
         if not self._cache.enable_storage:
+            return
+        cc = self._cache.cache_controller
+        if (
+            cc.storage_backend_type == "mooncake"
+            and cc.storage_backend.decode_read_only
+        ):
             return
         admitted = self._walk_admitted
         if admitted is not None:
@@ -738,11 +784,11 @@ class BufferModePipeline:
         )
         if snapshot is None:
             return
-        intents = self._write_intents(snapshot)
+        intents = self._write_intents(snapshot, delegated_pages)
         if not intents:
             return
         pending = self.inflight_backup_pools.get(node_id, set())
-        parent_covered = self._backup_parent_covered(
+        parent_covered = delegated_pages is not None or self._backup_parent_covered(
             BufferBackupState(
                 parent_node_id=snapshot.parent_node_id,
                 parent_is_root=snapshot.parent_is_root,
@@ -788,7 +834,12 @@ class BufferModePipeline:
             if not parent_covered or self._backup_oversize(*self._sizing(pool, keys)):
                 self._log_backup_dropped(intent_tokens)
                 continue
-            intent = _UnifiedBackupIntent(snapshot=snapshot, pool=pool, keys=list(keys))
+            intent = _UnifiedBackupIntent(
+                snapshot=snapshot,
+                pool=pool,
+                keys=list(keys),
+                delegated_pages=delegated_pages,
+            )
             self.pending_write_queue.append(intent)
             self.inflight_backup_pools.setdefault(node_id, set()).add(pool)
             self._retain_queued_span(intent)
@@ -902,7 +953,13 @@ class BufferModePipeline:
             if pieces is None:
                 swept_tokens += len(intent.keys) * page_size
                 continue
+            # A finish insert can split the prompt off before D2H launches.
+            remaining = intent.delegated_pages
             for piece in pieces:
+                if remaining is not None and remaining >= len(piece.hash_values):
+                    remaining -= len(piece.hash_values)
+                    continue
+                delegated_pages, remaining = remaining, None
                 key = (piece.node_id, intent.pool)
                 if key in survivors:
                     continue
@@ -911,7 +968,9 @@ class BufferModePipeline:
                     and key not in queued
                 ):
                     continue  # staged or awaiting its storage ack
-                keys = dict(self._write_intents(piece)).get(intent.pool)
+                keys = dict(self._write_intents(piece, delegated_pages)).get(
+                    intent.pool
+                )
                 if not keys:
                     continue  # covered since admission
                 if intent.pool == PoolName.MAMBA and self._mamba_request_end_only:
@@ -920,7 +979,10 @@ class BufferModePipeline:
                     if any(key not in intent.keys for key in keys):
                         continue
                 repaired = _UnifiedBackupIntent(
-                    snapshot=piece, pool=intent.pool, keys=list(keys)
+                    snapshot=piece,
+                    pool=intent.pool,
+                    keys=list(keys),
+                    delegated_pages=delegated_pages,
                 )
                 survivors[key] = repaired
                 states[piece.node_id] = BufferBackupState(
@@ -962,7 +1024,9 @@ class BufferModePipeline:
             node_id = snapshot.node_id
             state = states[node_id]
             intent_tokens = len(intent.keys) * self._cache.page_size
-            if not self._backup_parent_covered(state, node_id):
+            if intent.delegated_pages is None and not self._backup_parent_covered(
+                state, node_id
+            ):
                 # Cascade a dropped parent down the chain rather than creating
                 # a permanent storage hole.
                 self._drop_queue_head(intent_tokens, dropped=True)
@@ -1082,6 +1146,10 @@ class BufferModePipeline:
         transfers: list[PoolTransfer] = []
         if intent.pool == PoolName.KV:
             keys = hash_values if kv_keys is None else kv_keys
+            if intent.delegated_pages:
+                skip = intent.delegated_pages
+                keys = keys[skip:]
+                device_value = device_value[skip * self._cache.page_size :]
             if not keys or len(device_value) == 0:
                 return None
             comp_xfers = {}
@@ -1206,6 +1274,13 @@ class BufferModePipeline:
             list(entry.keys_by_pool[PoolName.KV]) if intent.pool == PoolName.KV else []
         )
         prefix_keys = snapshot.prefix_keys
+        tokens = snapshot.key.token_ids
+        if intent.delegated_pages:
+            skip = intent.delegated_pages
+            prefix_keys = self._cache.cache_controller.extend_storage_prefix(
+                prefix_keys, snapshot.hash_values[:skip]
+            )
+            tokens = tokens[skip * self._cache.page_size :]
         if intent.pool in (PoolName.SWA, PoolName.AUXILIARY_SWA):
             keys = entry.keys_by_pool[intent.pool]
             skipped_pages = len(snapshot.hash_values) - len(keys)
@@ -1216,7 +1291,7 @@ class BufferModePipeline:
                 )
         operation_id = self._cache.cache_controller.write_storage(
             entry.host_indices,
-            snapshot.key.token_ids,
+            tokens,
             hash_value,
             prefix_keys,
             extra_pools=storage_xfers or None,
@@ -1353,9 +1428,7 @@ class BufferModePipeline:
     def _defer_prefetch_for_host_capacity(
         self, request: CacheRequestHandle, tokens: int
     ) -> bool:
-        # Parked ops hold no pin: release and re-take at the next attempt,
-        # which is also how a moved anchor gets noticed.
-        self.release_anchor_lock(request)
+        self.release_prefetch_anchor(request)
         self._cache._log_storage_prefetch_deferred(tokens, "host_capacity")
         return False
 
@@ -1400,11 +1473,13 @@ class BufferModePipeline:
         (fits, but the budget is taken; the caller parks), "anchor_lost"
         (splice base gone -- the caller re-plans), or "unservable" (resident
         prefix is unreadable -- the caller recomputes)."""
-        assert request not in self.anchor_locks, (
-            f"prefetch anchor already locked: {request.rid}"
-        )
         prefix_tokens, extra_key, cache_salt = self._prefetch_prefix_ctx[request]
         matched_len = len(prefix_tokens)
+        held = self.anchor_locks.get(request)
+        if held is not None:
+            # A parked Decode read has already trimmed this pinned head.
+            assert held.decode_owned, f"prefetch anchor already locked: {request.rid}"
+            return "locked", matched_len
         assert matched_len + remaining_full_tokens > 0, (
             f"empty prefetch span: {request.rid}"
         )
@@ -1453,6 +1528,24 @@ class BufferModePipeline:
         )
         self.anchor_locked_tokens_ += anchor_tokens
         return "locked", matched_full
+
+    def retain_decode_prefix(
+        self, request: CacheRequestHandle, storage_start: int, matched_len: int
+    ) -> int:
+        """Return the prefix Decode can safely omit from the storage read."""
+        lock = self.anchor_locks.get(request)
+        if lock is None:
+            # The request itself still pins the original L1 match.
+            return storage_start
+        if matched_len > storage_start:
+            lock.decode_owned = True
+        return matched_len
+
+    def release_prefetch_anchor(self, request: CacheRequestHandle) -> None:
+        """Keep pages omitted from both PD and L3 until Decode takes over."""
+        lock = self.anchor_locks.get(request)
+        if lock is not None and not lock.decode_owned:
+            self.release_anchor_lock(request)
 
     def release_anchor_lock(self, request: CacheRequestHandle) -> None:
         """Drop a staged prefetch's anchor lock (idempotent; called at every
@@ -1780,6 +1873,52 @@ class BufferModePipeline:
         req.staged_prefetch_plan = None
         req.storage_kv_end_hint = None
 
+    def init_decode_load_back(
+        self, req: Req, rematch: MatchResult, promised: int
+    ) -> Optional[tuple[int, NodeId]]:
+        """Restore only the promised gap. The PD suffix already owns its slots."""
+        cache = self._cache
+        request = req.cache_request_handle
+        matched = rematch.device_prefix_len
+        node = rematch.last_device_node
+        # The storage read has ended even if a sibling covered the entire span.
+        # Buffer mode credits hits separately at the H2D ack.
+        cache.finish_storage_prefetch_admission(request, 0, None)
+        f = self.staged_prefetches.get(request)
+        if matched >= promised:
+            # The transfer queue releases the hold after taking its restore lock.
+            return 0, node
+        if (
+            f is None
+            or f.matched_len + f.num_tokens != promised
+            or matched < f.matched_len
+        ):
+            # A short read cannot be repaired by computing on Decode.
+            self.release_staged_hold(request, reason="short_read")
+            return 0, node
+        assert (f.extra_key, f.cache_salt) == (req.extra_key, req.cache_salt)
+        key = RadixKey(
+            f.key_tokens,
+            extra_key=f.extra_key,
+            is_bigram=cache.tree_core.is_eagle,
+            cache_salt=f.cache_salt,
+        )
+        plan = self._build_staged_prefetch_plan(f, key, matched)
+        assert plan is not None and len(key) == promised
+        # A sibling may have extended the path past the original request lock.
+        lock = cache.lock(node)
+        try:
+            return self._load_staged(
+                req,
+                f,
+                plan,
+                cache.path_device_indices(node)[:matched],
+                promised - matched,
+                from_decode=True,
+            )
+        finally:
+            cache.unlock(lock)
+
     def init_load_back(
         self, params: InitLoadBackParams
     ) -> Optional[tuple[int, NodeId]]:
@@ -1794,7 +1933,6 @@ class BufferModePipeline:
         destinations queued for H2D; freeing them during dedup would let the
         pending copy overwrite reused slots. Free redundant auxiliary
         destinations only after the transfer ack."""
-        cache = self._cache
         req = params.req
         assert req is not None
         request = req.cache_request_handle
@@ -1817,9 +1955,24 @@ class BufferModePipeline:
             plan.mamba_slots,
         ), f"staged load-back budget changed for {req.rid}"
 
+        assert req.prefix_len == plan.device_prefix_len
+        return self._load_staged(
+            req, f, plan, self._cache.prefix_device_indices(req), req.storage_hit_length
+        )
+
+    def _load_staged(
+        self,
+        req: Req,
+        f: _StagedPrefetch,
+        plan: StagedPrefetchPlan,
+        prefix_indices: torch.Tensor,
+        credited_tokens: int,
+        *,
+        from_decode: bool = False,
+    ) -> Optional[tuple[int, NodeId]]:
+        cache = self._cache
+        request = req.cache_request_handle
         splice_base = plan.device_prefix_len
-        assert req.prefix_len == splice_base
-        prefix_indices = self._cache.prefix_device_indices(req)
         trim_tokens = splice_base - f.matched_len
         assert trim_tokens % cache.page_size == 0, (
             f"staged splice trim not page-aligned req={req.rid}: "
@@ -1867,9 +2020,7 @@ class BufferModePipeline:
         del self.staged_prefetches[request]
         self._staged_admission_defers.pop(request, None)
         req.staged_prefetch_plan = None
-        cache._settle_storage_prefetch_hit(
-            request, credited_tokens=req.storage_hit_length
-        )
+        cache._settle_storage_prefetch_hit(request, credited_tokens=credited_tokens)
 
         full_indices = torch.cat([prefix_indices, device_indices])
         for component in self._swa_components():
@@ -1907,14 +2058,12 @@ class BufferModePipeline:
             component.restore_buffer_mapping(torch.cat(full_parts), window_dev)
 
         insert_result = self._insert_loaded_prefix(
-            state, req, plan, prefix_indices=prefix_indices
+            state, req, plan, prefix_indices=prefix_indices, from_decode=from_decode
         )
-        self.ongoing_buffer_load_back[load_back_id] = state
         match = cache.match_prefix(MatchPrefixParams(key=key))
         canonical = cache.path_device_indices(match.last_device_node)[
             splice_base:span_end
         ]
-        self.release_anchor_lock(request)
         owned = match.device_prefix_len >= span_end and torch.equal(
             canonical, device_indices
         )
@@ -1929,6 +2078,11 @@ class BufferModePipeline:
                 f"span_end={span_end} splice_base={splice_base}; "
                 f"in-flight H2D targets freed slots"
             )
+        if from_decode:
+            # PD abort can release the request lock before the local DMA ends.
+            state.decode_lock = cache.lock(match.last_device_node)
+        self.ongoing_buffer_load_back[load_back_id] = state
+        self.release_anchor_lock(request)
         return len(canonical), match.last_device_node
 
     def _ensure_full_capacity(self, load_tokens: int) -> bool:
@@ -2005,9 +2159,8 @@ class BufferModePipeline:
         plan: StagedPrefetchPlan,
         *,
         prefix_indices: torch.Tensor,
+        from_decode: bool = False,
     ) -> InsertResult:
-        # Publish via a plain insert under the admission lock choreography;
-        # the caller's request lock then pins the span (load_back pattern).
         # prev_prefix_len covers the already-device-resident head.
         cache = self._cache
         insert_fields = {}
@@ -2018,6 +2171,8 @@ class BufferModePipeline:
                 key=plan.key,
                 value=torch.cat([prefix_indices, state.device_indices]),
                 prev_prefix_len=plan.device_prefix_len,
+                # Restoring a Decode prefix must not trigger a write-through.
+                inserted_len=len(plan.key) if from_decode else 0,
                 component_evicted_seqlens={
                     ct: window.start for ct, window in plan.windows.items()
                 },
@@ -2031,10 +2186,7 @@ class BufferModePipeline:
         return insert_result
 
     def try_finish_load_back(self, ack_id: int) -> bool:
-        """Fill ack: free the host bounce and return True when the ack id is
-        a buffer-mode load-back. The span was published at admission; the
-        ack never touches the tree (existence beliefs were fed from the
-        storage-fetched pages at staging commit)."""
+        """Release the host bounce and the Decode destination pin at H2D ACK."""
         f = self.ongoing_buffer_load_back.pop(ack_id, None)
         if f is None:
             return False
@@ -2042,6 +2194,8 @@ class BufferModePipeline:
         cc = cache.cache_controller
 
         self._free_completed_load_back_buffers(f)
+        if f.decode_lock is not None:
+            cache.unlock(f.decode_lock)
 
         cc.prefetch_tokens_occupied -= f.occupied_tokens
         logger.info(

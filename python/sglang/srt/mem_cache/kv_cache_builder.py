@@ -304,7 +304,9 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
                 ratio = max(ratio, min_tokens / kv_pool.size)
             fields["hicache_ratio"] = ratio
         else:
-            fields["hicache_ratio"] = 2.0
+            fields["hicache_ratio"] = (
+                1.2 if memory.hicache_host_memory_mode == "buffer_only" else 2.0
+            )
 
     source = "kv_cache_builder.decode_retraction"
     get_context().override(source, **fields)

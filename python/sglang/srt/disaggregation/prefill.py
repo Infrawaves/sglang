@@ -292,6 +292,10 @@ class PrefillBootstrapQueue:
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        if _uses_write_through_cache(self.scheduler.tree_cache):
+            kv_args.hicache_write_namespace = (
+                self.scheduler.tree_cache.pd_write_namespace()
+            )
         kv_args.engine_rank = self.tp_rank
         kv_args.pp_rank = self.pp_rank
         kv_args.system_dp_rank = get_parallel().dp_rank

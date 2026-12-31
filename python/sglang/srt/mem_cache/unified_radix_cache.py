@@ -580,6 +580,13 @@ class UnifiedRadixCache(BasePrefixCache):
             self.kda_l3_stats = KdaL3StatsTracker()
         self.host_memory_mode = get_memory().hicache_host_memory_mode
         if self.host_memory_mode == "buffer_only":
+            if get_disagg().disaggregation_mode == "decode" and set(
+                self.tree_components
+            ) != {ComponentType.FULL}:
+                raise ValueError(
+                    "Decode buffer_only requires a FULL-only radix tree. "
+                    "Use state-free Decode for hybrid Mamba models."
+                )
             supported = {
                 ComponentType.FULL,
                 ComponentType.SWA,
@@ -809,6 +816,23 @@ class UnifiedRadixCache(BasePrefixCache):
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
+    def pd_write_namespace(self) -> Optional[str]:
+        if (
+            not self.enable_storage
+            or self.cache_controller is None
+            or self.cache_controller.storage_backend_type != "mooncake"
+        ):
+            return None
+        namespace = self.cache_controller.storage_backend.pd_write_namespace()
+        if not namespace:
+            return None
+        riders = sorted(
+            spec.pool_name.value
+            for spec in self.sidecar_pool_specs
+            if spec.indices_from_pool == PoolName.KV
+        )
+        return f"{namespace}:{self.page_size}:{int(self.tree_core.is_eagle)}:{','.join(riders)}"
+
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()
 
@@ -838,7 +862,9 @@ class UnifiedRadixCache(BasePrefixCache):
         assert not self.tree_core.has_ongoing_insert(), "re-entrant insert"
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.begin_insert_walk(
-                is_request_end=params.is_request_end, key_len=len(params.key)
+                is_request_end=params.is_request_end,
+                key_len=len(params.key),
+                skip_prefix_len=params.hicache_skip_prefix_len,
             )
         # External linker offloads (BackupKV) issued by this insert carry its session.
         self.insert_session_id = params.session_id
@@ -1666,6 +1692,20 @@ class UnifiedRadixCache(BasePrefixCache):
 
         insert_params.key = radix_key
         insert_params.value = values
+        if (
+            self.buffer_pipeline is not None
+            and get_disagg().disaggregation_mode == "decode"
+            and req.hicache_skip_prefix_len
+        ):
+            # The page spanning prompt and output belongs to Decode.
+            skip = max(0, req.hicache_skip_prefix_len - int(radix_key.is_bigram))
+            insert_params.hicache_skip_prefix_len = min(
+                page_aligned_len, skip - skip % self.page_size
+            )
+            # Avoid emitting a separate ancestor chain for every prompt node.
+            insert_params.inserted_len = max(
+                insert_params.inserted_len, insert_params.hicache_skip_prefix_len
+            )
         reuse_existing_mamba = False
         if self._mamba_host_only_checkpoint():
             mamba = self.components.get(ComponentType.MAMBA)
@@ -2201,8 +2241,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # is ever host-backuped here. Contiguity comes from end-to-end
             # FIFO ordering instead (BackupKV chains are parent-before-child
             # and every pipeline stage drains in order).
-            for node_id in action.node_ids:
-                self.buffer_pipeline.enqueue_backup_intent(node_id)
+            self.buffer_pipeline.enqueue_backup_chain(action.node_ids)
             return 0
         written = 0
         for node_id in action.node_ids:
@@ -2750,6 +2789,15 @@ class UnifiedRadixCache(BasePrefixCache):
             pool_transfers=aux_xfers or None,
         )
         _, storage_hit_count = self.cache_controller._storage_hit_query(operation)
+        if (
+            self.buffer_pipeline is not None
+            and storage_hit_count
+            and not self.cache_controller.can_fit_prefetch_host_buffers(
+                operation, storage_hit_count
+            )
+        ):
+            # Never promise PD a span larger than an empty staging arena.
+            storage_hit_count = 0
         if self.cache_controller.storage_page_group > 1 or any(
             transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
             for transfer in aux_xfers
@@ -3614,7 +3662,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.dec_host_lock_ref(info.anchor_node_id, info.anchor_lock_params)
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.pop_prefix_ctx(request)
-            self.buffer_pipeline.release_anchor_lock(request)
+            self.buffer_pipeline.release_prefetch_anchor(request)
         cc = self.cache_controller
         cc.append_host_mem_release(host_indices=host_indices, extra_pools=extra_pools)
         cc.prefetch_tokens_occupied = max(
@@ -3858,8 +3906,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 # ongoing_prefetch, so wait_complete keeps gating admission.
                 return False
             if buffer_mode:
-                # IO commit pins the splice base; a parked op held no pin, so a
-                # moved or vanished anchor is detected (and recovered) here.
+                # Decode keeps any head already trimmed from a parked read.
                 anchor, full_match_len = self.buffer_pipeline.try_lock_anchor(
                     request, operation.storage_hit_count
                 )
@@ -3887,9 +3934,17 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
                     self.revoke_pending_prefetch(request)
                     return True
-                if self.buffer_pipeline.staged_span_covered(
-                    request, operation.storage_hit_count
-                ):
+                if get_disagg().disaggregation_mode == "decode":
+                    # Decode buffer mode has only FULL pages and their sidecars.
+                    full_match_len = self.buffer_pipeline.retain_decode_prefix(
+                        request, operation.storage_start, full_match_len
+                    )
+                    covered = full_match_len >= operation.storage_start + hit_tokens
+                else:
+                    covered = self.buffer_pipeline.staged_span_covered(
+                        request, hit_tokens
+                    )
+                if covered:
                     # Live tree already covers the span: nothing left to
                     # splice, so skip the storage read.
                     self._prefetch_outcome_stats["declined_device_covered"] += 1
@@ -4066,7 +4121,7 @@ class UnifiedRadixCache(BasePrefixCache):
             drained = 0
             for operation in _drain_queue(cc.ack_backup_queue, n_backup):
                 drained += 1
-                if buffer_mode:
+                if buffer_mode and operation.id not in self.ongoing_backup:
                     # Storage write acked: free the staging.
                     self.buffer_pipeline.finish_storage_write_ack(operation.id)
                 else:

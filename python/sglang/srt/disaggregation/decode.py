@@ -707,6 +707,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        if (
+            self.scheduler.enable_decode_hicache
+            and self.tree_cache.buffer_pipeline is not None
+        ):
+            namespace = self.tree_cache.pd_write_namespace()
+            # All ranks must enqueue identical backup operations, including
+            # when a deployment missed a cluster setting on one host.
+            if self.tree_cache.tp_world_size > 1:
+                namespaces = [None] * self.tree_cache.tp_world_size
+                torch.distributed.all_gather_object(
+                    namespaces, namespace, group=self.tree_cache.tp_group
+                )
+                if any(other != namespace for other in namespaces):
+                    logger.warning(
+                        "Decode HiCache write namespaces disagree; keeping prompt backups"
+                    )
+                    namespace = None
+            kv_args.hicache_write_namespace = namespace
 
         attn_tp_size = get_parallel().attn_tp_size
         kv_args.engine_rank = self.tp_rank % (attn_tp_size)
@@ -1665,6 +1683,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 continue
 
+            prefill_info = getattr(decode_req.kv_receiver, "prefill_info", None)
+            if (
+                self.scheduler.enable_decode_hicache
+                and self.tree_cache.buffer_pipeline is not None
+            ):
+                namespace = self.kv_manager.kv_args.hicache_write_namespace
+                decode_req.req.hicache_skip_prefix_len = (
+                    pre_alloc_fill_len(decode_req.req)
+                    if namespace
+                    and prefill_info is not None
+                    and prefill_info.hicache_write_namespace == namespace
+                    else 0
+                )
+
             if (
                 get_disagg().disaggregation_decode_host_receive_threshold < 1
                 and not decode_req.is_rebootstrap
@@ -1813,7 +1845,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefix_match is not None:
                     total_prefix_len = prefix_match.decode_prefix_len
             # Prefill is responsible for storing this prefix; no persistence ACK is required.
-            prefill_info = getattr(decode_req.kv_receiver, "prefill_info", None)
             decode_req.req.linker_offload_skip_prefix_len = (
                 pre_alloc_fill_len(decode_req.req)
                 if prefill_info is not None and prefill_info.stores_to_linker

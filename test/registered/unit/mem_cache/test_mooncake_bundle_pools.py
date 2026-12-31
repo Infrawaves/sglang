@@ -275,6 +275,24 @@ class TestMooncakeBundlePools(CustomTestCase):
                 ],
             )
 
+    @patch.dict("os.environ", MC_STORE_CLUSTER_ID="test-cluster")
+    def test_pd_namespace_matches_across_dcp_ranks_but_not_distinct_stores(self):
+        def namespace_store(rank):
+            kv = self._mla_host("page_first", 4, rank)
+            return self._store(kv, {}, dcp=4, rank=rank, objects={}, bundle=False)
+
+        p = namespace_store(0)
+        d = namespace_store(3)
+        namespace = p.pd_write_namespace()
+        self.assertTrue(namespace)
+        self.assertEqual(namespace, d.pd_write_namespace())
+        with patch.dict("os.environ", MC_STORE_CLUSTER_ID="other"):
+            self.assertNotEqual(namespace, d.pd_write_namespace())
+        d.config_prefix = "other-model"
+        self.assertNotEqual(namespace, d.pd_write_namespace())
+        d.decode_read_only = True
+        self.assertIsNone(d.pd_write_namespace())
+
     def test_dcp4_bundles_kv_indexer_and_mla_draft_into_one_object(self):
         dcp = 4
         logical = self.PHYS_PAGE * dcp

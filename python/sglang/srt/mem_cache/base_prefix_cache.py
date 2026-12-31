@@ -123,6 +123,8 @@ class InsertParams:
     rotation_base: Optional[int] = None
     # Storage backup context: None keeps direct/manual inserts eligible.
     is_request_end: Optional[bool] = None
+    # Page-aligned radix units delegated to the PD prefill writer.
+    hicache_skip_prefix_len: int = 0
 
     def get_evicted_seqlen(self, component_type: ComponentType) -> int:
         return self.component_evicted_seqlens.get(component_type, 0)

@@ -382,6 +382,12 @@ class HiCacheStorage(ABC):
     It abstracts the underlying storage mechanism, allowing different implementations to be used.
     """
 
+    decode_read_only = False
+
+    def pd_write_namespace(self) -> Optional[str]:
+        """A rank-independent identity for delegating prompt writes to Prefill."""
+        return None
+
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self.mem_pool_host = mem_pool_host
@@ -626,6 +632,10 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
     _random_delay_limit: float
     _failure_prob: float
     _thread_local = threading.local()
+
+    @property
+    def decode_read_only(self):
+        return self._backend.decode_read_only
 
     def __init__(
         self,

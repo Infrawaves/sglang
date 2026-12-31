@@ -72,8 +72,7 @@ class DecodeHiCachePreallocMixin:
     ) -> DecodePrefixMatch:
         """Convert a ``match_kv_cache`` result into ``DecodePrefixMatch``.
 
-        Performs the optional L3 storage hit length query when decode-side
-        HiCache is enabled and the last host node is backed up.
+        Buffer-only reads continue from the device anchor without a resident L2.
         """
         prefix_indices = self.tree_cache.prefix_device_indices(req)
         l1_prefix_len = len(prefix_indices)
@@ -82,20 +81,25 @@ class DecodeHiCachePreallocMixin:
         l3_storage_hit_length = 0
         last_host_node = None
         if self.scheduler.enable_decode_hicache and self.tree_cache.enable_storage:
-            last_host_node = result.last_host_node
-            if self.tree_cache.is_backuped(last_host_node) or self.tree_cache.is_root(
-                last_host_node
+            buffered = self.tree_cache.buffer_pipeline is not None
+            last_host_node = (
+                result.last_device_node if buffered else result.last_host_node
+            )
+            matched_len = l1_prefix_len + l2_host_hit_length
+            last_hash = self.tree_cache.get_last_hash_value(last_host_node)
+            # Only an empty prefix may start a new storage hash chain.
+            if matched_len == 0 or (
+                last_hash is not None
+                and (buffered or self.tree_cache.is_backuped(last_host_node))
             ):
-                matched_len = l1_prefix_len + l2_host_hit_length
                 suffix_tokens = req.origin_input_ids[matched_len:max_prefix_len]
-                last_hash = self.tree_cache.get_last_hash_value(last_host_node)
                 prefix_keys = (
                     self.tree_cache.get_prefix_hash_values(last_host_node)
                     if self.tree_cache.hicache_storage_pass_prefix_keys
                     else None
                 )
                 l3_storage_hit_length = self.tree_cache.query_storage_hit_length(
-                    result.last_host_node,
+                    last_host_node,
                     suffix_tokens,
                     last_hash,
                     prefix_keys,
@@ -108,9 +112,7 @@ class DecodeHiCachePreallocMixin:
             l2_host_hit_length=l2_host_hit_length,
             l3_storage_hit_length=l3_storage_hit_length,
             last_device_node=result.last_device_node,
-            last_host_node=(
-                result.last_host_node if l3_storage_hit_length > 0 else None
-            ),
+            last_host_node=last_host_node if l3_storage_hit_length > 0 else None,
         )
 
     def _start_hicache_prefetch(
@@ -130,6 +132,9 @@ class DecodeHiCachePreallocMixin:
         try:
             matched_len = prefix_match.l1_prefix_len + prefix_match.l2_host_hit_length
             last_hash = self.tree_cache.get_last_hash_value(prefix_match.last_host_node)
+            if matched_len and last_hash is None:
+                prefix_match.l3_storage_hit_length = 0
+                return
             prefix_keys = (
                 self.tree_cache.get_prefix_hash_values(prefix_match.last_host_node)
                 if self.tree_cache.hicache_storage_pass_prefix_keys
@@ -215,11 +220,16 @@ class DecodeHiCacheTransferMixin:
         """
         pm = dr.prefix_match
 
-        # Wait for L3 -> L2 prefetch to drain (skip when no L3 hit).
         if pm.l3_storage_hit_length > 0:
-            if not self.tree_cache.check_prefetch_progress(dr.req.cache_request_handle):
+            handle = dr.req.cache_request_handle
+            if pm.prefetch_registered:
+                # Prefill skipped these pages. Only the storage ACK can finish the read.
+                if self.tree_cache.has_ongoing_prefetch(handle):
+                    return False
+            elif not self.tree_cache.check_prefetch_progress(handle):
+                # PP tickets require an explicit poll to consume the result.
                 return False
-            self.tree_cache.pop_prefetch_loaded_tokens(dr.req.cache_request_handle)
+            self.tree_cache.pop_prefetch_loaded_tokens(handle)
 
         # The transfer suffix is already allocated: rematch only promised tokens,
         # without overwriting the request's preallocation state or lock receipt.
@@ -238,18 +248,27 @@ class DecodeHiCacheTransferMixin:
                 req=dr.req,
             )
         )
-        owned_node = dr.req.last_node
-        try:
-            dr.req.last_node = rematch.last_device_node
-            loaded_len, restored_node = self.tree_cache.init_load_back(
-                InitLoadBackParams(
-                    best_match_node=rematch.best_match_node,
-                    host_hit_length=rematch.host_hit_length,
-                    req=dr.req,
-                )
+        pipeline = self.tree_cache.buffer_pipeline if pm.l3_storage_hit_length else None
+        if pipeline is not None:
+            loaded = pipeline.init_decode_load_back(
+                dr.req, rematch, pm.decode_prefix_len
             )
-        finally:
-            dr.req.last_node = owned_node
+        else:
+            owned_node = dr.req.last_node
+            try:
+                dr.req.last_node = rematch.last_device_node
+                loaded = self.tree_cache.init_load_back(
+                    InitLoadBackParams(
+                        best_match_node=rematch.best_match_node,
+                        host_hit_length=rematch.host_hit_length,
+                        req=dr.req,
+                    )
+                )
+            finally:
+                dr.req.last_node = owned_node
+        if loaded is None:
+            return False
+        loaded_len, restored_node = loaded
         # Failback: total coverage < required prefix means device alloc likely failed.
         if rematch.device_prefix_len + loaded_len < pm.decode_prefix_len:
             logger.warning(
@@ -271,6 +290,10 @@ class DecodeHiCacheTransferMixin:
             restored_node
         )[pm.l1_prefix_len : pm.decode_prefix_len]
         dr.hicache_restore_lock = self.tree_cache.lock(restored_node)
+        if pipeline is not None and loaded_len == 0:
+            pipeline.release_staged_hold(
+                dr.req.cache_request_handle, reason="device_covered"
+            )
 
         return True
 

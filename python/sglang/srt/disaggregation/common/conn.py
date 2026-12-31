@@ -200,6 +200,8 @@ class PrefillServerInfo:
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
+    # Forwarded only to clients that opt into prompt write delegation.
+    hicache_write_namespace: Optional[str] = None
 
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
@@ -1606,7 +1608,8 @@ class CommonKVManager(BaseKVManager):
                 f"http://{bootstrap_addr}/route?"
                 f"prefill_dp_rank={-1}&prefill_cp_rank={-1}&"
                 f"target_tp_rank={-1}&target_pp_rank={-1}&"
-                "include_dcp_page_support=1&include_dcp_topology=1"
+                "include_dcp_page_support=1&include_dcp_topology=1&"
+                "include_hicache_write_namespace=1"
             )
             response = _get_bootstrap_session(bootstrap_addr).get(
                 url, timeout=_bootstrap_http_timeout()
@@ -1980,6 +1983,7 @@ class CommonKVManager(BaseKVManager):
             "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
             "stores_to_linker": get_memory().enable_unified_cache_external_linker,
+            "hicache_write_namespace": self.kv_args.hicache_write_namespace,
             "supports_dcp_page": (
                 get_disagg().disaggregation_transfer_backend == "mooncake"
                 and self.dcp_size == 1
@@ -3713,6 +3717,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.enable_dsa_cache_layer_split: Optional[bool] = None
         self.enable_kv_cache_sharding: Optional[bool] = None
         self.stores_to_linker: Optional[bool] = None
+        self.hicache_write_namespace: Optional[str] = None
         self.prefill_http_port: Optional[int] = None
         self.decode_allocation_policy = "early"
         self.prefill_port_table: Dict[
@@ -3856,6 +3861,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self.stores_to_linker is None:
             self.stores_to_linker = bool(data.get("stores_to_linker", False))
 
+        namespace = data.get("hicache_write_namespace")
+        if self._registered_count == 0:
+            self.hicache_write_namespace = namespace
+        elif self.hicache_write_namespace != namespace:
+            self.hicache_write_namespace = None
+
         if system_dp_size == 1:
             dp_group = attn_dp_rank
         else:
@@ -3924,6 +3935,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
                 enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
                 stores_to_linker=bool(self.stores_to_linker),
+                hicache_write_namespace=self.hicache_write_namespace,
                 prefill_http_port=self.prefill_http_port,
                 decode_allocation_policy=self.decode_allocation_policy,
                 supports_dcp_page=self.supports_dcp_page,
@@ -3935,6 +3947,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             if info.kv_layout is None:
                 payload.pop("kv_layout")
             # Older decode servers reject unknown PrefillServerInfo fields.
+            if request.query.get("include_hicache_write_namespace") != "1":
+                payload.pop("hicache_write_namespace")
             if request.query.get("include_dcp_page_support") != "1":
                 payload.pop("supports_dcp_page")
             if request.query.get("include_dcp_topology") != "1":

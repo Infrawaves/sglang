@@ -1,5 +1,6 @@
 import contextlib
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -2712,8 +2713,32 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # it is unnecessary to close it manually.
         pass
 
-    # Also guard against unexpected writes outside the unified tree path.
-    decode_read_only = False
+    def pd_write_namespace(self) -> Optional[str]:
+        cluster = os.environ.get("MC_STORE_CLUSTER_ID")
+        if (
+            not cluster
+            or self.decode_read_only
+            or self.storage_page_group != 1
+            or self.should_split_heads
+            or self.pp_size != 1
+            or self.config.standalone_storage
+            or self.storage_config.unified_suffixes is not None
+        ):
+            return None
+        identity = (
+            cluster,
+            self.config.tenant_id,
+            self.config_prefix,
+            self.is_mla_backend,
+            self.storage_config.tp_size,
+            self.storage_config.key_attn_cp_size,
+            self.storage_config.is_rank_replicated,
+            self.draft_node_merge.num_nodes
+            if self.draft_node_merge is not None
+            else None,
+            tuple(pool.value for pool in self.bundled_pools),
+        )
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     def clear(self) -> None:
         if self.decode_read_only:
