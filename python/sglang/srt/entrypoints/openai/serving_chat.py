@@ -469,6 +469,16 @@ def _kimi_k3_text_parts(content: Any) -> list[str]:
     return texts
 
 
+def _kimi_k3_has_strict_json_schema(request: ChatCompletionRequest) -> bool:
+    response_format = request.response_format
+    return (
+        response_format is not None
+        and response_format.type == "json_schema"
+        and response_format.json_schema is not None
+        and response_format.json_schema.strict is not False
+    )
+
+
 def _kimi_k3_partial_opens_response(request: ChatCompletionRequest) -> bool:
     """Whether the rendered partial leaves the response channel open."""
     partial = kimi_k3_partial_message(request)
@@ -681,7 +691,11 @@ class OpenAIServingChat(OpenAIServingBase):
     supports_process_preprocessing = True
     # Private request attrs set during conversion that later stages read
     # (see process_request_preprocessor._replayed_private_attrs).
-    process_preprocessing_private_attrs = ("_kimi_k3_generation_prefix_ids",)
+    process_preprocessing_private_attrs = (
+        "_kimi_k3_generation_prefix_ids",
+        "_response_parser_json_response_format",
+        "_kimi_k3_json_prefix_state",
+    )
     _default_sampling_params_logged = False
     _KIMI_K3_GENERATION_STUB_TOKENS = 3
     # (think, (<|open|>, <|close|>)) token ids, resolved on first use.
@@ -2273,13 +2287,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.chat_template_kwargs,
                 continuing_answer=continuing_answer,
             )
-            response_format = request.response_format
             require_canonical_schema = (
                 self._resolves_kimi_k3_tool_schemas()
-                and response_format is not None
-                and response_format.type == "json_schema"
-                and response_format.json_schema is not None
-                and response_format.json_schema.strict is not False
+                and _kimi_k3_has_strict_json_schema(request)
             )
             partial = kimi_k3_partial_message(request)
             framed_json = self._frame_kimi_k3_json_response(
@@ -3167,7 +3177,12 @@ class OpenAIServingChat(OpenAIServingBase):
             request, tools=tools, is_multimodal=is_multimodal
         )
 
-        if tool_call_stop is not None:
+        # With automatic tools the JSON grammar takes precedence. A tools
+        # closer inside a JSON string is literal data. Leave client stops intact.
+        if tool_call_stop is not None and not (
+            request.tool_choice == "auto"
+            and (output_constrained or _kimi_k3_has_strict_json_schema(request))
+        ):
             if isinstance(result.stop, str):
                 result.stop = [result.stop]
             elif result.stop is None:
