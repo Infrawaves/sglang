@@ -1264,9 +1264,9 @@ class OpenAIServingChat(OpenAIServingBase):
         return self.chat_encoding_spec == "kimi_k3" and bool(request.logprobs)
 
     def _build_sse(self, **kwargs) -> str:
-        """build_sse_content; K3 omits a null logprobs key, others keep null."""
+        """Apply the K3 choice format to every SSE frame, including the end."""
         return build_sse_content(
-            omit_null_logprobs=self.chat_encoding_spec == "kimi_k3", **kwargs
+            kimi_k3_format=self.chat_encoding_spec == "kimi_k3", **kwargs
         )
 
     @staticmethod
@@ -4226,8 +4226,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             created=created,
                             choices=[
                                 ChatCompletionResponseStreamChoice(
-                                    omit_null_logprobs=self.chat_encoding_spec
-                                    == "kimi_k3",
+                                    kimi_k3_format=self.chat_encoding_spec == "kimi_k3",
                                     index=index,
                                     delta=DeltaMessage(
                                         hidden_states=response_hidden_states
@@ -4628,6 +4627,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
             choice_data = ChatCompletionResponseChoice(
+                kimi_k3_format=self.chat_encoding_spec == "kimi_k3",
                 index=idx,
                 message=ChatMessage(
                     role="assistant",
@@ -5693,7 +5693,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 text_internal = internal_content
                 text_logprobs = take_frame_logprobs()
             choice_data = ChatCompletionResponseStreamChoice(
-                omit_null_logprobs=self.chat_encoding_spec == "kimi_k3",
+                kimi_k3_format=self.chat_encoding_spec == "kimi_k3",
                 index=index,
                 delta=DeltaMessage(content=normal_text),
                 logprobs=text_logprobs,
@@ -5806,7 +5806,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         call_logprobs if delta_index == 0 else {"content": []}
                     )
                 choice_data = ChatCompletionResponseStreamChoice(
-                    omit_null_logprobs=self.chat_encoding_spec == "kimi_k3",
+                    kimi_k3_format=self.chat_encoding_spec == "kimi_k3",
                     index=index,
                     delta=DeltaMessage(tool_calls=[tool_call]),
                     logprobs=frame_logprobs,
@@ -5902,7 +5902,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
             choice_data = ChatCompletionResponseStreamChoice(
-                omit_null_logprobs=self.chat_encoding_spec == "kimi_k3",
+                kimi_k3_format=self.chat_encoding_spec == "kimi_k3",
                 index=index,
                 delta=DeltaMessage(tool_calls=[tool_call]),
                 logprobs=(

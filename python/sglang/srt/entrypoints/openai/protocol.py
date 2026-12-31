@@ -1713,10 +1713,13 @@ class ChatCompletionResponseChoice(BaseModel):
     prompt_token_ids: Optional[List[int]] = None
     response_token_ids: Optional[List[int]] = None
     meta_info: Optional[Dict[str, Any]] = None
+    kimi_k3_format: bool = Field(default=False, exclude=True)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
+        if self.kimi_k3_format:
+            data.pop("matched_stop", None)
         if self.hidden_states is None:
             data.pop("hidden_states", None)
         if self.prompt_token_ids is None:
@@ -1791,15 +1794,16 @@ class ChatCompletionResponseStreamChoice(BaseModel):
     ] = None
     matched_stop: Union[None, int, str] = None
     internal_content: Optional[List[Dict[str, Any]]] = None
-    # K3 forbids a null logprobs key: with this set, a frame without a logprobs
-    # object omits the key. Other encodings keep serializing null.
-    omit_null_logprobs: bool = Field(default=False, exclude=True)
+    # Keep tool and hidden-state frames consistent with the msgspec SSE path.
+    kimi_k3_format: bool = Field(default=False, exclude=True)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
-        if self.logprobs is None and self.omit_null_logprobs:
-            data.pop("logprobs", None)
+        if self.kimi_k3_format:
+            data.pop("matched_stop", None)
+            if self.logprobs is None:
+                data.pop("logprobs", None)
         if self.internal_content is None:
             data.pop("internal_content", None)
         if self.delta.tool_calls is None:

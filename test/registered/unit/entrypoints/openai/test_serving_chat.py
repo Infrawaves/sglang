@@ -8556,6 +8556,50 @@ class K3StreamSpecConformanceTestCase(CustomTestCase):
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                     self.assertIs(type(usage[key]), int, key)
 
+    def test_k3_chat_omits_matched_stop(self):
+        for reason, matched in (("stop", 163586), ("stop", "END"), ("length", None)):
+            with self.subTest(reason=reason, matched=matched):
+                event = self._event(
+                    finish={"type": reason, "matched": matched},
+                    weight_version="default",
+                )
+                response = self.chat._build_chat_response(
+                    self._req(stream=False), [event], created=0
+                )
+                (choice,) = response.model_dump()["choices"]
+                self.assertNotIn("matched_stop", choice)
+                self.assertEqual(choice["finish_reason"], reason)
+                self.assertEqual(choice["message"]["content"], "hi")
+
+                frames = self._frames(self._stream([event], self._req()))
+                choices = [c for f in frames for c in f["choices"]]
+                self.assertEqual(choices[-1]["finish_reason"], reason)
+                self.assertEqual(choices[-1]["delta"], {})
+                for choice in choices:
+                    self.assertNotIn("matched_stop", choice)
+
+    def test_k3_tool_calls_omit_matched_stop(self):
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(tools=[{"type": "function", "function": {"name": "python"}}])
+        event = self._event(
+            text="".join(self._TOOL_PIECES),
+            finish={"type": "stop", "matched": TOOLS_CLOSE},
+            weight_version="default",
+        )
+        frames = self._frames(self._stream([copy.deepcopy(event)], req))
+        choices = [c for f in frames for c in f["choices"]]
+        self.assertTrue(any(c["delta"].get("tool_calls") for c in choices))
+        self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
+        for choice in choices:
+            self.assertNotIn("matched_stop", choice)
+
+        response = self.chat._build_chat_response(
+            req.model_copy(update={"stream": False}), [event], created=0
+        )
+        (choice,) = response.model_dump()["choices"]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertNotIn("matched_stop", choice)
+
     def test_end_frame_usage_matches_summary_frame(self):
         """Per-choice end-frame usage and the summary agree."""
         req = self._req(stream_options={"include_usage": True})

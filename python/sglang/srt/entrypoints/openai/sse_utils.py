@@ -31,16 +31,15 @@ class StreamChoice(msgspec.Struct):
 
     Must NOT use omit_defaults: the finish_reason key has to appear on every
     frame. usage is only filled on the end frame; middle frames serialize it as
-    null, which the K3 streaming format allows. logprobs is null on a frame
-    without a logprobs object, except for K3 (``omit_null_logprobs``), which
-    forbids a null logprobs key and omits it instead.
+    null, which the K3 streaming format allows. K3 omits matched_stop and
+    null logprobs without dropping other null fields.
     """
 
     index: int
     delta: StreamDelta
     logprobs: Union[None, dict, msgspec.UnsetType] = None
     finish_reason: Optional[str] = None
-    matched_stop: Union[None, int, str] = None
+    matched_stop: Union[None, int, str, msgspec.UnsetType] = None
     usage: Optional[dict] = None
     internal_content: Union[list[dict], msgspec.UnsetType] = msgspec.UNSET
 
@@ -73,7 +72,7 @@ def build_sse_content(
     usage: Optional[dict] = None,
     internal_content: Optional[list[dict]] = None,
     choice_usage: Optional[dict] = None,
-    omit_null_logprobs: bool = False,
+    kimi_k3_format: bool = False,
 ) -> str:
     """Build an SSE chunk string for content/reasoning updates.
 
@@ -86,9 +85,9 @@ def build_sse_content(
         content: Text content delta
         reasoning_content: Reasoning/thinking content delta
         finish_reason: Finish reason if done
-        logprobs: Log probabilities if requested; None serializes as null,
-            or omits the key with ``omit_null_logprobs`` (K3)
+        logprobs: Log probabilities if requested
         matched_stop: Stop token/string that was matched
+        kimi_k3_format: Omit matched_stop and null logprobs for K3 chat
         usage: Token usage statistics
 
     Returns:
@@ -102,11 +101,9 @@ def build_sse_content(
     choice = StreamChoice(
         index=index,
         delta=delta,
-        logprobs=(
-            msgspec.UNSET if logprobs is None and omit_null_logprobs else logprobs
-        ),
+        logprobs=msgspec.UNSET if kimi_k3_format and logprobs is None else logprobs,
         finish_reason=finish_reason,
-        matched_stop=matched_stop,
+        matched_stop=msgspec.UNSET if kimi_k3_format else matched_stop,
         usage=choice_usage,
         internal_content=internal_content
         if internal_content is not None
