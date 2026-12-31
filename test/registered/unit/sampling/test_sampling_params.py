@@ -355,6 +355,25 @@ class TestSamplingParamsVerify(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "Only one of"):
                     sp.verify(self.VOCAB_SIZE)
 
+    def test_json_schema_prefix_requires_text_and_a_structural_tag(self):
+        for params in (
+            {"json_schema_prefix": "{"},
+            {"json_schema_prefix": 1, "structural_tag": "{}"},
+        ):
+            with (
+                self.subTest(params=params),
+                self.assertRaisesRegex(ValueError, "json_schema_prefix"),
+            ):
+                SamplingParams(**params).verify(self.VOCAB_SIZE)
+
+    def test_json_schema_prefix_msgpack_round_trip(self):
+        params = SamplingParams(structural_tag="{}", json_schema_prefix='{"count":')
+        params.verify(self.VOCAB_SIZE)
+        decoded = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(params), type=SamplingParams
+        )
+        self.assertEqual(decoded.json_schema_prefix, params.json_schema_prefix)
+
     def test_single_grammar_valid(self):
         """Test that each grammar constraint is valid on its own."""
         for grammar, value in self.GRAMMAR_VALUES.items():

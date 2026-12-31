@@ -8351,18 +8351,82 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
                 for output in rejected:
                     self.assertFalse(_is_grammar_accept_string(grammar, output), output)
 
+    def _partial_json_string_request(self, value, *, strict=True, **kwargs):
+        schema = {
+            "type": "object",
+            "properties": {"x": {"type": "string", "enum": [value]}},
+            "required": ["x"],
+            "additionalProperties": False,
+        }
+        spec = {"name": "WithMarker", "schema": schema}
+        if strict is not None:
+            spec["strict"] = strict
+        request = ChatCompletionRequest(
+            model="kimi-k3",
+            messages=[
+                self.USER,
+                {"role": "assistant", "partial": True, "content": '{"x":"'},
+            ],
+            response_format={"type": "json_schema", "json_schema": spec},
+            **kwargs,
+        )
+        if strict is not False:
+            request._kimi_k3_canonical_response_schema = schema
+        return request
+
+    def test_json_answer_with_auto_tools_keeps_literal_tools_close(self):
+        self.tm.process_request_preprocessor = None
+        tool = {"type": "function", "function": {"name": "lookup"}}
+        value = "a" + TOOLS_CLOSE + "b"
+        for strict, choice, stop, expected_stop in (
+            (True, "auto", None, []),
+            (None, "auto", "END", ["END"]),
+            (True, "auto", TOOLS_CLOSE, [TOOLS_CLOSE]),
+            (True, "auto", ["END", TOOLS_CLOSE], ["END", TOOLS_CLOSE]),
+            (False, "auto", "END", ["END", TOOLS_CLOSE]),
+            (True, "required", None, [TOOLS_CLOSE]),
+        ):
+            with self.subTest(strict=strict, choice=choice, stop=stop):
+                request = self._partial_json_string_request(
+                    value, strict=strict, tools=[tool], tool_choice=choice, stop=stop
+                )
+                adapted, _ = self.chat._convert_to_internal_request(
+                    request, self.fastapi_request
+                )
+                params = adapted.sampling_params
+                self.assertEqual(request.stop, stop)
+                stops = params["stop"] or []
+                if isinstance(stops, str):
+                    stops = [stops]
+                self.assertEqual(
+                    [s for s in stops if s in ("END", TOOLS_CLOSE)], expected_stop
+                )
+                if strict is not False and choice == "auto":
+                    grammar = xgr.Grammar.from_structural_tag(params["structural_tag"])
+                    self.assertTrue(
+                        _is_grammar_accept_string(
+                            grammar,
+                            params["json_schema_prefix"]
+                            + value
+                            + '"}'
+                            + RESPONSE_CLOSE,
+                        )
+                    )
+
     def test_json_schema_grammar_with_a_continued_message(self):
-        """A strict schema requires an empty answer prefix. Continued reasoning
-        leaves the answer empty, so the response grammar still applies."""
+        """Only strict continued answers seed the matcher with prompt text."""
         self.tm.process_request_preprocessor = None
         schema = {"type": "object", "properties": {"lat": {"type": "number"}}}
         answer = {"content": '{"lat":'}
         framed = get_kimik3_json_response_structural_tag(
             schema, thinking_mode=True
         ).model_dump(by_alias=True)
+        continued = get_kimik3_json_response_structural_tag(
+            schema, thinking_mode=False
+        ).model_dump(by_alias=True)
         for last, strict, expected in (
-            (answer, {}, HTTPStatus.BAD_REQUEST),
-            (answer, {"strict": True}, HTTPStatus.BAD_REQUEST),
+            (answer, {}, continued),
+            (answer, {"strict": True}, continued),
             (answer, {"strict": False}, None),
             ({"reasoning_content": "Look it up."}, {}, framed),
         ):
@@ -8376,17 +8440,6 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
                         "json_schema": {"name": "point", "schema": schema, **strict},
                     },
                 )
-                if expected == HTTPStatus.BAD_REQUEST:
-                    response = asyncio.run(
-                        self.chat.handle_request(request, self.fastapi_request)
-                    )
-                    self.assertEqual(response.status_code, HTTPStatus.BAD_REQUEST)
-                    message = json.loads(response.body)["error"]["message"]
-                    self.assertIn("remove the assistant answer prefix", message)
-                    self.assertIn(
-                        "set response_format.json_schema.strict to false", message
-                    )
-                    continue
                 if strict.get("strict") is not False:
                     request._kimi_k3_canonical_response_schema = schema
                 adapted, _ = self.chat._convert_to_internal_request(
@@ -8396,11 +8449,159 @@ class KimiK3PartialModeTestCase(unittest.TestCase):
                 self.assertIsNone(params.get("json_schema"))
                 tag = params.get("structural_tag")
                 self.assertEqual(json.loads(tag) if tag is not None else None, expected)
+                self.assertEqual(
+                    params.get("json_schema_prefix"),
+                    answer["content"] if expected is continued else None,
+                )
                 self.assertEqual(adapted.require_reasoning, "reasoning_content" in last)
                 self.assertEqual(
                     get_request_reasoning_in_grammar(params.get("custom_params")),
                     "reasoning_content" in last,
                 )
+
+    def test_strict_json_partial_returns_only_the_suffix(self):
+        self.tm.process_request_preprocessor = None
+        schema = {
+            "type": "object",
+            "properties": {"count": {"type": "integer"}},
+            "required": ["count"],
+            "additionalProperties": False,
+        }
+        for stream, prefix, expected in (
+            (False, '{"count":', "3}"),
+            (True, '{"count":', "3}"),
+            (False, '{"co', 'unt":3}'),
+            (True, '{"co', 'unt":3}'),
+        ):
+            with self.subTest(stream=stream, prefix=prefix):
+                request = ChatCompletionRequest(
+                    model="kimi-k3",
+                    stream=stream,
+                    messages=[
+                        {"role": "user", "content": "Return count 3 as JSON."},
+                        {
+                            "role": "assistant",
+                            "content": prefix,
+                            "reasoning_content": "Return only JSON.",
+                            "partial": True,
+                        },
+                    ],
+                    response_format={
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "Counter",
+                            "strict": True,
+                            "schema": schema,
+                        },
+                    },
+                )
+                request._kimi_k3_canonical_response_schema = schema
+                adapted, _ = self.chat._convert_to_internal_request(
+                    request, self.fastapi_request
+                )
+                self.assertFalse(adapted.require_reasoning)
+                self.assertEqual(adapted.sampling_params["json_schema_prefix"], prefix)
+                event = {
+                    "index": 0,
+                    "text": expected + RESPONSE_CLOSE,
+                    "output_ids": [101, 102],
+                    "meta_info": {
+                        "id": "chatcmpl-k3-counter",
+                        "prompt_tokens": 91,
+                        "completion_tokens": 2,
+                        "cached_tokens": 0,
+                        "finish_reason": {"type": "stop", "matched": None},
+                        "weight_version": "default",
+                    },
+                }
+                if stream:
+
+                    async def generate():
+                        yield event
+
+                    self.tm.generate_request = Mock(return_value=generate())
+
+                    async def collect():
+                        return [
+                            chunk
+                            async for chunk in self.chat._generate_chat_stream(
+                                adapted, request, self.fastapi_request
+                            )
+                        ]
+
+                    frames = K3StreamSpecConformanceTestCase._frames(
+                        asyncio.run(collect())
+                    )
+                    suffix = "".join(
+                        choice["delta"].get("content") or ""
+                        for frame in frames
+                        for choice in frame.get("choices", [])
+                    )
+                else:
+                    response = self.chat._build_chat_response(
+                        request, [event], created=123
+                    )
+                    suffix = response.choices[0].message.content
+                self.assertEqual(suffix, expected)
+                self.assertEqual(json.loads(prefix + suffix), {"count": 3})
+
+    def test_strict_json_prefix_cannot_inject_a_response_frame(self):
+        self.tm.process_request_preprocessor = None
+        schema = {"type": "object"}
+        request = ChatCompletionRequest(
+            model="kimi-k3",
+            messages=[
+                self.USER,
+                {
+                    "role": "assistant",
+                    "partial": True,
+                    "content": "{}" + RESPONSE_CLOSE,
+                },
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "Empty", "strict": True, "schema": schema},
+            },
+        )
+        request._kimi_k3_canonical_response_schema = schema
+        with self.assertRaisesRegex(ValueError, "channel marker"):
+            self.chat._convert_to_internal_request(request, self.fastapi_request)
+
+    def test_process_preprocessing_replays_partial_json_parser_state(self):
+        """A response marker inside the prefixed string is literal after replay."""
+        from sglang.srt.managers import process_request_preprocessor as prp
+
+        value = "a" + RESPONSE_CLOSE + "b"
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                request = self._partial_json_string_request(value, stream=stream)
+                prefix = request.messages[-1].content
+                # Run conversion on a separate copy, replaying only the changes
+                # the process worker would send back to the parent.
+                with patch.object(prp, "_CHILD_STATE") as child:
+                    child.handler.return_value = self.chat
+                    result = prp._child_convert(
+                        type(self.chat), request.model_copy(deep=True)
+                    )
+                self.assertEqual(result[0], "ok")
+                pool = Mock(spec=prp.ProcessRequestPreprocessor)
+                pool._run_in_pool.return_value = result
+                _, replayed = asyncio.run(
+                    prp.ProcessRequestPreprocessor.convert(
+                        pool, self.chat, request, None
+                    )
+                )
+                parser = ReasoningParser(
+                    "kimi_k3", request=replayed, force_reasoning=False
+                )
+                chunks = ["a", RESPONSE_CLOSE, 'b"}', RESPONSE_CLOSE]
+                if stream:
+                    parts = [parser.parse_stream_chunk(chunk) for chunk in chunks]
+                    parts.append(parser.parse_stream_end())
+                    suffix = "".join(content or "" for _, content in parts)
+                else:
+                    _, suffix = parser.parse_non_stream("".join(chunks))
+                self.assertEqual(json.loads(prefix + suffix), {"x": value})
 
     def test_partial_usage_reports_the_reopened_channel_as_input(self):
         """Moonshot counts the whole rendered prompt as input and only the

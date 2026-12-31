@@ -173,6 +173,7 @@ from sglang.srt.parser.python_chat_template import render_chat_segments
 from sglang.srt.parser.reasoning_parser import (
     IQuestQ1ReasoningDetector,
     ReasoningParser,
+    scan_kimi_k3_json_text,
 )
 from sglang.srt.parser.response_template import (
     GRAMMAR_AFTER_REASONING,
@@ -468,6 +469,16 @@ def _kimi_k3_text_parts(content: Any) -> list[str]:
     return texts
 
 
+def _kimi_k3_has_strict_json_schema(request: ChatCompletionRequest) -> bool:
+    response_format = request.response_format
+    return (
+        response_format is not None
+        and response_format.type == "json_schema"
+        and response_format.json_schema is not None
+        and response_format.json_schema.strict is not False
+    )
+
+
 def _kimi_k3_partial_opens_response(request: ChatCompletionRequest) -> bool:
     """Whether the rendered partial leaves the response channel open."""
     partial = kimi_k3_partial_message(request)
@@ -680,7 +691,11 @@ class OpenAIServingChat(OpenAIServingBase):
     supports_process_preprocessing = True
     # Private request attrs set during conversion that later stages read
     # (see process_request_preprocessor._replayed_private_attrs).
-    process_preprocessing_private_attrs = ("_kimi_k3_generation_prefix_ids",)
+    process_preprocessing_private_attrs = (
+        "_kimi_k3_generation_prefix_ids",
+        "_response_parser_json_response_format",
+        "_kimi_k3_json_prefix_state",
+    )
     _default_sampling_params_logged = False
     _KIMI_K3_GENERATION_STUB_TOKENS = 3
     # (think, (<|open|>, <|close|>)) token ids, resolved on first use.
@@ -2272,23 +2287,27 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.chat_template_kwargs,
                 continuing_answer=continuing_answer,
             )
-            response_format = request.response_format
             require_canonical_schema = (
                 self._resolves_kimi_k3_tool_schemas()
-                and response_format is not None
-                and response_format.type == "json_schema"
-                and response_format.json_schema is not None
-                and response_format.json_schema.strict is not False
+                and _kimi_k3_has_strict_json_schema(request)
             )
+            partial = kimi_k3_partial_message(request)
             framed_json = self._frame_kimi_k3_json_response(
                 sampling_params,
                 processed_messages.tool_call_constraint,
                 processed_messages.require_reasoning,
-                answer_prefilled=kimi_k3_partial_answer_prefilled(request),
+                answer_prefix=(
+                    "".join(_kimi_k3_text_parts(partial.content)) if partial else ""
+                ),
                 canonical_schema=request._kimi_k3_canonical_response_schema,
                 require_canonical_schema=require_canonical_schema,
             )
             request._response_parser_json_response_format = framed_json
+            if prefix := sampling_params.get("json_schema_prefix"):
+                end, in_string, escaped = scan_kimi_k3_json_text(prefix)
+                if end < len(prefix):
+                    raise ValueError("Unexpected channel marker in JSON answer prefix.")
+                request._kimi_k3_json_prefix_state = (in_string, escaped)
             tool_call_parsing_active = self._tool_call_parsing_active(request)
             if not framed_json:
                 self._stop_kimi_k3_undeclared_tool_calls(
@@ -2514,7 +2533,7 @@ class OpenAIServingChat(OpenAIServingBase):
         sampling_params: dict[str, Any],
         tool_call_constraint: ToolCallConstraint | None,
         require_reasoning: bool,
-        answer_prefilled: bool = False,
+        answer_prefix: str = "",
         canonical_schema: Optional[dict[str, Any]] = None,
         require_canonical_schema: bool = False,
     ) -> bool:
@@ -2527,12 +2546,6 @@ class OpenAIServingChat(OpenAIServingBase):
             and tool_call_constraint[0] == "json_schema"
         ):
             return False
-        if answer_prefilled:
-            raise ValueError(
-                "To enforce a strict json_schema response format with Kimi K3, "
-                "remove the assistant answer prefix. To keep the prefix with "
-                "prompt-only schema guidance, set response_format.json_schema.strict to false."
-            )
         if (
             canonical_schema is None
             and require_canonical_schema
@@ -2563,6 +2576,10 @@ class OpenAIServingChat(OpenAIServingBase):
         sampling_params["structural_tag"] = convert_json_schema_to_str(
             tag.model_dump(by_alias=True)
         )
+        if answer_prefix:
+            # The prompt already opened the response. Only its answer text
+            # belongs in the matcher, never reasoning or channel markers.
+            sampling_params["json_schema_prefix"] = answer_prefix
         del sampling_params["json_schema"]
         # Inside a JSON string the block's markers are plain text, so a model
         # that ends the turn there never leaves the grammar and runs to
@@ -3160,7 +3177,12 @@ class OpenAIServingChat(OpenAIServingBase):
             request, tools=tools, is_multimodal=is_multimodal
         )
 
-        if tool_call_stop is not None:
+        # With automatic tools the JSON grammar takes precedence. A tools
+        # closer inside a JSON string is literal data. Leave client stops intact.
+        if tool_call_stop is not None and not (
+            request.tool_choice == "auto"
+            and (output_constrained or _kimi_k3_has_strict_json_schema(request))
+        ):
             if isinstance(result.stop, str):
                 result.stop = [result.stop]
             elif result.stop is None:

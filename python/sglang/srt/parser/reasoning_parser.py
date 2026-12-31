@@ -614,6 +614,22 @@ class K2V3Detector(BaseReasoningFormatDetector):
         )
 
 
+def scan_kimi_k3_json_text(
+    text: str, in_string: bool = False, escaped: bool = False
+) -> tuple[int, bool, bool]:
+    """Find the first channel marker outside a string and carry JSON state across chunks."""
+    for i, char in enumerate(text):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            in_string = not in_string
+        elif char == "<" and not in_string:
+            return i, in_string, escaped
+    return len(text), in_string, escaped
+
+
 class KimiK3Detector(BaseReasoningFormatDetector):
     """Detector for the Kimi K3 XTML think channel.
 
@@ -646,6 +662,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         previous_content: str = "",
         force_nonempty_content: bool = False,
         json_answer: bool = False,
+        json_prefix_state: Optional[tuple[bool, bool]] = None,
     ):
         # strict-thinking flattens these to single token ids, so the full marker
         # "<|open|>response<|sep|>" is inexpressible. The bare name works: it
@@ -679,6 +696,11 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self._json_escaped = False
         self._json_closed = False
         self._reasoning_done = False
+        if json_answer and json_prefix_state is not None:
+            # The prompt already opened the answer, possibly inside a string.
+            self._in_reasoning = False
+            self._reasoning_done = True
+            self.json_in_string, self._json_escaped = json_prefix_state
         self._tools_passthrough = False
         self._stream_text = ""
         self._streamed_reasoning: list[str] = []
@@ -724,17 +746,12 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             text = text.removeprefix(RESPONSE_OPEN)
             self._reasoning_done = True
 
-        for i, char in enumerate(text):
-            if self._json_escaped:
-                self._json_escaped = False
-            elif char == "\\":
-                self._json_escaped = True
-            elif char == '"':
-                self.json_in_string = not self.json_in_string
-            elif char == "<" and not self.json_in_string:
-                self._json_closed = True
-                text = text[:i]
-                break
+        end, self.json_in_string, self._json_escaped = scan_kimi_k3_json_text(
+            text, self.json_in_string, self._json_escaped
+        )
+        if end < len(text):
+            self._json_closed = True
+            text = text[:end]
         return StreamingParseResult(reasoning_text=reasoning, normal_text=text)
 
     def _clean_content(self, text: str) -> str:
@@ -2515,6 +2532,8 @@ class ReasoningParser:
             request, (ChatCompletionRequest, ResponsesRequest)
         ):
             kwargs["json_answer"] = request._response_parser_json_response_format
+            if isinstance(request, ChatCompletionRequest):
+                kwargs["json_prefix_state"] = request._kimi_k3_json_prefix_state
         if issubclass(detector_class, ResponseTemplateReasoningDetector):
             if prefix:
                 kwargs["prefix"] = prefix

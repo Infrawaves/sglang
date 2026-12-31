@@ -85,7 +85,7 @@ PYTHON_ONLY_REQUEST_FIELDS = frozenset(
     }
 )
 
-# `SamplingParams` members that `normalize()` derives; never on the wire.
+# Internal fields from normalization or request conversion, absent from /generate inputs.
 DERIVED_SAMPLING_FIELDS = frozenset(
     {
         "stop_strs",
@@ -94,6 +94,7 @@ DERIVED_SAMPLING_FIELDS = frozenset(
         "stop_regex_max_len",
         "is_normalized",
         "ebnf_full_assistant",
+        "json_schema_prefix",
     }
 )
 
@@ -171,8 +172,7 @@ class TestRequestFieldParity(CustomTestCase):
         self.assertEqual(dataclass_fields - schema, PYTHON_ONLY_REQUEST_FIELDS)
 
     def test_schema_sampling_fields_match_the_python_api(self):
-        """The schema's SamplingParams is the Python struct minus the fields
-        `normalize()` derives, in the same order."""
+        """The public schema excludes fields set by conversion and normalization."""
         python_api = [
             name
             for name in PySamplingParams.__struct_fields__
