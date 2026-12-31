@@ -26,6 +26,7 @@ verification; a violation surfaces as an unexplained collective hang.
 from __future__ import annotations
 
 import logging
+import time
 from array import array
 from collections import deque
 from dataclasses import replace
@@ -1872,6 +1873,17 @@ class BufferModePipeline:
         self.release_staged_hold(request, reason="device_capacity")
         req.staged_prefetch_plan = None
         req.storage_kv_end_hint = None
+
+    def decode_prefetch_timed_out(self, request: CacheRequestHandle) -> bool:
+        """Bound promised reads from submission unless the policy requires completion."""
+        if self._cache.prefetch_stop_policy == "wait_complete":
+            return False
+        info = self._cache.ongoing_prefetch.get(request)
+        if info is None:
+            return False
+        op = info.operation
+        elapsed = time.monotonic() - op.start_time
+        return elapsed >= self._cache.storage_prefetch_timeout_s(op)
 
     def init_decode_load_back(
         self, req: Req, rematch: MatchResult, promised: int

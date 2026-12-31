@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.common import _req_radix_key
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.decode import DecodeRequest
     from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
 
 logger = logging.getLogger(__name__)
 
@@ -182,18 +183,35 @@ class DecodeHiCachePreallocMixin:
 class HiCacheRestoreGatedKVReceiver:
     """Wraps a kv_receiver so the HiCache restore outcome enters the KV poll."""
 
-    def __init__(self, decode_req: DecodeRequest):
+    def __init__(
+        self,
+        decode_req: DecodeRequest,
+        buffer_pipeline: BufferModePipeline | None = None,
+    ):
         self.decode_req = decode_req
+        self.buffer_pipeline = buffer_pipeline
 
     def poll(self) -> KVPoll:
-        poll = self.decode_req.kv_receiver.poll()
-        if poll == KVPoll.Success:
-            restore_status = self.decode_req.hicache_restore_status
-            if restore_status == HiCacheRestoreResult.PENDING:
-                return KVPoll.Transferring
-            if restore_status == HiCacheRestoreResult.FAILED:
-                return KVPoll.Failed
-        return poll
+        dr = self.decode_req
+        poll = dr.kv_receiver.poll()
+        if (
+            poll != KVPoll.Success
+            or dr.hicache_restore_status == HiCacheRestoreResult.READY
+        ):
+            return poll
+        if dr.hicache_restore_status == HiCacheRestoreResult.FAILED:
+            return KVPoll.Failed
+        # Vote failure through the transfer poll before any rank releases pages.
+        if (
+            self.buffer_pipeline is not None
+            and self.buffer_pipeline.decode_prefetch_timed_out(
+                dr.req.cache_request_handle
+            )
+        ):
+            logger.warning("Decode HiCache storage ACK timeout rid=%s", dr.req.rid)
+            dr.hicache_restore_status = HiCacheRestoreResult.FAILED
+            return KVPoll.Failed
+        return KVPoll.Transferring
 
 
 class DecodeHiCacheTransferMixin:
@@ -219,17 +237,17 @@ class DecodeHiCacheTransferMixin:
         event even when this request queues no copy.
         """
         pm = dr.prefix_match
+        pipeline = self.tree_cache.buffer_pipeline if pm.l3_storage_hit_length else None
 
         if pm.l3_storage_hit_length > 0:
             handle = dr.req.cache_request_handle
-            if pm.prefetch_registered:
+            if pipeline is not None and pm.prefetch_registered:
                 # Prefill skipped these pages. Only the storage ACK can finish the read.
                 if self.tree_cache.has_ongoing_prefetch(handle):
                     return False
             elif not self.tree_cache.check_prefetch_progress(handle):
-                # PP tickets require an explicit poll to consume the result.
+                # Cache mode applies its stop policy here. PP tickets also need a poll.
                 return False
-            self.tree_cache.pop_prefetch_loaded_tokens(handle)
 
         # The transfer suffix is already allocated: rematch only promised tokens,
         # without overwriting the request's preallocation state or lock receipt.
@@ -248,7 +266,6 @@ class DecodeHiCacheTransferMixin:
                 req=dr.req,
             )
         )
-        pipeline = self.tree_cache.buffer_pipeline if pm.l3_storage_hit_length else None
         if pipeline is not None:
             loaded = pipeline.init_decode_load_back(
                 dr.req, rematch, pm.decode_prefix_len
@@ -284,6 +301,14 @@ class DecodeHiCacheTransferMixin:
             )
             dr.hicache_restore_status = HiCacheRestoreResult.FAILED
             return False
+
+        if pm.l3_storage_hit_length:
+            loaded_tokens = self.tree_cache.pop_prefetch_loaded_tokens(handle)
+            if pipeline is None:
+                self.tree_cache.finish_storage_prefetch_admission(
+                    handle, loaded_tokens, None
+                )
+            self.tree_cache.storage_prefetch_retries.cancel(handle.rid)
 
         # The load published its span: the restored path holds the whole prefix.
         dr.hicache_restored_kv_indices = self.tree_cache.path_device_indices(

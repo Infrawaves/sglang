@@ -3007,16 +3007,18 @@ class UnifiedRadixCache(BasePrefixCache):
             # grants occupancy later at hit-alloc time, sized to the hit.
             self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
 
+    def storage_prefetch_timeout_s(self, operation: PrefetchOperation) -> float:
+        pages = operation.stats_requested_tokens // self.page_size
+        return self.prefetch_timeout_base + pages * self.prefetch_timeout_per_page
+
     def _start_storage_prefetch_wait(self, operation: PrefetchOperation) -> None:
         if (
             self.prefetch_stop_policy == "timeout"
             and operation.handle not in self._storage_prefetch_wait
         ):
             # Start at the first blocked admission poll; refetches keep this budget.
-            pages = operation.stats_requested_tokens // self.page_size
             wait = _StoragePrefetchWait(
-                timeout_s=self.prefetch_timeout_base
-                + pages * self.prefetch_timeout_per_page,
+                timeout_s=self.storage_prefetch_timeout_s(operation),
             )
             wait.timer.observe(ready=False)
             self._storage_prefetch_wait[operation.handle] = wait

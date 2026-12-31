@@ -3319,7 +3319,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def _pollers(self) -> list:
         if self.scheduler.enable_decode_hicache:
-            return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue.items()]
+            return [
+                HiCacheRestoreGatedKVReceiver(dr, self.tree_cache.buffer_pipeline)
+                for dr in self.queue.items()
+            ]
         return [dr.kv_receiver for dr in self.queue.items()]
 
     def _poll_with_metadata_gate(self) -> List[int]:

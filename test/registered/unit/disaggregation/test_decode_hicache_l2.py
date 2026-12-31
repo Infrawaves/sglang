@@ -13,7 +13,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.decode import DecodeRequest
+from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -113,12 +113,16 @@ class _CPUController:
         self.host_mem_release_queue = Queue()
         self.prefetch_rate_limited = Mock(return_value=False)
         self._finish_op_trace = Mock()
-        self.append_host_mem_release = Mock()
         self.start_writing = Mock()
         self.write_storage = Mock(return_value=42)
         self.d2h = []
 
     trim_prefetch_full_head = HybridCacheController.trim_prefetch_full_head
+    terminate_prefetch = HybridCacheController.terminate_prefetch
+    append_host_mem_release = HybridCacheController.append_host_mem_release
+    _append_host_mem_release_pages = (
+        HybridCacheController._append_host_mem_release_pages
+    )
 
     def allocate_storage_hit(self, operation, hit_tokens, **kwargs):
         return self.mem_pool_host.alloc(hit_tokens), hit_tokens
@@ -302,8 +306,10 @@ class TestDecodeHiCacheL2(CustomTestCase):
         self.assertFalse(dr.prefix_match.prefetch_registered)
         self.cache.unlock(dr.req.lock)
 
-    def _start_buffer_read(self, length):
+    def _start_l3_read(self, length):
+        self.cache.enable_storage = True
         self.cache.prefetch_threshold = 128
+        self.cache.query_storage_hit_length.side_effect = None
         self.cache.query_storage_hit_length.return_value = length
         dr = self._request(0)
         handle = dr.req.cache_request_handle
@@ -344,21 +350,162 @@ class TestDecodeHiCacheL2(CustomTestCase):
     def _evict_page(self):
         return self.cache.evict(EvictParams(num_tokens=128)).num_tokens_evicted
 
+    def test_cache_prefetch_obeys_stop_policy_without_ack(self):
+        """A stalled L3 read must not hold a completed PD transfer past its deadline."""
+        self.cache.prefetch_timeout_base = 1.0
+        self.cache.prefetch_timeout_per_page = 0.25
+        for policy in ("timeout", "best_effort", "wait_complete"):
+            with self.subTest(policy=policy):
+                self.cache.prefetch_stop_policy = policy
+                dr, op = self._start_l3_read(256)
+                gate = HiCacheRestoreGatedKVReceiver(dr)
+                with patch("time.perf_counter", return_value=100.0):
+                    self.queue._process_hicache_local_restores([dr])
+                if policy != "best_effort":
+                    self.assertEqual(gate.poll(), KVPoll.Transferring)
+                    with patch("time.perf_counter", return_value=102.0):
+                        self.queue._process_hicache_local_restores([dr])
+                if policy == "wait_complete":
+                    self.assertEqual(gate.poll(), KVPoll.Transferring)
+                    self.assertFalse(op.is_terminated())
+                else:
+                    self.assertEqual(gate.poll(), KVPoll.Failed)
+                    self.assertTrue(op.is_terminated())
+                    self.assertEqual(op.deadline_expired, policy == "timeout")
+                self.queue._clean_hicache_prefetch_resources(dr)
+                self.cache.unlock(dr.req.lock)
+                self.assertFalse(self.cache.ongoing_prefetch)
+                self.assertFalse(self.cache._storage_prefetch_wait)
+                self.assertEqual(self.controller.prefetch_tokens_occupied, 0)
+
+    def test_cache_prefetch_completion_closes_wait_budget(self):
+        """A successful restore must not keep its admission timer until reset."""
+        self.cache.prefetch_stop_policy = "timeout"
+        dr, op = self._start_l3_read(128)
+        self.queue._process_hicache_local_restores([dr])
+        self.assertIn(op.handle, self.cache._storage_prefetch_wait)
+        self._publish_storage_hit(op)
+        self._ack_storage_read(128)
+        self.queue._process_hicache_local_restores([dr])
+        self._complete()
+        self.queue._process_hicache_local_restores([dr])
+        self.assertEqual(HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Success)
+        self.queue._commit_hicache_local_restore_to_req(dr)
+        self.assertNotIn(op.handle, self.cache._storage_prefetch_wait)
+        self.cache.unlock(dr.req.lock)
+        self.cache.sanity_check()
+
+    def test_cache_concurrent_device_hit_cancels_prefetch_retry(self):
+        """A concurrent L1 hit must not leave a retry for an admitted decode request."""
+        self.cache.prefetch_stop_policy = "best_effort"
+        retries = self.cache.storage_prefetch_retries
+        retries.poll_miss("other")
+        dr, op = self._start_l3_read(256)
+        self._insert(256)
+
+        self.queue._process_hicache_local_restores([dr])
+        self.assertTrue(op.is_terminated())
+        self.assertEqual(HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Success)
+        self.queue._commit_hicache_local_restore_to_req(dr)
+        self.assertEqual(dr.req.prefix_len, 256)
+        self.assertEqual(set(retries._pending), {"other"})
+        self.cache.unlock(dr.req.lock)
+        self.cache.sanity_check()
+
+    def test_buffer_only_device_hit_cancels_failed_query_retry(self):
+        """A device hit after an L3 query error must retire the decode retry."""
+        pipeline = self._buffer_only()
+        self.controller.storage_backend.decode_read_only = True
+        retries = self.cache.storage_prefetch_retries
+        retries.poll_miss("other")
+        dr, op = self._start_l3_read(256)
+        # The storage worker reports a failed query as a zero-token hit.
+        op.storage_hit_count = 0
+        self.controller.prefetch_hit_queue.put(op)
+        self.cache.drain_storage_control_queues()
+        self.assertIn(dr.req.rid, retries._pending)
+
+        self._insert(256)
+        self.queue._process_hicache_local_restores([dr])
+        self.assertEqual(
+            HiCacheRestoreGatedKVReceiver(dr, pipeline).poll(), KVPoll.Success
+        )
+        self.queue._commit_hicache_local_restore_to_req(dr)
+        self.assertEqual(dr.req.prefix_len, 256)
+        self.assertEqual(set(retries._pending), {"other"})
+        self.cache.unlock(dr.req.lock)
+        self.assertTrue(pipeline.is_idle())
+        self.cache.sanity_check()
+
+    def test_buffer_only_timeout_leaves_inflight_pages_for_late_ack(self):
+        """A stalled promised read fails PD without recycling active storage targets."""
+        self._buffer_only()
+        self.cache.prefetch_timeout_base = 1.0
+        self.cache.prefetch_timeout_per_page = 0.25
+        for policy in ("timeout", "best_effort"):
+            with self.subTest(policy=policy):
+                self.cache.prefetch_stop_policy = policy
+                self._check_buffer_only_timeout()
+
+    def _check_buffer_only_timeout(self):
+        pool = self.controller.mem_pool_host
+        capacity = pool.available_size()
+        dr, op = self._start_l3_read(256)
+        self._publish_storage_hit(op)
+        self.queue.queue = SimpleNamespace(items=lambda: [dr])
+        (gate,) = DecodeTransferQueue._pollers(self.queue)
+        self.queue._process_hicache_local_restores([dr])
+        with patch("time.monotonic", return_value=op.start_time + 1.25):
+            self.assertEqual(gate.poll(), KVPoll.Transferring)
+        with patch("time.monotonic", return_value=op.start_time + 2.0):
+            dr.kv_receiver.poll = lambda: KVPoll.Transferring
+            self.assertEqual(gate.poll(), KVPoll.Transferring)
+            dr.kv_receiver.poll = lambda: KVPoll.Success
+            self.assertEqual(gate.poll(), KVPoll.Failed)
+        self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.FAILED)
+        self.queue._clean_hicache_prefetch_resources(dr)
+        self.cache.unlock(dr.req.lock)
+        self.cache.drain_storage_control_queues()
+        self.assertTrue(op.is_terminated())
+        self.assertEqual(pool.available_size(), capacity - 256)
+        self._ack_storage_read(256)
+        self.cache.drain_storage_control_queues()
+        self.assertEqual(pool.available_size(), capacity)
+        self.assertTrue(self.cache.buffer_pipeline.is_idle())
+        self.assertFalse(self.controller.ack_load_queue)
+        self.cache.sanity_check()
+
+    def test_buffer_only_wait_complete_accepts_late_ack(self):
+        """A slow L3 read must not fail a completed PD transfer under wait_complete."""
+        pipeline = self._buffer_only()
+        self.cache.prefetch_stop_policy = "wait_complete"
+        self.cache.prefetch_timeout_base = 1.0
+        self.cache.prefetch_timeout_per_page = 0.25
+        dr, op = self._start_l3_read(256)
+        self._publish_storage_hit(op)
+        gate = HiCacheRestoreGatedKVReceiver(dr, pipeline)
+        with patch("time.monotonic", return_value=op.start_time + 2.0):
+            self.queue._process_hicache_local_restores([dr])
+            self.assertEqual(gate.poll(), KVPoll.Transferring)
+            self._finish_decode_read(dr, 256)
+
     def test_promised_l3_read_waits_for_ack_under_all_stop_policies(self):
         """Prefill has omitted the promised pages even when storage is slow."""
-        self._buffer_only()
-        dr, op = self._start_buffer_read(256)
+        pipeline = self._buffer_only()
+        dr, op = self._start_l3_read(256)
         handle = dr.req.cache_request_handle
+        gate = HiCacheRestoreGatedKVReceiver(dr, pipeline)
 
         for policy in ("best_effort", "wait_complete", "timeout"):
-            with self.subTest(policy=policy):
+            with (
+                self.subTest(policy=policy),
+                patch("time.monotonic", return_value=op.start_time),
+            ):
                 self.cache.prefetch_stop_policy = policy
                 self.queue._process_hicache_local_restores([dr])
                 self.assertNotIn(handle, self.cache._storage_prefetch_wait)
                 self.assertFalse(op.is_terminated())
-                self.assertEqual(
-                    HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Transferring
-                )
+                self.assertEqual(gate.poll(), KVPoll.Transferring)
 
         self._publish_storage_hit(op)
         self._finish_decode_read(dr, 256)
@@ -366,10 +513,14 @@ class TestDecodeHiCacheL2(CustomTestCase):
     def test_decode_abort_pins_h2d_destination_until_ack(self):
         """An aborted transfer can release the request before its local DMA ends."""
         pipeline = self._buffer_only()
-        dr, op = self._start_buffer_read(128)
+        dr, op = self._start_l3_read(128)
         self._publish_storage_hit(op)
         self._ack_storage_read(128)
         self.queue._process_hicache_local_restores([dr])
+        with patch("time.monotonic", return_value=op.start_time + 10):
+            self.assertEqual(
+                HiCacheRestoreGatedKVReceiver(dr, pipeline).poll(), KVPoll.Transferring
+            )
         self.assertFalse(self.controller.ack_load_queue[0].finish_event.query())
         self.queue._clean_hicache_prefetch_resources(dr)
         self.cache.unlock(dr.req.lock)
@@ -383,7 +534,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
 
     def _read_with_concurrent_hit(self, length=128):
         self.controller.storage_backend.decode_read_only = True
-        dr, op = self._start_buffer_read(length)
+        dr, op = self._start_l3_read(length)
         # Another request publishes the same page before the hit queue drains.
         self._insert(128)
         self._publish_storage_hit(op)
