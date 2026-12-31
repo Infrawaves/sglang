@@ -62,65 +62,61 @@ def weight_stream_policy(*, disaggregation_mode: str, env_value: Optional[bool])
 
 
 class CopyOp(msgspec.Struct, frozen=True):
-    """One pitched pull copy; all offsets / pitches / widths are elements."""
+    """One 1D contiguous pull copy; all offsets / count are elements."""
 
     dst: str
     dst_offset: int
-    dst_pitch: int
     src_rank: int
     src_offset: int
-    src_pitch: int
-    width: int
-    height: int
+    count: int
 
 
 def slot_copy_plan(
     *, slot: int, rank: int, world_size: int, shard: int, hidden: int
 ) -> List[CopyOp]:
-    """Copies assembling one layer's full-width weights on ``rank`` from every
-    rank's pool.
+    """1D contiguous copies assembling one layer's full-width weights on ``rank``
+    from every rank's pool.
 
-    A pool slot is [gate_up shard (2*shard, hidden) | down shard (hidden,
-    shard)], i.e. the row-major TP shards of MergedColumnParallelLinear and
-    RowParallelLinear. Staging is the TP1 layout: gate_up (2*full, hidden),
-    down (hidden, full). Two copies per rank: each is one CPU launch."""
+    A pool slot is [gate_r (shard, hidden) | up_r (shard, hidden) | down_r^T
+    (shard, hidden)]. Staging is: gate_up (2*full, hidden), down_T (full,
+    hidden). Three 1D copies per rank so both peer and same-GPU copies stay on
+    the hardware copy engine without triggering SM 2D pitched kernels."""
     block = shard * hidden
     base = slot * 3 * block
     full = shard * world_size
     ops = []
     # Peers first, rotated so the ranks do not all pull from the same pool at
-    # once; the local copies last. The copy stream runs these serially, and a
-    # same-GPU pitched copy is an SM kernel that waits for free SMs, so placed
-    # first it would hold the peer copies (copy engine) behind it.
+    # once; the local copies last.
     for step in range(1, world_size + 1):
         src_rank = (rank + step) % world_size
-        # Rank r's [gate_r; up_r] is contiguous in its pool. In the TP1 gate_up,
-        # gate_r starts at row r*shard and up_r at row full + r*shard, so one
-        # 2-row pitched copy places both.
+        # 1) gate_r -> staging_gate_up[r*shard : (r+1)*shard, :]
         ops.append(
             CopyOp(
                 dst=_GATE_UP,
                 dst_offset=src_rank * block,
-                dst_pitch=full * hidden,
                 src_rank=src_rank,
                 src_offset=base,
-                src_pitch=block,
-                width=block,
-                height=2,
+                count=block,
             )
         )
-        # Down is column-sharded: rank r's (hidden, shard) block fills
-        # columns [r*shard, (r+1)*shard) of the (hidden, full) weight.
+        # 2) up_r -> staging_gate_up[full + r*shard : full + (r+1)*shard, :]
+        ops.append(
+            CopyOp(
+                dst=_GATE_UP,
+                dst_offset=(full + src_rank * shard) * hidden,
+                src_rank=src_rank,
+                src_offset=base + block,
+                count=block,
+            )
+        )
+        # 3) down_r^T (shard, hidden) -> staging_down_T[r*shard : (r+1)*shard, :]
         ops.append(
             CopyOp(
                 dst=_DOWN,
-                dst_offset=src_rank * shard,
-                dst_pitch=full,
+                dst_offset=src_rank * block,
                 src_rank=src_rank,
                 src_offset=base + 2 * block,
-                src_pitch=shard,
-                width=shard,
-                height=hidden,
+                count=block,
             )
         )
     return ops
@@ -187,11 +183,11 @@ class SharedWeightStream:
         for slot, mlp in enumerate(mlps):
             base = slot * 3 * block
             gate_up = pool[base : base + 2 * block].view(2 * shard, hidden)
-            down = pool[base + 2 * block : base + 3 * block].view(hidden, shard)
+            down_t = pool[base + 2 * block : base + 3 * block].view(shard, hidden)
             gate_up.copy_(mlp.gate_up_proj.weight.data)
-            down.copy_(mlp.down_proj.weight.data)
+            down_t.copy_(mlp.down_proj.weight.data.t().contiguous())
             mlp.gate_up_proj.weight.data = gate_up
-            mlp.down_proj.weight.data = down
+            mlp.down_proj.weight.data = down_t.t()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
@@ -206,24 +202,22 @@ class SharedWeightStream:
         full = shard * world_size
         staging = {
             _GATE_UP: torch.empty((2 * full, hidden), dtype=dtype, device=device),
-            _DOWN: torch.empty((hidden, full), dtype=dtype, device=device),
+            _DOWN: torch.empty((full, hidden), dtype=dtype, device=device),
         }
-        # Stand-ins for the linear layers: quant_method.apply only reads .weight.
+        # Stand-ins for the linear layers: gate_up uses quant_method.apply;
+        # down is pre-transposed to (full, hidden) for direct torch.mm(act, down_T).
         self._gate_up = SimpleNamespace(weight=staging[_GATE_UP])
         self._down = SimpleNamespace(weight=staging[_DOWN])
         self._copy_stream = torch.cuda.Stream()
-        # Prebuilt cudaMemcpy2DAsync arguments per slot. Every pointer and the
+        # Prebuilt cudaMemcpyAsync arguments per slot. Every pointer and the
         # stream are fixed for the process lifetime, so CUDA graphs can bake them.
         stream_handle = self._copy_stream.cuda_stream
         self._plans = [
             [
                 (
                     staging[op.dst].data_ptr() + op.dst_offset * elem,
-                    op.dst_pitch * elem,
                     pool_ptrs[op.src_rank] + op.src_offset * elem,
-                    op.src_pitch * elem,
-                    op.width * elem,
-                    op.height,
+                    op.count * elem,
                     _CUDA_MEMCPY_DEFAULT,
                     stream_handle,
                 )
@@ -239,7 +233,7 @@ class SharedWeightStream:
         ]
         # Called raw: the wrapper's per-launch Python cost lands on the MLA
         # layers, where eager prefill is CPU launch-bound.
-        self._memcpy_2d = self._lib.funcs["cudaMemcpy2DAsync"]
+        self._memcpy_1d = self._lib.funcs["cudaMemcpyAsync"]
         self._stream_is_capturing = self._lib.funcs["cudaStreamIsCapturing"]
         self._capture_status = ctypes.c_int()
         self._capture_status_ref = ctypes.byref(self._capture_status)
@@ -296,9 +290,9 @@ class SharedWeightStream:
         self._pending_replayed = False
 
     def _launch_raw(self, plan) -> None:
-        memcpy_2d = self._memcpy_2d
+        memcpy_1d = self._memcpy_1d
         for args in plan:
-            err = memcpy_2d(*args)
+            err = memcpy_1d(*args)
             if err:
                 self._lib.CUDART_CHECK(err)
 
@@ -348,6 +342,11 @@ class SharedWeightStream:
         gate_up = mlp.gate_up_proj.quant_method.apply(
             layer=self._gate_up, x=hidden_states
         )
-        return mlp.down_proj.quant_method.apply(
-            layer=self._down, x=mlp.act_fn(gate_up)
-        )
+        act = mlp.act_fn(gate_up)
+        act_2d = act if act.ndim == 2 else act.reshape(-1, act.shape[-1])
+        bias = getattr(mlp.down_proj, "bias", None)
+        if bias is None:
+            out = torch.mm(act_2d, self._down.weight)
+        else:
+            out = torch.addmm(bias, act_2d, self._down.weight)
+        return out if act.ndim == 2 else out.reshape(*act.shape[:-1], out.shape[-1])

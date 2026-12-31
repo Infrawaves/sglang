@@ -5,7 +5,8 @@ import importlib
 import importlib.util
 import logging
 import time
-from typing import List, Optional
+from collections.abc import Callable
+from typing import Any, Optional
 
 import msgspec
 import requests
@@ -107,6 +108,9 @@ def try_register_rdma_staging_buffer(model, engine):
     device = None
     total = 0
     for name, param in model.named_parameters():
+        shard = getattr(param, "_remote_instance_row_shard", None)
+        if shard is not None:
+            param = shard.tensor
         if not param.numel():
             continue
         if device is None:
@@ -262,7 +266,34 @@ def weight_layouts_match(seed, local) -> bool:
     )
 
 
-WeightInfo = tuple[int, int, int] | tuple[int, int, int, list[list[int]]]
+class RemoteInstanceRowShard(msgspec.Struct, frozen=True):
+    """Stable TP-local storage for a parameter whose full view is transient."""
+
+    tensor: Any
+    rank: int
+    world_size: int
+    on_loaded: Callable[[], None]
+    materialize: Callable[[], Any]
+
+    def metadata(self):
+        rows, cols = self.tensor.shape
+        return [
+            "tp_rows_v1",
+            self.rank,
+            self.world_size,
+            rows * self.world_size,
+            cols,
+            str(self.tensor.dtype),
+        ]
+
+
+# A fifth field identifies a contiguous row shard. Older readers reject it
+# before submitting reads, even if the byte count happens to match.
+WeightInfo = (
+    tuple[int, int, int]
+    | tuple[int, int, int, list[list[int]]]
+    | tuple[int, int, int, None, list[int | str]]
+)
 
 
 def _weight_info(name, weight, *, cuda_only=False) -> WeightInfo:
@@ -280,7 +311,7 @@ def _weight_info(name, weight, *, cuda_only=False) -> WeightInfo:
     return info if layout is None else (*info, layout)
 
 
-def _iter_manifest_parameters(model):
+def _iter_manifest_parameters(model, *, protocol=None, cuda_only=False):
     """Every name a parameter answers to, not just the canonical one.
 
     post_load_weights aliases parameters onto their parent
@@ -289,7 +320,22 @@ def _iter_manifest_parameters(model):
     the child's vanishes. The client is a fresh skeleton that has run neither
     the aliasing nor post_load_weights, and looks the child name up.
     """
-    return model.named_parameters(remove_duplicate=False)
+    for name, param in model.named_parameters(remove_duplicate=False):
+        shard = getattr(param, "_remote_instance_row_shard", None)
+        if shard is None:
+            yield name, param, _weight_info(name, param, cuda_only=cuda_only)
+            continue
+        # Both the manifest and the registered ranges must refer to the
+        # persistent pool. The Parameter may alias another layer's staging.
+        if protocol == INTRA_NVLINK_PROTOCOL:
+            raise UnsupportedWeightLayout(
+                f"CUDA IPC cannot export the VMM row shard for {name}"
+            )
+        weight = shard.tensor
+        if not weight.is_contiguous():
+            raise UnsupportedWeightLayout(f"Non-contiguous row shard for {name}")
+        info = _weight_info(name, weight, cuda_only=cuda_only)
+        yield name, weight, (*info, None, shard.metadata())
 
 
 class RemoteInstanceWeightLoaderBackend(str, enum.Enum):
@@ -301,7 +347,7 @@ class RemoteInstanceWeightLoaderBackend(str, enum.Enum):
 def trigger_init_weights_send_group_for_remote_instance_request(
     remote_instance_weight_loader_seed_instance_ip: str,
     remote_instance_weight_loader_seed_instance_service_port: int,
-    remote_instance_weight_loader_send_weights_group_ports: List[int],
+    remote_instance_weight_loader_send_weights_group_ports: list[int],
     remote_instance_weight_loader_client_id: str,
 ):
     seed_instance_service_url = f"http://{remote_instance_weight_loader_seed_instance_ip}:{remote_instance_weight_loader_seed_instance_service_port}"
@@ -336,7 +382,7 @@ def trigger_init_weights_send_group_for_remote_instance_request(
 def trigger_transferring_weights_request(
     remote_instance_weight_loader_seed_instance_ip: str,
     remote_instance_weight_loader_seed_instance_service_port: int,
-    remote_instance_weight_loader_send_weights_group_ports: List[int],
+    remote_instance_weight_loader_send_weights_group_ports: list[int],
     remote_instance_weight_loader_client_id: str,
 ):
     seed_instance_service_url = f"http://{remote_instance_weight_loader_seed_instance_ip}:{remote_instance_weight_loader_seed_instance_service_port}"
@@ -551,8 +597,10 @@ def register_memory_region_vmm(model, transfer_engine, protocol: Optional[str] =
 
     weight_mr_dict = {}
     spans = []
-    for name, weight in _iter_manifest_parameters(model):
-        weight_mr_dict[name] = _weight_info(name, weight, cuda_only=True)
+    for name, weight, info in _iter_manifest_parameters(
+        model, protocol=protocol, cuda_only=True
+    ):
+        weight_mr_dict[name] = info
         nbytes = weight.numel() * weight.element_size()
         if nbytes:
             spans.append((weight.data_ptr(), nbytes))
@@ -729,8 +777,12 @@ def register_memory_region_v1(model, transfer_engine):
     registered_blocks = []
     seen_blocks = set()
     try:
-        for name, weight in _iter_manifest_parameters(model):
+        for name, weight in model.named_parameters(remove_duplicate=False):
             # This legacy path is used when torch is unavailable.
+            if getattr(weight, "_remote_instance_row_shard", None) is not None:
+                raise UnsupportedWeightLayout(
+                    f"Legacy registration cannot export the row shard for {name}"
+                )
             weight_mr_dict[name] = (
                 weight.data_ptr(),
                 weight.numel(),
@@ -783,10 +835,10 @@ def register_memory_region_v2(model, transfer_engine, protocol: Optional[str] = 
     # Keep the view pointers for reads, but register their backing storage once.
     # A fused weight may have no parameter at the start of its allocation.
     storages = {}
-    for name, weight in _iter_manifest_parameters(model):
-        weight_mr_dict[name] = _weight_info(
-            name, weight, cuda_only=protocol in NVLINK_PROTOCOLS
-        )
+    for name, weight, info in _iter_manifest_parameters(
+        model, protocol=protocol, cuda_only=protocol in NVLINK_PROTOCOLS
+    ):
+        weight_mr_dict[name] = info
         if weight.numel():
             storage = weight.untyped_storage()
             base = storage.data_ptr()
