@@ -172,10 +172,10 @@ struct Dispatched<R> {
 
 /// One attempt on `workers`, sent again once if a PD leg's connection was
 /// closed before it was answered: the engine may have taken the first copy in,
-/// so the pair goes out with a new room and rid rather than as is. Not with a
-/// caller's rid, which the other side may still hold with no abort to clear
-/// it and an engine refuses twice: that close is an ordinary failure, and the
-/// retry loop avoids the whole pair.
+/// so the pair goes out with a new room and rid rather than as is. Not when the
+/// engines got the caller's own rid, which the other side may still hold with no
+/// abort to clear it and an engine refuses twice: that close is an ordinary
+/// failure, and the retry loop avoids the whole pair.
 async fn dispatch<T: Transport>(
     transport: T,
     ctx: &AppContext,
@@ -185,7 +185,8 @@ async fn dispatch<T: Transport>(
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
 ) -> Result<Dispatched<T::Response>, ApiError> {
-    let pd_closed = if request.caller_set_rid {
+    // PD replaces a caller's rid with a private one, except on a fan-out.
+    let pd_closed = if request.caller_set_rid && request.fans_out {
         ClosedConnection::Fail
     } else {
         ClosedConnection::Redispatch
@@ -204,6 +205,14 @@ async fn dispatch<T: Transport>(
     if !matches!(first.result, Err(ApiError::UpstreamClosed { .. })) {
         return Ok(first);
     }
+    // Prefill outlives its decode; without an abort the first pair's would hold
+    // its bootstrap room until the engine's timeout.
+    drop(ctx.proxy.abort_on_drop(
+        &workers.prefill.url,
+        workers.prefill.protocol(),
+        &headers,
+        first.log_context.engine_rid.as_deref(),
+    ));
     // A second closed connection is an ordinary failure for the retry loop.
     dispatch_once(
         transport,

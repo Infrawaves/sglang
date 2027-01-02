@@ -422,6 +422,23 @@ async fn legs_and_aborts(
     }
 }
 
+/// The room of the last PD leg `worker` got, null before the first.
+fn last_room(worker: &MockWorker) -> Value {
+    let captured = worker.captured.lock().unwrap();
+    captured.last_body.as_ref().map_or(Value::Null, |body| {
+        serde_json::from_slice::<Value>(body).unwrap()["bootstrap_room"].clone()
+    })
+}
+
+/// Polls `seen`: prefill legs and aborts are sent in the background.
+async fn eventually(what: &str, seen: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !seen() {
+        assert!(start.elapsed() < Duration::from_secs(2), "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn closed_connections(ctx: &AppContext, worker_url: &str, action: &str) -> u64 {
     let prefix = format!(
         r#"sgl_router_worker_closed_connections_total{{worker_url="{worker_url}",action="{action}"}} "#
@@ -437,10 +454,16 @@ fn closed_connections(ctx: &AppContext, worker_url: &str, action: &str) -> u64 {
 /// again as is: a second copy with the same bootstrap room would register a
 /// second receiver on the decode, which crashes its scheduler once the KV
 /// arrives. The pair is sent again at once on the same workers with a new
-/// room, the closed copy is aborted, and no retry attempt is spent on it.
+/// room, both legs of the first are aborted, and no retry attempt is spent on
+/// it. A caller's rid changes nothing: PD sends a private one in its place.
 #[tokio::test]
 async fn pd_leg_closed_once_is_resent_as_a_new_pair() {
-    for reorg in [false, true] {
+    for (reorg, fields) in [
+        (false, json!({})),
+        (true, json!({})),
+        (false, json!({"rid": "caller-rid"})),
+        (true, json!({"rid": "caller-rid"})),
+    ] {
         let prefill = MockWorker::start(vec![]).await;
         let (decode_url, decode_bodies) = start_closing_after_read(1).await;
         let ctx = router_ctx(
@@ -452,7 +475,7 @@ async fn pd_leg_closed_once_is_resent_as_a_new_pair() {
             reorg,
         );
         let response = build_router(ctx.clone())
-            .oneshot(chat(false))
+            .oneshot(chat_with(fields))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "reorg={reorg}");
@@ -460,11 +483,21 @@ async fn pd_leg_closed_once_is_resent_as_a_new_pair() {
         assert_eq!(legs.len(), 2, "reorg={reorg}: {legs:?}");
         assert_ne!(legs[0]["bootstrap_room"], legs[1]["bootstrap_room"]);
         assert_ne!(legs[0]["rid"], legs[1]["rid"]);
+        for leg in &legs {
+            assert!(leg["rid"].as_str().unwrap().starts_with("sgl-router-"));
+        }
         assert_eq!(aborts[0]["rid"], legs[0]["rid"], "reorg={reorg}");
-        assert_eq!(
-            prefill.captured_json().await["bootstrap_room"],
-            legs[1]["bootstrap_room"]
-        );
+        eventually("prefill never got the new room", || {
+            last_room(&prefill) == legs[1]["bootstrap_room"]
+        })
+        .await;
+        eventually("the first prefill was not aborted", || {
+            !prefill.abort_log.lock().unwrap().is_empty()
+        })
+        .await;
+        let prefill_aborts = prefill.abort_log.lock().unwrap().clone();
+        assert_eq!(prefill_aborts.len(), 1, "reorg={reorg}: {prefill_aborts:?}");
+        assert_eq!(prefill_aborts[0]["rid"], legs[0]["rid"], "reorg={reorg}");
         assert_eq!(retries(&ctx), 0, "reorg={reorg}");
         assert_eq!(closed_connections(&ctx, &decode_url, "redispatched"), 1);
         assert_eq!(closed_connections(&ctx, &decode_url, "failed"), 0);
@@ -507,21 +540,21 @@ async fn pd_leg_closed_twice_is_retried_on_another_decode() {
         for leg in &legs {
             assert_ne!(leg["bootstrap_room"], retried["bootstrap_room"]);
         }
-        assert_eq!(
-            prefill.captured_json().await["bootstrap_room"],
-            retried["bootstrap_room"]
-        );
+        eventually("prefill never got the retried room", || {
+            last_room(&prefill) == retried["bootstrap_room"]
+        })
+        .await;
         assert_eq!(closed_connections(&ctx, &closing_url, "redispatched"), 1);
         assert_eq!(closed_connections(&ctx, &closing_url, "failed"), 1);
     }
 }
 
-/// A pair whose rid the caller set is not sent again on a closed connection:
-/// the other side may still hold that rid with no abort to clear it, and an
-/// engine refuses a rid twice. The close is an ordinary failure, and the retry
-/// avoids the whole pair.
+/// A fan-out keeps the caller's rid, so its pair is not sent again on a closed
+/// connection: the other side may still hold that rid with no abort to clear
+/// it, and an engine refuses a rid twice. The close is an ordinary failure, and
+/// the retry avoids the whole pair.
 #[tokio::test]
-async fn pd_leg_closed_with_a_caller_rid_is_retried_on_another_pair() {
+async fn pd_fan_out_closed_with_a_caller_rid_is_retried_on_another_pair() {
     for reorg in [false, true] {
         let prefills = [
             MockWorker::start(vec![]).await,
@@ -543,7 +576,7 @@ async fn pd_leg_closed_with_a_caller_rid_is_retried_on_another_pair() {
         let mut rid = String::new();
         for i in 0..50 {
             rid = format!("caller-rid-{i}");
-            let request = chat_with(json!({"rid": rid}));
+            let request = chat_with(json!({"rid": rid, "n": 2}));
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "reorg={reorg}");
             if !closed_bodies.lock().unwrap().is_empty() {
@@ -558,13 +591,12 @@ async fn pd_leg_closed_with_a_caller_rid_is_retried_on_another_pair() {
         let retried = decode.captured_json().await;
         assert_eq!(retried["rid"], rid, "reorg={reorg}");
         assert_ne!(legs[0]["bootstrap_room"], retried["bootstrap_room"]);
-        let mut rooms = Vec::new();
-        for prefill in &prefills {
-            if hit(prefill) {
-                rooms.push(prefill.captured_json().await["bootstrap_room"].clone());
-            }
-        }
-        assert!(rooms.contains(&retried["bootstrap_room"]), "reorg={reorg}");
+        eventually("no prefill got the retried room", || {
+            prefills
+                .iter()
+                .any(|prefill| last_room(prefill) == retried["bootstrap_room"])
+        })
+        .await;
         assert_eq!(closed_connections(&ctx, &closing_url, "redispatched"), 0);
         assert_eq!(closed_connections(&ctx, &closing_url, "failed"), 1);
     }
