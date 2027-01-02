@@ -108,6 +108,11 @@ pub enum ApiError {
         source: anyhow::Error,
     },
 
+    /// The worker closed the connection before answering a PD leg, which the
+    /// proxy must not send again as is; the dispatcher sends a new pair instead.
+    #[error("upstream closed the connection before answering: worker {worker}")]
+    UpstreamClosed { worker: reqwest::Url },
+
     /// The worker started a response (status + headers received) but failed
     /// to deliver the full body — mid-body socket drop, framing error, etc.
     /// Distinct from `UpstreamUnreachable` (no reply at all) and from a
@@ -206,7 +211,9 @@ impl ApiError {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
             ApiError::SamplingContract { .. } => ErrorClass::BadRequest,
             ApiError::ModelNotFound(_) => ErrorClass::NotFound,
-            ApiError::UpstreamUnreachable { .. } => ErrorClass::Upstream,
+            ApiError::UpstreamUnreachable { .. } | ApiError::UpstreamClosed { .. } => {
+                ErrorClass::Upstream
+            }
             ApiError::UpstreamStatus { .. } | ApiError::PrefillFailed { .. } => {
                 ErrorClass::Upstream
             }
@@ -237,6 +244,7 @@ impl ApiError {
             ApiError::SamplingContract { .. } => "sampling_contract_violation",
             ApiError::ModelNotFound(_) => "model_not_found",
             ApiError::UpstreamUnreachable { .. } => "upstream_unreachable",
+            ApiError::UpstreamClosed { .. } => "upstream_connection_closed",
             // Mid-body drop: headers (incl. a status) arrived, then the body
             // didn't. We surface a 502 but echo the worker's status in
             // `x-router-upstream-status` (see `into_response`).
@@ -270,6 +278,7 @@ impl ApiError {
             | ApiError::SamplingContract { .. }
             | ApiError::ModelNotFound(_)
             | ApiError::UpstreamUnreachable { .. }
+            | ApiError::UpstreamClosed { .. }
             | ApiError::UpstreamTimeout { .. }
             | ApiError::NoHealthyWorkers { .. }
             | ApiError::NoPrefillWorkersAvailable { .. }
@@ -368,6 +377,10 @@ impl ApiError {
                     "upstream worker unreachable",
                 );
                 "upstream unavailable".to_string()
+            }
+            ApiError::UpstreamClosed { worker } => {
+                tracing::warn!(upstream = %worker, "upstream closed the connection before answering");
+                "upstream closed the connection".to_string()
             }
             ApiError::UpstreamStatus { status } => {
                 // The worker's status is usually 200 here — it answered, then
@@ -721,6 +734,15 @@ mod tests {
                 },
                 StatusCode::BAD_GATEWAY,
                 "upstream_unreachable",
+                None,
+            ),
+            (
+                "connection closed",
+                ApiError::UpstreamClosed {
+                    worker: worker.clone(),
+                },
+                StatusCode::BAD_GATEWAY,
+                "upstream_connection_closed",
                 None,
             ),
             (

@@ -12,7 +12,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::policies::dp_rank::select_dp_rank;
 use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
-use crate::proxy::{DecodeTransferFailure, Proxy};
+use crate::proxy::{ClosedConnection, DecodeTransferFailure, Proxy};
 use crate::server::app_context::AppContext;
 use crate::server::error::{ApiError, PREFILL_REQUEST_REJECTED, X_ROUTER_ERROR_CODE};
 use crate::server::metrics::{
@@ -40,6 +40,7 @@ const X_DATA_PARALLEL_RANK: HeaderName = HeaderName::from_static("x-data-paralle
 type LoadGuards = (LoadGuard, RouterInflightLoadGuard, Option<DpRankGuard>);
 
 /// A plain worker, or a prefill worker paired with a decode worker for PD.
+#[derive(Clone)]
 pub(super) struct SelectedWorkers {
     pub(super) prefill: Arc<Worker>,
     pub(super) decode: Option<Arc<Worker>>,
@@ -169,7 +170,67 @@ struct Dispatched<R> {
     retry_excluding: Vec<WorkerId>,
 }
 
+/// One attempt on `workers`, sent again once if a PD leg's connection was
+/// closed before it was answered: the engine may have taken the first copy in,
+/// so the pair goes out with a new room and rid rather than as is. Not when the
+/// engines got the caller's own rid, which the other side may still hold with no
+/// abort to clear it and an engine refuses twice: that close is an ordinary
+/// failure, and the retry loop avoids the whole pair.
 async fn dispatch<T: Transport>(
+    transport: T,
+    ctx: &AppContext,
+    request: &mut PreparedRequest,
+    workers: SelectedWorkers,
+    headers: HeaderMap,
+    request_started_at: Instant,
+    duration: &Arc<RequestDurationGuard>,
+) -> Result<Dispatched<T::Response>, ApiError> {
+    // PD replaces a caller's rid with a private one, except on a fan-out.
+    let pd_closed = if request.caller_set_rid && request.fans_out {
+        ClosedConnection::Fail
+    } else {
+        ClosedConnection::Redispatch
+    };
+    let first = dispatch_once(
+        transport.clone(),
+        ctx,
+        request,
+        workers.clone(),
+        headers.clone(),
+        request_started_at,
+        duration,
+        pd_closed,
+    )
+    .await?;
+    if !matches!(first.result, Err(ApiError::UpstreamClosed { .. })) {
+        return Ok(first);
+    }
+    // Prefill outlives its decode; without an abort the first pair's would hold
+    // its bootstrap room until the engine's timeout.
+    drop(ctx.proxy.abort_on_drop(
+        &workers.prefill.url,
+        workers.prefill.protocol(),
+        &headers,
+        first.log_context.engine_rid.as_deref(),
+    ));
+    // A second closed connection is an ordinary failure for the retry loop.
+    dispatch_once(
+        transport,
+        ctx,
+        request,
+        workers,
+        headers,
+        request_started_at,
+        duration,
+        ClosedConnection::Fail,
+    )
+    .await
+}
+
+/// `pd_closed` is what a PD leg does when its connection is closed before an
+/// answer; a plain request is resent as is.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_once<T: Transport>(
     transport: T,
     ctx: &AppContext,
     request: &mut PreparedRequest,
@@ -177,6 +238,7 @@ async fn dispatch<T: Transport>(
     mut headers: HeaderMap,
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
+    pd_closed: ClosedConnection,
 ) -> Result<Dispatched<T::Response>, ApiError> {
     let SelectedWorkers {
         prefill,
@@ -266,6 +328,7 @@ async fn dispatch<T: Transport>(
         &additions,
         prefill_rank,
         None,
+        pd_closed,
     );
     let prefill_load_guards = (
         worker_load_guard,
@@ -347,6 +410,7 @@ async fn dispatch<T: Transport>(
                 &additions,
                 decode_rank,
                 prefill_rank,
+                pd_closed,
             );
             (
                 decode,
@@ -524,6 +588,7 @@ struct Leg {
     headers: HeaderMap,
     body: Bytes,
     additions: Additions,
+    on_closed: ClosedConnection,
 }
 
 impl Leg {
@@ -534,6 +599,7 @@ impl Leg {
         additions: &Additions,
         rank: Option<u32>,
         prefill_rank: Option<u32>,
+        pd_closed: ClosedConnection,
     ) -> Self {
         let (headers, body) = with_dp_rank(dp_aware, headers, body, rank, prefill_rank);
         let routed_dp_rank = dp_aware.then_some(rank);
@@ -541,10 +607,17 @@ impl Leg {
             routed_dp_rank,
             ..additions.clone()
         };
+        // A PD leg is never sent twice as is: a second receiver for the same
+        // bootstrap room crashes the decode scheduler.
+        let on_closed = match additions.bootstrap {
+            Some(_) => pd_closed,
+            None => ClosedConnection::Resend,
+        };
         Self {
             headers,
             body,
             additions,
+            on_closed,
         }
     }
 }
@@ -595,6 +668,7 @@ impl Transport for Http {
             ctx,
             worker,
             path,
+            leg.on_closed,
             &leg.headers,
             leg.body,
             engine_rid,
@@ -618,6 +692,7 @@ impl Transport for Http {
             .forward_json_to(
                 &worker.url,
                 worker.protocol(),
+                leg.on_closed,
                 &worker.breaker,
                 path,
                 &leg.headers,
@@ -984,6 +1059,7 @@ async fn forward_to_response_worker(
     ctx: &AppContext,
     worker: &Worker,
     path: &str,
+    on_closed: ClosedConnection,
     headers: &HeaderMap,
     body: Bytes,
     engine_rid: Option<&str>,
@@ -1002,6 +1078,7 @@ async fn forward_to_response_worker(
             .forward_streaming_to(
                 &worker.url,
                 worker.protocol(),
+                on_closed,
                 &worker.breaker,
                 path,
                 headers,
@@ -1021,6 +1098,7 @@ async fn forward_to_response_worker(
             .forward_json_to(
                 &worker.url,
                 worker.protocol(),
+                on_closed,
                 &worker.breaker,
                 path,
                 headers,
